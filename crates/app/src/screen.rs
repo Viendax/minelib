@@ -1884,6 +1884,10 @@ pub const TWITCH: &str = "https://www.twitch.tv/";
 const PANNEAU_U: f32 = VOLET_W as f32 / PAGE_W as f32;
 /// (v253) Un peu de marge avant de la refermer en allant vers la vidéo.
 const PANNEAU_MARGE: f32 = 0.02;
+/// (v361) Parti plus longtemps que ça (secondes, hors de portée), le volet laissé ouvert
+/// est oublié : revenir devant l'écran ne le rouvre plus, il faut refaire le geste du bord
+/// (demande du propriétaire : « au bout de 3,5 secondes, ça ne doit plus l'ouvrir »).
+const PANNEAU_OUBLI_S: f32 = 3.5;
 
 /// (v257) La recherche à côté du lecteur : largeur de son onglet (pixels de page ; la
 /// largeur du trou de `lecteur.html`), et temps qu'il reste ouvert après « Fermer la
@@ -1905,6 +1909,8 @@ struct Panneau {
     armed: bool,
     /// Où le regard coupait le plan de l'écran à l'image d'avant.
     prev: Option<[f32; 2]>,
+    /// (v361) Depuis quand le joueur est hors de portée de l'écran (secondes).
+    absent: f32,
 }
 
 impl Panneau {
@@ -1913,13 +1919,20 @@ impl Panneau {
     /// ailleurs ne referme rien ; seul s'éloigner (`pres` faux : hors de portée de main) fait
     /// tout glisser vers la gauche, et se rapprocher le rouvre tel quel. Fermer la recherche
     /// remet les règles de la file seule (glisser sur la vidéo la referme).
+    ///
+    /// (v361) Parti plus de `PANNEAU_OUBLI_S` : il ne se rouvre plus tout seul en revenant.
     fn target(
         &mut self,
         cursor: Option<[f32; 2]>,
         ray: Option<[f32; 2]>,
         etendu: bool,
         pres: bool,
+        dt: f32,
     ) -> bool {
+        self.absent = if pres { 0.0 } else { self.absent + dt };
+        if self.absent > PANNEAU_OUBLI_S {
+            self.armed = false;
+        }
         let prev = std::mem::replace(&mut self.prev, ray);
         if etendu && self.armed {
             return pres;
@@ -2273,7 +2286,7 @@ impl Tab {
         // (v253) La file d'attente ; (v257) avec la recherche à côté, tout l'écran la garde
         // ouverte ; (v289) sur toutes les pages, depuis le bord gauche.
         let etendu = self.cote.as_ref().is_some_and(|c| c.voulue);
-        self.panel_open = self.panneau.target(self.cursor, self.ray, etendu, self.pres);
+        self.panel_open = self.panneau.target(self.cursor, self.ray, etendu, self.pres, dt);
         self.panel_ago += dt;
         // (v289) Le volet et la recherche glissent ; l'image est recollée à chaque pas.
         let pas = dt / GLISSE_S;
@@ -3099,32 +3112,32 @@ mod tests {
         let mut p = Panneau::default();
         let z = [0.1, 0.4];
         // Le regard arrive de la gauche.
-        assert!(!p.target(None, Some([-0.1, 0.4]), false, true));
-        assert!(p.target(Some(z), Some(z), false, true));
-        assert!(p.target(Some([0.2, 0.6]), Some([0.2, 0.6]), false, true));
+        assert!(!p.target(None, Some([-0.1, 0.4]), false, true, 0.016));
+        assert!(p.target(Some(z), Some(z), false, true, 0.016));
+        assert!(p.target(Some([0.2, 0.6]), Some([0.2, 0.6]), false, true, 0.016));
         // Hors de portée : fermé, mais il revient en se rapprochant.
-        assert!(!p.target(None, Some(z), false, true));
-        assert!(p.target(Some(z), Some(z), false, true));
+        assert!(!p.target(None, Some(z), false, true, 0.016));
+        assert!(p.target(Some(z), Some(z), false, true, 0.016));
         // Le regard va sur la page : fermé, et revenir sur la zone ne le rouvre pas.
-        assert!(!p.target(Some([0.5, 0.4]), Some([0.5, 0.4]), false, true));
-        assert!(!p.target(Some(z), Some(z), false, true));
+        assert!(!p.target(Some([0.5, 0.4]), Some([0.5, 0.4]), false, true, 0.016));
+        assert!(!p.target(Some(z), Some(z), false, true, 0.016));
         // Ressortir à gauche puis revenir : rouvert.
-        assert!(!p.target(None, Some([-0.05, 0.4]), false, true));
-        assert!(p.target(Some(z), Some(z), false, true));
+        assert!(!p.target(None, Some([-0.05, 0.4]), false, true, 0.016));
+        assert!(p.target(Some(z), Some(z), false, true, 0.016));
         // Regard déjà sur l'écran, entrée par le haut, ou par la droite (l'ancien côté) : non.
         let mut p = Panneau::default();
-        assert!(!p.target(None, Some(z), false, true));
-        assert!(!p.target(Some(z), Some(z), false, true));
+        assert!(!p.target(None, Some(z), false, true, 0.016));
+        assert!(!p.target(Some(z), Some(z), false, true, 0.016));
         let mut p = Panneau::default();
-        p.target(None, Some([0.1, -0.1]), false, true);
-        assert!(!p.target(Some(z), Some(z), false, true));
+        p.target(None, Some([0.1, -0.1]), false, true, 0.016);
+        assert!(!p.target(Some(z), Some(z), false, true, 0.016));
         let mut p = Panneau::default();
-        p.target(None, Some([1.1, 0.4]), false, true);
-        assert!(!p.target(Some([0.9, 0.4]), Some([0.9, 0.4]), false, true));
+        p.target(None, Some([1.1, 0.4]), false, true, 0.016);
+        assert!(!p.target(Some([0.9, 0.4]), Some([0.9, 0.4]), false, true, 0.016));
         // Par le bord gauche mais pour aller sur la page (pas dans la zone) : non plus.
         let mut p = Panneau::default();
-        p.target(None, Some([-0.1, 0.4]), false, true);
-        assert!(!p.target(Some([0.4, 0.4]), Some([0.4, 0.4]), false, true));
+        p.target(None, Some([-0.1, 0.4]), false, true, 0.016);
+        assert!(!p.target(Some([0.4, 0.4]), Some([0.4, 0.4]), false, true, 0.016));
     }
 
     /// (v257) Avec la recherche ouverte à côté, regarder la vidéo ou ailleurs ne referme
@@ -3135,21 +3148,32 @@ mod tests {
         let mut p = Panneau::default();
         let z = [0.1, 0.4];
         let v = [0.8, 0.5];
-        p.target(None, Some([-0.1, 0.4]), false, true);
-        assert!(p.target(Some(z), Some(z), false, true));
+        p.target(None, Some([-0.1, 0.4]), false, true, 0.016);
+        assert!(p.target(Some(z), Some(z), false, true, 0.016));
         // La recherche ouverte : la vidéo, ou ailleurs que l'écran, ne referment rien.
-        assert!(p.target(Some(v), Some(v), true, true), "la vidéo, à droite");
-        assert!(p.target(None, Some([1.3, 0.5]), true, true), "regard ailleurs");
-        assert!(p.target(None, None, true, true), "dos tourné");
+        assert!(p.target(Some(v), Some(v), true, true, 0.016), "la vidéo, à droite");
+        assert!(p.target(None, Some([1.3, 0.5]), true, true, 0.016), "regard ailleurs");
+        assert!(p.target(None, None, true, true, 0.016), "dos tourné");
         // S'éloigner : tout part ; se rapprocher : tout revient, même sans viser l'écran.
-        assert!(!p.target(None, None, true, false), "loin");
-        assert!(p.target(None, None, true, true), "revenu");
+        assert!(!p.target(None, None, true, false, 0.016), "loin");
+        assert!(p.target(None, None, true, true, 0.016), "revenu");
+        // (v361) Parti 2 s : il se rouvre en revenant ; parti 4 s : plus (refaire le geste).
+        for _ in 0..4 {
+            assert!(!p.target(None, None, true, false, 0.5));
+        }
+        assert!(p.target(None, None, true, true, 0.016), "revenu après 2 s");
+        for _ in 0..8 {
+            assert!(!p.target(None, None, true, false, 0.5));
+        }
+        assert!(!p.target(None, None, true, true, 0.016), "rouvert après 4 s d'absence");
+        p.target(None, Some([-0.1, 0.4]), true, true, 0.016);
+        assert!(p.target(Some(z), Some(z), true, true, 0.016), "le geste du bord le rouvre");
         // On revient sur la file et on ferme la recherche : la file seule, que glisser sur
         // la vidéo referme.
-        assert!(p.target(Some(z), Some(z), true, true));
-        assert!(p.target(Some(z), Some(z), false, true));
-        assert!(!p.target(Some(v), Some(v), false, true));
-        assert!(!p.target(Some(z), Some(z), false, true), "il faut revenir par le bord");
+        assert!(p.target(Some(z), Some(z), true, true, 0.016));
+        assert!(p.target(Some(z), Some(z), false, true, 0.016));
+        assert!(!p.target(Some(v), Some(v), false, true, 0.016));
+        assert!(!p.target(Some(z), Some(z), false, true, 0.016), "il faut revenir par le bord");
     }
 
     /// Le regard entre par le bord gauche et reste sur le volet (`n` images de 16 ms).
