@@ -2260,19 +2260,23 @@ fn player_shadow(o: vec3<f32>, d: vec3<f32>, tmax: f32) -> f32 {
 fn torch_shadow(p: vec3<f32>) -> vec4<f32> {
     var c = vec4<f32>(0.0);
     let n = u32(g.shadow_info.x);
+    // (v373) Avec une torche tenue : aussi loin que porte sa lumière (10 blocs). Avant,
+    // l'ombre d'un joueur à sa lumière s'arrêtait net à 6 blocs de lui, en pleine lumière.
+    let reach = max(6.0, g.held_pos.w);
     // Trop loin de toutes les boîtes (boule qui les contient) : aucune ombre possible.
     let bm = g.shadow_info.yzw - p;
-    let br = bitcast<f32>(g.shadow_spans[0].w) + 6.0;
+    let br = bitcast<f32>(g.shadow_spans[0].w) + reach;
     if n == 0u || dot(bm, bm) > br * br {
         return c;
     }
-    // (v209) Groupe par groupe : une boîte n'agit qu'à moins de 6 blocs, un groupe plus
-    // loin que ça de toutes ses boîtes est sauté d'un seul essai.
+    // (v209) Groupe par groupe : une boîte n'agit qu'à moins de 6 blocs (de la portée de la
+    // torche tenue), un groupe plus loin que ça de toutes ses boîtes est sauté d'un seul
+    // essai.
     let groups = g.shadow_spans[0].z;
     for (var q = 0u; q < groups; q++) {
         let s = g.shadow_groups[q];
         let gm = s.xyz - p;
-        let gr = s.w + 6.25;
+        let gr = s.w + reach + 0.25;
         if dot(gm, gm) > gr * gr {
             continue;
         }
@@ -2282,15 +2286,17 @@ fn torch_shadow(p: vec3<f32>) -> vec4<f32> {
             let mn = g.shadow_min[k].xyz;
             let mx = g.shadow_max[k].xyz;
             let m = (mn + mx) * 0.5 - p;
+            let held = j == -2;
             // (Un point du monde dans la boîte, le sol sous les pieds posés, est dans son
             // ombre : pas de trou clair à la place des pieds.)
-            if j == -1 || dot(m, m) > 36.0 {
+            if j == -1 || dot(m, m) > select(36.0, reach * reach, held) {
                 continue;
             }
-            let held = j == -2;
             let lp = select(g.lights_pos[max(j, 0)].xyz, g.held_pos.xyz, held);
-            // Torche tenue dans la boîte (la main qui la tient) : pas d'ombre de celle-ci.
-            if held && (g.held_pos.w <= 0.0 || (all(lp > mn) && all(lp < mx))) {
+            // (v373) Le bras qui tient la torche n'a pas cette source (le jeu ne la lui donne
+            // pas : `NEAR_HELD_LIGHT`). Avant, toute boîte droite où tombait la flamme était
+            // sautée ici : le ventre, une jambe, selon l'angle du joueur.
+            if held && g.held_pos.w <= 0.0 {
                 continue;
             }
             let to_l = lp - p;

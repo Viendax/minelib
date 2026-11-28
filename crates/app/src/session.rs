@@ -2638,7 +2638,14 @@ impl Session {
                 let mut preys = Vec::new();
                 // (v357) « En créatif, les monstres ne doivent pas nous viser » (en `/god`, si :
                 // ils veulent attaquer, sans faire de mal).
-                if self.game.mode != GameMode::Spectator && self.spectating.is_none() {
+                // (v373) RÈGLES DE VIENDAX : « les mobs ne spawn pas autour d'un joueur en
+                // spec » ; « les mobs ne doivent pas pouvoir voir le joueur et le suivre pendant
+                // le chargement » (`self.loading`) : nous ne sommes alors pas dans leurs proies
+                // (ni vus, ni suivis, ni le centre où ils apparaissent : `Horde::update`).
+                if self.game.mode != GameMode::Spectator
+                    && self.spectating.is_none()
+                    && self.loading.is_none()
+                {
                     preys.push(crate::evide::Prey {
                         feet: self.player.pos,
                         eye: self.player.eye(),
@@ -6251,6 +6258,39 @@ impl Session {
         }
     }
 
+    /// (v373) Les petites boules de lumière des ampoules des lampes torches allumées (voir
+    /// `flashlight::bulb_ball`) : celle qu'on tient (on ne la voit que de devant : en F5 de
+    /// face, pas de ses propres yeux), et celles des autres joueurs à moins de
+    /// `flashlight::REMOTE_RANGE` de la caméra (construction en ligne).
+    fn lamp_bulbs(&self, cam: Vec3) -> Vec<minelib_render::BoltSeg> {
+        use crate::player_model::{flashlight_lens, Held};
+        let mut out = Vec::new();
+        let own = self.game.mode.has_inventory()
+            && self.flashlight_on
+            && self.held_item() == Some(Item::Flashlight)
+            && self.spectating.is_none()
+            && self.game.mode != GameMode::Spectator;
+        if own {
+            if let Some((lens, fwd)) = flashlight_lens(&self.own_pose(Held::Flashlight(true))) {
+                out.push(crate::flashlight::bulb_ball(lens, fwd));
+            }
+        }
+        if let Some(b) = &self.build {
+            let range2 = crate::flashlight::REMOTE_RANGE * crate::flashlight::REMOTE_RANGE;
+            for o in b.others.values() {
+                let on = matches!(o.held, Some(minelib_net::poses::Held::Lamp(l)) if l.on);
+                if !on || o.pos.distance_squared(cam) > range2 {
+                    continue;
+                }
+                let pose = self.other_pose(o, Some(Held::Flashlight(true)));
+                if let Some((lens, fwd)) = flashlight_lens(&pose) {
+                    out.push(crate::flashlight::bulb_ball(lens, fwd));
+                }
+            }
+        }
+        out
+    }
+
     /// (v222) Bit de porteur de la lampe allumée de l'autre joueur `pseudo` (voir
     /// `remote_lamp_lights`), s'il en a une qui éclaire ici.
     fn lamp_owner(&self, pseudo: &str) -> Option<u32> {
@@ -6997,6 +7037,11 @@ impl Session {
                 });
             }
         }
+        // (v373) L'ampoule des lampes torches allumées : la sienne et celles des autres.
+        if self.lights_allowed() {
+            let bulbs = self.lamp_bulbs(cam);
+            self.storm.bolts.extend(bulbs);
+        }
         // Lumière du jour montrée : moins sous un ciel couvert, plus l'éclat des éclairs.
         // (v235) L'éclat d'un éclair compte d'autant moins qu'il fait déjà clair : en plein
         // soleil, la foudre tombée tout près doublait la lumière du jour, et le sol clair
@@ -7548,9 +7593,22 @@ impl Session {
         }
     }
 
+    /// (v373) Le joueur se voit-il de ses propres yeux (première personne, hors mode FPS, pas
+    /// la caméra libre de l'éditeur de lumières) ? Son modèle est alors reculé selon le regard
+    /// (`player_model::first_person_feet`).
+    fn sees_own_body(&self) -> bool {
+        self.game.mode != GameMode::Fps
+            && self.perspective == 0
+            && self.light_editor.free_cam.is_none()
+    }
+
+    /// (v201) Pose du joueur qui tient `held` : où est ce qu'il tient, d'où part sa lumière.
+    /// (v373) Là où il se voit : à la première personne, le modèle est reculé selon le regard
+    /// (`sees_own_body`) ; le bras tendu, l'objet tenu et sa lumière (ampoule de la lampe,
+    /// flamme de la torche, éclair) avec lui, comme le corps et son ombre.
     fn own_pose(&self, held: crate::player_model::Held) -> crate::player_model::Pose {
         let (walk, swing) = self.stride();
-        crate::player_model::Pose {
+        let mut p = crate::player_model::Pose {
             feet: self.player.pos,
             yaw: self.player.yaw + self.eat_turn.0,
             pitch: self.player.pitch + self.eat_turn.1,
@@ -7564,7 +7622,11 @@ impl Session {
             air: self.anim.0,
             dir: self.anim.1,
             run: self.anim.2,
+        };
+        if self.sees_own_body() {
+            p.feet = crate::player_model::first_person_feet(&p);
         }
+        p
     }
 
     fn open_light_editor(&mut self) {
@@ -13880,6 +13942,15 @@ impl Session {
             dir: self.anim.1,
             run: self.anim.2,
         };
+        // (v373) Le modèle tel qu'on le voit de ses propres yeux : à la première personne
+        // (hors mode FPS), reculé d'un seul bloc selon le regard (`first_person_feet`) : son
+        // ombre, son reflet, la lumière de ce qu'il tient partent de là, comme le corps, le
+        // bras tendu et l'objet tenu qu'on y dessine (`own_pose`). En F5 : le modèle même.
+        let seen_pose = if self.sees_own_body() {
+            pose.at(crate::player_model::first_person_feet(&pose))
+        } else {
+            pose.at(pose.feet)
+        };
         // (v272) Où sont, dans cette pose, l'endroit que L'Évidé vise et nos morsures qui
         // saignent : lus à l'image suivante (`Prey::spot`, gouttes de sang).
         if self.evide_spot.is_some() || !self.bleeding.is_empty() {
@@ -13979,13 +14050,7 @@ impl Session {
             // (v273) « Mon ombre au soleil n'est plus la bonne par rapport à mon joueur » : à la
             // première personne (hors mode FPS), son corps est dessiné reculé
             // (`first_person_feet`, v267) ; son ombre l'est aussi, sous les pieds qu'il voit.
-            let mut own = if third == 0 && !free && !fps_mode {
-                crate::player_model::shadow_boxes(
-                    &pose.at(crate::player_model::first_person_feet(&pose)),
-                )
-            } else {
-                crate::player_model::shadow_boxes(&pose)
-            };
+            let own = crate::player_model::shadow_parts(&seen_pose);
             // (v201) Sa lampe torche n'a pas l'ombre de son bras ni de sa tête. (v202) Sa
             // torche tenue, seulement pas celle du morceau tout contre la flamme (sa main).
             // (v237) La Foudre de Zeus : « l'ombre de mon bras qui tient l'éclair ne doit pas
@@ -13994,19 +14059,34 @@ impl Session {
             // (bien plus grande que lui quand il est penché) l'écartait selon la pose : son
             // ombre allait et venait en marchant. N'est écarté que le morceau où la lumière
             // se trouverait vraiment (tout serait alors dans l'ombre).
-            let torch = self.held_torch_light().map(|l| Vec3::from(l.pos));
+            // (v373) « Mon ombre en F5, en regardant vers le bas avec une torche dans les mains,
+            // ne correspond pas exactement à l'ombre que je devrais avoir » (Viendax,
+            // 28 novembre) : la boîte droite de chaque morceau, grossie de 0,2 bloc, servait
+            // à dire lequel était « contre la flamme ». Le regard baissé, le bras pend, la
+            // flamme arrive à la hanche : le ventre, une jambe, la poitrine y passaient selon
+            // l'angle du joueur dans le monde, et leur ombre manquait (un quadrilatère coupé
+            // net à la place de l'ombre du corps). N'est écarté que le bras qui tient la
+            // torche (`RIGHT_ARM`, d'un bout à l'autre) : tout le reste du corps fait son
+            // ombre, quels que soient la pose et l'angle. Avec ou sans les torches
+            // ponctuelles (la lumière simple de la torche tenue lit le même bit :
+            // `minelib_render::NEAR_HELD_LIGHT`).
+            let torch = matches!(held, Some(Held::Torch(_)));
             let zeus = match torch {
-                Some(_) => None,
-                None => self.zeus_light().map(|l| Vec3::from(l.pos)),
+                true => None,
+                false => self.zeus_light().map(|l| Vec3::from(l.pos)),
             };
-            for b in &mut own {
-                b.owner = crate::flashlight::HOLDER;
-                if torch.is_some_and(|f| near_box(b, f, 0.2))
-                    || zeus.is_some_and(|f| inside_box(b, f))
-                {
-                    b.owner |= crate::flashlight::NEAR_FLAME;
-                }
-            }
+            let own = own
+                .into_iter()
+                .map(|(part, mut b)| {
+                    b.owner = crate::flashlight::HOLDER;
+                    if (torch && part == crate::player_model::RIGHT_ARM)
+                        || zeus.is_some_and(|f| inside_box(&b, f))
+                    {
+                        b.owner |= crate::flashlight::NEAR_FLAME;
+                    }
+                    b
+                })
+                .collect::<Vec<_>>();
             shadows.push((self.player.pos, own, None));
         }
         // (v217) Ombres des joueurs jusqu'à la distance réglée (Paramètres graphiques →
@@ -14467,7 +14547,7 @@ impl Session {
             .map_or(0, |s| std::sync::Arc::as_ptr(s) as usize);
         renderer.set_skin(key, || skin.as_ref().map(|s| s.rgba()));
         let ray_boxes = if visible {
-            crate::player_model::ray_boxes(&pose)
+            crate::player_model::ray_boxes(&seen_pose)
         } else {
             Vec::new()
         };
@@ -14718,7 +14798,7 @@ impl Session {
         let params = FrameParams {
             ray_boxes: &ray_boxes,
             smokes: &smokes,
-            held_light_pos: crate::player_model::torch_tip(&pose),
+            held_light_pos: crate::player_model::torch_tip(&seen_pose),
             ray_light: self.hand_light,
             shadow_boxes: &shadow_boxes,
             sun_casters: &sun_casters,
@@ -15638,6 +15718,7 @@ fn test_gait() -> Option<(f32, f32, f32)> {
     })
 }
 
+#[cfg(test)]
 fn near_box(b: &ShadowBox, p: Vec3, margin: f32) -> bool {
     let (mn, mx) = (Vec3::from(b.min) - margin, Vec3::from(b.max) + margin);
     p.cmpge(mn).all() && p.cmple(mx).all()
@@ -17487,6 +17568,33 @@ mod slab_tests {
         let boxes = crate::player_model::shadow_boxes(&pose);
         let mid = (Vec3::from(boxes[0].min) + Vec3::from(boxes[0].max)) * 0.5;
         assert!(inside_box(&boxes[0], mid));
+    }
+
+    /// (v373) Le modèle vu de ses propres yeux est d'un seul bloc (« l'épaule de mon joueur
+    /// doit être placée comme en F5 en première personne ») : le bras tendu, l'objet tenu et sa
+    /// lumière (`own_pose`), l'ombre, le reflet et la flamme de la lumière simple (`render`)
+    /// partent tous de `first_person_feet`, et seulement quand on se voit de ses yeux. Et
+    /// seul le bras qui tient la torche est écarté de sa flamme (« mon ombre en F5 avec une
+    /// torche ne correspond pas à celle que je devrais avoir ») : plus de boîte grossie.
+    #[test]
+    fn the_body_one_sees_is_one_piece_and_only_the_torch_arm_is_spared() {
+        let src = include_str!("session.rs");
+        // (Sans les essais, qui citent ces lignes.)
+        let code = &src[..src.find("\nmod loading_tests {").unwrap()];
+        let own = &code[code.find("    fn own_pose(").unwrap()..];
+        let own = &own[..own.find("\n    }\n").unwrap()];
+        assert!(own.contains("if self.sees_own_body() {"));
+        assert!(own.contains("p.feet = crate::player_model::first_person_feet(&p);"));
+        for uses in [
+            "crate::player_model::shadow_parts(&seen_pose)",
+            "crate::player_model::ray_boxes(&seen_pose)",
+            "held_light_pos: crate::player_model::torch_tip(&seen_pose)",
+            "if (torch && part == crate::player_model::RIGHT_ARM)",
+        ] {
+            assert!(code.contains(uses), "{uses}");
+        }
+        assert!(!code.contains("near_box(b, f, 0.2)"), "la boîte grossie ne sert plus");
+        assert_eq!(crate::flashlight::NEAR_FLAME, minelib_render::NEAR_HELD_LIGHT);
     }
 
     #[test]

@@ -94,6 +94,12 @@ pub const BOLT_CLOUD_GLOW: f32 = 2.0;
 /// son rayon (blocs), `color` = sa couleur (linéaire), `force_a` = sa force ; (v258)
 /// `force_b` = le fondu de ses bords (0 : aucun … 1 : depuis le centre).
 pub const BOLT_BALL: f32 = 3.0;
+/// (v373) Ampoule d'une lampe torche : une boule de lumière (`BOLT_BALL` : `a` = son centre,
+/// demi-largeur = son rayon, `color`, `force_a`) dont on ne voit que la calotte qui dépasse
+/// du verre de la lampe, donc de devant seulement. `b` = vers où pointe la lampe (longueur 1)
+/// et, en `b[3]`, la distance du centre au verre en rayons (0 : le centre sur le verre, la
+/// moitié de la boule dépasse ; près de 1 : presque rien). `force_b` = 0.
+pub const BOLT_BULB: f32 = 4.0;
 
 /// Le shader des éclairs, avec le ciel de world.wgsl : il y lit les nuages qui cachent un
 /// éclair entré dans leur couche.

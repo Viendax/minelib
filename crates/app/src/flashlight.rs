@@ -18,7 +18,7 @@ pub const HOLDER: u32 = 1;
 
 /// (v202) Bit en plus du morceau du joueur tout contre la flamme de la torche qu'il tient
 /// (sa main) : seul écarté de la lumière de la torche, le reste du joueur y fait son ombre.
-pub const NEAR_FLAME: u32 = 2;
+pub const NEAR_FLAME: u32 = minelib_render::NEAR_HELD_LIGHT;
 
 /// (v222) Lampes des autres joueurs (construction en ligne) qui éclairent ici : au plus tant,
 /// les plus proches de la caméra, à moins de `REMOTE_RANGE` blocs. Chacune a son bit de
@@ -171,6 +171,34 @@ pub fn light(pos: Vec3, eye: Vec3, look: Vec3, focus: f32) -> DynLight {
         density: 0.04,
         anisotropy: 0.6,
         ..Default::default()
+    }
+}
+
+/// (v373) Rayon de la petite boule de lumière de l'ampoule d'une lampe tenue (blocs) : le
+/// double du demi-côté de son verre (0,09 bloc), pour que sa lueur se voie autour de lui.
+pub const BULB_RADIUS: f32 = 0.18;
+/// (v373) De combien le centre de cette boule est dans la tête de la lampe, derrière le verre
+/// (blocs) : plus de sa moitié y est cachée ; la calotte qui dépasse du verre fait 0,11 bloc
+/// d'épaisseur.
+pub const BULB_INSIDE: f32 = 0.07;
+
+/// (v373) « Ajoute une petite boule de lumière, celle qu'on a ajoutée aux lumières
+/// ponctuelles, juste la boule, pour représenter l'ampoule, de devant, au joueur, ou pour nous
+/// en F5 ; on ne doit voir cette boule que de l'avant de la lampe » (Viendax, 28 novembre) :
+/// la boule de l'ampoule d'une lampe allumée dont le verre est en `lens` et qui pointe vers
+/// `forward` (longueur 1 ; voir `player_model::flashlight_lens`). Elle n'éclaire rien : c'est
+/// l'éclat de l'ampoule, vu par qui est devant la lampe (`minelib_render::BOLT_BULB`).
+pub fn bulb_ball(lens: Vec3, forward: Vec3) -> minelib_render::BoltSeg {
+    let c = lens - forward * BULB_INSIDE;
+    minelib_render::BoltSeg {
+        a: [c.x, c.y, c.z, minelib_render::BOLT_BULB],
+        b: [forward.x, forward.y, forward.z, BULB_INSIDE / BULB_RADIUS],
+        color: lin([255, 242, 220]),
+        force_a: 1.5,
+        force_b: 0.0,
+        width_a: BULB_RADIUS,
+        width_b: BULB_RADIUS,
+        screen: 0.0,
     }
 }
 

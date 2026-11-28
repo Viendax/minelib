@@ -53,6 +53,11 @@ struct VOut {
     // des nuages (blocs) ; z = 0 : pas de nuages devant (segment à l'écran), 1 : éclair,
     // 2 : lueur dans le nuage.
     @location(4) @interpolate(flat) cloud: vec3<f32>,
+    // (v373) Ampoule d'une lampe torche (`BOLT_BULB`) : la boule est une sphère dont on ne
+    // voit que la calotte qui dépasse du verre. xyz = vers où pointe la lampe, dans le repère
+    // du carré (à droite, en haut, vers l'œil) ; w = distance du centre au verre, en rayons.
+    // w = −2 : une boule entière (rien n'est coupé).
+    @location(5) @interpolate(flat) cap: vec4<f32>,
 };
 
 /// Plus près que ça de l'œil (w), un bout de segment est ramené devant.
@@ -124,6 +129,7 @@ fn hidden() -> VOut {
     o.seg = vec3<f32>(0.0);
     o.ndc = vec2<f32>(0.0);
     o.cloud = vec3<f32>(0.0);
+    o.cap = vec4<f32>(0.0, 0.0, 0.0, -2.0);
     return o;
 }
 
@@ -135,7 +141,10 @@ fn place(vi: u32, s: Seg, view_proj: mat4x4<f32>) -> VOut {
     o.seg = vec3<f32>(0.0);
     o.ndc = vec2<f32>(0.0);
     o.cloud = vec3<f32>(0.0);
+    o.cap = vec4<f32>(0.0, 0.0, 0.0, -2.0);
     let screen = s.misc.w > 0.5;
+    // (v373) Ampoule d'une lampe torche : `b` n'est pas un bout de segment (voir `BOLT_BULB`).
+    let bulb = !screen && s.a.w > 3.5;
     var a = s.a;
     var b = s.b;
     var wa = s.misc.y;
@@ -145,11 +154,13 @@ fn place(vi: u32, s: Seg, view_proj: mat4x4<f32>) -> VOut {
     if !screen {
         // (v254) Comptés depuis la caméra (matrices du jeu sans sa translation : loin du
         // centre du monde, les grandes coordonnées ne font plus trembler l'image).
+        // (v373) Une ampoule : un carré autour de son centre, comme une boule.
+        let end_b = select(s.b.xyz, s.a.xyz, bulb);
         a = view_proj * vec4<f32>(s.a.xyz - g.cam_pos.xyz, 1.0);
-        b = view_proj * vec4<f32>(s.b.xyz - g.cam_pos.xyz, 1.0);
+        b = view_proj * vec4<f32>(end_b - g.cam_pos.xyz, 1.0);
         // Hauteur sur la planète des nuages : la couche descend vers l'horizon.
         let va = s.a.xyz - g.cam_pos.xyz;
-        let vb = s.b.xyz - g.cam_pos.xyz;
+        let vb = end_b - g.cam_pos.xyz;
         o.cloud = vec3<f32>(
             va.y + dot(va.xz, va.xz) / (2.0 * SHELL),
             vb.y + dot(vb.xz, vb.xz) / (2.0 * SHELL),
@@ -215,6 +226,21 @@ fn place(vi: u32, s: Seg, view_proj: mat4x4<f32>) -> VOut {
     o.at = vec2<f32>(along, side);
     o.seg = vec3<f32>(len / r, ia, ib);
     o.ndc = p;
+    if bulb {
+        // (v373) La sphère de l'ampoule, dont le centre est dans la tête de la lampe : seule
+        // se voit la calotte qui dépasse du verre (`bulb_cap`), donc de devant seulement. Le
+        // carré est dessiné à la profondeur du point de la sphère le plus proche de l'œil
+        // (son centre, dans la lampe, serait caché par le verre).
+        let right = normalize(vec3<f32>(view_proj[0][0], view_proj[1][0], view_proj[2][0]));
+        let up = normalize(vec3<f32>(view_proj[0][1], view_proj[1][1], view_proj[2][1]));
+        let back = cross(right, up);
+        let n = s.b.xyz;
+        o.cap = vec4<f32>(dot(n, right), dot(n, up), dot(n, back), s.b.w);
+        let front = view_proj * vec4<f32>(s.a.xyz + back * s.misc.y - g.cam_pos.xyz, 1.0);
+        if front.w > NEAR_W {
+            o.clip.z = front.z / front.w;
+        }
+    }
     return o;
 }
 
@@ -261,7 +287,23 @@ fn ball(i: VOut) -> vec3<f32> {
     let fade = clamp(i.seg.z, 0.0, 1.0);
     let t = clamp((sqrt(d2) - (1.0 - fade)) / max(fade, 1e-4), 0.0, 1.0);
     let keep = 1.0 - t * t * (3.0 - 2.0 * t);
-    return c * edge * edge * i.seg.y * keep * keep;
+    return c * edge * edge * i.seg.y * keep * keep * bulb_cap(i, d2);
+}
+
+/// (v373) « On ne doit voir cette boule que de l'avant de la lampe : fais juste dépasser un
+/// de ses bords vers l'avant, plus de sa moitié à l'intérieur de la lampe, non visible »
+/// (Viendax, 28 novembre) : part du pixel de la boule qui se voit. Le pixel montre le point de
+/// la sphère tourné vers l'œil (dans le repère du carré : `at`, et vers l'œil ce qu'il reste
+/// du rayon) ; il ne se voit que s'il est devant le plan du verre (`cap` : la direction de la
+/// lampe et la distance du centre au verre, en rayons). De derrière ou de côté : rien, ou un
+/// mince croissant. 1 pour une boule entière.
+fn bulb_cap(i: VOut, d2: f32) -> f32 {
+    if i.cap.w < -1.5 {
+        return 1.0;
+    }
+    let toward = sqrt(max(1.0 - d2, 0.0));
+    let ahead = dot(vec3<f32>(i.at, toward), i.cap.xyz) - i.cap.w;
+    return clamp(ahead / 0.08, 0.0, 1.0);
 }
 
 /// Direction du regard pour ce point de l'écran, tirée des lignes de la matrice `m` (ni

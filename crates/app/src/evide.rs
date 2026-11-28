@@ -133,9 +133,16 @@ const NATURAL_MAX: usize = 2;
 /// d'un lingot de fer ; trois fois cela, 2,5 % des apparitions d'un monstre commun, soit à peu
 /// près une par vingt minutes de nuit et par joueur. **Ce monstre est la référence des taux
 /// d'apparition** : les prochains se régleront par rapport à lui.
-pub const SPAWN_EVERY_S: f32 = 1200.0;
+/// (v373) « L'Évidé doit spawn 3,5× moins » (Viendax, 28 novembre) : une fois toutes les
+/// 70 minutes de nuit en moyenne (20 avant).
+pub const SPAWN_EVERY_S: f32 = 1200.0 * 3.5;
 const SPAWN_NEAR: f32 = 24.0;
 const SPAWN_FAR: f32 = 256.0;
+/// (v373) RÈGLE DE VIENDAX (28 novembre) : les monstres « ne peuvent pas spawner autour de
+/// 16 blocs du joueur ». Aucun n'apparaît à moins de cette distance (blocs) de qui que ce
+/// soit : nous (`SPAWN_NEAR` l'écartait déjà de nous), les autres joueurs du monde en ligne,
+/// les PNJ.
+pub const SPAWN_CLEAR: f32 = 16.0;
 /// Trop loin du joueur (blocs) : il disparaît.
 const DESPAWN: f32 = 320.0;
 
@@ -2714,8 +2721,9 @@ impl Horde {
     }
 
     /// Un endroit où en faire apparaître un autour de `center` : un sol, de quoi tenir au
-    /// moins à plat ventre, dans un chunk chargé.
-    fn natural_spot(&mut self, world: &World, center: Vec3) -> Option<Vec3> {
+    /// moins à plat ventre, dans un chunk chargé. (v373) Jamais à moins de `SPAWN_CLEAR` blocs
+    /// de l'un de `people` (les pieds de tous ceux du monde : joueurs, PNJ).
+    fn natural_spot(&mut self, world: &World, center: Vec3, people: &[Vec3]) -> Option<Vec3> {
         for _ in 0..12 {
             let (angle, far) = (self.unit() * TAU, lerp(SPAWN_NEAR, SPAWN_FAR, self.unit()));
             let (x, z) = (
@@ -2728,7 +2736,10 @@ impl Horde {
             let y0 = center.y.floor() as i32;
             for y in ((y0 - 40)..=(y0 + 40)).rev() {
                 let at = Vec3::new(x as f32 + 0.5, y as f32 + 1.0, z as f32 + 0.5);
-                if world.get(x, y, z).def().full && fits(world, at, CRAWL_H) {
+                if world.get(x, y, z).def().full
+                    && fits(world, at, CRAWL_H)
+                    && people.iter().all(|p| p.distance(at) >= SPAWN_CLEAR)
+                {
                     return Some(at);
                 }
             }
@@ -2739,6 +2750,11 @@ impl Horde {
     /// Un pas pour tous. `night` : il fait nuit (ils apparaissent tout seuls, rarement).
     /// (v312) `preys` : nous (`Prey::tag` 0) et, en ligne, les autres joueurs du monde ;
     /// chacun de nos Évidés s'en prend au plus proche de lui.
+    /// (v373) RÈGLES DE VIENDAX (28 novembre) : « les mobs ne spawn pas autour d'un joueur en
+    /// spec », et « ne doivent pas pouvoir voir le joueur et le suivre pendant le
+    /// chargement » : spectateur ou pendant que le monde se charge, la partie ne nous met pas
+    /// dans `preys`. Sans nous (pas de proie de `tag` 0), aucun ne vient tout seul, et aucun
+    /// ne peut nous voir ni nous suivre.
     pub fn update(&mut self, world: &World, dt: f32, preys: &[Prey], night: bool) -> Vec<Event> {
         let mut events = Vec::new();
         for e in &mut self.list {
@@ -2768,7 +2784,8 @@ impl Horde {
                     && self.list.len() < MAX
                     && self.unit() < SPAWN_TICK / SPAWN_EVERY_S
                 {
-                    if let Some(at) = self.natural_spot(world, p.feet) {
+                    let people: Vec<Vec3> = preys.iter().map(|q| q.feet).collect();
+                    if let Some(at) = self.natural_spot(world, p.feet, &people) {
                         let yaw = self.unit() * TAU;
                         if self.spawn(at, yaw) {
                             if let Some(e) = self.list.last_mut() {
@@ -4191,8 +4208,10 @@ mod tests {
         );
     }
 
-    /// Il apparaît tout seul la nuit, rarement (une fois par vingt minutes en moyenne), dans
-    /// les 256 blocs autour de nous, jamais le jour ; un œuf en pose un tout de suite.
+    /// Il apparaît tout seul la nuit, rarement (v373 : une fois par 70 minutes en moyenne ;
+    /// par vingt avant), dans les 256 blocs autour de nous, jamais à moins de 16 blocs de
+    /// quelqu'un, jamais le jour, jamais sans nous (spectateur, chargement) ; un œuf en pose
+    /// un tout de suite.
     #[test]
     fn it_comes_at_night_rarely_and_from_an_egg_at_once() {
         let w = flat();
@@ -4202,19 +4221,36 @@ mod tests {
             h.update(&w, SPAWN_TICK, &[p], false);
         }
         assert!(h.list.is_empty(), "le jour");
-        // Dix heures de nuit, les monstres retirés à mesure : une trentaine d'apparitions.
+        // (v373) « Les mobs ne spawn pas autour d'un joueur en spec », ni pendant le
+        // chargement : sans nous dans les proies (un autre joueur, un PNJ y sont), aucun ne
+        // vient, même en cent heures de nuit.
+        let other = Prey {
+            tag: 1,
+            ..prey(Vec3::new(40.5, 11.0, 0.5))
+        };
+        for _ in 0..(360_000.0 / SPAWN_TICK) as usize {
+            h.update(&w, SPAWN_TICK, &[other], true);
+        }
+        assert!(h.list.is_empty(), "sans nous : aucun");
+        // Trente-cinq heures de nuit, les monstres retirés à mesure : une trentaine
+        // d'apparitions (v373 : 3,5 fois moins souvent, une par 70 minutes de nuit).
+        assert!((SPAWN_EVERY_S - 4200.0).abs() < 1e-3);
         let mut came = 0;
-        for _ in 0..(36_000.0 / SPAWN_TICK) as usize {
-            h.update(&w, SPAWN_TICK, &[p], true);
+        for _ in 0..(126_000.0 / SPAWN_TICK) as usize {
+            h.update(&w, SPAWN_TICK, &[p, other], true);
             for e in h.list.drain(..) {
                 let d = Vec3::new(e.pos.x - 0.5, 0.0, e.pos.z - 0.5).length();
                 assert!((SPAWN_NEAR - 1.0..=SPAWN_FAR + 1.0).contains(&d), "à {d}");
                 assert!((e.pos.y - 11.0).abs() < 0.01);
                 assert!(e.wild, "venu tout seul");
+                // (v373) Jamais à moins de 16 blocs de quelqu'un : ni de nous, ni de l'autre.
+                for q in [p, other] {
+                    assert!(e.pos.distance(q.feet) >= SPAWN_CLEAR, "à {}", e.pos.distance(q.feet));
+                }
                 came += 1;
             }
         }
-        assert!((12..=55).contains(&came), "{came} en dix heures de nuit");
+        assert!((12..=55).contains(&came), "{came} en trente-cinq heures de nuit");
         assert!(h.spawn(Vec3::new(2.5, 11.0, 2.5), 0.0));
         assert_eq!(h.list.len(), 1);
         assert!(!h.list[0].wild, "sorti d'un œuf");

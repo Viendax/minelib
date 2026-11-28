@@ -1544,6 +1544,17 @@ fn parts(pose: &Pose) -> Vec<(Mat4, [f32; 3], [f32; 3], Part)> {
 /// bouchait l'écart entre elles dans l'ombre (« entre les deux jambes de mon ombre, l'ombre
 /// des fois se colle alors qu'elle ne devrait pas, devant les projecteurs »).
 pub fn shadow_boxes(pose: &Pose) -> Vec<ShadowBox> {
+    shadow_parts(pose).into_iter().map(|(_, b)| b).collect()
+}
+
+/// (v373) Numéro (ordre de `parts`) du bras droit : celui qui tient l'objet.
+pub const RIGHT_ARM: usize = 4;
+
+/// (v373) Les morceaux qui font l'ombre du joueur (`shadow_boxes`), chacun avec le numéro de
+/// son pavé du modèle (ordre de `parts` : jambes, poitrine, bras gauche, bras droit
+/// `RIGHT_ARM`, tête, ventre) : pour écarter de la lumière d'une torche tenue le seul bras
+/// qui la tient.
+pub fn shadow_parts(pose: &Pose) -> Vec<(usize, ShadowBox)> {
     // (v290) Un membre plié fait deux pavés d'ombre (au-dessus de `SHADOW_BEND` : en dessous,
     // un seul suffit, et il en faut le moins possible, la carte n'en prend que 64).
     let whole = parts(pose);
@@ -1551,11 +1562,11 @@ pub fn shadow_boxes(pose: &Pose) -> Vec<ShadowBox> {
         .into_iter()
         .filter_map(|s| {
             if s.hide == 0 || s.bend >= SHADOW_BEND {
-                Some(ShadowBox::oriented(s.xf, Vec3::from(s.min), Vec3::from(s.max)))
+                Some((s.of, ShadowBox::oriented(s.xf, Vec3::from(s.min), Vec3::from(s.max))))
             } else if s.hide == 1 << 5 {
                 // La moitié du haut d'un membre presque droit : le membre entier.
                 let (xf, mn, mx, _) = whole[s.of];
-                Some(ShadowBox::oriented(xf, Vec3::from(mn), Vec3::from(mx)))
+                Some((s.of, ShadowBox::oriented(xf, Vec3::from(mn), Vec3::from(mx))))
             } else {
                 None
             }
@@ -1610,24 +1621,14 @@ fn held_block_frame(pose: &Pose, hand: Mat4) -> Mat4 {
         * Mat4::from_scale(Vec3::splat(s))
 }
 
-/// (v201) Repère d'une lampe torche tenue : au poing, pointée où l'on regarde (−z).
+/// (v201) Repère d'une lampe torche tenue : pointée où l'on regarde (−z).
+/// (v373) « La lampe torche doit être au bout de ma main, pas dedans » (Viendax, 28 novembre) :
+/// son origine est le milieu du bout du poing ; la lampe part de là, vers l'avant
+/// (`flashlight_lay`), dans l'axe du bras. Avant : 2 pixels au-dessus de l'axe du poing puis
+/// redescendue (`FLASHLIGHT_LOW`), et prise au milieu du manche, qui traversait le poing.
 fn flashlight_frame(pose: &Pose, hand: Mat4) -> Mat4 {
-    // (v264) Tenue 0,6 pixel sous l'axe du poing : le corps a grandi sous une tête plus
-    // petite, l'épaule est montée de 0,06 bloc vers les yeux ; à la première personne, la
-    // lampe montait devant le viseur. (v335) Plus grande, plus bas (`FLASHLIGHT_LOW`).
-    item_frame(pose, hand, Mat4::IDENTITY, 2.0)
-        * Mat4::from_translation(Vec3::new(0.0, -FLASHLIGHT_LOW, 0.0))
+    item_frame(pose, hand, Mat4::IDENTITY, 0.0)
 }
-
-/// (v335) Haut de la tête de la lampe torche tenue au-dessus de l'axe du poing (pixels du
-/// modèle) : celui de la v264 (lampe à 0,5 pixel par seizième, tête de 6 seizièmes de large,
-/// 0,6 pixel sous l'axe du poing). Plus haut, elle montait devant le viseur à la première
-/// personne : la lampe plus grande (`HELD_LAMP`) est tenue plus bas dans le poing.
-const LAMP_TOP: f32 = 3.0 * 0.5 - 0.6;
-/// (v264) De combien la lampe torche tenue est sous l'axe du poing (pixels du modèle).
-/// (v335) Tiré de `LAMP_TOP` (tête de la lampe : 3 seizièmes de part et d'autre de son axe) :
-/// 1,1 (0,6 avant).
-const FLASHLIGHT_LOW: f32 = 3.0 * HELD_LAMP - LAMP_TOP;
 
 /// (v335) Lampe torche tenue : pixels du modèle par seizième de bloc, pour qu'elle ait la
 /// taille d'une lampe au sol (`drops::FLASHLIGHT_SIZE`, 0,6 fois sa taille en bloc ; 0,45
@@ -1635,13 +1636,14 @@ const FLASHLIGHT_LOW: f32 = 3.0 * HELD_LAMP - LAMP_TOP;
 const HELD_LAMP: f32 = crate::drops::FLASHLIGHT_SIZE / 16.0 / PX;
 
 /// (v201) Point de la lampe debout (`flashlight::parts`, seizièmes de bloc) dans son repère
-/// tenu (pixels) : couchée vers l'avant, prise au milieu du manche, (v335) à la taille d'une
-/// lampe au sol.
+/// tenu (pixels) : couchée vers l'avant, (v335) à la taille d'une lampe au sol. (v373) Le bas
+/// de son manche est contre le bout du poing, pas dedans (avant : prise au milieu du manche,
+/// 4 seizièmes derrière l'origine).
 fn flashlight_lay(p: [f32; 3]) -> [f32; 3] {
     [
         (p[0] - 8.0) * HELD_LAMP,
         (p[2] - 8.0) * HELD_LAMP,
-        -(p[1] - 4.0) * HELD_LAMP,
+        -p[1] * HELD_LAMP,
     ]
 }
 
@@ -1685,9 +1687,21 @@ pub fn flashlight_matrix(pose: &Pose) -> Option<Mat4> {
         glam::Vec4::new(16.0 * k, 0.0, 0.0, 0.0),
         glam::Vec4::new(0.0, 0.0, -16.0 * k, 0.0),
         glam::Vec4::new(0.0, 16.0 * k, 0.0, 0.0),
-        glam::Vec4::new(-8.0 * k, -8.0 * k, 4.0 * k, 1.0),
+        glam::Vec4::new(-8.0 * k, -8.0 * k, 0.0, 1.0),
     );
     Some(frame * lay)
+}
+
+/// (v373) Verre de la lampe torche tenue (monde) : le milieu de sa face de devant, et vers
+/// où elle pointe (longueur 1). Pour la petite boule de lumière de son ampoule
+/// (`flashlight::bulb_ball`). `None` sans bras droit.
+pub fn flashlight_lens(pose: &Pose) -> Option<(Vec3, Vec3)> {
+    let m = flashlight_matrix(pose)?;
+    let top = crate::flashlight::parts(true)[5].1[1] / 16.0;
+    Some((
+        m.transform_point3(Vec3::new(0.5, top, 0.5)),
+        m.transform_vector3(Vec3::Y).normalize_or_zero(),
+    ))
 }
 
 /// Repère d'une torche tenue : un peu devant le poing, bâton sur +y.
@@ -3124,8 +3138,31 @@ pub const FIRST_PERSON_PITCH: f32 = -0.15;
 /// rapport à mon joueur ») : sous les pieds qu'on voit, pas 0,15 bloc devant. (v278) Accroupi
 /// aussi : c'est la caméra qui avance avec la tête (`first_person_ahead`), le corps ne recule
 /// plus (avant : de la tête en plus, 0,3 bloc au plus).
+///
+/// (v373) « L'épaule de mon joueur doit être placée comme en F5 en première personne »
+/// (Viendax, 28 novembre) : le bras tendu qui tient un objet était resté à la verticale de la
+/// caméra, 0,15 bloc devant le corps reculé ; en baissant les yeux, il flottait devant la
+/// poitrine, détaché de l'épaule. C'est maintenant tout le modèle vu de ses propres yeux qui
+/// est ici (corps, bras tendu, objet tenu, lumière de ce qu'il tient, ombre, reflet), d'un
+/// seul bloc comme en F5, reculé selon le regard (`first_person_back`).
 pub fn first_person_feet(pose: &Pose) -> Vec3 {
-    pose.feet - Vec3::new(pose.yaw.sin(), 0.0, -pose.yaw.cos()) * FIRST_PERSON_BACK
+    pose.feet - Vec3::new(pose.yaw.sin(), 0.0, -pose.yaw.cos()) * first_person_back(pose.pitch)
+}
+
+/// (v373) Le regard baissé de moins que ça (radians) : le modèle vu de ses propres yeux n'est
+/// pas reculé (la main et l'objet tenu là où ils ont toujours été à l'écran).
+const FIRST_PERSON_NEAR: f32 = 0.2;
+/// (v373) Baissé d'autant ou plus : reculé de tout `FIRST_PERSON_BACK` (avant que la poitrine
+/// et l'épaule n'entrent dans l'image).
+const FIRST_PERSON_FULL: f32 = 0.7;
+
+/// (v373) De combien le modèle vu de ses propres yeux est reculé (blocs) pour ce regard
+/// (tangage, radians) : rien en regardant devant soi ou en l'air (on ne voit que la main :
+/// elle reste où elle était), `FIRST_PERSON_BACK` en baissant les yeux (le corps entre dans
+/// l'image, la caméra ne doit pas être dedans), en douceur entre les deux.
+pub fn first_person_back(pitch: f32) -> f32 {
+    let t = ((-pitch - FIRST_PERSON_NEAR) / (FIRST_PERSON_FULL - FIRST_PERSON_NEAR)).clamp(0.0, 1.0);
+    FIRST_PERSON_BACK * t * t * (3.0 - 2.0 * t)
 }
 
 /// (v278) « En première personne, quand je sneak, c'est pas mon corps qui doit reculer, c'est ma
@@ -5365,6 +5402,173 @@ mod tests {
         for (a, b) in moved.iter().zip(&still) {
             let shift = Vec3::from(a.min) - Vec3::from(b.min);
             assert!((shift - (seen - pose.feet)).length() < 1e-4, "{shift}");
+        }
+    }
+
+    fn standing(yaw: f32, pitch: f32, held: Option<Held>) -> Pose {
+        Pose {
+            feet: Vec3::new(3.0, 64.0, -2.0),
+            yaw,
+            pitch,
+            walk: 0.0,
+            swing: 0.0,
+            crouch: 0.0,
+            light: [1.0; 3],
+            held,
+            skin: None,
+            bow: 0.0,
+            air: 0.0,
+            dir: 0.0,
+            run: 0.0,
+        }
+    }
+
+    /// (v373) « L'épaule de mon joueur doit être placée comme en F5 en première personne » :
+    /// le modèle vu de ses propres yeux est d'un seul bloc. En regardant devant soi ou en
+    /// l'air, il n'est pas reculé (la main et l'objet tenu là où ils étaient à l'écran) ; en
+    /// baissant les yeux, il recule de `FIRST_PERSON_BACK`, en douceur, et tout entier : le
+    /// bras tendu qui tient l'objet reste sur l'épaule du corps qu'on voit (avant : à la
+    /// verticale de la caméra, 0,15 bloc devant la poitrine).
+    #[test]
+    fn the_first_person_arm_stays_on_the_shoulder_one_sees() {
+        for pitch in [1.2f32, 0.3, 0.0, -FIRST_PERSON_NEAR] {
+            assert_eq!(first_person_back(pitch), 0.0, "{pitch}");
+        }
+        for pitch in [-FIRST_PERSON_FULL, -1.0, -1.5] {
+            assert!((first_person_back(pitch) - FIRST_PERSON_BACK).abs() < 1e-6, "{pitch}");
+        }
+        let mut last = 0.0;
+        for k in 0..=50 {
+            let b = first_person_back(-(k as f32) * 0.02);
+            assert!(b >= last && b - last < 0.012, "à {k} : {last} puis {b}");
+            last = b;
+        }
+        // Le regard baissé, un objet en main : le bras tendu est au corps qu'on voit ce qu'il
+        // est au modèle en F5 (son épaule à la même place contre la poitrine) ; le bras d'avant,
+        // resté à la verticale de la caméra, en était 0,15 bloc devant.
+        for held in [Held::Block(BlockId::STONE), Held::Flashlight(true), Held::Torch([255, 200, 100])] {
+            let pose = standing(0.9, -1.3, Some(held));
+            let seen = pose.at(first_person_feet(&pose));
+            let forward = Vec3::new(pose.yaw.sin(), 0.0, -pose.yaw.cos());
+            let shoulder = |p: &Pose| {
+                right_arm_matrix(p).unwrap().transform_point3(Vec3::new(0.5, 0.5, 1.0))
+            };
+            let chest = |p: &Pose| parts(p)[CHEST].0.inverse();
+            // Dans le repère de la poitrine : la même place qu'en F5.
+            let on = chest(&seen).transform_point3(shoulder(&seen));
+            let f5 = chest(&pose).transform_point3(shoulder(&pose));
+            assert!(on.distance(f5) < 1e-3, "{held:?} : {on} au lieu de {f5}");
+            // Le bras d'avant : devant la poitrine qu'on voit, de tout le recul.
+            let off = (shoulder(&pose) - shoulder(&seen)).dot(forward);
+            assert!((off - FIRST_PERSON_BACK).abs() < 1e-4, "{held:?} : {off}");
+            // Et ce qu'il tient recule avec lui.
+            let item = |p: &Pose| held_item_matrix(p).unwrap().transform_point3(Vec3::splat(0.5));
+            let moved = (item(&pose) - item(&seen)).dot(forward);
+            assert!((moved - FIRST_PERSON_BACK).abs() < 1e-4, "{held:?} : {moved}");
+        }
+    }
+
+    /// (v373) « La lampe torche doit être au bout de ma main, pas dedans » : le bas de son
+    /// manche est au milieu du bout du poing, la lampe part de là vers l'avant, dans l'axe du
+    /// regard ; rien d'elle n'est dans le bras. Son ampoule et son verre sont devant.
+    #[test]
+    fn the_held_flashlight_is_at_the_end_of_the_hand_not_in_it() {
+        for (pitch, crouch) in [(0.0f32, 0.0f32), (-1.2, 0.0), (0.7, 1.0)] {
+            let mut pose = standing(0.9, pitch, Some(Held::Flashlight(true)));
+            pose.crouch = crouch;
+            let arm = right_arm_matrix(&pose).unwrap();
+            let fist = arm.transform_point3(Vec3::new(0.5, 0.5, 0.0));
+            let m = flashlight_matrix(&pose).unwrap();
+            // Le bas du manche (lampe debout : y = 0), au milieu du bout du poing.
+            let base = m.transform_point3(Vec3::new(0.5, 0.0, 0.5));
+            assert!(base.distance(fist) < 1e-3, "{}", base.distance(fist));
+            // Tous ses coins : devant le bout du poing (dans la boîte du bras, z ≤ 0 ; le bras
+            // tourné de quelques degrés vers le milieu : un coin du manche à un cheveu près).
+            let to_arm = arm.inverse();
+            let look = Mat4::from_rotation_y(-pose.yaw) * Mat4::from_rotation_x(pitch);
+            let ahead = look.transform_vector3(-Vec3::Z);
+            for (a, b, _, _) in crate::flashlight::parts(true) {
+                for k in 0..8 {
+                    let c = Vec3::new(
+                        if k & 1 == 0 { a[0] } else { b[0] },
+                        if k & 2 == 0 { a[1] } else { b[1] },
+                        if k & 4 == 0 { a[2] } else { b[2] },
+                    ) / 16.0;
+                    let w = m.transform_point3(c);
+                    assert!(to_arm.transform_point3(w).z < 0.03, "{c} dans le bras");
+                    assert!((w - fist).dot(ahead) > -1e-4, "{c} derrière le poing");
+                }
+            }
+            // À la taille d'une lampe au sol, pointée où l'on regarde.
+            let long = m.transform_vector3(Vec3::Y);
+            assert!((long.length() - crate::drops::FLASHLIGHT_SIZE).abs() < 1e-4);
+            assert!(long.normalize().dot(ahead) > 0.9999);
+            // L'ampoule dans la tête, le verre au bout.
+            let (lens, fwd) = flashlight_lens(&pose).unwrap();
+            let bulb = flashlight_bulb(&pose).unwrap();
+            assert!(fwd.dot(ahead) > 0.9999);
+            assert!((lens - fist).dot(ahead) > 0.45 && (bulb - fist).dot(ahead) > 0.3);
+            assert!((lens - bulb).dot(ahead) > 0.1);
+        }
+    }
+
+    /// (v373) « Mon ombre en F5, en regardant vers le bas avec une torche dans les mains, ne
+    /// correspond pas exactement à l'ombre que je devrais avoir » : le regard baissé, le bras
+    /// pend et la flamme arrive à la hanche. Seul le bras qui tient la torche (`RIGHT_ARM`)
+    /// est écarté de sa lumière ; le reste du corps fait son ombre, quel que soit l'angle du
+    /// joueur dans le monde (avant : la boîte droite de chaque morceau, grossie de 0,2 bloc,
+    /// en écartait d'autres selon cet angle : le ventre, une jambe).
+    #[test]
+    fn a_held_torch_casts_the_shadow_of_the_whole_body_but_its_arm() {
+        for k in 0..24 {
+            let yaw = k as f32 * 0.27;
+            for pitch in [-1.5f32, -1.0, -0.4, 0.0] {
+                let pose = standing(yaw, pitch, Some(Held::Torch([255, 200, 100])));
+                let flame = torch_tip(&pose).unwrap();
+                let all = shadow_parts(&pose);
+                // Le bras droit est là, d'un morceau ou de deux ; les autres aussi.
+                assert!(all.iter().any(|(p, _)| *p == RIGHT_ARM));
+                let boxes: Vec<ShadowBox> = all
+                    .into_iter()
+                    .filter(|(p, _)| *p != RIGHT_ARM)
+                    .map(|(_, b)| b)
+                    .collect();
+                assert!(boxes.len() >= 6, "{}", boxes.len());
+                // La flamme n'est dans aucun des morceaux gardés (tout serait dans l'ombre).
+                for b in &boxes {
+                    let u = Vec3::new(
+                        Vec4::from(b.to_unit[0]).dot(flame.extend(1.0)),
+                        Vec4::from(b.to_unit[1]).dot(flame.extend(1.0)),
+                        Vec4::from(b.to_unit[2]).dot(flame.extend(1.0)),
+                    );
+                    let inside = u.cmpgt(Vec3::ZERO).all() && u.cmplt(Vec3::ONE).all();
+                    assert!(!inside, "lacet {yaw}, regard {pitch} : la flamme dans un morceau");
+                }
+                // Derrière le joueur, vu de la flamme : le sol est dans son ombre, loin
+                // derrière aussi tant que la flamme est plus bas que ses épaules.
+                let feet = pose.feet;
+                let away = {
+                    let d = feet - flame;
+                    Vec3::new(d.x, 0.0, d.z).normalize()
+                };
+                let ground = |d: f32| feet + away * d + Vec3::Y * 0.02;
+                assert!(
+                    shadowed_on(&boxes, ground(0.35), flame, false),
+                    "lacet {yaw}, regard {pitch} : pas d'ombre derrière les pieds"
+                );
+                if pitch <= -1.0 {
+                    assert!(
+                        shadowed_on(&boxes, ground(4.0), flame, false),
+                        "lacet {yaw}, regard {pitch} : l'ombre du corps coupée"
+                    );
+                }
+                // Devant lui, du côté de la flamme : éclairé.
+                let lit = flame - away * 1.5;
+                assert!(
+                    !shadowed_on(&boxes, Vec3::new(lit.x, feet.y + 0.02, lit.z), flame, false),
+                    "lacet {yaw}, regard {pitch} : de l'ombre devant la flamme"
+                );
+            }
         }
     }
 }

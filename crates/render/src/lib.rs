@@ -43,7 +43,7 @@ mod water_mirror;
 
 pub use capture::Screenshot;
 
-pub use bolts::{BoltSeg, BOLT, BOLT_BALL, BOLT_CLOUD_GLOW, BOLT_LIGHT, BOLT_TINT};
+pub use bolts::{BoltSeg, BOLT, BOLT_BALL, BOLT_BULB, BOLT_CLOUD_GLOW, BOLT_LIGHT, BOLT_TINT};
 #[doc(hidden)]
 pub use entity::draw_offscreen;
 pub use entity::{
@@ -412,6 +412,11 @@ fn pack_sun_cut(b: &ShadowBox) -> f32 {
     (p + 1) as f32
 }
 
+/// (v373) Bit de `ShadowBox::owner` du morceau qui tient une flamme (le bras qui porte la
+/// torche, celui où se trouve l'éclair) : il ne fait pas d'ombre à cette lumière-là, ni à la
+/// lumière simple de la torche tenue (`FrameParams::held_light`).
+pub const NEAR_HELD_LIGHT: u32 = 2;
+
 /// Morceau de joueur qui fait de l'ombre : sa boîte exacte (tournée avec lui), et la
 /// boîte alignée sur les axes du monde qui la contient.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -538,6 +543,10 @@ fn shadow_globals(
         // Le shader n'a ainsi qu'un essai par boîte.
         let c = [0, 1, 2].map(|k| (a[k] + bb[k]) / 2.0);
         let d2 = |l: &[f32]| -> f32 { (0..3).map(|k| (l[k] - c[k]).powi(2)).sum() };
+        // (v373) Le bras qui tient la torche (`NEAR_HELD_LIGHT`) ne fait pas d'ombre à sa
+        // flamme. Avant : le shader écartait toute boîte droite où tombait la flamme, selon
+        // l'angle du joueur dans le monde (le ventre, une jambe : son ombre manquait).
+        let held = held.filter(|_| b.owner & NEAR_HELD_LIGHT == 0);
         let near = lights
             .iter()
             .enumerate()
