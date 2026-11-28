@@ -9,13 +9,15 @@
 //! bleu) ou le carré du centre pour la déplacer (Ctrl : par demi-bloc) ; clic droit tenu
 //! (ou clic gauche tenu dans le vide) pour tourner la vue ; molette dans la vue : vitesse de
 //! la caméra libre. Clavier : Suppr efface la lumière choisie, Échap ferme (Ctrl+D n'est
-//! pas pris : Ctrl fait courir la caméra libre, D la déplace).
+//! pas pris : Ctrl fait courir la caméra libre, D la déplace). (v363) Ctrl+Z défait le
+//! dernier changement, Ctrl+Y (ou Ctrl+Maj+Z) le refait ; en caméra libre, pas avec une
+//! touche de déplacement (le Z de l'AZERTY avance).
 
 use glam::{Mat4, Vec3, Vec4};
 use minelib_platform::{Input, KeyCode, Mouse};
 use minelib_render::{tr, DynState, DynStats, Ui};
 
-use crate::keys::{Action, Bindings};
+use crate::keys::{Action, Bind, Bindings};
 use crate::lights::{self, Kind, Lights, PlacedLight};
 use crate::menu::{fit, GOLD, GREY, RED, WHITE};
 
@@ -157,7 +159,135 @@ pub struct Editor {
     /// Boutons du gobo : relire le dossier, l'ouvrir.
     gobo_reload: bool,
     gobo_folder: bool,
+    /// (v363) Ctrl+Z, Ctrl+Y : les changements faits dans l'éditeur (au plus `UNDO_MAX`),
+    /// ceux qu'on a défaits, et celui en cours (un glissement entier, un nom tapé : un seul).
+    undo: Vec<Step>,
+    redo: Vec<Step>,
+    pending: Step,
+    /// Le changement en cours a été fait en tenant la souris (ou en tapant le nom) : il
+    /// continue tant que c'est tenu.
+    pending_held: bool,
 }
+
+/// (v363) Changements gardés pour Ctrl+Z.
+const UNDO_MAX: usize = 100;
+
+/// (v363) Un changement fait dans l'éditeur : chaque lumière touchée (par son `id`), avant
+/// et après (`None` : elle n'existait pas, ou plus), avec sa place dans la liste. Seules
+/// ces lumières sont remises : celles que d'autres joueurs (ou une commande) changent
+/// entre-temps ne sont pas défaites.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Step(Vec<Touched>);
+
+#[derive(Clone, Debug, PartialEq)]
+struct Touched {
+    id: u64,
+    before: Option<(usize, PlacedLight)>,
+    after: Option<(usize, PlacedLight)>,
+}
+
+impl Step {
+    /// Ce que l'éditeur a changé pendant une image (de `before` à `after`), ajouté au
+    /// changement en cours : une lumière déjà touchée garde son état d'avant.
+    fn note(&mut self, before: &[PlacedLight], after: &[PlacedLight]) {
+        if before == after {
+            return;
+        }
+        // (Par `id` : une lumière seulement décalée dans la liste n'est pas touchée.)
+        let by_id = |scene: &[PlacedLight]| -> std::collections::HashMap<u64, (usize, PlacedLight)> {
+            scene
+                .iter()
+                .enumerate()
+                .map(|(i, l)| (l.id, (i, l.clone())))
+                .collect()
+        };
+        let (was, now) = (by_id(before), by_id(after));
+        let mut ids: Vec<u64> = before
+            .iter()
+            .filter(|l| now.get(&l.id).is_none_or(|(_, n)| n != *l))
+            .map(|l| l.id)
+            .collect();
+        ids.extend(after.iter().filter(|l| !was.contains_key(&l.id)).map(|l| l.id));
+        for id in ids {
+            let after = now.get(&id).cloned();
+            match self.0.iter_mut().find(|t| t.id == id) {
+                Some(t) => t.after = after,
+                None => self.0.push(Touched {
+                    id,
+                    before: was.get(&id).cloned(),
+                    after,
+                }),
+            }
+        }
+    }
+
+    /// Les lumières revenues comme avant ne comptent plus.
+    fn settle(&mut self) {
+        self.0.retain(|t| {
+            t.before.as_ref().map(|b| &b.1) != t.after.as_ref().map(|a| &a.1)
+        });
+    }
+
+    /// Remet les lumières touchées comme avant (`back`), ou comme après.
+    fn apply(&self, scene: &mut Vec<PlacedLight>, back: bool) {
+        fn target(t: &Touched, back: bool) -> &Option<(usize, PlacedLight)> {
+            if back {
+                &t.before
+            } else {
+                &t.after
+            }
+        }
+        // Retirées d'abord, puis changées sur place, puis remises à leur place dans la liste.
+        scene.retain(|l| !self.0.iter().any(|t| t.id == l.id && target(t, back).is_none()));
+        let mut put: Vec<(usize, PlacedLight)> = Vec::new();
+        for t in &self.0 {
+            if let Some((i, l)) = target(t, back) {
+                match scene.iter_mut().find(|s| s.id == t.id) {
+                    Some(s) => *s = l.clone(),
+                    None => put.push((*i, l.clone())),
+                }
+            }
+        }
+        put.sort_by_key(|(i, _)| *i);
+        for (i, l) in put {
+            if scene.len() >= lights::MAX_PLACED {
+                break;
+            }
+            let i = i.min(scene.len());
+            scene.insert(i, l);
+        }
+    }
+}
+
+/// (v363) La touche de la lettre `letter` (majuscule) qui vient d'être appuyée, d'après la
+/// disposition du clavier (le Z de l'AZERTY est à la place du W du QWERTY) ; tant que la
+/// touche de cette lettre n'a pas encore été vue, celle du QWERTY, si elle ne porte pas une
+/// autre lettre.
+fn letter_pressed(input: &Input, letter: &str, qwerty: KeyCode) -> Option<KeyCode> {
+    let mut known = false;
+    for (k, l) in &input.key_labels {
+        if l == letter {
+            known = true;
+            if input.pressed(*k) {
+                return Some(*k);
+            }
+        }
+    }
+    (!known
+        && input.pressed(qwerty)
+        && input.key_labels.get(&qwerty).is_none_or(|l| l == letter))
+    .then_some(qwerty)
+}
+
+/// (v363) Actions qui déplacent la caméra libre de l'éditeur (Ctrl la fait courir).
+const FREE_CAM_MOVES: [Action; 6] = [
+    Action::Forward,
+    Action::Back,
+    Action::Left,
+    Action::Right,
+    Action::Jump,
+    Action::Sneak,
+];
 
 impl Default for Editor {
     fn default() -> Self {
@@ -180,7 +310,76 @@ impl Default for Editor {
             over_panel: false,
             gobo_reload: false,
             gobo_folder: false,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            pending: Step::default(),
+            pending_held: false,
         }
+    }
+}
+
+impl Editor {
+    /// (v363) « Ajoute Ctrl+Z et Ctrl+Y à l'éditeur de lumières » : le changement en cours
+    /// est noté quand plus rien n'est tenu (souris, saisie du nom) ; Ctrl+Z défait le
+    /// dernier, Ctrl+Y (ou Ctrl+Maj+Z) le refait.
+    fn history(&mut self, input: &Input, lights: &mut Lights, keys: &Bindings) {
+        let busy =
+            input.mouse_held(Mouse::Left) || input.mouse_held(Mouse::Right) || self.editing_name;
+        // (Une prise qui commence après un changement fait sans rien tenir, une touche ou un
+        // clic bref, est un autre changement.)
+        if !busy || !self.pending_held {
+            self.pending.settle();
+            if !self.pending.0.is_empty() {
+                self.undo.push(std::mem::take(&mut self.pending));
+                if self.undo.len() > UNDO_MAX {
+                    self.undo.remove(0);
+                }
+                self.redo.clear();
+            }
+        }
+        self.pending_held = busy;
+        if busy {
+            return;
+        }
+        let ctrl = input.held(KeyCode::ControlLeft) || input.held(KeyCode::ControlRight);
+        if !ctrl {
+            return;
+        }
+        let shift = input.held(KeyCode::ShiftLeft) || input.held(KeyCode::ShiftRight);
+        // En caméra libre, Ctrl + une touche de déplacement (le Z de l'AZERTY) court : rien
+        // n'est défait.
+        let free = self.free_cam.is_some();
+        let moves = |k: KeyCode| {
+            free && FREE_CAM_MOVES
+                .iter()
+                .any(|&a| keys.get(a) == Some(Bind::Key(k)))
+        };
+        let z = letter_pressed(input, "Z", KeyCode::KeyZ).is_some_and(|k| !moves(k));
+        let y = letter_pressed(input, "Y", KeyCode::KeyY).is_some_and(|k| !moves(k));
+        let back = if z && !shift {
+            true
+        } else if y || (z && shift) {
+            false
+        } else {
+            return;
+        };
+        let Some(step) = (if back { self.undo.pop() } else { self.redo.pop() }) else {
+            return;
+        };
+        step.apply(&mut lights.scene, back);
+        // La lumière remise est choisie (sinon le choix reste, s'il existe encore).
+        let shown = step
+            .0
+            .iter()
+            .find_map(|t| lights.scene.iter().position(|l| l.id == t.id));
+        self.selected = shown.or(self.selected.filter(|&i| i < lights.scene.len()));
+        if back {
+            self.redo.push(step);
+        } else {
+            self.undo.push(step);
+        }
+        self.drag = None;
+        lights.touch_scene();
     }
 }
 
@@ -542,10 +741,29 @@ impl Editor {
         cam: &Cam,
         stats: DynStats,
         root_hint: &str,
+        keys: &Bindings,
     ) {
         if !self.open {
             return;
         }
+        // (v363) Ctrl+Z, Ctrl+Y d'abord ; puis ce que l'éditeur change pendant cette image est
+        // noté (pas ce qui vient des autres joueurs ou des commandes, entre deux images).
+        self.history(input, lights, keys);
+        let before = lights.scene.clone();
+        self.frame(ui, input, lights, cam, stats, root_hint);
+        self.pending.note(&before, &lights.scene);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn frame(
+        &mut self,
+        ui: &mut Ui,
+        input: &Input,
+        lights: &mut Lights,
+        cam: &Cam,
+        stats: DynStats,
+        root_hint: &str,
+    ) {
         let size = cam.size;
         if self.selected.is_some_and(|i| i >= lights.scene.len()) {
             self.selected = None;
@@ -2793,6 +3011,132 @@ mod tests {
         ed.delete(&mut lights);
         assert_eq!(lights.scene.len(), 3);
         assert_eq!(ed.selected, Some(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (v363) Une image de l'éditeur, sans son dessin : Ctrl+Z ou Ctrl+Y, puis ce que
+    /// l'éditeur change (`change`), noté comme dans `ui`.
+    fn editor_frame(
+        ed: &mut Editor,
+        input: &Input,
+        lights: &mut Lights,
+        change: impl FnOnce(&mut Editor, &mut Lights),
+    ) {
+        ed.history(input, lights, &Bindings::default());
+        let before = lights.scene.clone();
+        change(ed, lights);
+        ed.pending.note(&before, &lights.scene);
+    }
+
+    fn ctrl(key: KeyCode) -> Input {
+        let mut i = Input::default();
+        i.press(KeyCode::ControlLeft);
+        i.press(key);
+        i
+    }
+
+    #[test]
+    fn ctrl_z_undoes_the_editor_changes_and_not_the_others() {
+        let dir = std::env::temp_dir().join(format!("minelib-editeur-z-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut lights = Lights::load(&dir, &dir);
+        let c = cam();
+        let mut ed = Editor::default();
+        let idle = Input::default();
+        for _ in 0..3 {
+            editor_frame(&mut ed, &idle, &mut lights, |ed, l| ed.add(l, Kind::Point, &c));
+        }
+        assert_eq!(lights.scene.len(), 3);
+        let start = lights.scene[1].intensity;
+        // Un glissement sur trois images (bouton tenu) : un seul changement.
+        let mut drag = Input::default();
+        drag.press_mouse(Mouse::Left);
+        for k in 1..=3 {
+            editor_frame(&mut ed, &drag, &mut lights, |_, l| {
+                l.scene[1].intensity = start + k as f32
+            });
+        }
+        // Un autre joueur renomme la troisième entre deux images : ce n'est pas l'éditeur.
+        lights.scene[2].name = "Celle d'Haumax".into();
+        // Ctrl+Z (bouton relâché) : tout le glissement est défait, le nom venu d'ailleurs reste.
+        editor_frame(&mut ed, &ctrl(KeyCode::KeyZ), &mut lights, |_, _| {});
+        assert_eq!(lights.scene[1].intensity, start);
+        assert_eq!(lights.scene[2].name, "Celle d'Haumax");
+        assert_eq!(ed.selected, Some(1));
+        // Ctrl+Y le refait ; Ctrl+Maj+Z aussi, après un autre Ctrl+Z.
+        editor_frame(&mut ed, &ctrl(KeyCode::KeyY), &mut lights, |_, _| {});
+        assert_eq!(lights.scene[1].intensity, start + 3.0);
+        editor_frame(&mut ed, &ctrl(KeyCode::KeyZ), &mut lights, |_, _| {});
+        let mut shift_z = ctrl(KeyCode::KeyZ);
+        shift_z.press(KeyCode::ShiftLeft);
+        editor_frame(&mut ed, &shift_z, &mut lights, |_, _| {});
+        assert_eq!(lights.scene[1].intensity, start + 3.0);
+        // Supprimée puis Ctrl+Z : la première revient à sa place, telle quelle.
+        let first = lights.scene[0].clone();
+        editor_frame(&mut ed, &idle, &mut lights, |ed, l| {
+            ed.selected = Some(0);
+            ed.delete(l);
+        });
+        assert_eq!(lights.scene.len(), 2);
+        editor_frame(&mut ed, &ctrl(KeyCode::KeyZ), &mut lights, |_, _| {});
+        assert_eq!(lights.scene.len(), 3);
+        assert_eq!(lights.scene[0], first);
+        assert_eq!(ed.selected, Some(0));
+        // Un nouveau changement efface ce qu'on pouvait refaire.
+        editor_frame(&mut ed, &idle, &mut lights, |_, l| l.scene[0].on = !l.scene[0].on);
+        editor_frame(&mut ed, &ctrl(KeyCode::KeyY), &mut lights, |_, _| {});
+        assert_eq!(lights.scene.len(), 3, "la suppression défaite n'est plus à refaire");
+        assert_ne!(lights.scene[0].on, first.on);
+        // Les trois ajouts se défont un par un, après le reste.
+        for _ in 0..2 {
+            editor_frame(&mut ed, &ctrl(KeyCode::KeyZ), &mut lights, |_, _| {});
+        }
+        assert_eq!(lights.scene[0], first);
+        assert_eq!(lights.scene[1].intensity, start);
+        for n in [2, 1, 0] {
+            editor_frame(&mut ed, &ctrl(KeyCode::KeyZ), &mut lights, |_, _| {});
+            assert_eq!(lights.scene.len(), n);
+        }
+        // Plus rien à défaire : rien ne bouge.
+        editor_frame(&mut ed, &ctrl(KeyCode::KeyZ), &mut lights, |_, _| {});
+        assert!(lights.scene.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ctrl_z_follows_the_keyboard_layout() {
+        let dir = std::env::temp_dir().join(format!("minelib-editeur-azerty-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut lights = Lights::load(&dir, &dir);
+        let c = cam();
+        let mut ed = Editor::default();
+        editor_frame(&mut ed, &Input::default(), &mut lights, |ed, l| {
+            ed.add(l, Kind::Point, &c)
+        });
+        // AZERTY : la touche W du QWERTY porte le Z, celle du Z porte le W.
+        let azerty = |key: KeyCode| {
+            let mut i = ctrl(key);
+            i.key_labels.insert(KeyCode::KeyZ, "W".into());
+            i
+        };
+        // Ctrl+W (touche Z du QWERTY) ne défait rien, même avant d'avoir vu la touche Z.
+        editor_frame(&mut ed, &azerty(KeyCode::KeyZ), &mut lights, |_, _| {});
+        assert_eq!(lights.scene.len(), 1);
+        // Ctrl+Z (touche W du QWERTY) défait.
+        let mut z = azerty(KeyCode::KeyW);
+        z.key_labels.insert(KeyCode::KeyW, "Z".into());
+        // En caméra libre, cette touche avance (Ctrl : en courant) : rien n'est défait.
+        ed.free_cam = Some(FreeCam {
+            pos: c.pos,
+            yaw: 0.0,
+            pitch: 0.0,
+            speed: 8.0,
+        });
+        editor_frame(&mut ed, &z, &mut lights, |_, _| {});
+        assert_eq!(lights.scene.len(), 1, "Ctrl+Z de l'AZERTY court en caméra libre");
+        ed.free_cam = None;
+        editor_frame(&mut ed, &z, &mut lights, |_, _| {});
+        assert!(lights.scene.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -7197,7 +7197,7 @@ fn wake_kept(st: &mut State, id: u64, pseudo: &str, key: &str) -> Response {
             ErrorCode::Refused,
             format!(
                 "Ce relais n'a pas gardé ce monde : {who} peut le réveiller depuis son PC \
-                 (son créateur : « Réveiller » encore, avec sa copie)."
+                 (son créateur : « Jouer » encore, avec sa copie)."
             ),
         );
     }

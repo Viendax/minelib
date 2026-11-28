@@ -499,6 +499,8 @@ struct Game {
     // Écran Solo
     worlds: Vec<WorldSummary>,
     selected_world: Option<usize>,
+    /// (v363) Le monde solo dont on demande de confirmer la suppression (rang dans `worlds`).
+    solo_delete: Option<usize>,
     world_scroll: usize,
     last_row_click: (Option<usize>, f32),
     // Nouveau monde
@@ -706,6 +708,7 @@ impl Game {
             fps_max: env_parse::<f32>("MINELIB_FPS_MAX").filter(|&f| f > 0.0),
             frame_start: Instant::now(),
             selected_world: None,
+            solo_delete: None,
             world_scroll: 0,
             last_row_click: (None, 0.0),
             new_name: String::new(),
@@ -3398,7 +3401,7 @@ impl Game {
             if !again {
                 self.wake_confirm = Some((e.world.clone(), self.time));
                 self.notify(format!(
-                    "{} garde le dernier état de ce monde. « Réveiller » encore : avec ta \
+                    "{} garde le dernier état de ce monde. « Jouer » encore : avec ta \
                      copie, plus ancienne.",
                     e.keeper
                 ));
@@ -3751,8 +3754,11 @@ impl Game {
         c.text_center("Mondes", 12.0 * s, s * 2.0, WHITE);
         let list_w = 260.0 * s;
         let list_x = (c.w - list_w) / 2.0;
+        // (v363) Pendant la confirmation d'une suppression, la recherche et la liste ne
+        // bougent pas.
+        let confirming = self.solo_delete.is_some();
         // Recherche par nom, en haut de la liste.
-        if c.text_field(
+        let field = c.text_field(
             "",
             &self.world_search.text,
             "rechercher un monde",
@@ -3761,12 +3767,14 @@ impl Game {
             list_w / s,
             self.world_search.focus,
             time,
-        ) {
+        );
+        if confirming {
+        } else if field {
             self.world_search.focus = true;
         } else if c.click {
             self.world_search.focus = false;
         }
-        if self.world_search.focus {
+        if self.world_search.focus && !confirming {
             menu::edit_text(&mut self.world_search.text, input, 32);
         }
         let query = self.world_search.text.trim().to_lowercase();
@@ -3795,7 +3803,7 @@ impl Game {
             );
         }
         self.world_scroll = self.world_scroll.min(shown.len().saturating_sub(visible));
-        if input.scroll.abs() >= 1.0 && shown.len() > visible {
+        if !confirming && input.scroll.abs() >= 1.0 && shown.len() > visible {
             let max = shown.len() - visible;
             let d = -input.scroll.signum() as i32;
             self.world_scroll = (self.world_scroll as i32 + d).clamp(0, max as i32) as usize;
@@ -3832,18 +3840,60 @@ impl Game {
         }
         let cx = c.w / 2.0;
         let by = c.h - 48.0 * s;
+        // (v363) Une confirmation de suppression est ouverte : rien d'autre ne se clique.
+        let free = !confirming;
         let play = c.button(
             "Jouer",
-            cx - 105.0 * s,
+            cx - 130.0 * s,
             by,
-            150.0,
-            self.selected_world.is_some(),
+            120.0,
+            free && self.selected_world.is_some(),
         );
-        let new = c.button("Nouveau monde", cx + 80.0 * s, by, 150.0, true);
+        // (v363) « Je dois pouvoir supprimer un monde solo depuis la liste, avec un bouton et
+        // une confirmation » (pas un monde Minecraft : ses fichiers sont les originaux).
+        let deletable = self
+            .selected_world
+            .is_some_and(|k| self.worlds.get(k).is_some_and(|w| !w.minecraft));
+        let delete = c.button("Supprimer", cx, by, 120.0, free && deletable);
+        let new = c.button("Nouveau monde", cx + 130.0 * s, by, 120.0, free);
         // (v232) Cartes FPS (de ce PC et du relais) : contre des bots.
-        let fps_maps = c.button("Cartes FPS", cx - 105.0 * s, by + 24.0 * s, 150.0, true);
-        let back = c.button("Retour", cx + 80.0 * s, by + 24.0 * s, 150.0, true);
+        let fps_maps = c.button("Cartes FPS", cx - 65.0 * s, by + 24.0 * s, 120.0, free);
+        let back = c.button("Retour", cx + 65.0 * s, by + 24.0 * s, 120.0, free);
+        // (v363) La confirmation, par-dessus la liste.
+        let mut confirm_delete = false;
+        let mut cancel_delete = false;
+        if let Some(w) = self.solo_delete.and_then(|k| self.worlds.get(k)) {
+            c.dim(0.75);
+            let ds = (s / 2.0).floor().max(1.0);
+            c.text_center(&format!("Supprimer « {} » ?", w.meta.name), c.h * 0.3, s * 2.0, WHITE);
+            c.text_center(
+                "C'est définitif : le monde et ses fichiers sont effacés de ce PC.",
+                c.h * 0.3 + 26.0 * s,
+                ds,
+                GREY,
+            );
+            c.text_center(
+                "S'il a été mis en ligne, le monde en ligne n'est pas touché.",
+                c.h * 0.3 + 26.0 * s + 8.0 * ds,
+                ds,
+                GREY,
+            );
+            confirm_delete = c.button("Supprimer définitivement", cx, c.h * 0.3 + 56.0 * s, 200.0, true);
+            cancel_delete = c.button("Annuler", cx, c.h * 0.3 + 80.0 * s, 200.0, true);
+        }
 
+        if self.solo_delete.is_some() {
+            if confirm_delete {
+                self.delete_solo_world();
+            } else if cancel_delete || input.pressed(KeyCode::Escape) {
+                self.solo_delete = None;
+            }
+            return;
+        }
+        if delete {
+            self.solo_delete = self.selected_world;
+            return;
+        }
         let mut launch = None;
         if let Some(k) = clicked {
             // Double clic : jouer directement.
@@ -3877,6 +3927,41 @@ impl Game {
         }
         if back || input.pressed(KeyCode::Escape) {
             self.screen = Screen::Title;
+        }
+    }
+
+    /// (v363) Supprime le monde solo confirmé (`solo_delete`) : son dossier est effacé, il sort
+    /// de la liste. Jamais un monde Minecraft (ses fichiers sont les originaux).
+    fn delete_solo_world(&mut self) {
+        let Some(k) = self.solo_delete.take() else {
+            return;
+        };
+        let Some(w) = self.worlds.get(k).filter(|w| !w.minecraft) else {
+            return;
+        };
+        let (dir, name) = (w.dir.clone(), w.meta.name.clone());
+        // (Seulement un dossier dans celui des mondes du jeu, et pas celui de la partie
+        // ouverte.)
+        if !dir.starts_with(&self.paths.saves) || dir == self.paths.saves {
+            self.notify(format!("« {name} » n'est pas dans le dossier des mondes : rien n'est effacé."));
+            return;
+        }
+        if self.session.as_ref().is_some_and(|s| s.dir == dir) {
+            self.notify(format!("« {name} » est ouvert : rien n'est effacé."));
+            return;
+        }
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => {
+                log::info!("monde solo supprimé : {}", dir.display());
+                self.worlds.remove(k);
+                self.selected_world = None;
+                self.last_row_click = (None, 0.0);
+                self.notify(format!("Monde « {name} » supprimé."));
+            }
+            Err(e) => {
+                log::warn!("monde solo {} : suppression impossible : {e}", dir.display());
+                self.notify(format!("« {name} » n'a pas pu être supprimé : {e}"));
+            }
         }
     }
 

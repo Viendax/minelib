@@ -389,7 +389,8 @@ pub fn list_screen(
     // dernier état (« Ouvrir un monde » en fait un autre serveur).
     let pick = selected.and_then(|i| servers.get(i));
     let (label, can) = match pick {
-        Some(sv) if sv.asleep => ("Réveiller", sv.can_wake),
+        // (v363) « Pas besoin d'écrire Réveiller quand on réveille un monde : Jouer. »
+        Some(sv) if sv.asleep => ("Jouer", sv.can_wake),
         Some(_) => ("Rejoindre", true),
         None => ("Rejoindre", false),
     };

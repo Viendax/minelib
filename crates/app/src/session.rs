@@ -2377,7 +2377,11 @@ impl Session {
             if self.chat.open && input.pressed(KeyCode::Tab) {
                 self.chat.names = self.present_pseudos();
             }
-            let mut sent = self.chat.update(input, dt);
+            // (v363) « Assure-toi que le joueur soit chargé avant de lui envoyer un message du
+            // jeu » : pendant le chargement, les messages du tchat n'avancent pas en âge ; ils
+            // sont lus une fois le monde à l'écran (avant, ils s'étaient déjà effacés).
+            let chat_dt = if self.loading.is_some() { 0.0 } else { dt };
+            let mut sent = self.chat.update(input, chat_dt);
             if !was_open && !self.inventory.open && !screen_keys && !self.light_editor.open {
                 let by_chat = if self.game.mode == GameMode::Fps {
                     self.keys.pressed(input, Action::FpsChat)
@@ -7808,7 +7812,7 @@ impl Session {
             .get(Action::LightEditor)
             .map_or_else(|| "L".to_string(), |b| b.name(input));
         self.light_editor
-            .ui(ui, input, &mut self.lights, &cam, stats, &hint);
+            .ui(ui, input, &mut self.lights, &cam, stats, &hint, &self.keys);
     }
 
     /// Objet en main (aucun en mode FPS : pas d'inventaire).
