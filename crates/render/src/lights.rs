@@ -4906,6 +4906,7 @@ mod tests {
             max: c,
             to_unit: [[0.0; 4]; 3],
             sunlit: true,
+            sun_cut: None,
             owner,
         };
         // (v202) Le troisième morceau (sa main) est aussi tout contre la flamme de sa torche
@@ -4933,6 +4934,7 @@ mod tests {
             max: c,
             to_unit: [[0.0; 4]; 3],
             sunlit: true,
+            sun_cut: None,
             owner: 0,
         };
         let boxes = [

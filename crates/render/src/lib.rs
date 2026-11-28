@@ -253,7 +253,8 @@ struct Globals {
     ray_min: [[f32; 4]; MAX_RAY_BOXES],
     ray_max: [[f32; 4]; MAX_RAY_BOXES],
     ray_uv: [[f32; 4]; MAX_RAY_BOXES],
-    /// Ombres des joueurs : x = nombre de boîtes ; coins min et max (monde).
+    /// Ombres des joueurs : x = nombre de boîtes ; coins min et max (monde). (v369) max.w :
+    /// le bloc qui coupe l'ombre du soleil de la boîte (`pack_sun_cut`).
     shadow_info: [f32; 4],
     shadow_min: [[f32; 4]; MAX_SHADOW_BOXES],
     shadow_max: [[f32; 4]; MAX_SHADOW_BOXES],
@@ -267,7 +268,8 @@ struct Globals {
     torch_swap: [f32; 4],
     /// (v209) Boîtes d'ombre par groupes de voisines (un joueur, en général) : boule qui
     /// contient chaque groupe (centre xyz, rayon w), et ses boîtes (x : la première, y :
-    /// après la dernière). `shadow_spans[0].z` : nombre de groupes.
+    /// après la dernière). `shadow_spans[0].z` : nombre de groupes ; (v369) `[0].w` : rayon de
+    /// la boule de toutes les boîtes (bits de f32).
     shadow_groups: [[f32; 4]; MAX_SHADOW_GROUPS],
     shadow_spans: [[u32; 4]; MAX_SHADOW_GROUPS],
     /// (v217) Carte d'ombre du soleil des joueurs (voir `sunmap`) : sa vue-projection, et
@@ -365,6 +367,49 @@ pub const MAX_SHADOW_GROUPS: usize = 16;
 /// y tient, deux joueurs collés aussi.
 const SHADOW_GROUP_SPAN: f32 = 4.0;
 
+/// (v369) « L'ombre solaire des joueurs coupée par les blocs » : le bloc plein et opaque que
+/// touche, depuis le milieu d'une boîte d'ombre, le rayon opposé au soleil. Un point du monde
+/// dont le rayon vers le soleil passe par lui avant d'arriver à la boîte en est caché : il
+/// n'a pas l'ombre de la boîte (avant, elle traversait les murs et les sols, jusqu'au sol de
+/// l'étage du dessous ou derrière un mur, au soleil, où personne ne la ferait).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SunCut {
+    /// Le bloc (monde).
+    pub block: [i32; 3],
+    /// Axe (0 x, 1 y, 2 z) de la face par laquelle le rayon y entre.
+    pub axis: u8,
+    /// Ses huit voisins dans le plan de cette face sont pleins aussi (un mur, un sol) : la
+    /// coupure fait trois blocs de large (les rayons d'une boîte s'écartent de celui de son
+    /// milieu).
+    pub wide: bool,
+}
+
+/// (v369) Rayon opposé au soleil (blocs) jusqu'où on cherche le bloc de `SunCut` : ses
+/// coordonnées tiennent, comptées depuis la boîte, dans 7 bits (`pack_sun_cut`).
+pub const SUN_CUT_REACH: f32 = 60.0;
+
+/// (v369) `ShadowBox::sun_cut` pour le shader (`shadow_max[k].w`, un entier exact en f32) :
+/// 0 sans bloc, sinon 1 + le bloc compté depuis le coin bas de la boîte arrondi (7 bits par
+/// axe, +64), l'axe de sa face (bits 21-22) et `wide` (bit 23).
+fn pack_sun_cut(b: &ShadowBox) -> f32 {
+    let Some(c) = b.sun_cut else {
+        return 0.0;
+    };
+    let mut p = 0u32;
+    for k in 0..3 {
+        let d = c.block[k] as i64 - b.min[k].floor() as i64 + 64;
+        if !(0..128).contains(&d) {
+            return 0.0;
+        }
+        p |= (d as u32) << (7 * k);
+    }
+    p |= u32::from(c.axis.min(2)) << 21;
+    if c.wide {
+        p |= 1 << 23;
+    }
+    (p + 1) as f32
+}
+
 /// Morceau de joueur qui fait de l'ombre : sa boîte exacte (tournée avec lui), et la
 /// boîte alignée sur les axes du monde qui la contient.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -378,6 +423,9 @@ pub struct ShadowBox {
     pub to_unit: [[f32; 4]; 3],
     /// Le soleil l'atteint (aucun bloc entre elle et lui) : sinon, pas d'ombre du soleil.
     pub sunlit: bool,
+    /// (v369) Le premier bloc plein derrière elle, à l'opposé du soleil (depuis son
+    /// milieu) : son ombre du soleil ne passe pas à travers (un mur, un sol la coupent).
+    pub sun_cut: Option<SunCut>,
     /// (v201) À qui est ce morceau (0 : à personne en particulier) : une lumière tenue
     /// (`DynLight::owner`) n'a pas l'ombre de celui qui la tient. (v202) En bits : écarté
     /// d'une lumière qui a un de ses bits.
@@ -406,6 +454,7 @@ impl ShadowBox {
             max: max.into(),
             to_unit: [0, 1, 2].map(|i| to_unit.row(i).to_array()),
             sunlit: true,
+            sun_cut: None,
             owner: 0,
         }
     }
@@ -497,12 +546,15 @@ fn shadow_globals(
         // Partie fractionnaire 0,5 : le soleil n'atteint pas la boîte (pas son ombre).
         let shade = if b.sunlit { 0.0 } else { 0.5 };
         mn[i] = [a[0], a[1], a[2], near.map_or(-1.0, |(j, _)| j) + shade];
-        mx[i] = [bb[0], bb[1], bb[2], 0.0];
+        // (v369) w : le bloc qui coupe son ombre du soleil (`ShadowBox::sun_cut`).
+        mx[i] = [bb[0], bb[1], bb[2], pack_sun_cut(b)];
     }
     // Boule qui contient toutes les boîtes (centre dans `info.yzw`, rayon dans
-    // `max[0].w`) : le shader écarte d'un seul essai les points qu'aucune ombre ne peut
-    // toucher (presque tous), au lieu d'essayer chaque boîte.
+    // `spans[0].w`, en bits de f32 : v369, avant dans `max[0].w`, qui dit maintenant où un
+    // bloc coupe l'ombre) : le shader écarte d'un seul essai les points qu'aucune ombre ne
+    // peut toucher (presque tous), au lieu d'essayer chaque boîte.
     let mut info = [n as f32, 0.0, 0.0, 0.0];
+    let mut radius = 0.0f32;
     if n > 0 {
         let lo: [f32; 3] =
             std::array::from_fn(|k| mn[..n].iter().map(|b| b[k]).fold(f32::MAX, f32::min));
@@ -515,9 +567,10 @@ fn shadow_globals(
             (lo[1] + hi[1]) / 2.0,
             (lo[2] + hi[2]) / 2.0,
         ];
-        mx[0][3] = r;
+        radius = r;
     }
-    let (groups, spans) = shadow_groups(&mn[..n], &mx[..n]);
+    let (groups, mut spans) = shadow_groups(&mn[..n], &mx[..n]);
+    spans[0][3] = radius.to_bits();
     ShadowGlobals {
         info,
         min: mn,
@@ -4845,6 +4898,54 @@ mod tests {
 
     /// (v209) Groupes de boîtes d'ombre : chaque boîte dans un seul groupe, dans l'ordre, et
     /// tout entière dans la boule de son groupe (sinon le shader en oublierait l'ombre).
+    /// (v369) Le bloc qui coupe l'ombre du soleil d'une boîte, tel que le shader le relit
+    /// (`sun_cut_blocks` : compté depuis le coin bas de la boîte arrondi).
+    #[test]
+    fn sun_cut_is_packed_from_the_box_corner() {
+        let unpack = |min: [f32; 3], w: f32| -> Option<([i32; 3], u32, bool)> {
+            if w < 0.5 {
+                return None;
+            }
+            let p = w as u32 - 1;
+            let base = min.map(|v| v.floor() as i32);
+            let b = [0, 1, 2].map(|k| base[k] + ((p >> (7 * k)) & 127) as i32 - 64);
+            Some((b, (p >> 21) & 3, (p >> 23) != 0))
+        };
+        let mut b = ShadowBox::oriented(
+            Mat4::IDENTITY,
+            Vec3::new(-100.3, 64.2, 2000.6),
+            Vec3::new(-99.8, 64.9, 2001.0),
+        );
+        assert_eq!(pack_sun_cut(&b), 0.0);
+        for (block, axis, wide) in [
+            ([-101, 63, 2000], 1u8, true),
+            ([-160, 10, 2060], 0, false),
+            ([-38, 126, 1938], 2, true),
+        ] {
+            b.sun_cut = Some(SunCut { block, axis, wide });
+            let w = pack_sun_cut(&b);
+            assert_eq!(w.fract(), 0.0);
+            assert!(w < 16_777_216.0);
+            assert_eq!(unpack(b.min, w), Some((block, u32::from(axis), wide)));
+        }
+        // Trop loin de la boîte pour 7 bits : pas de coupure plutôt qu'une fausse.
+        b.sun_cut = Some(SunCut {
+            block: [-200, 64, 2000],
+            axis: 0,
+            wide: false,
+        });
+        assert_eq!(pack_sun_cut(&b), 0.0);
+        // Dans les uniformes : w de la boîte, et la boule de toutes les boîtes à part.
+        b.sun_cut = Some(SunCut {
+            block: [-101, 63, 2000],
+            axis: 1,
+            wide: true,
+        });
+        let sg = shadow_globals(&[b], &[], None);
+        assert_eq!(sg.max[0][3], pack_sun_cut(&b));
+        assert!(f32::from_bits(sg.spans[0][3]) > 0.3);
+    }
+
     #[test]
     fn shadow_groups_hold_every_box_once() {
         // 12 joueurs de 6 morceaux (72 boîtes, 64 gardées depuis la v236), à 3 blocs les
@@ -4860,6 +4961,7 @@ mod tests {
                     max: hi.into(),
                     to_unit: [[0.0; 4]; 3],
                     sunlit: true,
+                    sun_cut: None,
                     owner: 0,
                 });
             }

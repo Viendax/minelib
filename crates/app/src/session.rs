@@ -13894,6 +13894,9 @@ impl Session {
         let shadow_d2 = shadow_d * shadow_d;
         let mut sun_casters = std::mem::take(&mut scratch.sun_casters);
         sun_casters.clear();
+        // (v369) Et leurs pieds : la carte ne prend que ceux que le soleil atteint.
+        let mut caster_feet = std::mem::take(&mut scratch.caster_feet);
+        caster_feet.clear();
         // (v220) Et tous, jusqu'à cette distance, pour l'ombre aux lumières dynamiques (atlas
         // des joueurs).
         let mut light_casters = std::mem::take(&mut scratch.light_casters);
@@ -14243,6 +14246,7 @@ impl Session {
                             shadows.push((o.pos, boxes_of(&other), Some(inst)));
                         } else {
                             sun_casters.push(inst);
+                            caster_feet.push(o.pos);
                             light_casters.push(inst);
                         }
                     }
@@ -14294,11 +14298,12 @@ impl Session {
         // (v217) Joueur par joueur, tant que toutes ses boîtes tiennent ; les suivants dans la
         // carte du soleil (avant, les boîtes en trop étaient perdues, et un joueur pouvait
         // n'avoir que la moitié de son ombre).
-        for (_, boxes, inst) in shadows.iter() {
+        for (feet, boxes, inst) in shadows.iter() {
             if shadow_boxes.len() + boxes.len() <= minelib_render::MAX_SHADOW_BOXES {
                 shadow_boxes.extend_from_slice(boxes);
             } else if let Some(i) = inst {
                 sun_casters.push(*i);
+                caster_feet.push(*feet);
                 // (v273) Ses boîtes ne tiennent plus : l'atlas des joueurs pour les lumières
                 // dynamiques (avant, tous y étaient, boîtes exactes ou non).
                 light_casters.push(*i);
@@ -14309,8 +14314,20 @@ impl Session {
         {
             let seen = &mut *self.sun_seen.borrow_mut();
             for b in &mut shadow_boxes {
-                b.sunlit = sun_reaches_seen(seen, &self.world, b, self.sun);
+                // (v369) Et le bloc qui coupe son ombre (elle ne traverse ni mur ni sol).
+                (b.sunlit, b.sun_cut) = sun_reaches_seen(seen, &self.world, b, self.sun, true);
             }
+            // (v369) La carte du soleil (les joueurs sans boîtes exactes) : seulement ceux que
+            // le soleil atteint. Avant, un PNJ dans une maison y était : son ombre passait à
+            // travers les murs, dehors au soleil.
+            let mut k = 0;
+            sun_casters.retain(|_| {
+                let lit = caster_feet
+                    .get(k)
+                    .is_none_or(|&f| body_sunlit(seen, &self.world, f, self.sun));
+                k += 1;
+                lit
+            });
         }
         // Le joueur se voit dans les miroirs (et l'eau, le métal), même à la 1re personne.
         // Avec son vrai skin (envoyé à la carte quand il change). (v256) En partie FPS : la
@@ -14685,6 +14702,7 @@ impl Session {
         scratch.shadows = shadows;
         scratch.boxes = shadow_boxes;
         scratch.sun_casters = sun_casters;
+        scratch.caster_feet = caster_feet;
         scratch.light_casters = light_casters;
         *self.scratch.borrow_mut() = scratch;
         stats
@@ -15386,6 +15404,8 @@ struct Scratch {
     boxes: Vec<ShadowBox>,
     /// (v217) Joueurs de la carte d'ombre du soleil.
     sun_casters: Vec<minelib_render::PlayerInstance>,
+    /// (v369) Leurs pieds, dans le même ordre (voir `body_sunlit`).
+    caster_feet: Vec<Vec3>,
     /// (v220) Joueurs de l'atlas des ombres des joueurs (lumières dynamiques).
     light_casters: Vec<minelib_render::PlayerInstance>,
 }
@@ -15394,7 +15414,9 @@ struct Scratch {
 struct SunSeen {
     sun: [f32; 3],
     since: std::time::Instant,
-    seen: HashMap<[i32; 3], bool>,
+    /// Par demi-bloc : le soleil l'atteint, et (v369) le bloc qui coupe son ombre (`None` :
+    /// pas encore cherché).
+    seen: HashMap<[i32; 3], (bool, Option<Option<minelib_render::SunCut>>)>,
 }
 
 impl Default for SunSeen {
@@ -15508,25 +15530,47 @@ enum Aim {
     Sky(Vec3),
 }
 
-/// Le soleil (direction `sun`) atteint-il le milieu de la boîte ? La réponse de
-/// `sun_reaches`, gardée par demi-bloc : oubliée quand le soleil a tourné ou au bout de
-/// deux secondes (un bloc a pu être posé au-dessus).
-fn sun_reaches_seen(seen: &mut SunSeen, world: &World, b: &ShadowBox, sun: [f32; 3]) -> bool {
-    let moved = [0, 1, 2].iter().any(|&k| (seen.sun[k] - sun[k]).abs() > 1e-4);
+/// Le soleil (direction `sun`) atteint-il le milieu de la boîte, et (v369, `cut`) quel bloc
+/// coupe son ombre ? Les réponses de `sun_reaches` et `sun_cut`, gardées par demi-bloc :
+/// oubliées quand le soleil a tourné ou au bout de deux secondes (un bloc a pu être posé).
+/// (v369) Tourné d'un dixième de degré, plus d'un dix-millième : le soleil du jour avance
+/// d'autant presque à chaque image, tout était cherché de nouveau à chaque fois.
+fn sun_reaches_seen(
+    seen: &mut SunSeen,
+    world: &World,
+    b: &ShadowBox,
+    sun: [f32; 3],
+    cut: bool,
+) -> (bool, Option<minelib_render::SunCut>) {
+    let moved = [0, 1, 2].iter().any(|&k| (seen.sun[k] - sun[k]).abs() > 2e-3);
     if moved || seen.since.elapsed().as_secs_f32() > 2.0 || seen.seen.len() > 8192 {
         seen.sun = sun;
         seen.since = std::time::Instant::now();
         seen.seen.clear();
     }
     let key = [0, 1, 2].map(|k| ((b.min[k] + b.max[k]) * 1.0).round() as i32);
-    match seen.seen.get(&key) {
-        Some(&v) => v,
-        None => {
-            let v = sun_reaches(world, b, sun);
-            seen.seen.insert(key, v);
-            v
-        }
+    let e = seen
+        .seen
+        .entry(key)
+        .or_insert_with(|| (sun_reaches(world, b, sun), None));
+    if cut && e.0 && e.1.is_none() {
+        e.1 = Some(sun_cut(world, b, sun));
     }
+    (e.0, e.1.flatten())
+}
+
+/// (v369) Le soleil atteint-il le milieu du corps d'un joueur aux pieds en `feet` ? Pour la
+/// carte du soleil, qui n'a pas ses morceaux.
+fn body_sunlit(seen: &mut SunSeen, world: &World, feet: Vec3, sun: [f32; 3]) -> bool {
+    let b = ShadowBox {
+        min: [feet.x - 0.3, feet.y, feet.z - 0.3],
+        max: [feet.x + 0.3, feet.y + 1.8, feet.z + 0.3],
+        to_unit: [[0.0; 4]; 3],
+        sunlit: true,
+        sun_cut: None,
+        owner: 0,
+    };
+    sun_reaches_seen(seen, world, &b, sun, false).0
 }
 
 /// Un autre joueur à dessiner : la construction en ligne, ou la foule d'essai.
@@ -15673,6 +15717,51 @@ fn sun_reaches(world: &World, b: &ShadowBox, sun: [f32; 3]) -> bool {
         d.full && !d.translucent
     })
     .is_none()
+}
+
+/// (v369) « L'ombre solaire des joueurs coupée par les blocs » : le premier bloc plein et
+/// opaque derrière la boîte, à l'opposé du soleil (`sun`), depuis son milieu
+/// (`minelib_render::SunCut`). Le shader n'y fait pas passer son ombre : un point dont le
+/// rayon vers le soleil traverse ce bloc (et ses voisins du même mur, du même sol) n'a pas
+/// l'ombre de la boîte.
+fn sun_cut(world: &World, b: &ShadowBox, sun: [f32; 3]) -> Option<minelib_render::SunCut> {
+    if sun[1] <= 0.0 {
+        return None;
+    }
+    let solid = |id: BlockId| {
+        let d = id.def();
+        d.full && !d.translucent
+    };
+    let c = [0, 1, 2].map(|k| (b.min[k] + b.max[k]) * 0.5);
+    let away = sun.map(|v| -v);
+    let h = minelib_world::raycast::raycast_with(
+        world,
+        c,
+        away,
+        minelib_render::SUN_CUT_REACH,
+        solid,
+    )?;
+    let axis = h.normal.iter().position(|&n| n != 0).unwrap_or(1);
+    let (u, v) = match axis {
+        0 => (1, 2),
+        1 => (0, 2),
+        _ => (0, 1),
+    };
+    // Un mur, un sol : les huit voisins dans le plan de la face, pleins eux aussi.
+    let wide = (-1..=1)
+        .flat_map(|i| (-1..=1).map(move |j| (i, j)))
+        .filter(|&(i, j)| i != 0 || j != 0)
+        .all(|(i, j)| {
+            let mut p = h.block;
+            p[u] += i;
+            p[v] += j;
+            solid(world.get(p[0], p[1], p[2]))
+        });
+    Some(minelib_render::SunCut {
+        block: h.block,
+        axis: axis as u8,
+        wide,
+    })
 }
 
 /// Recul de la caméra à la 3e personne (F5), en blocs, comme dans Minecraft.
@@ -17312,6 +17401,84 @@ mod slab_tests {
         // La nuit (soleil sous l'horizon) : rien non plus.
         let w2 = World::new(0);
         assert!(!sun_reaches(&w2, &boxes[0], [0.0, -1.0, 0.0]));
+    }
+
+    /// (v369) « L'ombre solaire des joueurs coupée par les blocs » : le bloc qui arrête l'ombre
+    /// de chaque morceau (le sol sous lui, le mur derrière lui), et la carte du soleil sans
+    /// ceux qu'un toit cache.
+    #[test]
+    fn sun_shadows_stop_at_floors_and_walls() {
+        let reg = minelib_world::registry::registry();
+        let mut w = World::new(0);
+        w.insert_empty(ChunkPos { x: 0, z: 0 });
+        let stone = reg.by_key("stone").unwrap();
+        for x in 0..16 {
+            for z in 0..16 {
+                w.set(x, 9, z, stone);
+            }
+        }
+        let pose = crate::player_model::Pose {
+            feet: Vec3::new(8.5, 10.0, 8.5),
+            yaw: 0.3,
+            pitch: 0.0,
+            walk: 0.0,
+            swing: 0.0,
+            crouch: 0.0,
+            light: [1.0; 3],
+            held: None,
+            skin: None,
+            bow: 0.0,
+            air: 0.0,
+            dir: 0.0,
+            run: 0.0,
+        };
+        let boxes = crate::player_model::shadow_boxes(&pose);
+        // Soleil haut : chaque morceau a son ombre arrêtée par le sol, un sol plein autour.
+        let high = Vec3::new(0.3, 0.9, 0.2).normalize().to_array();
+        for b in &boxes {
+            let c = sun_cut(&w, b, high).expect("le sol");
+            assert_eq!(c.block[1], 9, "{c:?}");
+            assert_eq!(c.axis, 1, "{c:?}");
+            assert!(c.wide, "{c:?}");
+        }
+        // Soleil bas venant des x : un mur à x = 6 arrête l'ombre du haut du corps.
+        for y in 10..15 {
+            for z in 0..16 {
+                w.set(6, y, z, stone);
+            }
+        }
+        let low = Vec3::new(1.0, 0.12, 0.1).normalize().to_array();
+        let head = boxes
+            .iter()
+            .max_by(|a, b| a.max[1].total_cmp(&b.max[1]))
+            .unwrap();
+        let c = sun_cut(&w, head, low).expect("le mur");
+        assert_eq!((c.block[0], c.axis), (6, 0), "{c:?}");
+        assert!(c.wide, "{c:?}");
+        // Un bloc seul : pas trois de large.
+        let mut w2 = World::new(0);
+        w2.insert_empty(ChunkPos { x: 0, z: 0 });
+        w2.set(8, 9, 8, stone);
+        let feet = boxes
+            .iter()
+            .min_by(|a, b| a.min[1].total_cmp(&b.min[1]))
+            .unwrap();
+        let down = [0.0, 1.0, 0.0];
+        let c = sun_cut(&w2, feet, down).expect("le bloc sous les pieds");
+        assert_eq!(c.block, [8, 9, 8]);
+        assert!(!c.wide);
+        // La nuit : rien.
+        assert!(sun_cut(&w, head, [0.0, -1.0, 0.0]).is_none());
+        // La carte du soleil : à l'air libre oui, sous un toit de pierre non.
+        let mut seen = SunSeen::default();
+        assert!(body_sunlit(&mut seen, &w2, pose.feet, high));
+        for x in 0..16 {
+            for z in 0..16 {
+                w2.set(x, 14, z, stone);
+            }
+        }
+        let mut seen = SunSeen::default();
+        assert!(!body_sunlit(&mut seen, &w2, pose.feet, high));
     }
 
     #[test]

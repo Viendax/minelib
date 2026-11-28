@@ -50,7 +50,10 @@ struct Globals {
     ray_uv: array<vec4<f32>, 10>,
     // Ombres des joueurs : x = nombre de boîtes, coins min et max (monde). min.w : source de
     // lumière dont la boîte fait l'ombre (partie entière : −1 aucune, −2 la torche tenue),
-    // plus 0,5 si le soleil n'atteint pas la boîte (pas d'ombre du soleil).
+    // plus 0,5 si le soleil n'atteint pas la boîte (pas d'ombre du soleil). (v369) max.w :
+    // le bloc plein que son ombre du soleil ne traverse pas (`sun_cut_blocks`, 0 : aucun).
+    // shadow_info.yzw : centre de la boule qui contient toutes les boîtes ; son rayon dans
+    // shadow_spans[0].w (bits de f32).
     shadow_info: vec4<f32>,
     shadow_min: array<vec4<f32>, 64>,
     shadow_max: array<vec4<f32>, 64>,
@@ -66,7 +69,7 @@ struct Globals {
     torch_swap: vec4<f32>,
     // (v209) Boîtes d'ombre par groupes de voisines (un joueur, en général) : boule qui
     // contient le groupe (centre xyz, rayon w) et ses boîtes [x, y[ ; shadow_spans[0].z :
-    // nombre de groupes.
+    // nombre de groupes, (v369) shadow_spans[0].w : rayon de la boule de toutes les boîtes.
     shadow_groups: array<vec4<f32>, 16>,
     shadow_spans: array<vec4<u32>, 16>,
     // (v217) Carte d'ombre du soleil des joueurs (voir sunmap.rs) : vue-projection, et x = 1
@@ -216,9 +219,7 @@ fn sun_glow(dir: vec3<f32>, disc: bool) -> vec3<f32> {
     let col = sky.sun.rgb;
     var c = col * (0.42 * exp(-ang * 34.0) + 0.045 * exp(-ang * 7.0));
     if disc {
-        // Disque de 0,9° de rayon, un peu plus sombre au bord.
-        let x = ang / 0.0157;
-        c += col * (1.0 - smoothstep(0.9, 1.0, x)) * (0.6 + 0.4 * sqrt(max(1.0 - x * x, 0.0)));
+        c += col * sun_disc_shape(ang);
     }
     let veil = sky.misc.z;
     if veil > 0.0 {
@@ -229,6 +230,23 @@ fn sun_glow(dir: vec3<f32>, disc: bool) -> vec3<f32> {
         c += col * tint * ring * 0.02 * veil;
     }
     return c;
+}
+
+/// Le disque du soleil (0..1) à l'angle `ang` (rad) de son centre : 0,9° de rayon, un peu
+/// plus sombre au bord.
+fn sun_disc_shape(ang: f32) -> f32 {
+    let x = ang / 0.0157;
+    return (1.0 - smoothstep(0.9, 1.0, x)) * (0.6 + 0.4 * sqrt(max(1.0 - x * x, 0.0)));
+}
+
+/// (v369) Le disque du soleil seul, sans son halo (`sun_glow(dir, true)` moins
+/// `sun_glow(dir, false)`).
+fn sun_disc(dir: vec3<f32>) -> vec3<f32> {
+    let s = dot(dir, normalize(g.sun.xyz));
+    if s < 0.999 || sky.sun.w <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    return sky.sun.rgb * sun_disc_shape(sqrt(max(2.0 - 2.0 * s, 0.0)));
 }
 
 /// Bruit lissé (3D) à partir de `hash3` : 8 tirages.
@@ -545,7 +563,19 @@ fn sky_shade(dir: vec3<f32>) -> vec4<f32> {
     let at = g.cam_pos.xz + dir.xz * t;
     let patches = 0.86 + 0.28 * value_noise(vec3<f32>(at.x, 0.0, at.y) / 96.0);
     let ground = sky.ground.rgb * lit * mix(patches, 1.0, haze);
-    return vec4<f32>(mix(ground, low, haze), 1.0);
+    var c = mix(ground, low, haze);
+    // (v369) « Le soleil caché par les blocs visibles » : il ne se couche plus derrière ce
+    // sol lointain, une ligne fixe à hauteur d'œil, même là où aucun bloc ne le cache (d'un
+    // sommet, la vue s'arrête plus bas). Son disque passe par-dessus, comme au-dessus de
+    // l'horizon il passe par-dessus la brume : seuls les blocs dessinés devant lui le
+    // cachent (et ceux du bout de la vue, à demi, dans leur brouillard). Quelques degrés
+    // plus bas, l'air l'a éteint (`sky.sun`). Derrière les nuages de l'horizon, comme
+    // juste au-dessus.
+    let disc = sun_disc(dir);
+    if max(disc.r, max(disc.g, disc.b)) > 0.0 {
+        c += disc * clouds(vec3<f32>(flat.x, 0.0, flat.y)).a;
+    }
+    return vec4<f32>(c, 1.0);
 }
 
 // CIEL : FIN
@@ -2142,6 +2172,35 @@ fn shadow_box_span(k: u32, o: vec3<f32>, d: vec3<f32>) -> vec2<f32> {
     return vec2<f32>(near, far);
 }
 
+/// (v369) Le rayon `o + t d` (0 < t < `tmax`) passe-t-il par le bloc plein qui coupe l'ombre
+/// du soleil de la boîte `k` (`ShadowBox::sun_cut`, dans `shadow_max[k].w`) ? Ce point en est
+/// caché : la boîte ne lui fait pas d'ombre (son ombre ne traverse ni les murs ni les sols).
+/// Juste devant le bloc, sur sa face, le rayon ne le traverse pas : l'ombre y est.
+fn sun_cut_blocks(k: u32, o: vec3<f32>, d: vec3<f32>, tmax: f32) -> bool {
+    let cut = g.shadow_max[k].w;
+    if cut < 0.5 {
+        return false;
+    }
+    let p = u32(cut) - 1u;
+    let base = vec3<i32>(floor(g.shadow_min[k].xyz));
+    let v = base + vec3<i32>(vec3<u32>(p, p >> 7u, p >> 14u) & vec3<u32>(127u)) - vec3<i32>(64);
+    var lo = vec3<f32>(v);
+    var hi = lo + vec3<f32>(1.0);
+    if (p >> 23u) != 0u {
+        // Ses voisins dans le plan de la face sont pleins (un mur, un sol) : trois de large.
+        let axis = vec3<u32>((p >> 21u) & 3u);
+        let wide = select(vec3<f32>(1.0), vec3<f32>(0.0), vec3<u32>(0u, 1u, 2u) == axis);
+        lo -= wide;
+        hi += wide;
+    }
+    let inv = 1.0 / select(d, vec3<f32>(1e-6), abs(d) < vec3<f32>(1e-6));
+    let t0 = (lo - o) * inv;
+    let t1 = (hi - o) * inv;
+    let near = max(max(min(t0.x, t1.x), min(t0.y, t1.y)), min(t0.z, t1.z));
+    let far = min(min(max(t0.x, t1.x), max(t0.y, t1.y)), max(t0.z, t1.z));
+    return far > max(near, 0.0) && near < tmax;
+}
+
 /// Rayon `o + t d` (0 < t < `tmax`) qui touche une des boîtes des joueurs : 1, sinon 0.
 /// Ne regarde que les boîtes à moins de 24 blocs de `o`.
 fn player_shadow(o: vec3<f32>, d: vec3<f32>, tmax: f32) -> f32 {
@@ -2149,9 +2208,10 @@ fn player_shadow(o: vec3<f32>, d: vec3<f32>, tmax: f32) -> f32 {
     if n == 0u {
         return 0.0;
     }
-    // Le rayon passe-t-il seulement près des boîtes ? (boule qui les contient toutes)
+    // Le rayon passe-t-il seulement près des boîtes ? (boule qui les contient toutes ; son
+    // rayon en bits de f32, v369)
     let bm = g.shadow_info.yzw - o;
-    let br = g.shadow_max[0].w;
+    let br = bitcast<f32>(g.shadow_spans[0].w);
     let bt = dot(bm, d);
     if bt < -br || dot(bm, bm) - bt * bt > br * br {
         return 0.0;
@@ -2184,7 +2244,9 @@ fn player_shadow(o: vec3<f32>, d: vec3<f32>, tmax: f32) -> f32 {
             }
             // (v273) La boîte exacte, tournée avec le morceau de joueur.
             let s = shadow_box_span(k, o, d);
-            if s.y >= max(s.x, 0.0) && s.x < tmax {
+            // (v369) Sauf si le rayon passe d'abord par le bloc plein qui coupe son ombre :
+            // ce point est derrière un mur, sous un sol.
+            if s.y >= max(s.x, 0.0) && s.x < tmax && !sun_cut_blocks(k, o, d, s.x) {
                 return 1.0;
             }
         }
@@ -2200,7 +2262,7 @@ fn torch_shadow(p: vec3<f32>) -> vec4<f32> {
     let n = u32(g.shadow_info.x);
     // Trop loin de toutes les boîtes (boule qui les contient) : aucune ombre possible.
     let bm = g.shadow_info.yzw - p;
-    let br = g.shadow_max[0].w + 6.0;
+    let br = bitcast<f32>(g.shadow_spans[0].w) + 6.0;
     if n == 0u || dot(bm, bm) > br * br {
         return c;
     }
