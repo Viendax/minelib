@@ -222,7 +222,8 @@ fn gait(m: vec3<f32>, e: vec3<f32>) -> Gait {
     o.arm = -(STRIDE + ARM_RUN * r) * pace * f * swa * sgn - vec2<f32>(ARM_BACK * r * pace)
         + up * mix(vec2<f32>(0.55), vec2<f32>(0.9), w)
         - vec2<f32>(0.2 * down);
-    o.arm_out = vec2<f32>(0.06 * side * pace + 0.25 * up + 0.75 * down);
+    // (v359) En tombant, l'écart grandit avec la chute (puissance 1,5 : moins à la fin d'un saut).
+    o.arm_out = vec2<f32>(0.06 * side * pace + 0.25 * up + 0.75 * down * sqrt(down));
     o.elbow = vec2<f32>(ELBOW_REST + ELBOW_RUN * r * pace + 0.5 * up + 0.3 * down)
         + (ELBOW_WALK * (1.0 - r) + 0.25 * r) * pace * (vec2<f32>(0.5) - 0.5 * swa * sgn);
     o.held = 0.05 * pace * f * sw;

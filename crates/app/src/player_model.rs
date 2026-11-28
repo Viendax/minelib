@@ -1245,7 +1245,10 @@ pub fn gait(walk: f32, swing: f32, air: f32, dir: f32, run: f32) -> Gait {
         g.arm[i] = -(STRIDE + ARM_RUN * r) * step * f * swa * sign - ARM_BACK * r * step
             + up * mix(0.55, 0.9, w)
             - 0.2 * down;
-        g.arm_out[i] = 0.06 * side * step + 0.25 * up + 0.75 * down;
+        // (v359) « N'écarte pas autant les bras à la fin du saut d'un bloc de haut, réduis un
+        // peu » : en tombant, l'écart grandit avec la chute (puissance 1,5) ; une grande chute
+        // les écarte autant qu'avant.
+        g.arm_out[i] = 0.06 * side * step + 0.25 * up + 0.75 * down * down.sqrt();
         g.elbow[i] = ELBOW_REST
             + (ELBOW_WALK * (1.0 - r) + 0.25 * r) * step * (0.5 - 0.5 * swa * sign)
             + ELBOW_RUN * r * step

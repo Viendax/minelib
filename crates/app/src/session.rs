@@ -1148,6 +1148,10 @@ pub struct Session {
     /// descend (0 … 1).
     anim: (f32, f32, f32),
     fly_crouch: f32,
+    /// (v359) Depuis quand le joueur n'a plus de sol sous les pieds (secondes).
+    off_ground_s: f32,
+    /// (v359) La distance de la caméra F5 (adoucie quand elle repart).
+    f5_dist: f32,
     /// Portes et trappes ouvertes pendant la partie : bloc fermé d'origine (pour refermer).
     opened: HashMap<[i32; 3], BlockId>,
     /// Raytracing : coin de la grille envoyée au GPU, changements depuis, délai.
@@ -1671,6 +1675,8 @@ impl Session {
             walk_amp: 0.0,
             anim: (0.0, 0.0, 0.0),
             fly_crouch: 0.0,
+            off_ground_s: 0.0,
+            f5_dist: THIRD_PERSON_DIST,
             opened: HashMap::new(),
             vox_origin: None,
             vox_dirty: false,
@@ -3509,12 +3515,23 @@ impl Session {
             self.walk_amp += (target - self.walk_amp) * (dt * 10.0).min(1.0);
             // (v303) Le reste de l'allure de notre modèle : le saut, la direction du
             // déplacement par rapport au regard, la course ; « et qu'on se sneak quand on
-            // descend en vol » : en vol, tant qu'on descend, il se met accroupi (lui
-            // seulement : ni la caméra ni notre boîte ne bougent).
+            // descend en vol » : en vol, tant qu'on descend, il se met accroupi (notre boîte ne
+            // bouge pas ; (v359) la caméra à la première personne suit sa tête,
+            // `first_person_eye`).
+            // (v359) « Mon personnage a des vibrations en F5 » : posé sur une dalle, un tapis,
+            // une marche, le sol peut manquer un pas sur deux ; l'allure en l'air ne vient
+            // qu'après `AIR_GRACE_S` sans sol (ou tout de suite en montant : un saut).
+            self.off_ground_s = if self.player.on_ground {
+                0.0
+            } else {
+                self.off_ground_s + dt
+            };
             {
                 let p = &self.player;
                 let free = !p.flying && !p.on_ladder && p.swimming.is_none() && !p.noclip;
-                let air = crate::player_model::air_of(!p.on_ground && free, p.vel.y);
+                let airborne =
+                    !p.on_ground && (self.off_ground_s > AIR_GRACE_S || p.vel.y > 1.0);
+                let air = crate::player_model::air_of(airborne && free, p.vel.y);
                 self.anim.0 += (air - self.anim.0) * (dt * 12.0).min(1.0);
                 let flat = Vec3::new(p.vel.x, 0.0, p.vel.z);
                 if flat.length() > 0.3 {
@@ -3529,6 +3546,16 @@ impl Session {
                 if let Some(fixed) = test_gait() {
                     self.anim = fixed;
                 }
+            }
+            // (v359) La caméra F5 : ramenée tout de suite contre un mur, elle ne repart que
+            // doucement (avant, un bloc frôlé la faisait sauter d'un coup, et le personnage avec).
+            {
+                let want = self.third_person_room();
+                self.f5_dist = if want < self.f5_dist {
+                    want
+                } else {
+                    self.f5_dist + (want - self.f5_dist) * (dt * F5_RELEASE).min(1.0)
+                };
             }
             self.hand_light = self.light_at_player(held);
             if !editing {
@@ -7652,7 +7679,14 @@ impl Session {
         if self.eat_bow != 0.0 {
             eye += crate::player_model::bow_shift(&self.body_pose());
         }
-        let ahead = crate::player_model::first_person_ahead(self.player.yaw, self.player.crouch);
+        // (v359) « Quand je sneak en vol, ma caméra devrait avancer avec ma tête comme au sol » :
+        // en vol, le modèle se plie en descendant (`fly_crouch`) sans que le joueur soit
+        // accroupi ; la caméra suit sa tête (elle descend et avance de même).
+        let crouch = self.pose_crouch();
+        if crouch > self.player.crouch {
+            eye -= Vec3::Y * crate::player::CROUCH_DROP * (crouch - self.player.crouch);
+        }
+        let ahead = crate::player_model::first_person_ahead(self.player.yaw, crouch);
         let len = ahead.length();
         if len > 1e-4 {
             let dir = ahead / len;
@@ -7673,6 +7707,19 @@ impl Session {
         } else {
             self.player.eye()
         }
+    }
+
+    /// (v359) Place de la caméra F5 derrière (ou devant) les yeux, jusqu'au premier bloc plein.
+    fn third_person_room(&self) -> f32 {
+        let look = self.player.look_dir();
+        let back = if self.perspective == 2 { look } else { -look };
+        minelib_world::raycast::raycast_solid(
+            &self.world,
+            self.player.eye().into(),
+            back.into(),
+            THIRD_PERSON_DIST,
+        )
+        .map_or(THIRD_PERSON_DIST, |h| (h.distance - 0.25).max(0.3))
     }
 
     fn view_camera(&self) -> (Vec3, Mat4, Vec3) {
@@ -7710,8 +7757,9 @@ impl Session {
             // (la v295 la gardait à 55° au plus sous les yeux). Ce que l'écran coupe alors du
             // corps, dans ses jambes, est dessiné plein (`player_model::cut`).
             let back = if third == 1 { -look } else { look };
-            let dist = raycast(&self.world, eye.into(), back.into(), THIRD_PERSON_DIST)
-                .map_or(THIRD_PERSON_DIST, |h| (h.distance - 0.25).max(0.3));
+            // (v359) Seulement ce qui est plein l'arrête (pas une fleur, une herbe haute, une
+            // torche : il sautait en les traversant), et elle repart doucement (`f5_dist`).
+            let dist = self.third_person_room().min(self.f5_dist.max(0.3));
             let cam = eye + back * dist;
             (cam, Mat4::look_to_rh(cam, -back, Vec3::Y), -back)
         }
@@ -13369,6 +13417,11 @@ impl Session {
         let s = (size.1 / 360.0).floor().max(1.0);
         if self.hud_off() {
             self.draw_build_names(ui, size, s);
+            // (v359) « En F1, si j'ouvre l'inventaire, je dois le voir » : l'inventaire ouvert
+            // est dessiné (la barre, elle, reste masquée).
+            if self.inventory.open && self.game.mode.has_inventory() {
+                self.inventory.draw(ui, size, input.cursor);
+            }
             return;
         }
         self.draw_net(ui, size, input, s);
@@ -14433,10 +14486,11 @@ impl Session {
         };
         // (v267) « On doit voir notre corps dans le jeu […] pas en mode FPS » : son propre
         // corps à la première personne, quand le regard est assez baissé pour qu'il entre
-        // dans l'image (avec ses plaies). Ni spectateur, ni interface masquée (F1).
+        // dans l'image (avec ses plaies). Ni spectateur. (v359) « En F1, je dois voir mon corps
+        // en première personne » : aussi l'interface masquée ; la main et l'objet tenu y restent
+        // cachés, le bras droit pend avec le corps.
         if third == 0
             && !fps_mode
-            && !hud_off
             && visible
             && self.spectating.is_none()
             && self.player.pitch < crate::player_model::FIRST_PERSON_PITCH
@@ -14444,13 +14498,17 @@ impl Session {
             let wounds = self.wounds.get("").map_or(&[][..], Vec::as_slice);
             // (v273) Pieds remontés comme la caméra et le bras sur une marche (`step_offset`) :
             // le corps ne saute plus dans l'image quand la caméra monte la marche en douceur.
+            let mut body = pose.at(pose.feet + Vec3::Y * self.step_offset);
+            if hud_off {
+                body.held = None;
+            }
             arm.extend(crate::player_model::first_person_body(
-                &pose.at(pose.feet + Vec3::Y * self.step_offset),
+                &body,
                 wounds,
                 self.flesh.get(""),
                 world_proj * view,
                 // (v290) La main vide au repos : le bras droit pend, avec le corps.
-                empty_hand && self.hand_raise <= 0.0,
+                (empty_hand && self.hand_raise <= 0.0) || hud_off,
             ));
         }
         let smokes = self.fps.smoke_volumes();
@@ -15546,6 +15604,10 @@ fn sun_reaches(world: &World, b: &ShadowBox, sun: [f32; 3]) -> bool {
 
 /// Recul de la caméra à la 3e personne (F5), en blocs, comme dans Minecraft.
 const THIRD_PERSON_DIST: f32 = 4.0;
+/// (v359) Vitesse à laquelle la caméra F5 repart vers sa place quand rien ne la gêne plus.
+const F5_RELEASE: f32 = 6.0;
+/// (v359) Sans sol depuis moins que ça (secondes), notre modèle garde son allure au sol.
+const AIR_GRACE_S: f32 = 0.08;
 
 /// (v305) La coupe du corps par l'écran (`player_model::cut`) : à peine au-delà du plan proche
 /// de l'image, où l'écran coupe ce qui est plus près.
