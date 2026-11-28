@@ -1465,7 +1465,11 @@ impl Fps {
             crate::netgame::STEP_LADDER => Sfx::Ladder,
             _ => Sfx::Step,
         };
-        self.sounds.push((sfx, 0.0, 0.9 / (1.0 + d / 8.0)));
+        // (v355) Jusqu'à rien à la portée des pas de Counter-Strike (en blocs arrondis).
+        let g = 0.9 * crate::audio::distance_gain(d, crate::audio::HEAR_RANGE_FPS);
+        if g > 0.0 {
+            self.sounds.push((sfx, 0.0, g));
+        }
     }
 
     /// En ligne : un joueur est touché en `at` (sang ; bruit du couteau dans la chair).

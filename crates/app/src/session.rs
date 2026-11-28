@@ -30,14 +30,22 @@ pub const REACH: f32 = 6.0;
 const NPC_REACH: f32 = 4.5;
 /// (v227) Foule d'essai partagée en ligne : on entend crier un PNJ frappé par un autre à
 /// moins de… (blocs) ; on apprend que le personnage caché a été trouvé à moins de… (blocs).
-const NPC_CRY_HEAR: f32 = 24.0;
+/// (v355) 64 blocs (24 avant), comme tous les bruits des autres (`audio::HEAR_RANGE`).
+const NPC_CRY_HEAR: f32 = crate::audio::HEAR_RANGE;
 const FOUND_NEAR: f32 = 64.0;
 
 /// (v227) Volume du cri d'un PNJ frappé à `d` blocs (`None` : trop loin pour l'entendre).
 fn npc_cry_gain(d: f32) -> Option<f32> {
-    let k = 1.0 - d / NPC_CRY_HEAR;
-    (k > 0.0).then_some(0.55 * k * k)
+    let g = 0.55 * crate::audio::distance_gain(d, NPC_CRY_HEAR);
+    (g > 0.0).then_some(g)
 }
+
+/// (v355) Revenu au jeu après plus que ça sans y être (menu ouvert, jeu figé) : ce que le
+/// réseau a gardé entre-temps (coups aux PNJ, morsures, foudre des autres) est traité sans
+/// bruit (« aucun cas où on a besoin de sons qui arrivent en décalé »).
+const NET_STALE_S: f32 = 1.0;
+/// (v355) …pendant ce temps après le retour (le temps que tout ce qui attendait soit lu).
+const NET_CATCHUP_S: f32 = 0.5;
 
 /// (v269) Une morsure de L'Évidé : points de vie perdus (sur 20) ; temps entre deux de nos
 /// bouchées (s) ; au-delà de cette distance (blocs) il n'est plus dessiné. (v290) « Faire 2x
@@ -1027,6 +1035,10 @@ pub struct Session {
     screen_note: Option<(String, f32)>,
     /// (v353) Le son des écrans est coupé le temps du menu (en ligne).
     son_coupe_menu: bool,
+    /// (v355) Dernière image jouée (pas de menu ouvert) et dernier retour au jeu après plus de
+    /// `NET_STALE_S` sans y être (menu, jeu figé) : voir `reseau_en_retard`.
+    actif_vu: Option<std::time::Instant>,
+    retour_a: Option<std::time::Instant>,
     /// Marche du modèle du joueur : phase (radians) et ampleur 0..1.
     walk_phase: f32,
     /// Marche des autres joueurs (par pseudo) : comme la sienne en F5, calculée sur leur
@@ -1577,6 +1589,8 @@ impl Session {
             refus_ecran: None,
             screen_note: None,
             son_coupe_menu: false,
+            actif_vu: None,
+            retour_a: None,
             walk_phase: 0.0,
             walks: HashMap::new(),
             walk_stamp: 0,
@@ -2269,6 +2283,17 @@ impl Session {
         // Menu, pause ou souris libre : le clic qui fait reprendre ne tire pas.
         if !active || !input.grabbed {
             self.fps.block_fire();
+        }
+        // (v355) Retour au jeu après un moment sans y être : voir `reseau_en_retard`.
+        if active {
+            let now = std::time::Instant::now();
+            if self
+                .actif_vu
+                .is_some_and(|t| now.duration_since(t).as_secs_f32() > NET_STALE_S)
+            {
+                self.retour_a = Some(now);
+            }
+            self.actif_vu = Some(now);
         }
         if active && std::mem::take(&mut self.son_coupe_menu) {
             // (v353) Revenu du menu : le son des écrans revient.
@@ -3463,6 +3488,11 @@ impl Session {
         // qui s'était passé arrivait d'un coup (une vidéo finie relancée).
         if !active {
             self.update_screens(input, dt, true, false);
+            // (v355) Les sons venus pendant le menu (le monde continue en ligne) partent tout
+            // de suite : avant, ils s'accumulaient et partaient tous d'un coup au retour.
+            for (sfx, delay, gain) in self.fps.sounds.drain(..) {
+                crate::audio::play(sfx, delay, gain);
+            }
         }
         // (v220) Éclair tenu : son crépitement (arrêté en pause).
         self.update_crackles(active);
@@ -4750,7 +4780,28 @@ impl Session {
     /// avec les coups qu'ils donnent à ses PNJ ; celles des autres OP, reçues, qui avancent
     /// ici entre deux nouvelles. Le personnage caché trouvé : celui qui l'a trouvé et les
     /// joueurs à moins de `FOUND_NEAR` blocs de là le savent.
+    /// (v355) Juste revenu au jeu après plus de `NET_STALE_S` sans y être (menu, jeu figé) :
+    /// les évènements du réseau qui arrivent sont ceux d'avant, tous d'un coup. Ils sont
+    /// traités (l'état du monde suit) sans leurs bruits, qui partiraient tous en décalé.
+    fn reseau_en_retard(&self) -> bool {
+        self.retour_a
+            .is_some_and(|t| t.elapsed().as_secs_f32() < NET_CATCHUP_S)
+    }
+
     fn update_shared_crowds(&mut self, dt: f32) {
+        // (v355) Juste revenu au jeu : les cris de ce qui s'est passé entre-temps ne partent
+        // pas tous d'un coup.
+        let en_retard = self.reseau_en_retard();
+        let muet = crate::audio::muted_scope(en_retard);
+        let sons_avant = self.fps.sounds.len();
+        self.update_shared_crowds_inner(dt);
+        drop(muet);
+        if en_retard {
+            self.fps.sounds.truncate(sons_avant);
+        }
+    }
+
+    fn update_shared_crowds_inner(&mut self, dt: f32) {
         if self.crowd_out.is_none() {
             // (Seul le jeu qui mène la foule en ligne dit ce qui y change.)
             if let Some(c) = self.crowd.as_mut() {
@@ -6899,6 +6950,9 @@ impl Session {
             return;
         }
         let me = b.pseudo().to_string();
+        // (v355) Juste revenu au jeu : la foudre tombée entre-temps ne tombe pas toute d'un
+        // coup, avec ses bruits (ce qu'elle a fait compte quand même).
+        let show = !self.reseau_en_retard();
         for m in inbox {
             match m {
                 BuildMsg::Thor {
@@ -6918,6 +6972,9 @@ impl Session {
                     // nous l'avons frappé.
                     let mine = by.eq_ignore_ascii_case(&me) && seq == self.thor_seq;
                     let ours = mine && self.holding_zeus();
+                    if !show {
+                        continue;
+                    }
                     if up {
                         let eye_y = self.camera_pos().y;
                         self.storm.strike_up_seeded(pos, dir, eye_y, seed);
@@ -6961,6 +7018,8 @@ impl Session {
                         .map(|i| self.zeus_pending.remove(i));
                     let ours = own && self.holding_zeus();
                     match act {
+                        ZEUS_SKY if !show => {}
+                        ZEUS_STRIKE if !show => {}
                         ZEUS_SKY => {
                             let eye_y = self.camera_pos().y;
                             self.storm.strike_up_seeded(pos, to, eye_y, seed);
@@ -6995,7 +7054,9 @@ impl Session {
                                 Some(p) => p.hit,
                                 None => on_me || self.someone_at(to),
                             };
-                            self.storm.strike_arc_seeded(from, to, seed, ours, hit);
+                            if show {
+                                self.storm.strike_arc_seeded(from, to, seed, ours, hit);
+                            }
                             if let Some(target) = asked.and_then(|p| p.npc) {
                                 self.hit_npc_for(target, f32::from(crate::zeus::ARC_DAMAGE));
                             } else if on_me {
@@ -8691,6 +8752,19 @@ impl Session {
     /// (leurs pantins : `Horde::remote`) ; une morsure ou une bouchée n'a lieu que quand le
     /// relais la publie.
     fn evides_online(&mut self, dt: f32) {
+        // (v355) Juste revenu au jeu : les morsures et bouchées de l'intervalle ne font pas
+        // leurs bruits tous d'un coup.
+        let en_retard = self.reseau_en_retard();
+        let sons_avant = self.fps.sounds.len();
+        let muet = crate::audio::muted_scope(en_retard);
+        self.evides_online_inner(dt);
+        drop(muet);
+        if en_retard {
+            self.fps.sounds.truncate(sons_avant);
+        }
+    }
+
+    fn evides_online_inner(&mut self, dt: f32) {
         use minelib_net::game::BuildMsg;
         let Some(b) = self.build.as_mut() else {
             return;
@@ -9648,7 +9722,10 @@ impl Session {
                     if let Some(at) = at {
                         let d = (at - self.player.eye()).length();
                         let sfx = crate::audio::Sfx::Door(door_opened(&changes));
-                        self.fps.sounds.push((sfx, 0.0, 0.9 / (1.0 + d / 8.0)));
+                        // (v355) Jusqu'à rien à la portée des pas (comme Counter-Strike).
+                        let g = 0.9
+                            * crate::audio::distance_gain(d, crate::audio::HEAR_RANGE_FPS);
+                        self.fps.sounds.push((sfx, 0.0, g));
                     }
                 }
                 Local::Guns { guns, nades } => self.fps.set_guns(guns, nades),
@@ -10029,15 +10106,15 @@ impl Session {
             // (Position adoucie à l'arrivée : un peu sous la vitesse de l'échelle.)
             let fast = dy / dt.max(1e-4) >= crate::player::LADDER_NOISY * 0.85 && dy < 1.0;
             if fast
-                && d < crate::netgame::HEARD_STEPS
+                && d < crate::audio::HEAR_RANGE
                 && crate::player::ladder_at(&self.world, o.pos, o.crouch)
             {
                 c.1 += dy;
                 if c.1 >= rung {
                     c.1 -= rung;
-                    self.fps
-                        .sounds
-                        .push((crate::audio::Sfx::Ladder, 0.0, 0.9 / (1.0 + d / 8.0)));
+                    // (v355) Jusqu'à rien à 64 blocs, comme tous les bruits des autres.
+                    let g = 0.9 * crate::audio::distance_gain(d, crate::audio::HEAR_RANGE);
+                    self.fps.sounds.push((crate::audio::Sfx::Ladder, 0.0, g));
                 }
             } else {
                 c.1 = rung * 0.8;

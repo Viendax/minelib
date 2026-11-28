@@ -709,7 +709,7 @@ fn play_pcm(pcm: Vec<i16>, rate: u32, volume: f32, speed: f32) {
 
 /// (v281) Le même, qui part dans `delay` secondes.
 fn play_pcm_after(pcm: Vec<i16>, rate: u32, volume: f32, speed: f32, delay: f32) {
-    if master() <= 0.0 || volume <= 0.0 {
+    if master() <= 0.0 || volume <= 0.0 || muet() {
         return;
     }
     if let Some(tx) = sender() {
@@ -754,8 +754,17 @@ pub fn zeus_arc(distance: f32) {
 /// 1,1 fois son volume d'alors. `distance` : blocs entre le coup et nos oreilles (0 : notre
 /// coup, entendu en entier où qu'il tombe) ; `delay` : il part après l'arc (s).
 pub fn zeus_hit(distance: f32, delay: f32) {
+    zeus_hit_at(distance, delay, 1.0);
+}
+
+/// (v355) Le coup qui touche de l'arc court (l'éclair de 8 blocs) : 15 % plus fort.
+pub fn zeus_arc_hit(distance: f32, delay: f32) {
+    zeus_hit_at(distance, delay, ARC_HIT_BOOST);
+}
+
+fn zeus_hit_at(distance: f32, delay: f32, boost: f32) {
     let (pcm, rate) = synth::crack(fresh_seed());
-    let volume = HIT_VOLUME * arc_gain(distance);
+    let volume = HIT_VOLUME * boost * arc_gain(distance);
     play_pcm_after(pcm, rate, volume, 2f32.powf(1.5 * jitter() / 12.0), delay);
 }
 
@@ -771,6 +780,23 @@ pub fn arc_gain(d: f32) -> f32 {
 const ZAP_VOLUME: f32 = 0.55;
 /// (v281) Le coup qui touche : 10 % plus fort que lui.
 const HIT_VOLUME: f32 = ZAP_VOLUME * 1.1;
+/// (v355) « Augmente le bruit de hit avec l'éclair de 8 blocs de 15 % » : le coup qui touche
+/// de l'arc court (pas celui de l'éclair chargé).
+const ARC_HIT_BOOST: f32 = 1.15;
+
+/// (v355) Les bruits des autres (joueurs, PNJ), entendus de plus en plus bas avec la
+/// distance, jusqu'à rien à `HEAR_RANGE` blocs (demande du propriétaire : 64 blocs).
+pub const HEAR_RANGE: f32 = 64.0;
+/// (v355) En partie FPS, la portée des pas de Counter-Strike (1 100 unités, ~28 m), en blocs
+/// arrondis.
+pub const HEAR_RANGE_FPS: f32 = 28.0;
+
+/// (v355) Ce qu'il reste d'un bruit entendu à `d` blocs, pour une portée `range` : tout de
+/// près, puis de moins en moins (au carré), et rien au-delà de la portée.
+pub fn distance_gain(d: f32, range: f32) -> f32 {
+    let k = (1.0 - d.max(0.0) / range.max(1.0)).clamp(0.0, 1.0);
+    k * k
+}
 /// (v281) La décharge du petit éclair : plus longue et plus pleine que le coup sec (elle sonne
 /// plus fort à volume égal), un peu au-dessus de lui.
 const ARC_VOLUME: f32 = 0.6;
@@ -807,6 +833,10 @@ const EVIDE_VOICE_VOLUME: f32 = 0.8;
 /// (v269) Ce qu'il reste du bruit d'un monstre à `d` blocs : la moitié à 10 blocs, un
 /// dixième à 30, presque rien à 50 (sa portée de vue).
 pub fn mob_gain(d: f32) -> f32 {
+    // (v355) Rien au-delà de `HEAR_RANGE` (comme les bruits des autres).
+    if d >= HEAR_RANGE {
+        return 0.0;
+    }
     1.0 / (1.0 + (d.max(0.0) / 10.0).powi(2))
 }
 
@@ -902,7 +932,40 @@ const CRACKLE_VOLUME: f32 = 0.363;
 static MASTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f19_999a);
 
 fn master() -> f32 {
+    if background_muted() {
+        return 0.0;
+    }
     f32::from_bits(MASTER.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// (v355) La fenêtre du jeu n'est plus au premier plan.
+static BACKGROUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// (v355) Paramètres → Son : les bruitages se taisent quand la fenêtre n'est plus au premier
+/// plan (oui par défaut).
+static MUTE_BACKGROUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// (v355) Les bruitages (pas le tchat vocal, qui ne passe pas par le volume du jeu, ni les
+/// écrans, joués par le navigateur) sont-ils coupés parce que la fenêtre est en arrière-plan ?
+fn background_muted() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    BACKGROUND.load(Relaxed) && MUTE_BACKGROUND.load(Relaxed)
+}
+
+/// (v355) La fenêtre du jeu passe au premier plan (`false`) ou n'y est plus (`true`) : les
+/// sons en cours se taisent ou reprennent tout de suite. Sans effet s'il ne change pas.
+pub fn set_background(on: bool) {
+    let old = BACKGROUND.swap(on, std::sync::atomic::Ordering::Relaxed);
+    if old != on && MUTE_BACKGROUND.load(std::sync::atomic::Ordering::Relaxed) {
+        refresh_volumes();
+    }
+}
+
+/// (v355) Le réglage « Couper les bruitages en arrière-plan ».
+pub fn set_mute_background(on: bool) {
+    let old = MUTE_BACKGROUND.swap(on, std::sync::atomic::Ordering::Relaxed);
+    if old != on && BACKGROUND.load(std::sync::atomic::Ordering::Relaxed) {
+        refresh_volumes();
+    }
 }
 
 /// (v215) Volume du jeu (0 à 1) : les sons en cours le prennent tout de suite.
@@ -1404,10 +1467,40 @@ fn sender() -> Option<&'static Mutex<Sender<Cmd>>> {
     .as_ref()
 }
 
+thread_local! {
+    /// (v355) Sons coupés le temps de traiter des évènements en retard (voir `muted_scope`).
+    static MUET: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// (v355) Tant que la garde rendue vit (et si `on`), les sons joués sur ce fil ne partent
+/// pas : des évènements du réseau qui ont attendu (le jeu figé) sont traités sans leurs bruits,
+/// qui partiraient tous en retard d'un coup.
+pub fn muted_scope(on: bool) -> Muted {
+    if on {
+        MUET.with(|m| m.set(m.get() + 1));
+    }
+    Muted(on)
+}
+
+/// (v355) Voir [`muted_scope`].
+pub struct Muted(bool);
+
+impl Drop for Muted {
+    fn drop(&mut self) {
+        if self.0 {
+            MUET.with(|m| m.set(m.get().saturating_sub(1)));
+        }
+    }
+}
+
+fn muet() -> bool {
+    MUET.with(|m| m.get() > 0)
+}
+
 /// Joue `sfx` après `delay` secondes, à `gain` (distance… 0..1), au volume du jeu
 /// (`set_master`).
 pub fn play(sfx: Sfx, delay: f32, gain: f32) {
-    if gain <= 0.0 || master() <= 0.0 {
+    if gain <= 0.0 || master() <= 0.0 || muet() {
         return;
     }
     let (file, volume) = file_of(sfx);
@@ -2337,6 +2430,27 @@ pub mod synth {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (v355) Les bruits des autres, de plus en plus bas avec la distance, jusqu'à rien à la
+    /// portée (64 blocs ; 28 en FPS) ; la garde coupe les sons le temps qu'elle vit.
+    #[test]
+    fn la_distance_baisse_les_bruits_des_autres_jusqu_a_rien() {
+        assert_eq!(distance_gain(0.0, HEAR_RANGE), 1.0);
+        assert!((distance_gain(32.0, HEAR_RANGE) - 0.25).abs() < 1e-6);
+        assert_eq!(distance_gain(64.0, HEAR_RANGE), 0.0);
+        assert_eq!(distance_gain(90.0, HEAR_RANGE), 0.0);
+        assert_eq!(distance_gain(28.0, HEAR_RANGE_FPS), 0.0);
+        assert!(distance_gain(10.0, HEAR_RANGE_FPS) > 0.4);
+        assert_eq!(mob_gain(70.0), 0.0);
+        assert!(!muet());
+        {
+            let _g = muted_scope(true);
+            assert!(muet());
+            let _h = muted_scope(false);
+            assert!(muet());
+        }
+        assert!(!muet());
+    }
 
     /// (v220) Le crépitement de l'éclair tenu : de vrais craquements (ni silence ni
     /// saturation), jamais deux fois la même chose (deux demi-secondes de suite diffèrent,

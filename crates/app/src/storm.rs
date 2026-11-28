@@ -321,7 +321,8 @@ impl Storm {
                         let d = (s.pos - f.eye).length();
                         crate::audio::zeus_arc(d);
                         if s.hit {
-                            crate::audio::zeus_hit(if s.follow { 0.0 } else { d }, HIT_AFTER);
+                            // (v355) 15 % plus fort (demande du propriétaire).
+                            crate::audio::zeus_arc_hit(if s.follow { 0.0 } else { d }, HIT_AFTER);
                         }
                         self.sparks.burst(s.pos, Vec3::Y, 26, 5.0);
                     }

@@ -569,6 +569,7 @@ impl Game {
         crate::voice::set_input(&options.audio_in);
         crate::voice::set_mic_gain(options.volume_mic);
         crate::audio::set_master(options.volume);
+        crate::audio::set_mute_background(options.mute_background);
         crate::audio::set_weather_volume(options.volume_weather);
         let packs = list_packs(&paths.resourcepacks);
         let pack = packs
@@ -4724,9 +4725,30 @@ impl Game {
             (s / 2.0).floor().max(1.0),
             GREY,
         );
-        let done = c.button("Terminé", cx, (y3 + 40.0 * s).max(c.h * 0.84), 200.0, true);
+        // (v355) En dessous : les bruitages du jeu quand sa fenêtre n'est plus au premier plan.
+        let y4 = y3 + 50.0 * s;
+        let bg_label = format!(
+            "Couper les bruitages en arrière-plan : {}",
+            if self.options.mute_background {
+                "oui"
+            } else {
+                "non"
+            }
+        );
+        let bg_click = c.button(&bg_label, cx, y4, 410.0, true);
+        c.text_center(
+            "Oui : une autre fenêtre au premier plan, les bruitages du jeu se taisent (pas le tchat vocal ni les écrans).",
+            y4 + 24.0 * s,
+            (s / 2.0).floor().max(1.0),
+            GREY,
+        );
+        let done = c.button("Terminé", cx, (y4 + 40.0 * s).max(c.h * 0.84), 200.0, true);
         if mute_click {
             self.options.mute_screens_menu = !self.options.mute_screens_menu;
+        }
+        if bg_click {
+            self.options.mute_background = !self.options.mute_background;
+            crate::audio::set_mute_background(self.options.mute_background);
         }
         if let Some(name) = chosen[0].take() {
             crate::audio::set_output(&name);
@@ -5528,6 +5550,8 @@ impl GameLoop for Game {
             })
             .map_or(dt, |n| 1.0 / n);
         self.time += dt;
+        // (v355) Fenêtre en arrière-plan : ses bruitages se taisent (réglage, oui par défaut).
+        crate::audio::set_background(!input.focused());
         self.record_frame_time(dt);
         // (v251) Ctrl+C peu après une capture : copiée. Avant toute autre touche : le C de ce
         // Ctrl+C ne compte pour rien d'autre tant qu'il est tenu (`muted_key`).

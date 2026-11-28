@@ -132,6 +132,12 @@ pub struct Options {
     /// ligne, leur son est coupé tant que le menu est ouvert. Non par défaut : elles
     /// continuent comme si de rien n'était.
     pub mute_screens_menu: bool,
+    /// (v355) La fenêtre du jeu n'est plus au premier plan : ses bruitages se taisent (pas le
+    /// tchat vocal, ni le son des écrans). Deux jeux ouverts sur le même PC (deux comptes)
+    /// n'entendent ainsi que celui où l'on joue : les bruits de l'autre arrivent par la
+    /// partie, de plus en plus bas avec la distance, au lieu de sonner comme les siens. Oui
+    /// par défaut. `couper_arriere_plan=true`.
+    pub mute_background: bool,
     /// Volume du tchat vocal entrant (0..2, 1 = tel quel).
     pub volume_voice: f32,
     /// (v234) Volume de la météo : pluie et tonnerre (0..1, × le volume du jeu).
@@ -215,6 +221,7 @@ impl Default for Options {
             volume_mic: 1.0,
             volume_screens: 0.5,
             mute_screens_menu: false,
+            mute_background: true,
             volume_voice: 1.0,
             volume_weather: 1.0,
             relay: "auto".into(),
@@ -353,6 +360,9 @@ impl Options {
             if let Some(v) = kv.get("mute_screens_menu") {
                 o.mute_screens_menu = v == "true";
             }
+            if let Some(v) = kv.get("couper_arriere_plan") {
+                o.mute_background = v != "false";
+            }
             if let Some(v) = kv.get("volume_voice").and_then(|v| v.parse::<f32>().ok()) {
                 o.volume_voice = v.clamp(0.0, 2.0);
             }
@@ -391,7 +401,7 @@ impl Options {
         fs::write(
             path,
             format!(
-                "resource_pack={}\nrender_distance={}\nreflex={}\nsensitivity={}\nraytracing={}\nrender_scale={}\ncpu_sharing={}\nfullscreen={}\nvolume={}\naudio_out={}\naudio_in={}\nvolume_mic={}\nvolume_tele={}\nvolume_voice={}\nfps_max={}\nrelay={}\nrelay_key={}\npseudo={}\ngarant={}\nsensitivity_fps={}\nfps_color={}\nlanguage={}\nmute_screens_menu={}\ntorches_ponctuelles={}\ncarte_integree={}\ninvisible={}\nvolume_meteo={}\nhote_direct={}\ninvitation={}\njournal_reseau={}\nrecevoir_journaux={}\npasseur={}\nequipe_fps={}\nplace_mondes_mo={}\npartage_cartes_mo={}\npartage_cartes_ko={}\n",
+                "resource_pack={}\nrender_distance={}\nreflex={}\nsensitivity={}\nraytracing={}\nrender_scale={}\ncpu_sharing={}\nfullscreen={}\nvolume={}\naudio_out={}\naudio_in={}\nvolume_mic={}\nvolume_tele={}\nvolume_voice={}\nfps_max={}\nrelay={}\nrelay_key={}\npseudo={}\ngarant={}\nsensitivity_fps={}\nfps_color={}\nlanguage={}\nmute_screens_menu={}\ntorches_ponctuelles={}\ncarte_integree={}\ninvisible={}\nvolume_meteo={}\nhote_direct={}\ninvitation={}\njournal_reseau={}\nrecevoir_journaux={}\npasseur={}\nequipe_fps={}\nplace_mondes_mo={}\npartage_cartes_mo={}\npartage_cartes_ko={}\ncouper_arriere_plan={}\n",
                 self.resource_pack, self.render_distance, self.low_latency, self.sensitivity, self.raytracing, self.render_scale, if self.cpu_uniform { "uniform" } else { "reserved" }, self.fullscreen,
                 self.volume,
                 self.audio_out.replace('\n', " "),
@@ -433,6 +443,7 @@ impl Options {
                 self.world_space_mb,
                 self.map_share_mb,
                 self.map_share_kbps,
+                self.mute_background,
             ),
         )?;
         Ok(())
@@ -1110,6 +1121,22 @@ mod tests {
         o.volume_screens = 1.0;
         o.save(&f).unwrap();
         assert_eq!(Options::load(&f).volume_screens, 1.0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// (v355) Les bruitages se taisent en arrière-plan par défaut ; le réglage se garde.
+    #[test]
+    fn les_bruitages_se_taisent_en_arriere_plan_par_defaut() {
+        let dir = std::env::temp_dir().join(format!("minelib-fond-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("options.txt");
+        assert!(Options::load(&dir.join("absent.txt")).mute_background);
+        fs::write(&f, "volume=0.5\n").unwrap();
+        assert!(Options::load(&f).mute_background);
+        let mut o = Options::load(&f);
+        o.mute_background = false;
+        o.save(&f).unwrap();
+        assert!(!Options::load(&f).mute_background);
         let _ = fs::remove_dir_all(&dir);
     }
 

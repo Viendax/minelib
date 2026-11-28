@@ -239,6 +239,15 @@ const ABANDON_S: f32 = 30.0;
 /// (v353) À moins de tant de la fin (secondes), la vidéo partagée est finie : rien n'y
 /// ramène plus une page (un lecteur relancé à la fin repart de zéro).
 const FIN_S: f32 = 0.5;
+/// (v355) Une page qui passe d'elle-même à une autre vidéo (sans ordre du joueur : ses clics
+/// sur une vidéo en sont) à moins de tant de la fin (secondes) y est passée par la lecture
+/// automatique du site, même sans avoir eu le temps de dire « finie ».
+const AUTO_FIN_S: f32 = 2.5;
+
+/// (v355) La page est-elle à la fin de sa vidéo (finie, ou à moins de `AUTO_FIN_S`) ?
+fn au_bout_de_sa_video(p: &Page) -> bool {
+    p.ended || (!p.ad && p.d > 1.0 && p.t >= 0.0 && p.t >= p.d - AUTO_FIN_S)
+}
 /// (v353) Les écrans d'un joueur toujours là (vu près de nous) restent tant de secondes sans
 /// nouvelle annonce (une annonce perdue, un jeu qui charge) : sa page ne se ferme pas, et ne
 /// se rouvre donc pas sur une pub.
@@ -287,8 +296,10 @@ struct Track {
     /// de `ARRIVANT_PHASE_S`, ses pubs font attendre comme celles de tous).
     en_phase: f32,
     /// (v354) La vidéo que la page a lancée toute seule après la fin (lecture automatique du
-    /// site) et qu'on ignore : c'est celle de qui a touché l'écran en dernier qui vient.
+    /// site) et qu'on ignore. (v355) Jamais partagée ni ajoutée à la playlist.
     auto_ignoree: Option<String>,
+    /// (v355) …et à mettre en pause dans la page, dès qu'elle y joue (pas pendant une pub).
+    auto_pause: bool,
 }
 
 /// (v354) Un nouveau venu redevient un joueur comme les autres après tant de secondes de
@@ -320,6 +331,7 @@ impl Track {
             abandon: 0.0,
             en_phase: 0.0,
             auto_ignoree: None,
+            auto_pause: false,
         }
     }
 
@@ -419,10 +431,6 @@ pub struct Party {
     /// (v353) Écrans d'un autre dont on a demandé le retrait : cachés ici le temps qu'il
     /// réponde (il les retire de son annonce), et revenus s'il ne le fait pas.
     cachees: HashMap<u32, f32>,
-    /// (v354) Les joueurs près de chaque écran (pseudos en minuscules), à la dernière mise à
-    /// jour : la lecture automatique attend celle de qui a touché l'écran en dernier s'il y
-    /// est.
-    pres_de: HashMap<u32, HashSet<String>>,
 }
 
 /// (v353) Un écran dont on a demandé le retrait reste caché tant de secondes au plus.
@@ -474,7 +482,6 @@ impl Party {
             horloge_ms: None,
             casses: Vec::new(),
             cachees: HashMap::new(),
-            pres_de: HashMap::new(),
         }
     }
 
@@ -605,6 +612,46 @@ impl Party {
             self.advance(id, me);
             return;
         }
+        // (v302) Le site est passé tout seul à une autre vidéo au bout de celle de la page
+        // (lecture automatique de YouTube ou de Dailymotion ; les clics du joueur sur une vidéo
+        // sont des ordres, pas des changements de la page) : au bout de la vidéo partagée, la
+        // suivante de la playlist vient, s'il y en a une. (v355) Sinon, la vidéo que le site a
+        // lancée n'est jamais partagée ni ajoutée à la playlist (demande du propriétaire : c'était
+        // une vidéo des recommandations personnelles de chacun ; en v354, celle de qui avait
+        // touché l'écran en dernier venait pour tous) : la vidéo de l'écran reste finie, et
+        // celle-là est mise en pause dans la page (après sa pub, qui n'est pas touchée). La page
+        // annule d'elle-même le compte à rebours de YouTube (`edge::scripts`) : ceci, si elle est
+        // passée quand même. Vu dès le premier rapport de la nouvelle vidéo, sa pub comprise
+        // (avant, une pub au début la faisait prendre pour un geste). Aussi à moins de
+        // `AUTO_FIN_S` de la fin sans avoir dit « finie » (sans compte à rebours).
+        // (Pas les Shorts : ils tournent en boucle, et glisser au suivant, souvent à la fin, est
+        // un geste.)
+        if let Some(t) = self.tracks.get(&id).filter(|_| !page.short) {
+            let de_la_fin = prev.as_ref().filter(|s| {
+                !s.page.short
+                    && au_bout_de_sa_video(&s.page)
+                    && s.page.video.is_some()
+                    && s.page.video != page.video
+            });
+            let autre = page.video.as_ref().is_some_and(|v| *v != t.video.id);
+            if let Some(avant) = de_la_fin.filter(|_| autre && t.auto_ignoree != page.video) {
+                let finie = avant.page.video.as_deref() == Some(t.video.id.as_str());
+                if finie && !t.video.queue.is_empty() {
+                    self.advance(id, me);
+                    return;
+                }
+                if let Some(t) = self.tracks.get_mut(&id) {
+                    log::info!(
+                        "regarder ensemble : écran {id}, lecture automatique du site ({}) ignorée : \
+                         ni partagée ni dans la playlist, mise en pause",
+                        page.video.as_deref().unwrap_or("?")
+                    );
+                    t.auto_ignoree.clone_from(&page.video);
+                    t.auto_pause = true;
+                }
+                return;
+            }
+        }
         // La page se met à jour : ce rapport n'est pas un geste. Elle a fini dès qu'elle
         // montre la vidéo partagée (même vidéo, même pause, même temps ; une vidéo qu'on
         // vient d'ouvrir est recalée ensuite).
@@ -632,7 +679,9 @@ impl Party {
         if !peut {
             if let Some(t) = self.tracks.get_mut(&id) {
                 let ailleurs = page.video.as_ref().is_some_and(|v| *v != t.video.id);
-                if ailleurs && t.applied_video.is_some() {
+                // (v355) Pas la lecture automatique du site (mise en pause plus haut) : rouverte,
+                // la vidéo finie repartait de sa fin, et le site relançait la suivante.
+                if ailleurs && t.applied_video.is_some() && t.auto_ignoree != page.video {
                     log::info!(
                         "regarder ensemble : écran {id}, page partie sur une autre vidéo sans droit : {} rouverte",
                         t.video.id
@@ -672,36 +721,6 @@ impl Party {
             // (v354) La vidéo que la page a lancée toute seule après la fin, et qu'on ignore.
             if self.tracks.get(&id).is_some_and(|t| t.auto_ignoree.as_ref() == Some(&v)) {
                 return;
-            }
-            // (v302) Le site est passé tout seul à une autre vidéo juste après la fin de celle
-            // de l'écran (lecture automatique de YouTube ou de Dailymotion) : c'est la suivante
-            // de la playlist qui vient, s'il y en a une.
-            let fin_avant = prev.as_ref().filter(|s| s.page.ended).map(|s| s.page.video.clone());
-            let finie = fin_avant.as_ref().is_some_and(|f| *f == shared);
-            if finie && self.tracks.get(&id).is_some_and(|t| !t.video.queue.is_empty()) {
-                self.advance(id, me);
-                return;
-            }
-            // (v354) Rien à suivre dans la playlist : la vidéo que le site a lancée toute
-            // seule n'y est pas ajoutée ; elle vient de la dernière personne qui a touché
-            // l'écran (celle qui a donné la vidéo partagée), si elle est là (demande du
-            // propriétaire). Chez les autres, la leur est ignorée : ils reçoivent la sienne.
-            // Et si la vidéo de l'écran a déjà changé depuis la fin (celle d'un autre est
-            // arrivée), la nôtre est ignorée aussi.
-            if fin_avant.is_some() {
-                let pres = self.pres_de.get(&id);
-                if let Some(t) = self.tracks.get_mut(&id) {
-                    let par = t.video.by.to_lowercase();
-                    let a_lui = par != me.to_lowercase() && pres.is_some_and(|p| p.contains(&par));
-                    if !finie || a_lui {
-                        log::info!(
-                            "regarder ensemble : écran {id}, lecture automatique du site ({v}) ignorée : {} vient",
-                            if finie { format!("celle de {}", t.video.by) } else { format!("{} (déjà là)", t.video.id) }
-                        );
-                        t.auto_ignoree = Some(v);
-                        return;
-                    }
-                }
             }
             // Une autre vidéo ouverte sur cette page (clic, vidéo suivante, `/yt`). (v300) Aussi
             // quand la page la montrait déjà mais en attendant (pub, regard, chargement) : la
@@ -1266,6 +1285,7 @@ impl Party {
                     t.arrivant = arrivant;
                     t.en_phase = 0.0;
                     t.auto_ignoree = None;
+                    t.auto_pause = false;
                 }
                 t.video = v;
                 t.age = latence;
@@ -1348,19 +1368,6 @@ impl Party {
         }
         self.tracks.retain(|id, _| shown.contains_key(id));
         self.pages.retain(|id, _| shown.contains_key(id));
-        // (v354) Qui est près de chaque écran.
-        self.pres_de = shown
-            .iter()
-            .map(|(id, (s, _))| {
-                let c = center(s);
-                let qui = players
-                    .iter()
-                    .filter(|(_, p)| (*p - c).length() <= RANGE)
-                    .map(|(n, _)| n.to_lowercase())
-                    .collect();
-                (*id, qui)
-            })
-            .collect();
 
         // Vidéos changées ici : aux joueurs près de l'écran, et à son propriétaire.
         for id in std::mem::take(&mut self.changed) {
@@ -1415,6 +1422,23 @@ impl Party {
             t.seul = seul;
             let key = (t.video.seq, t.video.by.clone());
             let on_it = page.filter(|p| p.video.as_deref() == Some(t.video.id.as_str()));
+            // (v355) La vidéo que le site a lancée tout seul après la fin (voir `observe`) : mise
+            // en pause dans la page dès qu'elle y joue (une pub n'est pas touchée).
+            if t.auto_pause {
+                match page {
+                    Some(p) if p.video.is_some() && p.video == t.auto_ignoree => {
+                        if !p.ad && p.t >= 0.0 {
+                            if !p.paused {
+                                log::info!("regarder ensemble : écran {id}, lecture automatique du site mise en pause");
+                                acts.push(Act::Eval(id, control_js_at(None, true, None)));
+                            }
+                            t.auto_pause = false;
+                        }
+                    }
+                    Some(_) => t.auto_pause = false,
+                    None => {}
+                }
+            }
             // (v293) Notre pub sur le Short de l'écran : dite aux autres (redite chaque seconde),
             // puis sa fin. Pas si l'on est arrivé sur ce Short déjà commencé.
             // (v354) Toute vidéo qui a des pubs (plus seulement les Shorts : demande du
@@ -2309,6 +2333,33 @@ mod tests {
     /// le site aussi (jamais dans le lecteur).
     #[test]
     fn les_shorts_se_suivent_sur_le_site() {
+        les_shorts_se_suivent_sur_le_site_();
+        // (v355) Glisser au Short suivant à la fin du précédent (il tourne en boucle) reste un
+        // geste : ce n'est pas la lecture automatique du site.
+        let s = screen_at(0);
+        let id = s.id();
+        let mut ps = vec![
+            Player::new(A, Vec3::new(0.0, 65.0, 6.0)),
+            Player::new(B, Vec3::new(3.0, 65.0, 8.0)),
+        ];
+        ps[0].local.push(s);
+        ps[0].party.screens_changed();
+        run(&mut ps, 1.0);
+        for p in ps.iter_mut() {
+            p.page(id).duree = 8.0;
+        }
+        ps[0].page(id).act(&Act::Open(id, short_url(X)));
+        run(&mut ps, 7.5);
+        let page = ps[0].page(id);
+        assert!(page.t >= 5.5 || page.ended, "Short à {}", page.t);
+        page.url = short_url(Y);
+        (page.t, page.paused, page.ended) = (0.0, false, false);
+        run(&mut ps, 4.0);
+        assert_eq!(ps[1].party.tracks[&id].video.id, Y);
+        assert_eq!(ps[1].page(id).url, short_url(Y));
+    }
+
+    fn les_shorts_se_suivent_sur_le_site_() {
         let s = screen_at(0);
         let id = s.id();
         let mut ps = vec![
@@ -2848,12 +2899,13 @@ mod tests {
         (ps, id)
     }
 
-    /// (v354) La vidéo d'Alice finit sans rien à suivre dans la playlist : le site lance tout
-    /// seul une autre vidéo, chez chacun la sienne. C'est celle d'Alice (la dernière à avoir
-    /// touché l'écran) qui vient pour tous ; celle de Bob est ignorée, et la playlist ne
-    /// s'allonge pas. Si Alice n'est plus là, celle de Bob vient.
+    /// (v355) La vidéo d'Alice finit sans rien à suivre dans la playlist : le site lance tout
+    /// seul une autre vidéo, chez chacun la sienne (ses recommandations personnelles). Aucune
+    /// n'est partagée ni ajoutée à la playlist (en v354, celle d'Alice venait pour tous) : la
+    /// vidéo de l'écran reste finie, et chaque page est mise en pause sur la sienne. Pareil
+    /// quand la page n'a pas eu le temps de dire « finie » (à 1 s de la fin).
     #[test]
-    fn la_lecture_automatique_vient_de_qui_a_touche_l_ecran() {
+    fn la_lecture_automatique_du_site_ne_va_jamais_dans_la_playlist() {
         let (mut ps, id) = deux_devant(12.0);
         assert_eq!(ps[0].party.tracks[&id].video.by, A);
         run(&mut ps, 8.0);
@@ -2865,25 +2917,51 @@ mod tests {
             (page.t, page.paused, page.ended) = (0.0, false, false);
         }
         run(&mut ps, 8.0);
+        for (k, v) in [(0, Y), (1, z)] {
+            let name = ps[k].name;
+            assert_eq!(ps[k].page(id).video().as_deref(), Some(v), "{name}");
+            assert!(ps[k].page(id).paused, "{name} : la lecture automatique joue encore");
+            let t = &ps[k].party.tracks[&id];
+            assert_eq!((t.video.id.as_str(), t.video.by.as_str()), (X, A), "{name}");
+            assert!(t.video.queue.is_empty() && t.video.lus.is_empty(), "{name} : {:?}", t.video);
+        }
+        // Sans « finie » : la page de Bob passe d'elle-même à une autre vidéo à 1 s de la fin.
+        let (mut ps, id) = deux_devant(12.0);
+        run(&mut ps, 4.8);
+        let page = ps[1].page(id);
+        assert!(!page.ended && page.t > 10.0, "page à {}", page.t);
+        page.url = watch_url(z, 0.0);
+        (page.t, page.paused) = (0.0, false);
+        run(&mut ps, 3.0);
         for p in ps.iter_mut() {
             let name = p.name;
-            assert_eq!(p.page(id).video().as_deref(), Some(Y), "{name}");
             let t = &p.party.tracks[&id];
-            assert_eq!((t.video.id.as_str(), t.video.by.as_str()), (Y, A), "{name}");
-            assert!(t.video.queue.is_empty() && t.video.lus == vec![X.to_string()], "{name} : {:?}", t.video);
+            assert_eq!(t.video.id, X, "{name}");
+            assert!(t.video.lus.is_empty(), "{name} : {:?}", t.video);
         }
-        // Alice partie : la vidéo que le site de Bob lance après la fin vient de lui.
+        assert!(ps[1].page(id).paused, "la lecture automatique de Bob joue encore");
+        // La vidéo lancée par le site commence par une pub : vue quand même (avant, la pub
+        // la faisait prendre pour un geste), mise en pause après la pub.
         let (mut ps, id) = deux_devant(12.0);
         run(&mut ps, 8.0);
-        ps[0].pos = Vec3::new(4000.0, 65.0, 6.0);
-        ps[0].gele = true;
-        run(&mut ps, 1.0);
         let page = ps[1].page(id);
+        assert!(page.ended, "pas finie");
         page.url = watch_url(z, 0.0);
-        (page.t, page.paused, page.ended) = (0.0, false, false);
+        (page.t, page.paused, page.ended, page.ad) = (0.0, false, false, 3.0);
         run(&mut ps, 2.0);
-        assert_eq!(ps[1].party.tracks[&id].video.id, z);
-        assert_eq!(ps[1].party.tracks[&id].video.by, B);
+        assert!(!ps[1].page(id).paused, "la pub de la lecture automatique a été arrêtée");
+        run(&mut ps, 4.0);
+        let t = &ps[1].party.tracks[&id];
+        assert_eq!(t.video.id, X);
+        assert!(t.video.lus.is_empty(), "{:?}", t.video);
+        assert!(ps[1].page(id).paused, "la lecture automatique de Bob joue encore");
+        assert_eq!(ps[0].party.tracks[&id].video.id, X);
+        // Une vidéo choisie par un joueur reste partagée comme avant (Bob en ouvre une).
+        let w = "wwwwwwwwwww";
+        let page = ps[1].page(id);
+        page.act(&Act::Open(id, watch_url(w, 0.0)));
+        run(&mut ps, 2.0);
+        assert_eq!(ps[0].party.tracks[&id].video.id, w);
     }
 
     /// (v354) Carol arrive sur une vidéo déjà commencée : sa pub d'arrivée ne fait attendre

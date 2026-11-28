@@ -23,6 +23,10 @@
 /// s'il a changé). (v354) En ligne, une vidéo de YouTube reste sur son site (plus de lecteur
 /// embarqué) : un clic sur une autre vidéo est un ordre (playlist), un lien vers la même (un
 /// moment dans les commentaires) passe ; l'état dit si la page est en plein écran (`fs`).
+/// (v355) En ligne, la lecture automatique de YouTube à la fin d'une vidéo (le compte à
+/// rebours « À suivre ») est annulée, comme d'un clic sur son bouton « Annuler » : la vidéo
+/// suivante vient de la playlist de l'écran, jamais des recommandations de chacun (le réglage
+/// de lecture automatique du compte n'est pas touché).
 pub const PAGE_JS: &str = r#"(()=>{if(window.top!==window||window.__minelib)return;window.__minelib=1;
 const dit=s=>{try{window.chrome.webview.postMessage(s);}catch(e){}};
 
@@ -83,6 +87,8 @@ const clic=u=>{if(yt)return ytv(u);const l=autre(u);try{return l?new URL(l).sear
 document.addEventListener('click',e=>{const a=e.composedPath().find(x=>x&&x.tagName==='A'&&x.href);
 const i=a?clic(a.href):'';if(i&&!(yt&&ytv(location.href)===i)){e.preventDefault();e.stopImmediatePropagation();
 dit('__minelib_ordre__'+JSON.stringify({clic:i}));}},true);
+if(yt)setInterval(()=>{for(const b of document.querySelectorAll('[class*="upnext-cancel"]')){
+if((b.tagName==='BUTTON'||b.getAttribute('role')==='button')&&b.getClientRects().length){b.click();break;}}},300);
 if(!yt){const go=u=>{const l=autre(u);if(l){location.replace(l);return true;}return false;};
 setInterval(()=>go(location.href),250);go(location.href);}}
 let s='',fin=0,der=-1,derU='',dmS=null,dmQ=0,dmFin=false,dmOn=false;window.addEventListener('pageshow',()=>{s='';});

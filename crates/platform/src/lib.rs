@@ -311,6 +311,10 @@ impl Input {
             }
         );
     }
+    /// (v355) La fenêtre du jeu est au premier plan (elle a le clavier).
+    pub fn focused(&self) -> bool {
+        self.focused
+    }
     /// Vrai uniquement sur l'image où la touche a été enfoncée.
     pub fn pressed(&self, k: KeyCode) -> bool {
         self.pressed.contains(&k)
