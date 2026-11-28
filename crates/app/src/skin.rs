@@ -389,6 +389,7 @@ pub fn preview(
     cy: f32,
     height: f32,
     yaw: f32,
+    pitch: f32,
 ) -> Vec<minelib_render::VmVertex> {
     use glam::Vec3;
     let pose = crate::player_model::Pose {
@@ -407,8 +408,10 @@ pub fn preview(
         run: 0.0,
     };
     let k = height / 1.9;
-    // Un peu vu d'en haut, avec une légère perspective : on voit que c'est en volume.
-    let tilt = glam::Mat3::from_rotation_x(-0.22);
+    // Penché de `pitch` autour de l'axe horizontal de l'écran (négatif : vu d'en haut,
+    // `Spin::PITCH` par défaut ; positif : vu d'en dessous), avec une légère perspective : on
+    // voit que c'est en volume.
+    let tilt = glam::Mat3::from_rotation_x(pitch.clamp(-Spin::PITCH_MAX, Spin::PITCH_MAX));
     let mid = Vec3::new(0.0, 0.9, 0.0);
     crate::player_model::build(&pose)
         .into_iter()
@@ -440,24 +443,47 @@ pub fn preview(
 /// pouvoir l'attraper pour le tourner moi-même à 360 degrés, à l'infini, sans bug ».
 ///
 /// - Il tourne seul tant qu'on ne l'a pas touché depuis l'ouverture des paramètres.
-/// - Clic gauche dessus (pas sur un bouton) : attrapé. Il suit la souris de gauche à
-///   droite, sans limite, tant que le bouton est tenu, même si le curseur sort du cadre ou
-///   de la fenêtre. Lâché (ou la fenêtre quittée), il reste où on l'a mis.
+/// - Clic gauche dessus (pas sur un bouton) : attrapé. Il suit la souris tant que le bouton
+///   est tenu, même si le curseur sort du cadre ou de la fenêtre. Lâché (ou la fenêtre
+///   quittée), il reste où on l'a mis.
+/// - De gauche à droite, il tourne sur lui-même sans limite. (v366) De haut en bas, il se
+///   penche : la souris vers le haut montre les pieds (jusqu'à les voir d'en dessous), vers
+///   le bas la tête (jusqu'à la voir d'en haut), comme si on poussait ce qu'on tient.
 /// - L'angle est toujours ramené dans [0, 2π[ : on peut tourner sans fin sans qu'il perde
-///   en précision, et une image sans curseur ou un pas absurde ne le fait pas sauter.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+///   en précision, et une image sans curseur ou un pas absurde ne le fait pas sauter. La
+///   pente reste entre les deux vues (jamais la tête en bas), et revenir en arrière la change
+///   tout de suite, même après avoir poussé plus loin.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Spin {
     /// Angle donné au modèle (`Pose::yaw`, radians), dans [0, 2π[.
     pub yaw: f32,
-    /// Attrapé : la dernière place connue du curseur (x, pixels).
-    grab: Option<f32>,
+    /// (v366) Pente (radians, `preview`) : négative, vu d'en haut ; positive, d'en dessous ;
+    /// entre −`PITCH_MAX` et `PITCH_MAX`.
+    pub pitch: f32,
+    /// Attrapé : la dernière place connue du curseur (pixels).
+    grab: Option<(f32, f32)>,
     /// Touché depuis l'ouverture des paramètres : il ne tourne plus seul.
     touched: bool,
+}
+
+impl Default for Spin {
+    fn default() -> Self {
+        Self {
+            yaw: 0.0,
+            pitch: Self::PITCH,
+            grab: None,
+            touched: false,
+        }
+    }
 }
 
 impl Spin {
     /// Vitesse quand il tourne seul (radians par seconde, comme avant).
     pub const AUTO: f32 = 0.8;
+    /// (v366) Pente de départ : un peu vu d'en haut (celle d'avant).
+    pub const PITCH: f32 = -0.22;
+    /// (v366) Pente la plus forte : vu tout droit d'en dessous ou d'en haut.
+    pub const PITCH_MAX: f32 = std::f32::consts::FRAC_PI_2;
 
     /// Une image. `area` : le cadre où on l'attrape (x, y, largeur, hauteur, pixels) ;
     /// `press` : clic gauche de cette image, sur aucun bouton ; `held` : bouton gauche tenu ;
@@ -478,7 +504,7 @@ impl Spin {
             if let Some((x, y)) = cursor.filter(|&(x, y)| x.is_finite() && y.is_finite()) {
                 let (ax, ay, aw, ah) = area;
                 if x >= ax && x < ax + aw && y >= ay && y < ay + ah {
-                    self.grab = Some(x);
+                    self.grab = Some((x, y));
                     self.touched = true;
                 }
             }
@@ -487,11 +513,16 @@ impl Spin {
             // Le modèle regarde vers −z, vers nous, et l'aperçu le montre de face (sa droite à
             // notre gauche, `preview`) : son devant va vers la droite de l'écran quand son
             // angle décroît. Ce qu'on tient suit donc la souris.
-            if let Some((x, _)) = cursor.filter(|&(x, _)| x.is_finite()) {
-                let turn = (x - *last) * per_px;
-                *last = x;
+            if let Some((x, y)) = cursor.filter(|&(x, y)| x.is_finite() && y.is_finite()) {
+                let turn = (x - last.0) * per_px;
+                // Vers le haut (y décroît) : le bas vient vers nous, on voit les pieds.
+                let lean = (y - last.1) * per_px;
+                *last = (x, y);
                 if turn.is_finite() {
                     self.yaw -= turn;
+                }
+                if lean.is_finite() {
+                    self.pitch = (self.pitch - lean).clamp(-Self::PITCH_MAX, Self::PITCH_MAX);
                 }
             }
         } else if !self.touched && dt.is_finite() {
@@ -501,13 +532,17 @@ impl Spin {
         if !self.yaw.is_finite() || self.yaw >= std::f32::consts::TAU {
             self.yaw = 0.0;
         }
+        if !self.pitch.is_finite() {
+            self.pitch = Self::PITCH;
+        }
     }
 
-    /// Les paramètres viennent d'être rouverts : il tourne seul de nouveau, depuis là où il
-    /// est (sans sauter).
+    /// Les paramètres viennent d'être rouverts : il tourne seul de nouveau, depuis l'angle
+    /// où il est, avec sa pente de départ.
     pub fn reopened(&mut self) {
         self.grab = None;
         self.touched = false;
+        self.pitch = Self::PITCH;
     }
 
     /// Attrapé en ce moment.
@@ -656,7 +691,8 @@ mod spin_tests {
             .unwrap();
         let skin = super::Skin::from_png(&bytes).unwrap();
         let mean = |pick: &dyn Fn([f32; 4]) -> bool| {
-            let v: Vec<[f32; 4]> = super::preview(Some(skin.clone()), 500.0, 300.0, 200.0, yaw)
+            let v: Vec<[f32; 4]> =
+                super::preview(Some(skin.clone()), 500.0, 300.0, 200.0, yaw, Spin::PITCH)
                 .into_iter()
                 .filter(|v| pick(v.color))
                 .map(|v| v.clip)
@@ -686,6 +722,90 @@ mod spin_tests {
         frame(&mut s, 155.0, 120.0, false, true);
         let (right, left) = arms_on_screen(s.yaw);
         assert!(right.1 > left.1, "droit {right:?}, gauche {left:?}");
+    }
+
+    /// (v366) Un skin au dessus de la tête jaune et aux semelles vertes (le reste blanc, sans
+    /// seconde couche) : profondeur moyenne (plus grande : plus près) du jaune, puis du vert.
+    fn head_and_soles(pitch: f32) -> (f32, f32) {
+        let mut img = image::RgbaImage::new(64, 64);
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                let second = (y < 16 && x >= 32)
+                    || ((16..40).contains(&x) && (32..48).contains(&y))
+                    || ((40..56).contains(&x) && (32..48).contains(&y))
+                    || ((48..64).contains(&x) && (48..64).contains(&y))
+                    || (x < 16 && y >= 32);
+                let c = if second {
+                    [0, 0, 0, 0]
+                } else if (8..16).contains(&x) && y < 8 {
+                    [255, 255, 0, 255]
+                } else if ((8..12).contains(&x) && (16..20).contains(&y))
+                    || ((24..28).contains(&x) && (48..52).contains(&y))
+                {
+                    [0, 255, 0, 255]
+                } else {
+                    [255, 255, 255, 255]
+                };
+                img.put_pixel(x, y, image::Rgba(c));
+            }
+        }
+        let mut bytes = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        let skin = super::Skin::from_png(&bytes).unwrap();
+        let verts = super::preview(Some(skin), 500.0, 300.0, 200.0, 0.0, pitch);
+        let depth = |pick: &dyn Fn([f32; 4]) -> bool| {
+            let d: Vec<f32> = verts
+                .iter()
+                .filter(|v| pick(v.color))
+                .map(|v| v.clip[2])
+                .collect();
+            assert!(!d.is_empty());
+            d.iter().sum::<f32>() / d.len() as f32
+        };
+        (
+            depth(&|c| c[0] > 0.3 && c[1] > 0.3 && c[2] < 0.1),
+            depth(&|c| c[1] > 0.3 && c[0] < 0.1 && c[2] < 0.1),
+        )
+    }
+
+    #[test]
+    fn up_shows_the_feet_and_down_the_head() {
+        // Au départ, un peu vu d'en haut : le dessus de la tête plus près que les semelles.
+        let mut s = Spin::default();
+        let (head, soles) = head_and_soles(s.pitch);
+        assert!(head > soles, "tête {head}, semelles {soles}");
+        // Attrapé, souris vers le haut : il se penche jusqu'à montrer ses semelles, vu
+        // tout droit d'en dessous, et pas plus loin.
+        frame(&mut s, 140.0, 120.0, true, true);
+        frame(&mut s, 140.0, 60.0, false, true);
+        assert_eq!(s.pitch, Spin::PITCH_MAX);
+        let (head, soles) = head_and_soles(s.pitch);
+        assert!(soles > head, "tête {head}, semelles {soles}");
+        // Poussé encore plus haut, puis un peu vers le bas : il revient tout de suite.
+        frame(&mut s, 140.0, -500.0, false, true);
+        frame(&mut s, 140.0, -491.0, false, true);
+        assert!(near(s.pitch, Spin::PITCH_MAX - 9.0 * PER_PX), "{}", s.pitch);
+        // Souris vers le bas : la tête, jusqu'à la voir tout droit d'en haut.
+        frame(&mut s, 140.0, 400.0, false, true);
+        assert_eq!(s.pitch, -Spin::PITCH_MAX);
+        let (head, soles) = head_and_soles(s.pitch);
+        assert!(head > soles, "tête {head}, semelles {soles}");
+        // Un mouvement de travers fait les deux ; la pente ne touche pas au tour.
+        let yaw = s.yaw;
+        frame(&mut s, 149.0, 391.0, false, true);
+        assert!(near(s.yaw, yaw - 9.0 * PER_PX));
+        assert!(near(s.pitch, -Spin::PITCH_MAX + 9.0 * PER_PX));
+        // Lâché : la pente reste ; rouvert : il repart de sa pente de départ.
+        frame(&mut s, 149.0, 391.0, false, false);
+        let kept = s.pitch;
+        frame(&mut s, 149.0, 0.0, false, false);
+        assert_eq!(s.pitch, kept);
+        s.reopened();
+        assert_eq!(s.pitch, Spin::PITCH);
+        // Une pente absurde reçue de l'extérieur ne passe pas au dessin.
+        let flat = super::preview(None, 500.0, 300.0, 200.0, 0.0, f32::INFINITY);
+        assert!(flat.iter().all(|v| v.clip.iter().all(|c| c.is_finite())));
     }
 }
 

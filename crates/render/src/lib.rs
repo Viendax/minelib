@@ -2589,6 +2589,7 @@ impl Renderer {
             }
         };
         let view = frame.texture.create_view(&Default::default());
+        let prep = perf::scope("rendu : préparation (menus)");
         self.overlay
             .prepare(&self.device, &self.queue, None, Some(ui), self.size());
         // Objets 3D des menus (logos, icônes de blocs) : sans main ni bras.
@@ -2597,6 +2598,7 @@ impl Renderer {
             .prepare_with(&self.queue, &[], &self.overlay.models);
         self.viewmodel.prepare_arm(&self.queue, &[]);
         let mut encoder = self.device.create_command_encoder(&Default::default());
+        drop(prep);
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("menus"),
@@ -2639,11 +2641,19 @@ impl Renderer {
             .encode(&self.device, &mut encoder, &frame.texture);
         self.marker(Marker::SimulationEnd);
         self.marker(Marker::RenderSubmitStart);
-        let sent = self.queue.submit([encoder.finish()]);
-        self.note_submit(sent);
+        // (v366) Mesurés comme ceux du jeu : un gel des menus pendant la compilation des
+        // shaders au lancement (4,8 s le 28/11) passait dans « hors mesure ».
+        {
+            let _s = perf::scope("rendu : envoi au GPU (menus)");
+            let sent = self.queue.submit([encoder.finish()]);
+            self.note_submit(sent);
+        }
         self.marker(Marker::RenderSubmitEnd);
         self.marker(Marker::PresentStart);
-        frame.present();
+        {
+            let _s = perf::scope("rendu : présentation (menus)");
+            frame.present();
+        }
         self.marker(Marker::PresentEnd);
     }
 

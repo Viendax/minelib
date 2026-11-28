@@ -4299,6 +4299,8 @@ impl Game {
             // gauche dessus, il suit la souris sans limite ; lâché, il reste là. Il tourne
             // seul jusqu'à ce qu'on le touche, à chaque ouverture des paramètres. Un clic pris
             // par un bouton ne l'attrape pas ; le cadre s'arrête au-dessus des siens.
+            // (v366) « Vers le haut je dois voir les pieds, vers le bas la tête » : il se
+            // penche aussi.
             if self.skin_spin_frame + 1 != self.frame_no {
                 self.skin_spin.reopened();
             }
@@ -4313,13 +4315,13 @@ impl Game {
                 std::f32::consts::PI / (90.0 * s),
                 self.frame_dt,
             );
-            let yaw = self.skin_spin.yaw;
             c.ui.model(skin::preview(
                 self.my_skin.clone(),
                 px,
                 py + ph / 2.0,
                 ph,
-                yaw,
+                self.skin_spin.yaw,
+                self.skin_spin.pitch,
             ));
             let busy = self.skin_pick.is_some();
             want_pick = c.button("Changer de skin", px, py + ph + 8.0 * s, 84.0, !busy);
