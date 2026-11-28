@@ -630,6 +630,21 @@ const WAKE_RETRY: Duration = Duration::from_secs(3);
 const WAKE_GIVE_UP: u8 = 4;
 
 impl Accounts {
+    /// (v353) Les amis dans les deux sens (chacun a ajouté l'autre) ; pas ceux qui ne nous
+    /// ont pas encore ajoutés (`FRIEND_PENDING`). Ils se servent de nos écrans, et nous des
+    /// leurs.
+    pub fn amis_mutuels(&self) -> impl Iterator<Item = String> + '_ {
+        self.friends
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| {
+                self.friend_places
+                    .get(*i)
+                    .is_none_or(|p| p.kind != proto::FRIEND_PENDING)
+            })
+            .map(|(_, f)| f.0.clone())
+    }
+
     pub fn new(relay_addr: String, relay_key: &str, relay_dir: PathBuf, pseudo: String) -> Self {
         let relay_key = crypto::unhex(relay_key).and_then(|v| v.try_into().ok());
         Self {
@@ -1479,6 +1494,7 @@ impl Accounts {
                 | Event::SetTime { .. }
                 | Event::SetWeather { .. }
                 | Event::SeedLock { .. }
+                | Event::Ops(_)
                 | Event::Zeus { .. }
                 | Event::BuildSpawn { .. }
                 | Event::RespawnReply { .. }

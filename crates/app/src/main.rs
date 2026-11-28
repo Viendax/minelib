@@ -5884,6 +5884,9 @@ impl GameLoop for Game {
                 if s.chat.open && input.pressed(KeyCode::Tab) {
                     s.chat.known = self.accounts.friends.iter().map(|f| f.0.clone()).collect();
                 }
+                // (v353) Ses amis (dans les deux sens) : nos écrans sont à eux aussi, dès qu'ils
+                // le deviennent.
+                s.set_amis(self.accounts.amis_mutuels());
                 s.update(input, dt, &mut renderer, active);
                 self.rebase |= s.wants_rebase();
                 let _ui = minelib_render::perf::scope("interface");

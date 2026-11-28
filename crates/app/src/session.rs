@@ -331,6 +331,12 @@ fn screen_size(want: &str) -> Option<u8> {
 /// Écran regardé de si loin au plus (pour lui donner le plus d'images par seconde). On
 /// n'agit sur un écran (toucher, molette, clavier, casser) qu'à portée de main (`REACH`).
 const SCREEN_LOOK: f32 = 64.0;
+/// (v353) Les flèches et Entrée vont à la vidéo de l'écran visé jusqu'à tant de blocs.
+const SCREEN_KEYS: f32 = 32.0;
+/// (v353) Un appui sur une flèche : tant de secondes de vidéo (comme YouTube), et tant de
+/// volume de l'écran.
+const SCREEN_SEEK_S: f32 = 5.0;
+const SCREEN_VOLUME_STEP: f32 = 0.05;
 /// Rotation par unité de souris pour une sensibilité de 1 : 0,022°, comme Counter-Strike
 /// (« m_yaw » / « m_pitch »).
 const CS_DEGREES_PER_COUNT: f32 = 0.022;
@@ -630,6 +636,8 @@ struct Online {
     light_op: (bool, Option<std::time::Instant>),
     seed_lock: Option<(bool, bool)>,
     relay_seed: Option<u64>,
+    /// (v353) Les OP du serveur (le relais ne les redit pas).
+    ops: Vec<String>,
 }
 
 pub struct Session {
@@ -1004,6 +1012,21 @@ pub struct Session {
     /// Un écran vient d'être cassé : rien d'autre n'est cassé avant que la touche
     /// « casser » soit relâchée.
     screen_broke: bool,
+    /// (v353) Amis dans les deux sens (en minuscules), donnés par le jeu à chaque image
+    /// (`set_amis`) : ils se servent de nos écrans et peuvent les retirer, et nous des leurs.
+    amis: Vec<String>,
+    /// (v353) OP du serveur de construction (son créateur compris, en minuscules), dits par
+    /// le relais (`Event::Ops`) : ils se servent de tous les écrans et peuvent les retirer.
+    ops: Vec<String>,
+    /// (v353) Dernière mise à jour de regarder ensemble : son temps est le temps réel (une
+    /// image bloquée, une fenêtre derrière une autre ne le ralentissent plus).
+    watch_clock: Option<std::time::Instant>,
+    /// (v353) Dernier refus dit pour l'écran d'un autre (pas plus d'un toutes les 3 s).
+    refus_ecran: Option<std::time::Instant>,
+    /// (v353) Le mot sous le réticule (volume d'un écran…), et le temps qu'il reste.
+    screen_note: Option<(String, f32)>,
+    /// (v353) Le son des écrans est coupé le temps du menu (en ligne).
+    son_coupe_menu: bool,
     /// Marche du modèle du joueur : phase (radians) et ampleur 0..1.
     walk_phase: f32,
     /// Marche des autres joueurs (par pseudo) : comme la sienne en F5, calculée sur leur
@@ -1548,6 +1571,12 @@ impl Session {
             screen_aim: None,
             screen_touch: None,
             screen_broke: false,
+            amis: Vec::new(),
+            ops: Vec::new(),
+            watch_clock: None,
+            refus_ecran: None,
+            screen_note: None,
+            son_coupe_menu: false,
             walk_phase: 0.0,
             walks: HashMap::new(),
             walk_stamp: 0,
@@ -2009,6 +2038,7 @@ impl Session {
                 light_op: (self.light_op_ok, self.light_op_probe),
                 seed_lock: self.seed_lock,
                 relay_seed: self.relay_seed,
+                ops: std::mem::take(&mut self.ops),
             })
         });
         Carry {
@@ -2051,9 +2081,11 @@ impl Session {
             light_op,
             seed_lock,
             relay_seed,
+            ops,
         } = *o;
         self.seed_lock = seed_lock;
         self.relay_seed = relay_seed;
+        self.ops = ops;
         let to = self.world.origin_blocks();
         // L'écart le plus court entre les deux origines, sur la carte bouclée.
         let w = minelib_world::lap::wrap_block;
@@ -2237,6 +2269,10 @@ impl Session {
         // Menu, pause ou souris libre : le clic qui fait reprendre ne tire pas.
         if !active || !input.grabbed {
             self.fps.block_fire();
+        }
+        if active && std::mem::take(&mut self.son_coupe_menu) {
+            // (v353) Revenu du menu : le son des écrans revient.
+            self.displays.couper_son(false);
         }
         if active {
             // Tchat : saisie, puis ouverture par `t` ou `/` (jamais par-dessus l'inventaire).
@@ -2548,7 +2584,7 @@ impl Session {
                 self.handle_hotbar(input);
             }
             // Éditeur de lumières ouvert : les écrans ne se touchent pas.
-            self.update_screens(input, dt, chat_typing || editing);
+            self.update_screens(input, dt, chat_typing || editing, true);
             self.inventory.update(dt);
             self.tick_torches(dt);
             self.update_sun(dt);
@@ -3419,6 +3455,15 @@ impl Session {
             }
         }
 
+        // (v353) Menu ouvert (Échap, réglages) : les écrans continuent. Leur navigateur ne
+        // s'arrête pas (et en ligne le monde non plus) : leurs pages sont lues, regarder
+        // ensemble avance (annonces aux autres, temps partagé, pages amenées à la vidéo),
+        // sans rien viser ni toucher. Avant, tout s'arrêtait : les autres perdaient nos
+        // écrans (leur page se fermait, puis se rouvrait sur une pub), et au retour, tout ce
+        // qui s'était passé arrivait d'un coup (une vidéo finie relancée).
+        if !active {
+            self.update_screens(input, dt, true, false);
+        }
         // (v220) Éclair tenu : son crépitement (arrêté en pause).
         self.update_crackles(active);
         drop(logic);
@@ -3573,13 +3618,15 @@ impl Session {
             }
         }
         let _s = perf::scope("visée");
-        // (v278) Depuis la caméra (elle avance accroupi).
-        self.hit = raycast(
+        // (v278) Depuis la caméra (elle avance accroupi). (v353) Pas de bloc visé (ni montré)
+        // derrière un joueur ou un PNJ : il ne se casse pas, rien ne s'y pose.
+        let hit = raycast(
             &self.world,
             self.aim_eye().into(),
             self.player.look_dir().into(),
             REACH,
         );
+        self.hit = hit.filter(|h| self.corps_devant(h.distance).is_none());
     }
 
     fn handle_keys(&mut self, input: &Input) {
@@ -3702,7 +3749,16 @@ impl Session {
     ///
     /// En construction en ligne, les écrans des joueurs proches sont montrés aussi, et les
     /// vidéos YouTube partagées (voir `crate::watch`) ; seul leur propriétaire les casse.
-    fn update_screens(&mut self, input: &Input, dt: f32, typing: bool) {
+    /// Les écrans à chaque image : pages, regarder ensemble, et ce que le joueur leur fait.
+    /// (v353) `actif` faux (menu ouvert) : seulement les pages et regarder ensemble (le
+    /// navigateur ne s'arrête pas, et en ligne le monde non plus), rien de visé ni de touché.
+    fn update_screens(&mut self, input: &Input, dt: f32, typing: bool, actif: bool) {
+        if let Some((_, t)) = self.screen_note.as_mut() {
+            *t -= dt;
+        }
+        if self.screen_note.as_ref().is_some_and(|n| n.1 <= 0.0) {
+            self.screen_note = None;
+        }
         if !self.screens_loaded {
             self.screens = crate::screen::load(&self.dir, self.world.origin_blocks());
             self.screens_loaded = true;
@@ -3740,17 +3796,22 @@ impl Session {
             self.aimed_screen(SCREEN_LOOK)
         };
         self.screen_aim = None;
-        if input.grabbed
+        if actif
+            && input.grabbed
             && !typing
             && !self.inventory.open
             && self.game.mode != GameMode::Spectator
         {
-            self.screen_aim = look.filter(|a| a.1 <= REACH);
+            // (v353) Un joueur ou un PNJ devant l'écran : c'est lui qu'on touche (« je ne dois
+            // pas pouvoir casser en tapant un joueur devant l'écran »).
+            self.screen_aim = look
+                .filter(|a| a.1 <= REACH)
+                .filter(|a| self.corps_devant(a.1).is_none());
         }
         self.schedule_screens(look.map(|a| ids[a.0]));
         // (v210) L'écran regardé, et quelle part de lui est à l'image : seul celui-là peut
         // lancer sa vidéo de lui-même (règles du lecteur officiel de YouTube).
-        let regarde = look.and_then(|(i, _, _)| {
+        let regarde = look.filter(|_| actif).and_then(|(i, _, _)| {
             let s = self.shown.get(i)?;
             let (_, view, _) = self.view_camera();
             let proj = Mat4::perspective_infinite_reverse_rh(
@@ -3776,15 +3837,31 @@ impl Session {
         let zeus_held = self.inventory.selected_item() == Some(Item::Zeus);
         if let Some((i, _, uv)) = self.screen_aim {
             let near = !fps;
+            // (v353) L'écran d'un autre : son ami ou un OP s'en sert et peut le retirer (il le
+            // retire chez lui : ce qu'il lâche tombe là) ; les autres, non.
+            let peut = self.peut_controler(i);
+            let owner = self.shown.get(i).and_then(|s| s.1.clone());
             if near && self.keys.pressed(input, Action::Attack) && !zeus_held {
-                match self.shown.get(i).and_then(|s| s.1.clone()) {
-                    Some(owner) => self.chat.say(
-                        format!("Cet écran est à {owner} : lui seul peut le retirer."),
-                        chat::YELLOW,
-                    ),
+                match owner {
+                    Some(owner) if peut => {
+                        let id = ids[i];
+                        self.party.casse(&owner, id);
+                        self.screen_aim = None;
+                        self.chat.say(format!("Écran de {owner} retiré."), chat::YELLOW);
+                    }
+                    Some(owner) => self.refus_ecran(&owner, "le retirer"),
                     None => self.break_screen(i),
                 }
                 self.screen_broke = true;
+            } else if near
+                && !peut
+                && self.keys.pressed(input, use_key)
+                && uv[0] >= 0.0
+                && (fps || !self.keys.held(input, Action::Sneak))
+            {
+                if let Some(owner) = owner {
+                    self.refus_ecran(&owner, "s'en servir");
+                }
             } else if near
                 && self.keys.pressed(input, Action::Pick)
                 && self.inventory.selected_item() != Some(Item::Flashlight)
@@ -3805,9 +3882,23 @@ impl Session {
                 }
             }
         }
+        // (v353) L'écran visé de loin (jusqu'à `SCREEN_KEYS`), si on peut s'en servir et
+        // qu'il montre une vidéo : flèches gauche et droite pour reculer ou avancer de 5 s,
+        // haut et bas pour son volume, Entrée pour la pause (comme Espace sur YouTube). Pas
+        // une touche que le joueur a donnée à une action du jeu.
+        if actif && input.grabbed && !typing && !editing && !self.inventory.open {
+            let vise = look.filter(|a| a.1 <= SCREEN_KEYS && a.2[0] >= 0.0);
+            if let Some((i, _, _)) = vise {
+                if self.peut_controler(i) {
+                    self.touches_video(input, dt, ids[i]);
+                }
+            }
+        }
         // Molette sur un écran dont la page peut défiler dans ce sens sous le réticule :
         // elle fait défiler la page. (Face à l'écran, elle ne va jamais à la barre
-        // d'objets, que la page défile ou non : voir `handle_hotbar`.)
+        // d'objets, que la page défile ou non : voir `handle_hotbar`.) (v353) Pas sur l'écran
+        // d'un autre dont on ne peut pas se servir.
+        let aimed = aimed.filter(|a| self.peut_ecran(a.0));
         if let Some((id, uv)) = aimed {
             if input.scroll.abs() >= 1.0 && self.displays.page_scrolls(id, input.scroll > 0.0) {
                 self.displays.wheel(id, uv, (input.scroll * 120.0) as i32);
@@ -3890,6 +3981,20 @@ impl Session {
     }
 
     fn watch_together(&mut self, dt: f32) {
+        // (v353) Le temps de regarder ensemble est le temps réel : les pages jouent dans le
+        // navigateur quoi que fasse le jeu. Avec le pas d'une image (au plus 0,1 s), une
+        // fenêtre derrière une autre (une image toutes les 0,5 s) comptait 5 fois trop peu : la
+        // vidéo partagée prenait du retard, et la page était recalée en arrière sans raison.
+        let now = std::time::Instant::now();
+        let dt = self
+            .watch_clock
+            .replace(now)
+            .map_or(dt, |avant| now.duration_since(avant).as_secs_f32())
+            .min(3600.0);
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |d| d.as_secs_f64() * 1000.0);
+        self.party.set_horloge(ms);
         let states = self.displays.take_states();
         let orders = self.displays.take_orders();
         // (v289) Le volet de chaque écran montre sa file (en ligne seulement).
@@ -3907,9 +4012,18 @@ impl Session {
             return;
         };
         let me = b.pseudo().to_string();
+        self.party.set_ping(u32::from(b.ping()));
+        // (v353) Ce que peut faire le joueur sur chaque écran (le sien, d'un ami, ou OP).
+        let peut: HashMap<u32, bool> = (0..self.shown.len())
+            .map(|i| (self.shown[i].0.id(), self.peut_controler(i)))
+            .collect();
         // (v253) Ordres des pages : vidéo cliquée (file d'attente), vidéo retirée. (v257) Une
         // vidéo cliquée dans la recherche à côté du lecteur va dans la file sans rien rouvrir.
+        // (v353) Pas sur l'écran d'un autre dont on ne peut pas se servir.
         for (id, json, cote) in orders {
+            if !peut.get(&id).copied().unwrap_or(false) {
+                continue;
+            }
             match self.party.order(id, &json, &me, cote) {
                 Some(crate::watch::Act::Open(id, url)) => {
                     self.displays.open(id, &url);
@@ -3924,7 +4038,8 @@ impl Session {
             .map(|o| (o.pseudo.clone(), o.pos))
             .collect();
         for (id, json) in states {
-            self.party.observe(id, &json, &me);
+            let p = peut.get(&id).copied().unwrap_or(false);
+            self.party.observe(id, &json, &me, p);
         }
         for act in self.party.update(dt, &self.screens, &players) {
             match act {
@@ -3940,6 +4055,20 @@ impl Session {
                 b.send_voice(to, data);
             }
         }
+        // (v353) Un ami ou un OP retire un de nos écrans : retiré ici comme si on l'avait
+        // cassé (ce qu'il lâche tombe là). Les autres demandes sont oubliées.
+        for (qui, id) in self.party.take_casses() {
+            let Some(i) = self.screens.iter().position(|s| s.id() == id) else {
+                continue;
+            };
+            if self.ami_ou_op(&qui) {
+                log::info!("regarder ensemble : écran {id} retiré par {qui}");
+                self.break_screen(i);
+                self.chat.say(format!("{qui} a retiré ton écran."), chat::YELLOW);
+            } else {
+                log::warn!("regarder ensemble : {qui} (ni ami ni OP) a demandé de retirer l'écran {id} : refusé");
+            }
+        }
     }
 
     /// Clavier dans le champ de texte de l'écran `id` : texte tapé et touches spéciales
@@ -3949,15 +4078,30 @@ impl Session {
         if !text.is_empty() {
             self.displays.text(id, &text);
         }
+        // Ctrl (Alt Gr, qui tape « @ », « € »…, n'est pas un raccourci) ; (v353) et Maj : les
+        // raccourcis classiques de la sélection au clavier (Maj + flèches, Ctrl + flèches d'un
+        // mot à l'autre, les deux ensemble, Origine et Fin, Ctrl + Retour arrière…).
+        let ctrl = (input.held(KeyCode::ControlLeft) || input.held(KeyCode::ControlRight))
+            && !input.held(KeyCode::AltRight);
+        let shift = input.held(KeyCode::ShiftLeft) || input.held(KeyCode::ShiftRight);
+        let avec = |name: &str| {
+            format!(
+                "{}{}{name}",
+                if ctrl { "ctrl+" } else { "" },
+                if shift { "shift+" } else { "" }
+            )
+        };
         for (k, name) in [
             (KeyCode::Enter, "enter"),
             (KeyCode::NumpadEnter, "enter"),
             (KeyCode::Tab, "tab"),
-            (KeyCode::Home, "home"),
-            (KeyCode::End, "end"),
         ] {
             if input.pressed(k) {
-                self.displays.key(id, name);
+                // Entrée et Tab : Maj seulement (Ctrl + Tab n'est pas pour la page).
+                let n = if shift { format!("shift+{name}") } else { name.to_string() };
+                if !ctrl {
+                    self.displays.key(id, &n);
+                }
             }
         }
         for (k, name) in [
@@ -3967,14 +4111,13 @@ impl Session {
             (KeyCode::ArrowRight, "right"),
             (KeyCode::ArrowUp, "up"),
             (KeyCode::ArrowDown, "down"),
+            (KeyCode::Home, "home"),
+            (KeyCode::End, "end"),
         ] {
             if crate::screen::key_repeat(&mut self.screen_repeat, input, k, dt) {
-                self.displays.key(id, name);
+                self.displays.key(id, &avec(name));
             }
         }
-        // Ctrl + lettre (Alt Gr, qui tape « @ », « € »…, n'est pas un raccourci).
-        let ctrl = (input.held(KeyCode::ControlLeft) || input.held(KeyCode::ControlRight))
-            && !input.held(KeyCode::AltRight);
         if ctrl {
             for k in input.pressed_keys() {
                 let Some(label) = input.key_labels.get(&k) else {
@@ -3995,6 +4138,12 @@ impl Session {
     pub fn pause_videos(&mut self) {
         if !self.online() {
             self.displays.pause_all();
+        } else {
+            // (v353) En ligne, une pause partirait chez les autres : le son des écrans est
+            // coupé chez soi seulement, le temps du menu (la vidéo continue pour tous, et on
+            // la retrouve où elle en est).
+            self.displays.couper_son(true);
+            self.son_coupe_menu = true;
         }
     }
 
@@ -4065,6 +4214,127 @@ impl Session {
     /// par un bloc) : indice, distance et point visé dessus (0..1). (v220) Sa hitbox se
     /// touche aussi par derrière ou par le côté : point visé (−1, −1), on peut le casser ou
     /// le copier, pas cliquer dans sa page.
+    /// (v353) Le jeu donne ses amis (dans les deux sens, à chaque image) : ils se servent de
+    /// nos écrans et peuvent les retirer, et nous des leurs, dès qu'ils le deviennent.
+    pub fn set_amis(&mut self, amis: impl Iterator<Item = String>) {
+        let mut l: Vec<String> = amis.map(|a| a.to_lowercase()).collect();
+        l.sort_unstable();
+        if l != self.amis {
+            self.amis = l;
+        }
+    }
+
+    /// (v353) Sommes-nous OP du serveur de construction (le relais le dit) ?
+    fn suis_op(&self) -> bool {
+        self.build
+            .as_ref()
+            .is_some_and(|b| self.ops.iter().any(|o| o.eq_ignore_ascii_case(b.pseudo())))
+    }
+
+    /// (v353) Ce joueur peut-il se servir de nos écrans et les retirer : un ami, ou un OP ?
+    fn ami_ou_op(&self, qui: &str) -> bool {
+        let q = qui.to_lowercase();
+        self.amis.contains(&q) || self.ops.contains(&q)
+    }
+
+    /// (v353) Peut-on se servir de l'écran `i` (dans `shown`) : le nôtre, celui d'un ami, ou
+    /// on est OP.
+    fn peut_controler(&self, i: usize) -> bool {
+        match self.shown.get(i).and_then(|s| s.1.as_deref()) {
+            None => true,
+            Some(owner) => self.amis.contains(&owner.to_lowercase()) || self.suis_op(),
+        }
+    }
+
+    /// (v353) Le même, par le numéro de l'écran (un écran qu'on ne voit pas : non).
+    fn peut_ecran(&self, id: u32) -> bool {
+        self.shown
+            .iter()
+            .position(|s| s.0.id() == id)
+            .is_some_and(|i| self.peut_controler(i))
+    }
+
+    /// (v353) Pas le droit de toucher à l'écran de `owner` : dit au joueur (pas plus d'une
+    /// fois toutes les 3 s).
+    fn refus_ecran(&mut self, owner: &str, quoi: &str) {
+        if self.refus_ecran.is_some_and(|t| t.elapsed().as_secs_f32() < 3.0) {
+            return;
+        }
+        self.refus_ecran = Some(std::time::Instant::now());
+        self.chat.say(
+            format!("Cet écran est à {owner} : seuls ses amis et les OP peuvent {quoi}."),
+            chat::YELLOW,
+        );
+    }
+
+    /// (v353) Distance, le long du regard, du premier joueur ou PNJ devant soi (jusqu'à
+    /// `range`) : un coup le frappe lui, jamais l'écran ni le bloc qu'il cache.
+    fn corps_devant(&self, range: f32) -> Option<f32> {
+        let (eye, dir) = (self.aim_eye(), self.player.look_dir());
+        let mut best: Option<f32> = None;
+        let mut garde = |t: f32| {
+            if t <= range && best.is_none_or(|b| t < b) {
+                best = Some(t);
+            }
+        };
+        if let Some((_, t)) = self.crowd.as_ref().and_then(|c| c.aimed(eye, dir, range)) {
+            garde(t);
+        }
+        for rc in self.remote_crowds.values() {
+            if let Some((_, t)) = rc.aimed(eye, dir, range) {
+                garde(t);
+            }
+        }
+        if let Some(a) = self.evides.aimed(eye, dir, range) {
+            garde(a.1);
+        }
+        if let Some(b) = &self.build {
+            for o in b.others.values() {
+                let min = o.pos - Vec3::new(0.3, 0.0, 0.3);
+                let max = o.pos + Vec3::new(0.3, 1.8, 0.3);
+                if let Some(t) = crate::screen::aim_box(min, max, eye, dir, range) {
+                    garde(t);
+                }
+            }
+        }
+        best
+    }
+
+    /// (v353) Flèches et Entrée sur la vidéo de l'écran `id`, visé de loin : reculer ou
+    /// avancer de `SCREEN_SEEK_S` (tenues, elles se répètent), son volume, la pause. La page
+    /// fait ce que ferait un clic sur son lecteur : en ligne, c'est un geste pour tous
+    /// (sauf le volume, à soi). Une touche donnée à une action du jeu reste au jeu.
+    fn touches_video(&mut self, input: &Input, dt: f32, id: u32) {
+        if !self.displays.montre_video(id) {
+            return;
+        }
+        let fps = self.game.mode == GameMode::Fps;
+        let libre = |k: KeyCode| !self.keys.uses(k, fps);
+        for (k, dt_s) in [
+            (KeyCode::ArrowLeft, -SCREEN_SEEK_S),
+            (KeyCode::ArrowRight, SCREEN_SEEK_S),
+        ] {
+            if libre(k) && crate::screen::key_repeat(&mut self.screen_repeat, input, k, dt) {
+                self.displays.eval(id, &crate::screen::seek_by_js(dt_s));
+            }
+        }
+        for (k, dv) in [
+            (KeyCode::ArrowUp, SCREEN_VOLUME_STEP),
+            (KeyCode::ArrowDown, -SCREEN_VOLUME_STEP),
+        ] {
+            if libre(k) && crate::screen::key_repeat(&mut self.screen_repeat, input, k, dt) {
+                let v = self.displays.change_volume(id, dv);
+                self.screen_note = Some((format!("Volume de l'écran : {:.0} %", v * 100.0), 1.5));
+            }
+        }
+        if [KeyCode::Enter, KeyCode::NumpadEnter]
+            .into_iter()
+            .any(|k| libre(k) && input.pressed(k))
+        {
+            self.displays.eval(id, crate::screen::TOGGLE_JS);
+        }
+    }
+
     fn aimed_screen(&self, range: f32) -> Option<(usize, f32, [f32; 2])> {
         let eye = self.aim_eye();
         let dir = self.player.look_dir();
@@ -4730,6 +5000,18 @@ impl Session {
                 }
                 return;
             }
+        }
+        // (v353) Un joueur (ou un PNJ hors de portée de coup) devant le bloc visé : rien n'est
+        // cassé ni posé derrière lui (« je ne dois pas pouvoir casser un bloc en tapant un
+        // joueur » ; pas non plus le mur derrière un écran devant lequel il est).
+        // (La Foudre de Zeus en main, le clic la lance quand même, plus bas : elle tombe sur
+        // lui.)
+        let devant = self.corps_devant(hit.as_ref().map_or(REACH, |h| h.distance));
+        if devant.is_some() && !zeus {
+            if !keys.held(input, Action::Attack) {
+                self.punch_latch = false;
+            }
+            return;
         }
         // (v247) « Quand je tape Pistache, ça casse le bloc derrière » : frappé, le PNJ bondit
         // hors de la vue, et le clic encore tenu cassait le bloc qu'il cachait. Tant que le
@@ -9008,6 +9290,17 @@ impl Session {
                     *expires,
                     permit.clone(),
                 ),
+                // (v353) Les OP du serveur (à l'arrivée, et quand ils changent) : ils se
+                // servent de tous les écrans et peuvent les retirer.
+                Event::Ops(list) => {
+                    let mut l: Vec<String> = list.iter().take(256).map(|o| o.to_lowercase()).collect();
+                    l.sort_unstable();
+                    l.dedup();
+                    if l != self.ops {
+                        log::info!("construction : OP du serveur : {}", l.join(", "));
+                        self.ops = l;
+                    }
+                }
                 // (v328) La graine du monde : ce qui vaut pour nous (à l'arrivée, quand un OP
                 // la verrouille ou non, ou qu'on devient OP ou qu'on ne l'est plus).
                 Event::SeedLock {
@@ -12805,6 +13098,14 @@ impl Session {
                 [0.0, 0.0, 0.0, 0.45],
             );
             ui.text(x, y, s, [1.0, 0.85, 0.35, 1.0], t);
+        }
+        // (v353) Le mot sous le réticule : le volume de l'écran visé (flèches haut et bas).
+        if let Some((t, left)) = &self.screen_note {
+            let a = (left / 0.3).clamp(0.0, 1.0);
+            let tw = Ui::text_width(t, s);
+            let (x, y) = ((size.0 - tw) / 2.0, size.1 / 2.0 + 14.0 * s);
+            ui.rect(x - 3.0 * s, y - 2.0 * s, tw + 6.0 * s, 12.0 * s, [0.0, 0.0, 0.0, 0.45 * a]);
+            ui.text(x, y, s, [1.0, 1.0, 1.0, a], t.clone());
         }
         self.chat.draw(ui, size);
     }

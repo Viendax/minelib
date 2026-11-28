@@ -10,8 +10,8 @@
 
   En haut, les boutons qui étaient dans le coin de l'écran : Google, (v291) Twitch, retour,
   suivant (pas YouTube : il a son bouton de recherche plus bas). Puis « Chercher une vidéo
-  sur » YouTube, Dailymotion, Vimeo (la recherche à côté, ✕ pour la fermer), puis la playlist
-  (en ligne).
+  sur » YouTube, Dailymotion, Vimeo (la recherche à côté, ✕ pour la fermer ; (v353) un clic
+  sur un site le recharge toujours, même s'il y est déjà), puis la playlist (en ligne).
 
   (v291) La playlist entière : les vidéos déjà vues (au-dessus : on remonte pour les voir),
   celle en cours, celles à suivre. Un clic sur une vidéo la lance ; ▲ ▼ la montent ou la
@@ -39,7 +39,10 @@ body{box-sizing:border-box;padding:16px 14px;border-right:1px solid #272727;
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .rang button:disabled{opacity:.35;cursor:default}
 .rang button.actif{background:#f1f1f1;color:#0f0f0f;border-color:#f1f1f1;font-weight:600}
-#nav .fl{flex:none;width:40px;padding:9px 0;font-size:16px}
+/* (v353) Les flèches au centre de leur bouton, un peu plus grandes : dessinées (une flèche
+   de la police n'est jamais tout à fait au milieu). */
+#nav .fl{flex:none;width:46px;padding:0;display:flex;align-items:center;justify-content:center}
+#nav .fl svg{width:22px;height:22px;display:block}
 #twitch{color:#bf94ff}
 #ferme{flex:none!important;width:36px;padding:9px 0!important;display:none}
 body.cote #ferme{display:block}
@@ -78,7 +81,11 @@ h2{font-size:18px;margin:4px 4px 12px;flex:none}
 <body>
 <div class="rang" id="nav"><button id="google">🔍 Google</button><button
 id="twitch">Twitch</button><button id="retour" class="fl" title="Page précédente"
-disabled>←</button><button id="suivant" class="fl" title="Page suivante" disabled>→</button></div>
+disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"
+stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5M11 5l-7 7 7 7"/></svg></button><button
+id="suivant" class="fl" title="Page suivante" disabled><svg viewBox="0 0 24 24" fill="none"
+stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"
+aria-hidden="true"><path d="M5 12h14M13 5l7 7-7 7"/></svg></button></div>
 <div class="titre">Chercher une vidéo sur</div>
 <div class="rang" id="sites"><button data-s="yt">YouTube</button><button
 data-s="dm">Dailymotion</button><button data-s="vm">Vimeo</button><button id="ferme"

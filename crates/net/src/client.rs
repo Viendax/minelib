@@ -488,6 +488,9 @@ pub enum Event {
         left: f32,
         fixed: bool,
     },
+    /// (v353) Les OP du serveur de construction où l'on est, créateur compris, en minuscules
+    /// (voir `Response::Ops`).
+    Ops(Vec<String>),
     /// (v328) La graine du monde du serveur de construction : verrouillée, et ce que ce
     /// joueur peut en faire (voir `Response::SeedLock`). (v330) `seed` : la graine, à qui
     /// peut la voir (0 sinon, ou si le relais ne la connaît pas).
@@ -1656,6 +1659,11 @@ impl Worker {
             }
             Response::WorldsForgotten { worlds } => {
                 self.emit(Event::WorldsForgotten(worlds));
+                return;
+            }
+            // (v353) Les OP du serveur de construction où l'on est.
+            Response::Ops { ops } => {
+                self.emit(Event::Ops(ops));
                 return;
             }
             Response::RelayLevel { level } => {

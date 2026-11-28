@@ -17,7 +17,10 @@
 /// cadre de son lecteur : l'état (temps, lecture, pub, fin, vidéo) se lit par l'API
 /// officielle que le site donne à la page (`window.dailymotion.getPlayer()`, `getState`,
 /// évènements `video_end`/`video_start`) ; vérifié dans Chromium sur le site (fin : écran de
-/// fin 6 s, puis le site passe tout seul à une autre vidéo).
+/// fin 6 s, puis le site passe tout seul à une autre vidéo). (v353) Le temps à la
+/// milliseconde, la durée de la vidéo (`d`) et l'heure où l'état a été pris (`n`,
+/// `Date.now()`) : le jeu sait exactement de quand il date (l'heure ne compte pas pour savoir
+/// s'il a changé).
 pub const PAGE_JS: &str = r#"(()=>{if(window.top!==window||window.__minelib)return;window.__minelib=1;
 const dit=s=>{try{window.chrome.webview.postMessage(s);}catch(e){}};
 
@@ -95,11 +98,13 @@ if(!dmOn&&x.on&&D.events){dmOn=true;try{x.on(D.events.VIDEO_END,()=>{dmFin=true;
 return x.getState();}).then(st=>{dmS=st;dmQ=Date.now();}).catch(()=>{});}
 if(SH()&&v&&!v.paused&&v.duration>3){const c=v.currentTime;if(der>v.duration-1.5&&c<1.5)fin=Date.now();der=c;}
 let i='';try{if(mp&&mp.getVideoData)i=mp.getVideoData().video_id||'';}catch(e){}
-let o={u:location.href,t:v?Math.round(v.currentTime*10)/10:-1,p:v?v.paused:true,a:!!document.querySelector('.ad-showing')||pubShort(),w:attend(),i:i,e:!!(v&&v.ended)||Date.now()-fin<1600};
-if(!v&&dmS&&Date.now()-dmQ<2000){o.t=Math.round((dmS.videoTime||0)*10)/10;o.p=!(dmS.playerIsPlaying||dmS.playerIsBuffering);
-o.a=!!dmS.adIsPlaying;o.e=dmFin||!!dmS.playerIsReplayScreen;o.i=dmS.videoId&&/^[A-Za-z0-9]{5,12}$/.test(dmS.videoId)?'dm:'+dmS.videoId:'';}
+let du=-1;try{du=mp&&mp.getDuration?+mp.getDuration():(v?+v.duration:-1);}catch(e){}
+let o={u:location.href,t:v?Math.round(v.currentTime*1000)/1000:-1,p:v?v.paused:true,a:!!document.querySelector('.ad-showing')||pubShort(),w:attend(),i:i,e:!!(v&&v.ended)||Date.now()-fin<1600,d:du>0&&isFinite(du)?Math.round(du*1000)/1000:-1};
+if(!v&&dmS&&Date.now()-dmQ<2000){o.t=Math.round((dmS.videoTime||0)*1000)/1000;o.p=!(dmS.playerIsPlaying||dmS.playerIsBuffering);
+o.a=!!dmS.adIsPlaying;o.e=dmFin||!!dmS.playerIsReplayScreen;o.i=dmS.videoId&&/^[A-Za-z0-9]{5,12}$/.test(dmS.videoId)?'dm:'+dmS.videoId:'';
+o.d=dmS.videoDuration>0?Math.round(dmS.videoDuration*1000)/1000:-1;o.t=Math.round((o.t+(o.p?0:(Date.now()-dmQ)/1000))*1000)/1000;}
 const st=JSON.stringify(o);
-if(st!==s){s=st;dit('__minelib_state__'+st);}},500);})();"#;
+if(st!==s){s=st;o.n=Date.now();dit('__minelib_state__'+JSON.stringify(o));}},500);})();"#;
 
 /// Dit si la page peut défiler sous la souris (la molette ne va à l'écran que si elle y
 /// sert).

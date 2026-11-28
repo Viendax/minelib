@@ -569,6 +569,17 @@ impl Bindings {
         self.keys[Self::index(a)] = None;
     }
 
+    /// (v353) La touche `k` sert-elle à une action du jeu dans ce mode (onglet FPS avec
+    /// `fps`, sinon Build ; les actions communes dans les deux) ? Les flèches et Entrée ne vont
+    /// à la vidéo d'un écran que si le joueur ne les a pas données au jeu.
+    pub fn uses(&self, k: KeyCode, fps: bool) -> bool {
+        let mode = if fps { Group::Fps } else { Group::Build };
+        Action::ALL
+            .iter()
+            .zip(&self.keys)
+            .any(|(a, b)| *b == Some(Bind::Key(k)) && a.group().overlaps(mode))
+    }
+
     pub fn held(&self, input: &Input, a: Action) -> bool {
         self.get(a)
             .filter(|k| !self.muted(*k))

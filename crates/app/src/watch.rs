@@ -180,6 +180,11 @@ enum Msg {
     /// (v293) Une pub passe (`on`), ou est finie, chez celui qui l'envoie, sur le Short
     /// `video` de l'écran `screen` : tant qu'elle passe, les autres attendent.
     Pub { screen: u32, video: String, on: bool },
+    /// (v353) À celui qui a posé l'écran `screen` : celui qui l'envoie (son ami, ou un OP du
+    /// serveur) veut le retirer. Il vérifie lui-même qui c'est (ses amis, les OP), puis le
+    /// retire comme s'il l'avait cassé (ce qu'il lâche tombe là). Ajouté au bout : un jeu
+    /// d'avant ne sait pas le lire et l'ignore.
+    Casse { screen: u32 },
 }
 
 /// Ce qu'il faut faire à la page d'un écran pour l'amener à la vidéo partagée.
@@ -211,7 +216,26 @@ pub struct Page {
     /// (v253) La file que montre la page du lecteur (numéros séparés par des virgules) ;
     /// `None` : la page n'en montre pas (ce n'est pas le lecteur).
     pub file: Option<String>,
+    /// (v353) Durée de la vidéo (secondes) ; 0 : pas connue.
+    pub d: f32,
+    /// (v353) L'heure de la page quand elle a pris ce temps (`Date.now()`, millisecondes) :
+    /// le jeu sait à la milliseconde depuis quand il date (même horloge, même PC).
+    pub n: Option<f64>,
 }
+
+/// (v353) Une page amenée au temps partagé plus de `RECALE_MAX` fois en
+/// `RECALE_FENETRE_S` secondes (elle n'arrive pas à suivre, ou un lecteur qui repart de
+/// zéro) : on la laisse `ABANDON_S` secondes sans plus la recaler.
+const RECALE_MAX: u32 = 3;
+const RECALE_FENETRE_S: f32 = 20.0;
+const ABANDON_S: f32 = 30.0;
+/// (v353) À moins de tant de la fin (secondes), la vidéo partagée est finie : rien n'y
+/// ramène plus une page (un lecteur relancé à la fin repart de zéro).
+const FIN_S: f32 = 0.5;
+/// (v353) Les écrans d'un joueur toujours là (vu près de nous) restent tant de secondes sans
+/// nouvelle annonce (une annonce perdue, un jeu qui charge) : sa page ne se ferme pas, et ne
+/// se rouvre donc pas sur une pub.
+const PRESENT_EXPIRE_S: f32 = 60.0;
 
 /// Vidéo partagée d'un écran, telle qu'on la connaît ici.
 struct Track {
@@ -240,16 +264,87 @@ struct Track {
     pub_dans: f32,
     /// (v293) Notre page attend la fin de la pub d'un autre (Short en pause, temps arrêté).
     en_attente: bool,
+    /// (v353) Durée de la vidéo, dite par la page quand elle la montre (0 : pas connue), et
+    /// de quelle vidéo : le temps partagé s'arrête à la fin, jamais au-delà.
+    duree: f32,
+    duree_de: String,
+    /// (v353) La première durée dite pour cette vidéo : une durée qui grandit (un direct, dont
+    /// la « durée » est le temps écoulé depuis son début) n'est pas une fin.
+    duree0: f32,
+    /// (v353) Recalages de la page depuis le début de la fenêtre (et ce qu'il en reste), et
+    /// le temps sans plus la recaler (voir `RECALE_MAX`).
+    recale_n: u32,
+    recale_fenetre: f32,
+    abandon: f32,
 }
 
 impl Track {
+    /// (v353) Une vidéo partagée connue ici, rien encore d'amené dans la page.
+    fn new(video: Video) -> Self {
+        Track {
+            video,
+            age: 0.0,
+            applied: None,
+            applied_video: None,
+            settle: 0.0,
+            corrected: CORRECT_S,
+            guess: false,
+            fine: false,
+            seul: true,
+            arrivant: false,
+            pub_dite: false,
+            pub_dans: 0.0,
+            en_attente: false,
+            duree: 0.0,
+            duree_de: String::new(),
+            duree0: 0.0,
+            recale_n: 0,
+            recale_fenetre: 0.0,
+            abandon: 0.0,
+        }
+    }
+
+    /// (v353) Durée de la vidéo partagée, si sa page l'a dite (0 sinon, ou un direct : sa
+    /// durée grandit).
+    fn duree(&self) -> f32 {
+        if self.duree_de == self.video.id && (self.duree - self.duree0).abs() <= 2.0 {
+            self.duree
+        } else {
+            0.0
+        }
+    }
+
+    /// Temps de la vidéo partagée maintenant ; (v353) jamais après sa fin.
     fn now(&self) -> f32 {
-        self.video.t + if self.video.paused { 0.0 } else { self.age }
+        let t = self.video.t + if self.video.paused { 0.0 } else { self.age };
+        match self.duree() {
+            d if d > 0.0 => t.min(d),
+            _ => t,
+        }
+    }
+
+    /// (v353) La vidéo partagée est-elle au bout (finie pour tous) ?
+    fn au_bout(&self) -> bool {
+        let d = self.duree();
+        d > 0.0 && self.now() >= d - FIN_S
     }
 
     fn at_now(&self) -> Video {
+        self.at(0.0)
+    }
+
+    /// (v353) La vidéo partagée telle qu'elle sera dans `plus` secondes (un message qui part :
+    /// le temps qu'il arrive), jamais après sa fin.
+    fn at(&self, plus: f32) -> Video {
+        let mut t = self.now();
+        if !self.video.paused {
+            t += plus;
+            if self.duree() > 0.0 {
+                t = t.min(self.duree());
+            }
+        }
         Video {
-            t: self.now().min(MAX_T),
+            t: t.clamp(0.0, MAX_T),
             ..self.video.clone()
         }
     }
@@ -292,7 +387,23 @@ pub struct Party {
     /// joueurs dont les parties comptent depuis des origines différentes parlent des mêmes
     /// écrans).
     origin: [i32; 3],
+    /// (v353) Le temps qu'un message met à partir d'ici jusqu'au relais (la moitié de l'aller
+    /// et retour, secondes) : ajouté au temps d'une vidéo qui part, et compté à une vidéo
+    /// reçue (le relais jusqu'ici) ; chacun compte sa moitié du chemin.
+    latence: f32,
+    /// (v353) L'heure (millisecondes, `Date.now()` des pages) de cette image : l'âge exact de
+    /// ce que disent les pages (`Page::n`).
+    horloge_ms: Option<f64>,
+    /// (v353) Demandes de retirer un de nos écrans (son numéro ici), et de qui : le jeu
+    /// vérifie que c'est un ami ou un OP (voir `take_casses`).
+    casses: Vec<(String, u32)>,
+    /// (v353) Écrans d'un autre dont on a demandé le retrait : cachés ici le temps qu'il
+    /// réponde (il les retire de son annonce), et revenus s'il ne le fait pas.
+    cachees: HashMap<u32, f32>,
 }
+
+/// (v353) Un écran dont on a demandé le retrait reste caché tant de secondes au plus.
+const CACHE_S: f32 = 3.0;
 
 /// (v318) L'écran `s` (compté depuis `origin`) à sa place absolue, sur la carte bouclée : ce
 /// qui part sur le réseau ; son numéro (`Placed::id`) est celui que tous connaissent.
@@ -336,12 +447,50 @@ impl Party {
             out: Vec::new(),
             attentes: HashMap::new(),
             origin: [0; 3],
+            latence: 0.0,
+            horloge_ms: None,
+            casses: Vec::new(),
+            cachees: HashMap::new(),
         }
     }
 
     /// (v318) La partie compte depuis `origin` (`World::origin_blocks`).
     pub fn set_origin(&mut self, origin: [i32; 3]) {
         self.origin = origin;
+    }
+
+    /// (v353) L'aller et retour jusqu'au relais (millisecondes, `BuildNet::ping`) : un
+    /// message met la moitié pour y aller, la moitié pour en revenir chez celui qui le reçoit.
+    pub fn set_ping(&mut self, ms: u32) {
+        self.latence = (ms.min(5000) as f32 / 2000.0).max(0.0);
+    }
+
+    /// (v353) L'heure de cette image (millisecondes depuis 1970, l'horloge des pages).
+    pub fn set_horloge(&mut self, ms: f64) {
+        self.horloge_ms = Some(ms);
+    }
+
+    /// (v353) Demande à `owner` de retirer son écran `id` (un de ceux qu'on voit de lui) :
+    /// on est son ami, ou OP. Il est caché ici le temps qu'il réponde.
+    pub fn casse(&mut self, owner: &str, id: u32) {
+        let o = self.origin;
+        let Some(s) = self
+            .remote
+            .get(&owner.to_lowercase())
+            .and_then(|r| r.screens.iter().find(|s| s.id() == id))
+            .copied()
+        else {
+            return;
+        };
+        self.cachees.insert(id, 0.0);
+        self.send(vec![owner.to_string()], &Msg::Casse { screen: abs_placed(&s, o).id() });
+        log::info!("regarder ensemble : écran {id} de {owner}, retrait demandé");
+    }
+
+    /// (v353) Les demandes de retirer un de nos écrans reçues depuis la dernière fois : (qui,
+    /// numéro de l'écran ici). Le jeu vérifie que c'est un ami ou un OP avant de le retirer.
+    pub fn take_casses(&mut self) -> Vec<(String, u32)> {
+        std::mem::take(&mut self.casses)
     }
 
     /// (v318) Le numéro, ici, de l'écran dont le numéro absolu (sur le réseau) est `wire` :
@@ -371,6 +520,10 @@ impl Party {
         let mut out = Vec::new();
         for r in owners {
             for s in &r.screens {
+                // (v353) Pas ceux dont on attend le retrait.
+                if self.cachees.contains_key(&s.id()) {
+                    continue;
+                }
                 if out.len() < MAX_REMOTE && ids.insert(s.id()) {
                     out.push((*s, r.owner.clone()));
                 }
@@ -387,17 +540,38 @@ impl Party {
     /// La page de l'écran `id` rapporte son état (`{"u":…,"t":…,"p":…,"a":…,"i":…}`). Un
     /// geste du joueur (vidéo lancée, mise en pause, avancée, changée) devient la vidéo
     /// partagée de l'écran, avec le rang suivant.
-    pub fn observe(&mut self, id: u32, json: &str, me: &str) {
+    ///
+    /// (v353) `peut` : le joueur peut se servir de cet écran (le sien, celui d'un ami, ou il
+    /// est OP). Sinon, ce que fait sa page n'est jamais un geste : elle est ramenée à la vidéo
+    /// partagée (une page passée toute seule à une autre vidéo la rouvre). La suivante de la
+    /// file, quand la vidéo est finie, vient pour tous de qui la voit finir le premier.
+    pub fn observe(&mut self, id: u32, json: &str, me: &str, peut: bool) {
         let Some(page) = parse_page(json) else {
             return;
+        };
+        // (v353) Depuis quand la page a pris ce temps, à la milliseconde (même horloge).
+        let age = match (page.n, self.horloge_ms) {
+            (Some(n), Some(h)) => (((h - n) / 1000.0) as f32).clamp(0.0, 5.0),
+            _ => 0.0,
         };
         let prev = self.pages.insert(
             id,
             Seen {
                 page: page.clone(),
-                age: 0.0,
+                age,
             },
         );
+        // (v353) La durée de la vidéo partagée, quand la page la montre (pas pendant une pub :
+        // c'est alors celle de la pub).
+        if let Some(t) = self.tracks.get_mut(&id) {
+            if page.d > 1.0 && !page.ad && page.video.as_deref() == Some(t.video.id.as_str()) {
+                if t.duree_de != t.video.id {
+                    t.duree0 = page.d.min(MAX_T);
+                }
+                t.duree = page.d.min(MAX_T);
+                t.duree_de.clone_from(&t.video.id);
+            }
+        }
         // (v253) La vidéo partagée est finie ici : la suivante de la file, pour tous.
         if page.ended
             && self.tracks.get(&id).is_some_and(|t| {
@@ -415,7 +589,7 @@ impl Party {
                 && page.t >= 0.0
                 && page.video.as_deref() == Some(t.video.id.as_str())
                 && page.paused == t.video.paused
-                && (t.fine || (page.t - t.now()).abs() <= FINE_S + 0.5);
+                && (t.fine || (page_now(&page, age) - t.now()).abs() <= FINE_S + 0.5);
             if done {
                 t.settle = 0.0;
             }
@@ -428,12 +602,29 @@ impl Party {
         if self.tracks.get(&id).is_some_and(|t| t.en_attente) {
             return;
         }
+        // (v353) Pas le droit de se servir de cet écran : rien de ce que fait la page n'est un
+        // geste. Partie toute seule sur une autre vidéo (lecture automatique), elle rouvre la
+        // vidéo partagée ; le reste (temps, pause) est recalé par `update`.
+        if !peut {
+            if let Some(t) = self.tracks.get_mut(&id) {
+                let ailleurs = page.video.as_ref().is_some_and(|v| *v != t.video.id);
+                if ailleurs && t.applied_video.is_some() {
+                    log::info!(
+                        "regarder ensemble : écran {id}, page partie sur une autre vidéo sans droit : {} rouverte",
+                        t.video.id
+                    );
+                    t.applied = None;
+                    t.applied_video = None;
+                }
+            }
+            return;
+        }
         let track = self.tracks.get(&id);
         let shared = track.map(|t| t.video.id.clone());
         // Vidéo changée ici avant d'en avoir le temps : on le donne dès qu'on l'a.
         if track.is_some_and(|t| t.guess) && page.video == shared && page.t >= 0.0 {
             if let Some(v) = page.video.clone() {
-                self.local(id, v, page.t, page.paused, page.short, me);
+                self.local(id, v, page_now(&page, age), page.paused, page.short, me);
             }
             return;
         }
@@ -470,7 +661,7 @@ impl Party {
                 s.page.video.as_ref() == Some(&v) && !s.page.ad && s.page.t >= 0.0
             });
             if !deja {
-                self.local(id, v, page.t, page.paused, page.short, me);
+                self.local(id, v, page_now(&page, age), page.paused, page.short, me);
             }
             return;
         }
@@ -482,10 +673,19 @@ impl Party {
         if before.as_ref() != Some(&v) || p.ad || p.t < 0.0 || page.t < 0.0 {
             return;
         }
-        let elapsed = if p.paused { 0.0 } else { prev.age };
+        // (v353) Le temps écoulé entre les deux rapports, à la milliseconde quand la page les
+        // date (sinon : depuis le précédent, ici).
+        let elapsed = if p.paused {
+            0.0
+        } else {
+            match (page.n, p.n) {
+                (Some(a), Some(b)) => (((a - b) / 1000.0) as f32).max(0.0),
+                _ => prev.age,
+            }
+        };
         let jumped = page.t > p.t + elapsed + JUMP_FWD_S || page.t < p.t - JUMP_BACK_S;
         if page.paused != p.paused || jumped {
-            self.local(id, v, page.t, page.paused, page.short, me);
+            self.local(id, v, page_now(&page, age), page.paused, page.short, me);
         }
     }
 
@@ -517,46 +717,41 @@ impl Party {
             lus,
         };
         video.rogne();
+        let (duree, duree_de, duree0) = self.duree_connue(id);
         self.tracks.insert(
             id,
             Track {
                 applied: Some((seq, by)),
                 applied_video: Some(video.id.clone()),
-                video,
-                age: 0.0,
-                settle: 0.0,
-                corrected: CORRECT_S,
                 guess: t < 0.0,
-                fine: false,
-                seul: true,
-                arrivant: false,
-                pub_dite: false,
-                pub_dans: 0.0,
-                en_attente: false,
+                duree,
+                duree_de,
+                duree0,
+                ..Track::new(video)
             },
         );
         self.changed.push(id);
     }
 
+    /// (v353) La durée connue de la vidéo de l'écran `id` (pour la garder quand sa vidéo
+    /// partagée est refaite : un geste sur la même vidéo).
+    fn duree_connue(&self, id: u32) -> (f32, String, f32) {
+        self.tracks
+            .get(&id)
+            .map_or((0.0, String::new(), 0.0), |t| (t.duree, t.duree_de.clone(), t.duree0))
+    }
+
     /// (v253) Nouvelle vidéo partagée de l'écran `id` donnée par `me` (rang suivant) : la
     /// page sera amenée à elle par `update`, comme pour une vidéo reçue.
     fn give(&mut self, id: u32, video: Video) {
+        let (duree, duree_de, duree0) = self.duree_connue(id);
         self.tracks.insert(
             id,
             Track {
-                video,
-                age: 0.0,
-                applied: None,
-                applied_video: None,
-                settle: 0.0,
-                corrected: CORRECT_S,
-                guess: false,
-                fine: false,
-                seul: true,
-                arrivant: false,
-                pub_dite: false,
-                pub_dans: 0.0,
-                en_attente: false,
+                duree,
+                duree_de,
+                duree0,
+                ..Track::new(video)
             },
         );
         self.changed.push(id);
@@ -860,9 +1055,12 @@ impl Party {
     /// (v302) La page de l'écran `id` dit-elle que la vidéo partagée est finie ?
     fn fini(&self, id: u32) -> bool {
         let Some(t) = self.tracks.get(&id) else { return false };
-        self.pages
-            .get(&id)
-            .is_some_and(|s| s.page.ended && s.page.video.as_deref() == Some(t.video.id.as_str()))
+        // (v353) Ou la vidéo partagée est au bout (sa durée est connue) : un clic la relance
+        // depuis le début, pas à la fin (le lecteur repartait de zéro, en boucle).
+        t.au_bout()
+            || self.pages.get(&id).is_some_and(|s| {
+                s.page.ended && s.page.video.as_deref() == Some(t.video.id.as_str())
+            })
     }
 
     /// (v253) La même vidéo, au même point, avec une autre file : rien à faire à la page
@@ -963,6 +1161,15 @@ impl Party {
                     log::info!("regarder ensemble : écran {screen}, pub finie chez {from}");
                 }
             }
+            Msg::Casse { screen } => {
+                // (v353) Un des nôtres seulement (le jeu vérifie ensuite qui le demande).
+                let o = self.origin;
+                if let Some(s) = local.iter().find(|s| abs_placed(s, o).id() == screen) {
+                    if !from.is_empty() && from.len() <= 32 && self.casses.len() < 16 {
+                        self.casses.push((from.to_string(), s.id()));
+                    }
+                }
+            }
         }
         true
     }
@@ -974,24 +1181,17 @@ impl Party {
             return;
         }
         let arrivant = v.short && v.t > ARRIVANT_S;
+        // (v353) Le message a mis le temps de venir du relais jusqu'ici (celui qui l'envoie a
+        // compté le sien jusqu'au relais) : la vidéo a déjà avancé d'autant.
+        let latence = self.latence;
         match self.tracks.get_mut(&id) {
             None => {
                 self.tracks.insert(
                     id,
                     Track {
-                        video: v,
-                        age: 0.0,
-                        applied: None,
-                        applied_video: None,
-                        settle: 0.0,
-                        corrected: CORRECT_S,
-                        guess: false,
-                        fine: false,
-                        seul: true,
+                        age: latence,
                         arrivant,
-                        pub_dite: false,
-                        pub_dans: 0.0,
-                        en_attente: false,
+                        ..Track::new(v)
                     },
                 );
             }
@@ -1003,8 +1203,11 @@ impl Party {
                     t.arrivant = arrivant;
                 }
                 t.video = v;
-                t.age = 0.0;
+                t.age = latence;
                 t.guess = false;
+                // (v353) Un geste reçu : on recale de nouveau la page s'il le faut.
+                t.abandon = 0.0;
+                t.recale_n = 0;
             }
             Some(t) => {
                 if t.video.newer_than(&v) && !t.guess && t.corrected >= CORRECT_S {
@@ -1045,13 +1248,30 @@ impl Party {
             t.settle -= dt;
             t.corrected += dt;
             t.pub_dans -= dt;
+            // (v353) Recalages comptés sur une fenêtre ; une page laissée sans recalage.
+            t.abandon = (t.abandon - dt).max(0.0);
+            t.recale_fenetre -= dt;
+            if t.recale_fenetre <= 0.0 {
+                t.recale_n = 0;
+            }
         }
         for p in self.pages.values_mut() {
             p.age += dt;
         }
+        // (v353) Les écrans d'un joueur toujours là restent plus longtemps sans annonce : un
+        // écran qui disparaît ferme sa page, et elle se rouvrait sur une pub à son retour.
         self.remote.retain(|_, r| {
             r.age += dt;
-            r.age < EXPIRE_S
+            // (Là : vu près d'un de ses écrans.)
+            let la = players.iter().any(|(n, pos)| {
+                n.eq_ignore_ascii_case(&r.owner)
+                    && r.screens.iter().any(|s| (center(s) - *pos).length() <= ACCEPT_RANGE)
+            });
+            r.age < EXPIRE_S || (la && r.age < PRESENT_EXPIRE_S)
+        });
+        self.cachees.retain(|_, a| {
+            *a += dt;
+            *a < CACHE_S
         });
         // Écrans montrés : les siens, puis ceux des autres.
         let mut shown: HashMap<u32, (Placed, Option<String>)> =
@@ -1073,10 +1293,11 @@ impl Party {
                     to.push(o.clone());
                 }
             }
-            // (v318) Le numéro absolu de l'écran (celui que tous connaissent).
+            // (v318) Le numéro absolu de l'écran (celui que tous connaissent). (v353) Au temps
+            // où il arrivera au relais.
             let msg = Msg::Video {
                 screen: abs_placed(s, self.origin).id(),
-                video: t.at_now(),
+                video: t.at(self.latence),
             };
             self.send(to, &msg);
         }
@@ -1084,7 +1305,7 @@ impl Party {
             if let (Some(t), Some((s, _))) = (self.tracks.get(&id), shown.get(&id)) {
                 let msg = Msg::Video {
                     screen: abs_placed(s, self.origin).id(),
-                    video: t.at_now(),
+                    video: t.at(self.latence),
                 };
                 self.send(vec![who], &msg);
             }
@@ -1099,6 +1320,8 @@ impl Party {
         // Pages amenées à la vidéo partagée.
         let mut acts = Vec::new();
         let mut pubs: Vec<(Vec<String>, Msg)> = Vec::new();
+        // (v353) Les scripts sont datés : la page compte le temps qu'ils ont mis à lui venir.
+        let horloge = self.horloge_ms;
         for (&id, t) in self.tracks.iter_mut() {
             let page = self.pages.get(&id).map(|s| &s.page);
             // (v253) La page du lecteur montrait la file de l'écran ; (v289) c'est le volet
@@ -1133,6 +1356,9 @@ impl Party {
             }
             if t.applied.as_ref() != Some(&key) {
                 t.applied = Some(key);
+                // (v353) Un nouveau geste : la page peut de nouveau être recalée.
+                t.abandon = 0.0;
+                t.recale_n = 0;
                 if t.applied_video.as_deref() != Some(t.video.id.as_str()) {
                     // Nouvelle vidéo : ouverte, même si la page était ailleurs.
                     t.applied_video = Some(t.video.id.clone());
@@ -1146,15 +1372,20 @@ impl Party {
                     t.settle = SETTLE_OPEN_S;
                     t.fine = true;
                 } else if let Some(p) = on_it {
-                    // Même vidéo : temps et pause (une page partie ailleurs y reste).
-                    let seek = (p.t < 0.0 || (p.t - t.now()).abs() > FINE_S).then(|| t.now());
+                    // Même vidéo : temps et pause (une page partie ailleurs y reste). (v353)
+                    // Finie ici et au bout pour tous : rien (relancée, elle repartirait de zéro).
+                    if p.ended && t.au_bout() {
+                        continue;
+                    }
+                    let p_now = page_now(p, page_age);
+                    let seek = (p.t < 0.0 || (p_now - t.now()).abs() > FINE_S).then(|| t.now());
                     log::info!(
                         "regarder ensemble : écran {id}, geste de {} ({}{})",
                         t.video.by,
                         if t.video.paused { "pause" } else { "lecture" },
-                        seek.map_or(String::new(), |s| format!(", page à {:.1} s amenée à {s:.1} s", p.t))
+                        seek.map_or(String::new(), |s| format!(", page à {p_now:.1} s amenée à {s:.1} s"))
                     );
-                    acts.push(Act::Eval(id, control_js(seek, t.video.paused)));
+                    acts.push(Act::Eval(id, control_js_at(seek, t.video.paused, horloge)));
                     t.settle = SETTLE_EVAL_S;
                 }
                 continue;
@@ -1171,13 +1402,15 @@ impl Party {
                         t.now()
                     );
                     if let Some(p) = on_it.filter(|p| !p.ad || !attente) {
-                        let seek = (p.t < 0.0 || (p.t - t.now()).abs() > FINE_S).then(|| t.now());
-                        acts.push(Act::Eval(id, control_js(seek, attente || t.video.paused)));
+                        let p_now = page_now(p, page_age);
+                        let seek = (p.t < 0.0 || (p_now - t.now()).abs() > FINE_S).then(|| t.now());
+                        acts.push(Act::Eval(id, control_js_at(seek, attente || t.video.paused, horloge)));
                         t.settle = SETTLE_EVAL_S;
                     }
                 } else if let Some(p) = on_it.filter(|p| attente && !p.paused && !p.ad && t.settle <= 0.0) {
-                    let seek = (p.t < 0.0 || (p.t - t.now()).abs() > FINE_S).then(|| t.now());
-                    acts.push(Act::Eval(id, control_js(seek, true)));
+                    let p_now = page_now(p, page_age);
+                    let seek = (p.t < 0.0 || (p_now - t.now()).abs() > FINE_S).then(|| t.now());
+                    acts.push(Act::Eval(id, control_js_at(seek, true, horloge)));
                     t.settle = SETTLE_EVAL_S;
                 }
                 continue;
@@ -1195,27 +1428,54 @@ impl Party {
             // qui arrive reçoit le temps où en est vraiment la page.
             if seul {
                 t.video.t = p.t.clamp(0.0, MAX_T);
-                t.video.paused = p.paused;
+                t.video.paused = p.paused || p.ended;
                 t.age = page_age;
                 t.fine = false;
                 continue;
             }
-            let off = (p.t - t.now()).abs();
+            // (v353) Une page finie n'est jamais relancée (un lecteur relancé à la fin repart
+            // de zéro, et le recalage suivant le renvoyait au bout : en boucle) ; et la vidéo
+            // partagée au bout ne ramène plus personne (la page finit d'elle-même).
+            if p.ended || t.au_bout() {
+                continue;
+            }
+            // (v353) Une page qu'on n'arrive pas à garder avec les autres est laissée un
+            // moment (voir `RECALE_MAX`).
+            if t.abandon > 0.0 {
+                continue;
+            }
+            // (v353) Le temps de la page maintenant (elle a avancé depuis qu'elle l'a dit).
+            let p_now = page_now(p, page_age);
+            let off = (p_now - t.now()).abs();
             let limit = if t.fine { FINE_S } else { DRIFT_S };
             t.fine = false;
             if p.paused != t.video.paused || off > limit {
+                if t.recale_fenetre <= 0.0 {
+                    t.recale_fenetre = RECALE_FENETRE_S;
+                }
+                t.recale_n += 1;
+                if t.recale_n > RECALE_MAX {
+                    t.recale_n = 0;
+                    t.abandon = ABANDON_S;
+                    log::warn!(
+                        "regarder ensemble : écran {id}, page recalée plus de {RECALE_MAX} fois en \
+                         {RECALE_FENETRE_S:.0} s : laissée {ABANDON_S:.0} s (page à {p_now:.1} s, \
+                         vidéo partagée à {:.1} s)",
+                        t.now()
+                    );
+                    continue;
+                }
                 let seek = (off > FINE_S).then(|| t.now());
                 // (v213) Chaque recalage est écrit : une coupure entendue se retrouve ici
                 // si elle vient du jeu.
                 log::info!(
-                    "regarder ensemble : écran {id} recalé (page à {:.1} s{}, vidéo partagée à {:.1} s{}){}",
-                    p.t,
+                    "regarder ensemble : écran {id} recalé (page à {p_now:.1} s{}, vidéo partagée à {:.1} s{}){}",
                     if p.paused { " en pause" } else { "" },
                     t.now(),
                     if t.video.paused { " en pause" } else { "" },
                     if seek.is_some() { ", saut" } else { ", sans saut" }
                 );
-                acts.push(Act::Eval(id, control_js(seek, t.video.paused)));
+                acts.push(Act::Eval(id, control_js_at(seek, t.video.paused, horloge)));
                 t.settle = SETTLE_EVAL_S;
             }
         }
@@ -1258,7 +1518,7 @@ impl Party {
                     normal: s.normal,
                     facing: s.facing,
                     size: s.size,
-                    video: self.tracks.get(&s.id()).map(Track::at_now),
+                    video: self.tracks.get(&s.id()).map(|t| t.at(self.latence)),
                 })
                 .collect();
             let msg = Msg::Screens(list);
@@ -1451,13 +1711,37 @@ pub fn is_player(url: &str) -> bool {
         .is_some_and(|r| r.is_empty() || r.starts_with('?') || r.starts_with('#'))
 }
 
+/// (v353) Le temps de la page maintenant : ce qu'elle a dit il y a `age` secondes, plus ce
+/// qu'elle a avancé depuis si elle joue.
+fn page_now(p: &Page, age: f32) -> f32 {
+    if p.paused || p.ended || p.t < 0.0 {
+        p.t
+    } else {
+        p.t + age
+    }
+}
+
 /// Script qui met la vidéo de la page au temps `seek` (s'il y en a un) et en pause ou en
 /// lecture (v210 : la page du lecteur, qui ne lance la lecture que si elle en a le droit ;
-/// sinon le lecteur du site de YouTube, ou la balise vidéo).
+/// sinon le lecteur du site de YouTube, ou la balise vidéo). (v353) Sans date : les essais.
+#[cfg(test)]
 pub fn control_js(seek: Option<f32>, paused: bool) -> String {
-    let seek = seek.map_or(String::new(), |t| {
-        format!("if(p&&p.seekTo)p.seekTo({t:.1},true);else if(d)d.seek({t:.1});else if(v)v.currentTime={t:.1};")
-    });
+    control_js_at(seek, paused, None)
+}
+
+/// (v353) Le même, daté de `ms` (l'heure du jeu, `Date.now()` des pages) : en lecture, la
+/// page ajoute au temps voulu ce qu'a mis le script à lui venir (une image du jeu bloquée,
+/// le navigateur occupé), à la milliseconde. Jamais au-delà de la fin : une vidéo finie
+/// n'est pas relancée (un lecteur relancé à sa fin repart de zéro), un temps trop loin va
+/// juste avant la fin.
+pub fn control_js_at(seek: Option<f32>, paused: bool, ms: Option<f64>) -> String {
+    let seek = seek.map_or("let T=null;".to_string(), |t| format!("let T={t:.3};"));
+    let retard = match ms {
+        Some(m) if !paused => {
+            format!("if(T!==null)T+=Math.min(5,Math.max(0,(Date.now()-{m:.0})/1000));")
+        }
+        _ => String::new(),
+    };
     let play = if paused {
         "if(p&&p.pauseVideo)p.pauseVideo();else if(d)d.pause();else if(v)v.pause();"
     } else {
@@ -1466,10 +1750,18 @@ pub fn control_js(seek: Option<f32>, paused: bool) -> String {
     // (v302) Sur le site de Dailymotion, la vidéo est dans un cadre à part (son lecteur) : la
     // page n'a pas de balise vidéo. On passe par l'API officielle du lecteur, que le site
     // donne à la page (`window.dailymotion.getPlayer()`) : sans elle, la pause ne marchait pas.
+    // (v353) La durée et la fin : le lecteur (`__mlb`), celui du site de YouTube
+    // (`getDuration`, `getPlayerState` 0 : finie), la balise vidéo.
     format!(
         "(()=>{{const p=window.__mlb||document.getElementById(location.pathname.startsWith('/shorts/')?'shorts-player':'movie_player');\
          const v=(p&&p.querySelector&&p.querySelector('video'))||document.querySelector('video');\
-         const go=d=>{{{seek}{play}}};const D=window.dailymotion;\
+         const go=d=>{{{seek}{retard}let du=-1,fin=false;\
+         try{{if(p&&p.getDuration)du=+p.getDuration();else if(v)du=+v.duration;}}catch(e){{}}\
+         try{{fin=!!((p&&p.fini&&p.fini())||(p&&p.getPlayerState&&p.getPlayerState()===0)||(v&&v.ended));}}catch(e){{}}\
+         let saute=false;if(T!==null&&du>0&&isFinite(du)&&T>du-0.5){{if(fin){{T=null;saute=true;}}else T=Math.max(0,du-0.3);}}\
+         if(T===null&&fin)saute=true;\
+         if(T!==null){{if(p&&p.seekTo)p.seekTo(T,true);else if(d)d.seek(T);else if(v)v.currentTime=T;}}\
+         if(!saute){{{play}}}}};const D=window.dailymotion;\
          if(!(p&&p.pauseVideo)&&D&&D.getPlayer&&/(^|\\.)dailymotion\\.com$/.test(location.hostname))D.getPlayer().then(go).catch(()=>{{}});else go(null);}})()"
     )
 }
@@ -1493,6 +1785,11 @@ pub fn parse_page(json: &str) -> Option<Page> {
         /// (v293) Le Short attend le regard pour démarrer (pas une pub).
         #[serde(default)]
         w: bool,
+        /// (v353) Durée de la vidéo, et l'heure de la page quand elle a pris le temps.
+        #[serde(default)]
+        d: Option<f64>,
+        #[serde(default)]
+        n: Option<f64>,
     }
     let r: Raw = serde_json::from_str(json).ok()?;
     let video = video_of(&r.u);
@@ -1513,6 +1810,11 @@ pub fn parse_page(json: &str) -> Option<Page> {
         short,
         ended: r.e,
         file: r.f,
+        d: r
+            .d
+            .filter(|d| d.is_finite() && *d > 0.0 && *d <= MAX_T as f64)
+            .map_or(0.0, |d| d as f32),
+        n: r.n.filter(|n| n.is_finite() && *n > 0.0),
     })
 }
 
@@ -1583,8 +1885,21 @@ mod tests {
                 short: false,
                 ended: false,
                 file: None,
+                d: 0.0,
+                n: None,
             }
         );
+        // (v353) La durée et l'heure de la page.
+        let p = parse_page(&format!(
+            r#"{{"u":"https://www.youtube.com/watch?v={X}","t":12.5,"p":false,"d":469.8,"n":1764323456789.5}}"#
+        ))
+        .unwrap();
+        assert_eq!((p.d, p.n), (469.8, Some(1764323456789.5)));
+        let p = parse_page(&format!(
+            r#"{{"u":"https://www.youtube.com/watch?v={X}","t":1,"p":false,"d":-3,"n":0}}"#
+        ))
+        .unwrap();
+        assert_eq!((p.d, p.n), (0.0, None));
         // (v246) Un Short du site.
         let p = parse_page(&format!(
             r#"{{"u":"https://www.youtube.com/shorts/{X}","t":3,"p":false,"a":false,"i":"{X}"}}"#
@@ -1609,14 +1924,23 @@ mod tests {
     fn script_de_controle() {
         // (v302) Sur le site de Dailymotion : l'API de son lecteur.
         let js = control_js(Some(3.0), true);
-        assert!(js.contains("d.seek(3.0)") && js.contains("d.pause()"));
+        assert!(js.contains("let T=3.000;") && js.contains("d.seek(T)") && js.contains("d.pause()"));
         assert!(js.contains(r"/(^|\.)dailymotion\.com$/.test(location.hostname)"), "{js}");
         let js = control_js(Some(12.0), true);
-        assert!(js.contains("seekTo(12.0,true)") && js.contains("pauseVideo"));
+        assert!(js.contains("seekTo(T,true)") && js.contains("pauseVideo"));
         let js = control_js(None, false);
-        assert!(!js.contains("seekTo") && js.contains("playVideo"));
+        assert!(js.contains("let T=null;") && js.contains("playVideo"));
         assert!(!js.contains('\n'));
         assert!(js.contains("window.__mlb||"));
+        // (v353) Daté : en lecture, la page ajoute le temps que le script a mis à venir ; en
+        // pause, rien à ajouter.
+        let js = control_js_at(Some(12.0), false, Some(1_764_323_456_789.0));
+        assert!(js.contains("Date.now()-1764323456789"), "{js}");
+        assert!(!control_js_at(Some(12.0), true, Some(1.0)).contains("Date.now()"));
+        // (v353) Jamais au-delà de la fin ; finie, elle n'est pas relancée.
+        assert!(js.contains("T>du-0.5") && js.contains("if(fin){T=null;saute=true;}"), "{js}");
+        assert!(js.contains("if(T===null&&fin)saute=true;") && js.contains("if(!saute)"));
+        assert!(js.contains("p.fini&&p.fini()") && js.contains("getPlayerState()===0"));
     }
 
     /// Une page de navigateur simulée : ouvre les vidéos, avance, obéit aux scripts.
@@ -1630,6 +1954,12 @@ mod tests {
         report_in: f32,
         last: String,
         ended: bool,
+        /// (v353) Durée des vidéos (0 : sans fin), dite dans les rapports. Comme YouTube :
+        /// au bout, finie et en pause ; menée plus loin que la fin, finie ; relancée finie,
+        /// elle repart de zéro.
+        duree: f32,
+        /// (v353) Scripts reçus (pour compter les recalages).
+        evals: usize,
     }
 
     impl FakePage {
@@ -1644,6 +1974,8 @@ mod tests {
                 report_in: 0.0,
                 last: String::new(),
                 ended: false,
+                duree: 0.0,
+                evals: 0,
             }
         }
 
@@ -1659,10 +1991,30 @@ mod tests {
                     self.ended = false;
                 }
                 Act::Eval(_, js) => {
-                    if let Some(s) = js.split("seekTo(").nth(1) {
-                        self.t = s.split(',').next().unwrap().parse().unwrap();
+                    self.evals += 1;
+                    let seek = js
+                        .split("let T=")
+                        .nth(1)
+                        .and_then(|s| s.split(';').next())
+                        .and_then(|v| v.parse::<f32>().ok());
+                    if let Some(t) = seek {
+                        if self.duree > 0.0 && t >= self.duree {
+                            self.t = self.duree;
+                            self.ended = true;
+                        } else {
+                            self.t = t;
+                            self.ended = false;
+                        }
                     }
-                    self.paused = js.contains("pauseVideo()");
+                    if js.contains("pauseVideo()") {
+                        self.paused = true;
+                    } else {
+                        if self.ended {
+                            self.t = 0.0;
+                            self.ended = false;
+                        }
+                        self.paused = false;
+                    }
                 }
             }
         }
@@ -1683,6 +2035,11 @@ mod tests {
                 self.stall -= dt;
             } else if !self.paused && self.t >= 0.0 {
                 self.t += dt;
+                if self.duree > 0.0 && self.t >= self.duree {
+                    self.t = self.duree;
+                    self.ended = true;
+                    self.paused = true;
+                }
             }
             self.report_in -= dt;
             if self.report_in > 0.0 {
@@ -1691,8 +2048,13 @@ mod tests {
             self.report_in = 0.5;
             let ad = self.ad > 0.0;
             let t = if ad { 3.0 } else { self.t };
+            let d = if self.duree > 0.0 && self.t >= 0.0 {
+                format!(r#","d":{}"#, self.duree)
+            } else {
+                String::new()
+            };
             let r = format!(
-                r#"{{"u":"{}","t":{:.1},"p":{},"a":{ad},"e":{}}}"#,
+                r#"{{"u":"{}","t":{:.1},"p":{},"a":{ad},"e":{}{d}}}"#,
                 self.url,
                 (t * 10.0).round() / 10.0,
                 self.paused,
@@ -1718,6 +2080,13 @@ mod tests {
         pages: HashMap<u32, FakePage>,
         /// (v318) L'origine de sa partie : ses places (`pos`, `local`) en comptent.
         origin: [i32; 3],
+        /// (v353) Il peut se servir des écrans (sinon sa page ne donne aucun geste) ; son jeu
+        /// est arrêté (plus rien de lui : ni annonce ni geste) ; son pas de temps.
+        peut: bool,
+        gele: bool,
+        pas: f32,
+        /// (v353) Ce que ses pages ont dit depuis sa dernière image (lu à la suivante).
+        rapports: Vec<(u32, String)>,
     }
 
     impl Player {
@@ -1729,6 +2098,10 @@ mod tests {
                 party: Party::new(),
                 pages: HashMap::new(),
                 origin: [0; 3],
+                peut: true,
+                gele: false,
+                pas: 0.0,
+                rapports: Vec::new(),
             }
         }
 
@@ -1753,30 +2126,47 @@ mod tests {
 
     fn run(players: &mut [Player], secs: f32) {
         let dt = 0.05;
+        // (v353) Un joueur dont le jeu fait de grosses images (`pas`) n'avance qu'à chacune,
+        // du temps réel écoulé depuis la précédente.
+        let mut attente: Vec<f32> = vec![0.0; players.len()];
         for _ in 0..(secs / dt).round() as usize {
             let seen: Vec<(String, Vec3, [i32; 3])> = players
                 .iter()
                 .map(|p| (p.name.to_string(), p.pos, p.origin))
                 .collect();
             let mut mail = Vec::new();
-            for p in players.iter_mut() {
+            for (k, p) in players.iter_mut().enumerate() {
                 p.party.set_origin(p.origin);
                 let ids = p.shown();
                 p.pages.retain(|id, _| ids.contains(id));
                 for id in &ids {
                     p.pages.entry(*id).or_insert_with(FakePage::new);
                 }
+                // Ses pages avancent toujours (le navigateur ne s'arrête pas avec le jeu) ; ce
+                // qu'elles disent attend sa prochaine image.
                 for id in ids {
                     if let Some(r) = p.page(id).step(dt) {
-                        p.party.observe(id, &r, p.name);
+                        p.rapports.push((id, r));
                     }
+                }
+                if p.gele {
+                    p.rapports.clear();
+                    continue;
+                }
+                attente[k] += dt;
+                if attente[k] + 1e-4 < p.pas {
+                    continue;
+                }
+                let dt_jeu = std::mem::take(&mut attente[k]);
+                for (id, r) in std::mem::take(&mut p.rapports) {
+                    p.party.observe(id, &r, p.name, p.peut);
                 }
                 let others: Vec<(String, Vec3)> = seen
                     .iter()
                     .filter(|s| s.0 != p.name)
                     .map(|s| (s.0.clone(), moved(s.1, s.2, p.origin)))
                     .collect();
-                for a in p.party.update(dt, &p.local, &others) {
+                for a in p.party.update(dt_jeu, &p.local, &others) {
                     let (Act::Open(id, _) | Act::Eval(id, _)) = &a;
                     if let Some(page) = p.pages.get_mut(id) {
                         page.act(&a);
@@ -1945,7 +2335,7 @@ mod tests {
         let page = |v: &str| {
             format!(r#"{{"u":"{}","t":12,"p":false,"a":false,"i":"{v}","e":false}}"#, watch_url(v, 0.0))
         };
-        p.observe(id, &page(a), A);
+        p.observe(id, &page(a), A, true);
         for v in [b, c, d] {
             p.order(id, &format!(r#"{{"clic":"{v}"}}"#), A, false);
         }
@@ -1960,9 +2350,9 @@ mod tests {
         p.update(3.0, &[ecran], &[]);
         assert!(!p.tracks[&id].video.paused);
         let avant = p.tracks[&id].now();
-        p.observe(id, r#"{"u":"https://www.google.com/search?q=chat","t":-1,"p":true,"a":false,"i":"","e":false}"#, A);
+        p.observe(id, r#"{"u":"https://www.google.com/search?q=chat","t":-1,"p":true,"a":false,"i":"","e":false}"#, A, true);
         p.update(5.0, &[ecran], &[]);
-        p.observe(id, r#"{"u":"https://www.twitch.tv/","t":-1,"p":true,"a":false,"i":"","e":false}"#, A);
+        p.observe(id, r#"{"u":"https://www.twitch.tv/","t":-1,"p":true,"a":false,"i":"","e":false}"#, A, true);
         assert_eq!(liste(&p), (s(&[]), a.to_string(), s(&[b, c, d])));
         assert!(p.liste(id).unwrap().pause, "en pause");
         assert!(close(p.tracks[&id].now(), avant, 0.01), "{} / {avant}", p.tracks[&id].now());
@@ -2007,8 +2397,8 @@ mod tests {
         // Une autre vidéo ouverte à la main sur la page : b passe dans les vues.
         p.update(6.0, &[ecran], &[]);
         let x = "xxxxxxxxxxx";
-        p.observe(id, &page(b), A);
-        p.observe(id, &page(x), A);
+        p.observe(id, &page(b), A, true);
+        p.observe(id, &page(x), A, true);
         assert_eq!(liste(&p), (s(&[b]), x.to_string(), s(&[a, c, d])));
         // (v302) × sur celle en cours : la suivante se lance à sa place, sans passer dans les
         // vues ; sans suivante, rien.
@@ -2048,9 +2438,9 @@ mod tests {
                 watch_url(X, 0.0)
             )
         };
-        p.observe(id, &etat(0.0, true, true), A);
+        p.observe(id, &etat(0.0, true, true), A, true);
         assert!(p.liste(id).is_none(), "elle attend le regard");
-        p.observe(id, &etat(0.5, false, false), A);
+        p.observe(id, &etat(0.5, false, false), A, true);
         assert_eq!(p.liste(id).map(|l| l.id), Some(X), "la première vidéo lue est dans la playlist");
         p.update(0.05, &[ecran], &[]);
         // Un clic sur elle : pause, sans recharger la page.
@@ -2059,7 +2449,7 @@ mod tests {
         assert!(p.liste(id).unwrap().pause);
         let acts = p.update(0.05, &[ecran], &[]);
         assert!(matches!(&acts[..], [Act::Eval(_, js)] if js.contains("pauseVideo()")), "{acts:?}");
-        p.observe(id, &etat(0.6, true, false), A);
+        p.observe(id, &etat(0.6, true, false), A, true);
         p.update(2.0, &[ecran], &[]);
         assert!(p.liste(id).unwrap().pause, "toujours en pause");
         // Un autre : reprise.
@@ -2082,29 +2472,29 @@ mod tests {
             format!(r#"{{"u":"{u}","t":{t},"p":{pause},"a":false,"i":"{i}","e":{e}}}"#)
         };
         let lec = watch_url(X, 0.0);
-        p.observe(id, &etat(&lec, X, 1.0, false, false), A);
+        p.observe(id, &etat(&lec, X, 1.0, false, false), A, true);
         p.update(0.05, &[ecran], &[]);
-        p.observe(id, &etat(&lec, X, 200.0, true, true), A);
+        p.observe(id, &etat(&lec, X, 200.0, true, true), A, true);
         let l = p.liste(id).unwrap();
         assert!(l.fini && l.id == X);
         // Finie : un clic la relance depuis le début.
         p.order(id, &format!(r#"{{"bascule":0,"v":"{X}"}}"#), A, false);
         assert!(!p.liste(id).unwrap().pause);
         let acts = p.update(0.05, &[ecran], &[]);
-        assert!(matches!(&acts[..], [Act::Eval(_, js)] if js.contains("seekTo(0.") && js.contains("playVideo()")), "{acts:?}");
+        assert!(matches!(&acts[..], [Act::Eval(_, js)] if js.contains("let T=0.0") && js.contains("playVideo()")), "{acts:?}");
         // Finie sans suivante, puis une vidéo arrive dans la playlist, et le site passe tout
         // seul à une recommandation : c'est la suivante de la playlist qui vient.
         p.update(3.0, &[ecran], &[]);
-        p.observe(id, &etat(&lec, X, 200.0, true, true), A);
+        p.observe(id, &etat(&lec, X, 200.0, true, true), A, true);
         p.tracks.get_mut(&id).unwrap().video.queue.push(Y.to_string());
-        p.observe(id, &etat(&watch_url("rrrrrrrrrrr", 0.0), "rrrrrrrrrrr", 0.0, false, false), A);
+        p.observe(id, &etat(&watch_url("rrrrrrrrrrr", 0.0), "rrrrrrrrrrr", 0.0, false, false), A, true);
         let l = p.liste(id).unwrap();
         assert_eq!((l.lus, l.id), (&[X.to_string()][..], Y));
         // Glisser d'un Short à l'autre : les Shorts vus ne vont pas dans les vues.
         let mut p = Party::new();
         let court = |v: &str| etat(&short_url(v), v, 1.0, false, false);
         for v in [X, Y, "sssssssssss"] {
-            p.observe(id, &court(v), A);
+            p.observe(id, &court(v), A, true);
         }
         let l = p.liste(id).unwrap();
         assert_eq!((l.lus.len(), l.id), (0, "sssssssssss"));
@@ -2139,7 +2529,7 @@ mod tests {
             r#"{{"u":"{}","t":0,"p":true,"a":true,"i":"{X}","e":false,"o":true,"r":true}}"#,
             watch_url(X, 0.0)
         );
-        p.observe(id, &etat, A);
+        p.observe(id, &etat, A, true);
         assert!(p.tracks.get(&id).is_none());
         assert_eq!(p.order(id, &clic(Y), A, true), None);
         let liste = |p: &Party| {
@@ -2159,7 +2549,7 @@ mod tests {
         assert_eq!(liste(&p), (s(&[X, Y]), z.to_string(), s(&[]), false));
         // z finie : w se lance.
         let fin = format!(r#"{{"u":"{}","t":30,"p":true,"a":false,"i":"{z}","e":true}}"#, watch_url(z, 30.0));
-        p.observe(id, &fin, A);
+        p.observe(id, &fin, A, true);
         assert_eq!(p.order(id, &clic(w), A, true), None);
         assert_eq!(liste(&p).1, w);
         // Celle en cours : la page y revient seulement.
@@ -2170,11 +2560,11 @@ mod tests {
         let court = |t: f32, e: bool| {
             format!(r#"{{"u":"{}","t":{t},"p":false,"a":false,"i":"{X}","e":{e}}}"#, short_url(X))
         };
-        p.observe(id, &court(2.0, false), A);
+        p.observe(id, &court(2.0, false), A, true);
         assert!(p.tracks[&id].video.short && !p.tracks[&id].video.paused);
         assert_eq!(p.order(id, &clic(Y), A, true), None);
         assert_eq!(liste(&p), (s(&[]), X.to_string(), s(&[Y]), false));
-        p.observe(id, &court(0.3, true), A);
+        p.observe(id, &court(0.3, true), A, true);
         assert_eq!(liste(&p), (s(&[X]), Y.to_string(), s(&[]), false));
         assert!(!p.tracks[&id].video.short, "la suivante s'ouvre dans le lecteur");
     }
@@ -2304,6 +2694,269 @@ mod tests {
         ps[0].party.screens_changed();
         run(&mut ps, 0.5);
         assert!(ps[1].party.screens(&[]).is_empty());
+    }
+
+    /// Alice et Bob devant l'écran d'Alice, une vidéo de `duree` secondes lancée par Alice et
+    /// suivie par Bob.
+    fn deux_devant(duree: f32) -> (Vec<Player>, u32) {
+        let s = screen_at(0);
+        let id = s.id();
+        let mut ps = vec![
+            Player::new(A, Vec3::new(0.0, 65.0, 6.0)),
+            Player::new(B, Vec3::new(3.0, 65.0, 8.0)),
+        ];
+        ps[0].local.push(s);
+        ps[0].party.screens_changed();
+        run(&mut ps, 1.0);
+        for p in ps.iter_mut() {
+            p.page(id).duree = duree;
+        }
+        ps[0].page(id).act(&Act::Open(id, watch_url(X, 0.0)));
+        run(&mut ps, 7.0);
+        assert_eq!(ps[1].page(id).video().as_deref(), Some(X));
+        (ps, id)
+    }
+
+    /// (v353) Le journal du 27/11, 06:35 : la vidéo partagée allait au-delà de la fin (471 s
+    /// pour une vidéo de 469,8 s) ; chaque recalage menait la page au-delà de la fin, le
+    /// lecteur relancé repartait de zéro, et le recalage suivant recommençait : en boucle.
+    /// Maintenant, le temps partagé s'arrête à la fin, et une page finie n'est plus relancée.
+    #[test]
+    fn une_video_finie_ne_repart_pas_en_boucle() {
+        let (mut ps, id) = deux_devant(20.0);
+        // Bob relance la lecture juste avant la fin (comme Foxy à 468 s).
+        ps[1].page(id).t = 18.0;
+        run(&mut ps, 3.0);
+        // Tout le monde arrive au bout, et y reste.
+        run(&mut ps, 15.0);
+        for p in ps.iter_mut() {
+            let name = p.name;
+            let page = p.page(id);
+            assert!(page.ended && page.t >= 19.9, "{name} : page à {} (finie {})", page.t, page.ended);
+        }
+        let evals: Vec<usize> = ps.iter_mut().map(|p| p.page(id).evals).collect();
+        run(&mut ps, 20.0);
+        for (p, avant) in ps.iter_mut().zip(evals) {
+            let name = p.name;
+            let page = p.page(id);
+            assert!(page.ended && page.t >= 19.9, "{name} relancée : page à {}", page.t);
+            assert_eq!(page.evals, avant, "{name} : la page finie a encore été recalée");
+        }
+        // Le temps partagé ne passe pas la fin.
+        assert!(ps[0].party.tracks[&id].now() <= 20.0);
+        // La playlist la dit finie : un clic la relance du début, pour tous.
+        assert!(ps[0].party.liste(id).unwrap().fini);
+        let bascule = format!(r#"{{"bascule":0,"v":"{X}"}}"#);
+        ps[0].party.order(id, &bascule, A, false);
+        run(&mut ps, 4.0);
+        for p in ps.iter_mut() {
+            let name = p.name;
+            let page = p.page(id);
+            assert!(!page.ended && !page.paused && page.t > 1.0 && page.t < 6.0, "{name} : page à {}", page.t);
+        }
+    }
+
+    /// (v353) Une page restée au bout mais qui dit 0 s en pause (sans « finie »), comme dans
+    /// le journal : la vidéo partagée est au bout (sa durée est connue), rien n'y ramène plus.
+    #[test]
+    fn au_bout_une_page_remise_a_zero_n_est_pas_recalee() {
+        let (mut ps, id) = deux_devant(15.0);
+        run(&mut ps, 12.0);
+        assert!(ps[0].party.tracks[&id].au_bout());
+        let page = ps[1].page(id);
+        page.t = 0.0;
+        page.paused = true;
+        page.ended = false;
+        let avant = page.evals;
+        run(&mut ps, 10.0);
+        let page = ps[1].page(id);
+        assert_eq!(page.evals, avant, "page recalée alors que la vidéo est au bout");
+        assert!(page.paused && page.t == 0.0);
+    }
+
+    /// (v353) La fenêtre de Bob est derrière une autre : son jeu ne fait plus qu'une image
+    /// toutes les 0,5 s. Le temps de regarder ensemble est le temps réel : personne n'est
+    /// recalé (avant : le pas d'une image était borné à 0,1 s, la vidéo partagée prenait
+    /// 0,4 s de retard à chaque image, et la page de Bob était ramenée en arrière de 3 s).
+    #[test]
+    fn une_fenetre_lente_ne_recale_personne() {
+        let (mut ps, id) = deux_devant(0.0);
+        run(&mut ps, 5.0);
+        ps[1].pas = 0.5;
+        let evals: Vec<usize> = ps.iter_mut().map(|p| p.page(id).evals).collect();
+        run(&mut ps, 60.0);
+        for (p, avant) in ps.iter_mut().zip(evals) {
+            let name = p.name;
+            assert_eq!(p.page(id).evals, avant, "{name} recalé");
+        }
+        let (a, b) = (ps[0].page(id).t, ps[1].page(id).t);
+        assert!(close(a, b, 0.6), "Alice {a}, Bob {b}");
+    }
+
+    /// (v353) Le temps d'une vidéo qui part compte la moitié de l'aller et retour de celui qui
+    /// l'envoie, et celui qui la reçoit compte la sienne.
+    #[test]
+    fn le_temps_partage_compte_le_chemin_du_message() {
+        let s = screen_at(0);
+        let id = s.id();
+        let mut ps = vec![
+            Player::new(A, Vec3::new(0.0, 65.0, 6.0)),
+            Player::new(B, Vec3::new(3.0, 65.0, 8.0)),
+        ];
+        ps[0].party.set_ping(200);
+        ps[1].party.set_ping(100);
+        ps[0].local.push(s);
+        ps[0].party.screens_changed();
+        run(&mut ps, 1.0);
+        ps[0].page(id).act(&Act::Open(id, watch_url(X, 0.0)));
+        // Seulement le temps qu'Alice donne la vidéo : Bob la reçoit tout de suite ici.
+        run(&mut ps, 2.0);
+        let a = ps[0].party.tracks[&id].now();
+        let b = ps[1].party.tracks[&id].now();
+        // 0,1 s (Alice jusqu'au relais) + 0,05 s (le relais jusqu'à Bob) : Bob compte
+        // 0,15 s d'avance ici, où les messages arrivent sans délai.
+        assert!(close(b - a, 0.15, 0.06), "Alice {a}, Bob {b}");
+    }
+
+    /// (v353) Bob n'a pas le droit de se servir de l'écran d'Alice (ni ami ni OP) : ce que
+    /// fait sa page n'est jamais un geste ; elle est ramenée à la vidéo partagée.
+    #[test]
+    fn sans_droit_la_page_ne_donne_aucun_geste() {
+        let (mut ps, id) = deux_devant(0.0);
+        ps[1].peut = false;
+        let seq = ps[0].party.tracks[&id].video.seq;
+        ps[1].page(id).paused = true;
+        ps[1].page(id).t += 30.0;
+        run(&mut ps, 6.0);
+        assert_eq!(ps[0].party.tracks[&id].video.seq, seq, "le geste de Bob est parti");
+        assert!(!ps[0].page(id).paused);
+        let (a, b) = (ps[0].page(id).t, ps[1].page(id).t);
+        assert!(!ps[1].page(id).paused && close(a, b, 1.5), "Bob pas ramené : Alice {a}, Bob {b}");
+        // Sa page passe toute seule à une autre vidéo : elle rouvre celle de l'écran.
+        ps[1].page(id).act(&Act::Open(id, watch_url(Y, 0.0)));
+        run(&mut ps, 8.0);
+        assert_eq!(ps[1].page(id).video().as_deref(), Some(X));
+        assert_eq!(ps[0].page(id).video().as_deref(), Some(X));
+    }
+
+    /// (v353) Bob (ami d'Alice, ou OP) retire l'écran d'Alice : elle reçoit la demande (c'est
+    /// son jeu qui vérifie qui c'est), et l'écran est caché chez Bob le temps qu'elle réponde.
+    #[test]
+    fn un_ami_demande_le_retrait_d_un_ecran() {
+        let s = screen_at(0);
+        let id = s.id();
+        let mut ps = vec![
+            Player::new(A, Vec3::new(0.0, 65.0, 6.0)),
+            Player::new(B, Vec3::new(3.0, 65.0, 8.0)),
+        ];
+        // (Des origines différentes : le numéro qui part est le numéro absolu.)
+        ps[1].origin = [16, 0, -32];
+        ps[1].pos = moved(ps[1].pos, [0; 3], ps[1].origin);
+        ps[0].local.push(s);
+        ps[0].party.screens_changed();
+        run(&mut ps, 1.0);
+        let chez_bob = ps[1].party.screens(&[]);
+        assert_eq!(chez_bob.len(), 1);
+        let (vu, owner) = chez_bob[0].clone();
+        ps[1].party.casse(&owner, vu.id());
+        assert!(ps[1].party.screens(&[]).is_empty(), "pas caché chez Bob");
+        run(&mut ps, 0.1);
+        assert_eq!(ps[0].party.take_casses(), vec![(B.to_string(), id)]);
+        // Alice ne l'a pas retiré (refusé) : il revient chez Bob.
+        run(&mut ps, 4.0);
+        assert_eq!(ps[1].party.screens(&[]).len(), 1);
+        // Une demande pour un écran qui n'est pas à elle : rien.
+        let autre = Msg::Casse { screen: screen_at(40).id() };
+        let mut data = MAGIC.to_vec();
+        data.extend(minelib_net::game::encode(&autre));
+        let local = ps[0].local.clone();
+        assert!(ps[0].party.receive(B, &data, None, &local));
+        assert!(ps[0].party.take_casses().is_empty());
+    }
+
+    /// (v353) Le jeu d'Alice se fige (il charge) : ses écrans restent chez Bob tant qu'elle
+    /// est là (sa page ne se ferme pas, et ne se rouvre donc pas sur une pub) ; partie, ils
+    /// s'en vont comme avant.
+    #[test]
+    fn l_ecran_d_un_joueur_present_reste_sans_annonce() {
+        let (mut ps, id) = deux_devant(0.0);
+        ps[0].gele = true;
+        run(&mut ps, 20.0);
+        assert_eq!(ps[1].party.screens(&[]).len(), 1, "l'écran d'Alice a disparu");
+        assert_eq!(ps[1].page(id).video().as_deref(), Some(X));
+        // Au-delà d'une minute sans nouvelle, même là : oublié.
+        run(&mut ps, 45.0);
+        assert!(ps[1].party.screens(&[]).is_empty());
+        // Partie (plus vue) : oublié en 6 s, comme avant.
+        let (mut ps, _) = deux_devant(0.0);
+        ps[0].gele = true;
+        ps[0].pos = Vec3::new(5000.0, 65.0, 6.0);
+        run(&mut ps, 7.0);
+        assert!(ps[1].party.screens(&[]).is_empty());
+    }
+
+    /// (v353) Une page qui n'arrive pas à suivre (elle repart sans cesse en arrière) : après
+    /// trois recalages en 20 s, elle est laissée 30 s, puis de nouveau recalée.
+    #[test]
+    fn une_page_qui_ne_suit_pas_est_laissee_un_moment() {
+        let (mut ps, id) = deux_devant(0.0);
+        run(&mut ps, 4.0);
+        let mut recalages = 0;
+        let mut avant = ps[1].page(id).evals;
+        for _ in 0..12 {
+            // La page de Bob repart 6 s en arrière, toutes les 2 s.
+            ps[1].page(id).t = (ps[1].page(id).t - 6.0).max(0.0);
+            ps[1].page(id).stall = 0.0;
+            // (Pas un geste : sa page ne donne rien.)
+            ps[1].peut = false;
+            run(&mut ps, 2.0);
+            let e = ps[1].page(id).evals;
+            recalages += e - avant;
+            avant = e;
+        }
+        assert!(recalages <= RECALE_MAX as usize + 1, "{recalages} recalages en 24 s");
+        assert!(ps[1].party.tracks[&id].abandon > 0.0);
+        run(&mut ps, 30.0);
+        assert!(ps[1].party.tracks[&id].abandon <= 0.0);
+    }
+
+    /// (v353) Un direct : sa « durée » (le temps écoulé depuis son début) grandit ; ce n'est
+    /// pas une fin (ni « Terminée » dans la playlist, ni recalages arrêtés).
+    #[test]
+    fn un_direct_n_est_jamais_fini() {
+        let mut p = Party::new();
+        let s = screen_at(0);
+        let id = s.id();
+        let etat = |t: f32, d: f32| {
+            format!(r#"{{"u":"{}","t":{t},"p":false,"a":false,"i":"{X}","d":{d}}}"#, watch_url(X, 0.0))
+        };
+        p.observe(id, &etat(100.0, 100.4), A, true);
+        p.observe(id, &etat(100.0, 100.4), A, true);
+        assert!(p.tracks[&id].au_bout(), "une vidéo ordinaire au bout");
+        for k in 1..8 {
+            p.update(0.5, &[s], &[]);
+            p.observe(id, &etat(100.0 + k as f32 * 0.5, 100.4 + k as f32 * 0.5), A, true);
+        }
+        assert_eq!(p.tracks[&id].duree(), 0.0);
+        assert!(!p.tracks[&id].au_bout() && !p.liste(id).unwrap().fini);
+    }
+
+    /// (v353) L'âge d'un état de page se compte à la milliseconde par l'heure qu'elle y met.
+    #[test]
+    fn l_age_d_un_etat_vient_de_l_heure_de_la_page() {
+        let mut p = Party::new();
+        let s = screen_at(0);
+        let id = s.id();
+        p.set_horloge(1_000_000.0);
+        let j = format!(r#"{{"u":"{}","t":10,"p":false,"a":false,"i":"{X}","n":999750}}"#, watch_url(X, 0.0));
+        p.observe(id, &j, A, true);
+        assert!(close(p.pages[&id].age, 0.25, 1e-3), "{}", p.pages[&id].age);
+        // La vidéo partagée part du temps où la page en est maintenant.
+        assert!(close(p.tracks[&id].now(), 10.25, 1e-3), "{}", p.tracks[&id].now());
+        // Une heure folle (dans le futur, ou il y a longtemps) : bornée.
+        let j = format!(r#"{{"u":"{}","t":10,"p":false,"a":false,"i":"{X}","n":2000000}}"#, watch_url(X, 0.0));
+        p.observe(id, &j, A, true);
+        assert_eq!(p.pages[&id].age, 0.0);
     }
 
     #[test]
@@ -2497,16 +3150,16 @@ mod tests {
         let state = |t: f32, ad: bool| {
             format!(r#"{{"u":"{}","t":{t},"p":false,"a":{ad},"i":"{X}"}}"#, watch_url(X, 0.0))
         };
-        party.observe(id, &state(10.0, false), A);
-        party.observe(id, &state(10.5, false), A);
+        party.observe(id, &state(10.0, false), A, true);
+        party.observe(id, &state(10.5, false), A, true);
         let mut acts = Vec::new();
         // La page bloque 6 s (temps figé, « pub ») puis repart d'où elle était.
         for k in 0..60 {
-            party.observe(id, &state(11.0, k > 2), A);
+            party.observe(id, &state(11.0, k > 2), A, true);
             acts.extend(party.update(0.1, &[s], &[]));
         }
         for k in 0..20 {
-            party.observe(id, &state(11.0 + k as f32 * 0.1, false), A);
+            party.observe(id, &state(11.0 + k as f32 * 0.1, false), A, true);
             acts.extend(party.update(0.1, &[s], &[]));
         }
         assert!(acts.is_empty(), "{acts:?}");

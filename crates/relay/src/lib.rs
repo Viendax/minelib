@@ -3480,6 +3480,24 @@ fn push_seed_lock(st: &State, server: &str, creator: &str, id: u64) {
     );
 }
 
+/// (v353) Les OP du serveur `server` (de `creator`), au joueur `id` s'il sait les lire
+/// (`proto::OPS_SINCE`) : son créateur d'abord, en minuscules. À l'arrivée, et quand ils
+/// changent (à tous ceux du serveur) : un OP se sert de tous les écrans vidéo, et le jeu de
+/// celui qui en a posé un le sait par là.
+fn push_ops(st: &State, server: &str, creator: &str, id: u64) {
+    let Some(c) = st.conns.get(&id).filter(|c| c.version >= proto::OPS_SINCE) else {
+        return;
+    };
+    let mut ops = vec![creator.to_ascii_lowercase()];
+    for o in st.servers.ops(server) {
+        let o = o.to_ascii_lowercase();
+        if !ops.contains(&o) {
+            ops.push(o);
+        }
+    }
+    transport::push(&c.tx, &Response::Ops { ops });
+}
+
 /// (v330) Ce que l'hôte `pseudo` du monde de construction `rid` dit de sa graine en
 /// l'ouvrant (voir `servers::Store::note_world_seed`) ; rend ce que le relais en garde.
 fn note_world_seed(st: &mut State, rid: u64, pseudo: &str, given: servers::WorldSeed) -> servers::WorldSeed {
@@ -8227,6 +8245,8 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
             // joueur du serveur, ce qui vaut pour lui (à son arrivée, à l'ouverture du monde).
             if action == proto::SERVER_SEED && reason.trim().is_empty() {
                 push_seed_lock(st, &server, &creator, id);
+                // (v353) Et qui est OP (les écrans vidéo).
+                push_ops(st, &server, &creator, id);
                 return Some(Response::ServerAdmin {
                     text: String::new(),
                 });
@@ -8300,6 +8320,16 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
                         provinces::push_settings(st, &server);
                     }
                     if matches!(act, servers::Action::Op | servers::Action::Deop) {
+                        // (v353) Tous ceux du serveur apprennent les OP (les écrans vidéo).
+                        let here: Vec<u64> = st
+                            .conns
+                            .iter()
+                            .filter(|(_, c)| c.room == Some(rid))
+                            .map(|(&k, _)| k)
+                            .collect();
+                        for k in here {
+                            push_ops(st, &server, &creator, k);
+                        }
                         let who: Vec<u64> = st
                             .conns
                             .iter()
@@ -16900,6 +16930,64 @@ mod tests {
                 matches!(&far, Response::Servers { list } if list.iter().any(|e| e.id == room)),
                 "liste blanche retirée : de nouveau pour tous"
             );
+        }
+        drop(h);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// (v353) Les OP du serveur sont dits à chaque joueur (d'un jeu qui sait les lire) quand
+    /// il demande la graine en arrivant, puis à tous quand un OP est nommé ou retiré : ils se
+    /// servent de tous les écrans vidéo. Un jeu d'avant ne reçoit rien.
+    #[test]
+    fn the_ops_of_a_server_are_said_to_its_players() {
+        let (h, dir) = crowd_world("ops_dits");
+        {
+            let mut guard = h.state.lock().unwrap();
+            let st = &mut *guard;
+            let mut crowd = Crowd::new();
+            let (owner, room) = host_world(&mut crowd, st);
+            let eve = crowd.conn(st, "Eve", false);
+            let vieux = crowd.conn(st, "Vieux", false);
+            for id in [owner, eve] {
+                st.conns.get_mut(&id).unwrap().version = proto::OPS_SINCE;
+            }
+            st.conns.get_mut(&vieux).unwrap().version = proto::OPS_SINCE - 1;
+            for id in [eve, vieux] {
+                assert!(matches!(
+                    crowd.ask(st, id, Request::Join { room }),
+                    Some(Response::Joined { .. })
+                ));
+            }
+            let admin = |crowd: &Crowd, st: &mut State, id: u64, action: u8, who: &str| {
+                crowd.ask(
+                    st,
+                    id,
+                    Request::ServerAdmin {
+                        action,
+                        pseudo: who.into(),
+                        reason: String::new(),
+                    },
+                );
+            };
+            let ops_of = |crowd: &Crowd, id: u64| -> Option<Vec<String>> {
+                crowd.got(id).0.into_iter().rev().find_map(|r| match r {
+                    Response::Ops { ops } => Some(ops),
+                    _ => None,
+                })
+            };
+            let _ = (ops_of(&crowd, owner), ops_of(&crowd, eve), ops_of(&crowd, vieux));
+            admin(&crowd, st, eve, proto::SERVER_SEED, "");
+            assert_eq!(ops_of(&crowd, eve), Some(vec!["proprio".to_string()]));
+            admin(&crowd, st, vieux, proto::SERVER_SEED, "");
+            assert_eq!(ops_of(&crowd, vieux), None, "un jeu d'avant ne sait pas le lire");
+            // Eve devient OP : tous ceux du serveur l'apprennent ; puis ne l'est plus.
+            admin(&crowd, st, owner, proto::SERVER_OP, "Eve");
+            let tous = Some(vec!["proprio".to_string(), "eve".to_string()]);
+            assert_eq!(ops_of(&crowd, owner), tous);
+            assert_eq!(ops_of(&crowd, eve), tous);
+            assert_eq!(ops_of(&crowd, vieux), None);
+            admin(&crowd, st, owner, proto::SERVER_DEOP, "Eve");
+            assert_eq!(ops_of(&crowd, eve), Some(vec!["proprio".to_string()]));
         }
         drop(h);
         let _ = std::fs::remove_dir_all(dir);

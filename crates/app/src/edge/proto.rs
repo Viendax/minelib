@@ -139,29 +139,78 @@ pub fn parse_cmd(line: &str) -> Option<Cmd> {
     })
 }
 
-/// Une touche nommée en évènement du protocole des outils de développement de Chromium
-/// (`Input.dispatchKeyEvent`) : code de touche Windows, nom, code, texte produit, et la
-/// commande d'édition qui va avec un raccourci (`selectAll`, `paste`…). Le clavier passe
-/// par là : il marche sans que la fenêtre du navigateur ait le focus de Windows (c'est le
-/// jeu qui l'a).
-pub fn key_event(name: &str) -> Option<(i32, &'static str, &'static str, Option<&'static str>, Option<&'static str>)> {
-    Some(match name {
-        "back" => (0x08, "Backspace", "Backspace", None, None),
-        "tab" => (0x09, "Tab", "Tab", None, None),
-        "enter" => (0x0D, "Enter", "Enter", Some("\r"), None),
-        "end" => (0x23, "End", "End", None, None),
-        "home" => (0x24, "Home", "Home", None, None),
-        "left" => (0x25, "ArrowLeft", "ArrowLeft", None, None),
-        "up" => (0x26, "ArrowUp", "ArrowUp", None, None),
-        "right" => (0x27, "ArrowRight", "ArrowRight", None, None),
-        "down" => (0x28, "ArrowDown", "ArrowDown", None, None),
-        "delete" => (0x2E, "Delete", "Delete", None, None),
-        "ctrl+a" => (0x41, "a", "KeyA", None, Some("selectAll")),
-        "ctrl+c" => (0x43, "c", "KeyC", None, Some("copy")),
-        "ctrl+v" => (0x56, "v", "KeyV", None, Some("paste")),
-        "ctrl+x" => (0x58, "x", "KeyX", None, Some("cut")),
-        "ctrl+y" => (0x59, "y", "KeyY", None, Some("redo")),
-        "ctrl+z" => (0x5A, "z", "KeyZ", None, Some("undo")),
+/// Une touche nommée, pour le protocole des outils de développement de Chromium
+/// (`Input.dispatchKeyEvent`) : code de touche Windows, nom, code, texte produit, la
+/// commande d'édition qui va avec un raccourci (`selectAll`, `paste`…), et les touches de
+/// modification tenues (CDP : Alt 1, Ctrl 2, Meta 4, Maj 8). Le clavier passe par là : il
+/// marche sans que la fenêtre du navigateur ait le focus de Windows (c'est le jeu qui l'a).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Touche {
+    pub vk: i32,
+    pub key: &'static str,
+    pub code: &'static str,
+    pub text: Option<&'static str>,
+    pub command: Option<&'static str>,
+    pub modifiers: i32,
+}
+
+const CTRL: i32 = 2;
+const MAJ: i32 = 8;
+
+/// (v353) `nom` sans ses préfixes `ctrl+` et `shift+` (dans cet ordre, comme les écrit le
+/// jeu), et ce qu'ils valent pour le protocole.
+fn modificateurs(nom: &str) -> (i32, &str) {
+    let mut m = 0;
+    let mut reste = nom;
+    if let Some(r) = reste.strip_prefix("ctrl+") {
+        m |= CTRL;
+        reste = r;
+    }
+    if let Some(r) = reste.strip_prefix("shift+") {
+        m |= MAJ;
+        reste = r;
+    }
+    (m, reste)
+}
+
+pub fn key_event(name: &str) -> Option<Touche> {
+    let t = |vk, key, code, text, command, modifiers| Touche { vk, key, code, text, command, modifiers };
+    // Ctrl + lettre : les raccourcis d'édition (seulement avec Ctrl).
+    let lettre = match name {
+        "ctrl+a" => Some((0x41, "a", "KeyA", "selectAll")),
+        "ctrl+c" => Some((0x43, "c", "KeyC", "copy")),
+        "ctrl+v" => Some((0x56, "v", "KeyV", "paste")),
+        "ctrl+x" => Some((0x58, "x", "KeyX", "cut")),
+        "ctrl+y" => Some((0x59, "y", "KeyY", "redo")),
+        "ctrl+z" => Some((0x5A, "z", "KeyZ", "undo")),
+        _ => None,
+    };
+    if let Some((vk, key, code, c)) = lettre {
+        return Some(t(vk, key, code, None, Some(c), CTRL));
+    }
+    // (v353) Les touches de déplacement et d'effacement, avec Ctrl et Maj : sélectionner au
+    // clavier (Maj + flèche), aller d'un mot à l'autre (Ctrl + flèche), les deux (Ctrl + Maj),
+    // jusqu'au début ou à la fin (Origine, Fin), effacer un mot (Ctrl + Retour arrière).
+    // Chacune avec la commande d'édition de Chromium qui va avec ; une que la page ne connaît
+    // pas laisse faire Chromium, qui lit les touches de modification.
+    let (m, base) = modificateurs(name);
+    let c = |aucun: Option<&'static str>, maj: &'static str, ctrl: &'static str, deux: &'static str| match m {
+        0 => aucun,
+        MAJ => Some(maj),
+        CTRL => Some(ctrl),
+        _ => Some(deux),
+    };
+    Some(match base {
+        "back" => t(0x08, "Backspace", "Backspace", None, (m & CTRL != 0).then_some("deleteWordBackward"), m),
+        "tab" if m & CTRL == 0 => t(0x09, "Tab", "Tab", None, None, m),
+        "enter" if m & CTRL == 0 => t(0x0D, "Enter", "Enter", Some("\r"), None, m),
+        "end" => t(0x23, "End", "End", None, c(None, "moveToEndOfLineAndModifySelection", "moveToEndOfDocument", "moveToEndOfDocumentAndModifySelection"), m),
+        "home" => t(0x24, "Home", "Home", None, c(None, "moveToBeginningOfLineAndModifySelection", "moveToBeginningOfDocument", "moveToBeginningOfDocumentAndModifySelection"), m),
+        "left" => t(0x25, "ArrowLeft", "ArrowLeft", None, c(None, "moveLeftAndModifySelection", "moveWordLeft", "moveWordLeftAndModifySelection"), m),
+        "up" => t(0x26, "ArrowUp", "ArrowUp", None, c(None, "moveUpAndModifySelection", "moveParagraphBackward", "moveParagraphBackwardAndModifySelection"), m),
+        "right" => t(0x27, "ArrowRight", "ArrowRight", None, c(None, "moveRightAndModifySelection", "moveWordRight", "moveWordRightAndModifySelection"), m),
+        "down" => t(0x28, "ArrowDown", "ArrowDown", None, c(None, "moveDownAndModifySelection", "moveParagraphForward", "moveParagraphForwardAndModifySelection"), m),
+        "delete" => t(0x2E, "Delete", "Delete", None, (m & CTRL != 0).then_some("deleteWordForward"), m),
         _ => return None,
     })
 }
@@ -169,8 +218,7 @@ pub fn key_event(name: &str) -> Option<(i32, &'static str, &'static str, Option<
 /// Les deux appels `Input.dispatchKeyEvent` (appui, relâchement) d'une touche nommée, en
 /// JSON.
 pub fn key_json(name: &str) -> Option<[String; 2]> {
-    let (vk, key, code, text, command) = key_event(name)?;
-    let modifiers = if command.is_some() { 2 } else { 0 };
+    let Touche { vk, key, code, text, command, modifiers } = key_event(name)?;
     let esc = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into());
     let mut down = format!(
         "{{\"type\":\"{}\",\"windowsVirtualKeyCode\":{vk},\"nativeVirtualKeyCode\":{vk},\"key\":{},\"code\":{},\"modifiers\":{modifiers}",
@@ -392,6 +440,27 @@ mod tests {
         let e: serde_json::Value = serde_json::from_str(&enter).unwrap();
         assert_eq!((e["type"].as_str(), e["text"].as_str()), (Some("keyDown"), Some("\r")));
         assert!(key_json("f5").is_none());
+        // (v353) Sélectionner au clavier : Maj, Ctrl, les deux, avec leurs commandes.
+        let j = |n: &str| -> serde_json::Value { serde_json::from_str(&key_json(n).unwrap()[0]).unwrap() };
+        let e = j("shift+left");
+        assert_eq!((e["modifiers"].as_i64(), e["commands"][0].as_str()), (Some(8), Some("moveLeftAndModifySelection")));
+        let e = j("ctrl+right");
+        assert_eq!((e["modifiers"].as_i64(), e["commands"][0].as_str()), (Some(2), Some("moveWordRight")));
+        let e = j("ctrl+shift+left");
+        assert_eq!((e["modifiers"].as_i64(), e["commands"][0].as_str()), (Some(10), Some("moveWordLeftAndModifySelection")));
+        assert_eq!(j("shift+home")["commands"][0], "moveToBeginningOfLineAndModifySelection");
+        assert_eq!(j("ctrl+shift+end")["commands"][0], "moveToEndOfDocumentAndModifySelection");
+        assert_eq!(j("ctrl+back")["commands"][0], "deleteWordBackward");
+        assert_eq!(j("ctrl+delete")["commands"][0], "deleteWordForward");
+        // Sans touche de modification : la touche seule, comme avant.
+        let e = j("left");
+        assert_eq!(e["modifiers"], 0);
+        assert!(e.get("commands").is_none());
+        // Maj + Tab : le champ d'avant (Chromium s'en charge, sans commande).
+        let e = j("shift+tab");
+        assert_eq!(e["modifiers"], 8);
+        assert!(e.get("commands").is_none());
+        assert!(key_json("ctrl+tab").is_none() && key_json("shift+z").is_none());
     }
 
     #[test]

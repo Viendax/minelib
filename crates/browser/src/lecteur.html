@@ -107,11 +107,21 @@ const mot=t=>{document.getElementById('cadre').style.display='none';
 // n'est permis qu'après un clic dans le lecteur ou l'accord du jeu. (v213) Le volume des
 // écrans ne passe plus par ici : le lecteur est à fond, et le jeu règle le son du
 // navigateur dans Windows.
+// (v353) Et ce que le jeu lit du lecteur, comme celui du site de YouTube : l'état (0 finie,
+// 1 en lecture, 2 en pause, 3 en attente), le temps, la durée, la fin ; le volume de l'écran
+// (pour le joueur seul, de 0 à 100), gardé pour la vidéo qui se charge.
+let vol=100;
+const lu=()=>{try{return B&&pret&&!erreur?B.lire():null;}catch(_){return null;}};
 window.__mlb={
   seekTo:t=>{if(B&&pret)B.aller(t);else cherche=t;},
   playVideo:()=>{voulu=true;if(B&&pret&&permis)B.jouer();},
   pauseVideo:()=>{voulu=false;if(B&&pret)B.arreter();},
   regarde:()=>{if(permis)return;permis=true;if(B&&pret&&voulu)B.jouer();},
+  getPlayerState:()=>{const r=lu();return fini?0:!r?-1:r.joue?1:r.attente?3:2;},
+  getCurrentTime:()=>{const r=lu();return r?r.t:0;},
+  getDuration:()=>{const r=lu();return r&&r.d>0?r.d:-1;},
+  fini:()=>fini,
+  setVolume:x=>{vol=Math.max(0,Math.min(100,+x||0));try{if(B&&pret)B.volume(vol/100);}catch(_){}},
   // (v289) La file est dans le volet (page à part) : plus rien à montrer ici.
   file:()=>{},
   panneau:(o,r)=>{ouvert=!!o;cote=net(r);applique();
@@ -134,7 +144,8 @@ window.onYouTubeIframeAPIReady=()=>{
     events:{
       onReady:()=>{pret=true;
         // (v213) Le son à fond à chaque vidéo (le réglage des écrans est dans le jeu).
-        P.unMute();P.setVolume(100);
+        // (v353) Ou au volume de cet écran, si le joueur l'a changé (flèches haut et bas).
+        P.unMute();P.setVolume(vol);
         if(cherche!==null){P.seekTo(cherche,true);cherche=null;}
         if(permis&&voulu)P.playVideo();},
       onStateChange:e=>{
@@ -162,19 +173,22 @@ window.onYouTubeIframeAPIReady=()=>{
     }});
 };
 B={jouer:()=>P.playVideo(),arreter:()=>P.pauseVideo(),aller:t=>P.seekTo(t,true),
+  volume:x=>{P.setVolume(Math.round(x*100));if(x>0)P.unMute();},
   lire:()=>{const t=P.getCurrentTime();const e=P.getPlayerState();const d=P.getVideoData();
-    return {t:t,joue:e===1,attente:e===3,pub:false,i:(d&&ok(d.video_id))?d.video_id:id};}};
+    return {t:t,joue:e===1,attente:e===3,pub:false,i:(d&&ok(d.video_id))?d.video_id:id,
+      d:P.getDuration?P.getDuration():-1};}};
 charge('https://www.youtube.com/iframe_api');
 }
 // (v265) Vimeo : son lecteur officiel et son API (`player.js`).
 else if(site(id)==='vm'){
-const n=id.slice(3);let V=null,vt=debut,vq=performance.now(),vj=false,va=false;
+const n=id.slice(3);let V=null,vt=debut,vq=performance.now(),vj=false,va=false,vd=-1;
 const versSite=()=>{erreur=true;mot("Ouverture de la vidéo sur Vimeo…");
   let t=Math.floor(vt)||debut;location.replace('https://vimeo.com/'+n+'?mlb=site'+(t>0?'#t='+t+'s':''));};
 charge('https://player.vimeo.com/api/player.js',()=>{try{
   V=new Vimeo.Player('lecteur',{id:Number(n),autoplay:false,dnt:true,playsinline:true,
     title:false,byline:false,portrait:false,width:1280});
-  V.ready().then(()=>{pret=true;V.setVolume(1).catch(()=>{});
+  V.ready().then(()=>{pret=true;V.setVolume(vol/100).catch(()=>{});
+    V.getDuration().then(x=>{vd=x;}).catch(()=>{});
     const t=cherche!==null?cherche:debut;cherche=null;
     if(t>0)V.setCurrentTime(t).then(x=>{vt=x;vq=performance.now();}).catch(()=>{});
     if(permis&&voulu)V.play().catch(()=>{});
@@ -191,13 +205,14 @@ charge('https://player.vimeo.com/api/player.js',()=>{try{
 }catch(_){versSite();}},()=>mot("Le lecteur de Vimeo ne se charge pas."));
 B={jouer:()=>V&&V.play().catch(()=>{}),arreter:()=>V&&V.pause().catch(()=>{}),
   aller:t=>V&&V.setCurrentTime(t).then(x=>{vt=x;vq=performance.now();}).catch(()=>{}),
-  lire:()=>({t:vt+(vj&&!va?(performance.now()-vq)/1000:0),joue:vj,attente:va,pub:false,i:id})};
+  volume:x=>V&&V.setVolume(x).catch(()=>{}),
+  lire:()=>({t:vt+(vj&&!va?(performance.now()-vq)/1000:0),joue:vj,attente:va,pub:false,i:id,d:vd})};
 }
 // (v265) Dailymotion : son lecteur officiel et son API, avec un « Player ID » (compte
 // Dailymotion, onglet Players du Studio). (v284) Sans lui, Dailymotion refuse son lecteur
 // (« Forbidden », HTTP 403) : la vidéo s'ouvre sur son site (`mlb=site`), au même moment.
 else{
-const x=id.slice(3);let D=null,dt=debut,dq=performance.now(),dj=false,dpub=false;
+const x=id.slice(3);let D=null,dt=debut,dq=performance.now(),dj=false,dpub=false,dd=-1;
 const versSite=()=>{if(erreur)return;erreur=true;mot("Ouverture de la vidéo sur Dailymotion…");
   let t=Math.floor(dt)||debut;
   location.replace('https://www.dailymotion.com/video/'+x+'?mlb=site'+(t>0?'&start='+t:''));};
@@ -215,23 +230,27 @@ charge('https://geo.dailymotion.com/libs/player/'+DM_PLAYER+'.js',()=>{try{
   }).catch(()=>versSite());}catch(_){versSite();}},()=>versSite());
 // Son état, relu toutes les 500 ms ; une lecture partie sans l'accord du jeu attend le regard.
 setInterval(()=>{if(!D||!D.getState)return;D.getState().then(st=>{
-  dt=st.videoTime||0;dq=performance.now();dpub=!!st.adIsPlaying;
+  dt=st.videoTime||0;dq=performance.now();dpub=!!st.adIsPlaying;if(st.videoDuration>0)dd=st.videoDuration;
   dj=!!st.playerIsPlaying&&!st.adIsPlaying;
   if(st.videoTitle)document.title=st.videoTitle;
   if(st.playerIsReplayScreen)fini=true;
   if(dj&&!permis)D.pause();}).catch(()=>{});},500);
 }
 B={jouer:()=>{if(D)D.play();},arreter:()=>{if(D)D.pause();},aller:t=>{if(D)D.seek(t);},
-  lire:()=>({t:dt+(dj?(performance.now()-dq)/1000:0),joue:dj,attente:false,pub:dpub,i:id})};
+  volume:v=>{if(D&&D.setVolume)D.setVolume(v);},
+  lire:()=>({t:dt+(dj?(performance.now()-dq)/1000:0),joue:dj,attente:false,pub:dpub,i:id,d:dd})};
 }
 // Revenue par « précédent » ou « suivant » (cache du navigateur) : l'état est redit.
 window.addEventListener('pageshow',()=>{etat='';});
 // État pour le jeu, comme les autres pages : adresse, temps, pause, « pub », vidéo.
+// (v353) Le temps à la milliseconde, la durée (`d`), et l'heure où il a été pris (`n`,
+// `Date.now()`) : le jeu sait exactement de quand il date. L'heure ne compte pas pour savoir
+// si l'état a changé.
 setInterval(()=>{
-  let t=-1,p=true,i=id,pub=false;
+  let t=-1,p=true,i=id,pub=false,d=-1;
   if(B&&pret&&!erreur){
-    try{const r=B.lire();t=Math.round(r.t*10)/10;s=r.joue?1:(r.attente?3:2);p=!(r.joue||r.attente);
-      pub=!!r.pub;if(ok(r.i))i=r.i;}catch(_){t=-1;}
+    try{const r=B.lire();t=Math.round(r.t*1000)/1000;s=r.joue?1:(r.attente?3:2);p=!(r.joue||r.attente);
+      pub=!!r.pub;if(ok(r.i))i=r.i;if(r.d>0&&isFinite(r.d))d=Math.round(r.d*1000)/1000;}catch(_){t=-1;}
   }
   // En lecture, un temps qui n'avance plus : une pub (ou un arrêt) joue à la place.
   const now=performance.now();
@@ -239,8 +258,9 @@ setInterval(()=>{
   const fige=s===1&&now-depuis>1200;
   // (v302) L'attente du regard (`w`) n'est pas une pub (`a`) : le jeu les distingue.
   const a=fige||pub;
-  const st=JSON.stringify({u:location.href,t:t,p:p,a:a,w:!permis,i:i,e:fini,o:ouvert,r:cote});
-  if(st!==etat){etat=st;dit('__minelib_state__'+st);}
+  const o={u:location.href,t:t,p:p,a:a,w:!permis,i:i,e:fini,o:ouvert,r:cote,d:d};
+  const st=JSON.stringify(o);
+  if(st!==etat){etat=st;o.n=Date.now();dit('__minelib_state__'+JSON.stringify(o));}
 },500);
 })();
 </script>

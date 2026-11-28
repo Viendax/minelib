@@ -202,11 +202,12 @@ mod tests {
             ),
             "Skin"
         );
-        assert_eq!(s.last(), Some(&"MapsToKeep"));
+        assert_eq!(s.last(), Some(&"Ops"));
         assert_eq!(
             name_of(s, &resp(Response::MapsToKeep { list: Vec::new() })),
             "MapsToKeep"
         );
+        assert_eq!(name_of(s, &resp(Response::Ops { ops: vec!["a".into()] })), "Ops");
         assert_eq!(
             name_of(s, &resp(Response::WorldsForgotten { worlds: vec![] })),
             "WorldsForgotten"

@@ -108,6 +108,8 @@ pub const RELAY_KEEPS_WORLDS: u32 = 350;
 pub const MAP_SOURCES_LEVEL: u32 = 352;
 /// (v350) Jeux qui lisent `Response::RelayLevel` (le relais ne l'envoie qu'à eux).
 pub const RELAY_LEVEL_SINCE: u32 = 350;
+/// (v353) Jeux qui lisent `Response::Ops` (le relais ne l'envoie qu'à eux).
+pub const OPS_SINCE: u32 = 353;
 
 /// (v326) Mondes (ouverts ou endormis) d'un même créateur sur un relais. Au-delà, un nouveau
 /// monde ne s'ouvre qu'en supprimant son plus ancien monde endormi, ce que le joueur
@@ -2222,6 +2224,13 @@ pub enum Response {
     MapsToKeep {
         list: Vec<MapSource>,
     },
+    /// (v353) Poussé aux jeux de la v353 ou après (`OPS_SINCE`) : les OP du serveur de
+    /// construction où l'on est (son créateur d'abord, en minuscules), à l'arrivée et chaque
+    /// fois qu'ils changent. Un OP se sert de tous les écrans vidéo et peut les retirer ; le
+    /// jeu de celui qui a posé un écran le sait par là.
+    Ops {
+        ops: Vec<String>,
+    },
 }
 
 /// (v349) Un monde endormi oublié par le relais (`Response::WorldsForgotten`) : de quoi faire
@@ -2424,6 +2433,8 @@ impl Response {
                 // (v349, v350) : avant, cette requête les prenait pour sa réponse.
                 | Response::WorldsForgotten { .. }
                 | Response::RelayLevel { .. }
+                // (v353) Les OP du serveur, à l'arrivée et quand ils changent.
+                | Response::Ops { .. }
         )
     }
 }

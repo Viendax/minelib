@@ -480,8 +480,54 @@ const PAGE_H: u32 = 720;
 /// Page ouverte sur un nouvel écran.
 pub const HOME_URL: &str = "https://www.youtube.com/";
 /// Script qui met en pause les vidéos et les sons d'une page.
+/// (v353) Aussi le lecteur du site de YouTube (pendant une pub, c'est lui qui garde la
+/// pause) et celui du site de Dailymotion, dans son cadre (par son API officielle).
 const PAUSE_JS: &str = "(()=>{document.querySelectorAll('video,audio').forEach(m=>{if(!m.paused)m.pause();});\
-if(window.__mlb)window.__mlb.pauseVideo();})()";
+if(window.__mlb)window.__mlb.pauseVideo();\
+const p=document.getElementById(location.pathname.startsWith('/shorts/')?'shorts-player':'movie_player');if(p&&p.pauseVideo)p.pauseVideo();\
+const D=window.dailymotion;if(D&&D.getPlayer&&/(^|\\.)dailymotion\\.com$/.test(location.hostname))D.getPlayer().then(x=>x.pause()).catch(()=>{});})()";
+
+/// (v353) Le lecteur de la page : celui du jeu (`__mlb`, `lecteur.html`), sinon celui du site
+/// de YouTube (un Short, une vidéo) ; et sa balise vidéo.
+const LECTEUR_DE_LA_PAGE: &str = "const p=window.__mlb||document.getElementById(location.pathname.startsWith('/shorts/')?'shorts-player':'movie_player');\
+const v=(p&&p.querySelector&&p.querySelector('video'))||document.querySelector('video');\
+const D=window.dailymotion;const dm=D&&D.getPlayer&&/(^|\\.)dailymotion\\.com$/.test(location.hostname);";
+
+/// (v353) Entrée sur un écran visé : la vidéo en pause ou relancée, comme Espace sur
+/// YouTube.
+pub const TOGGLE_JS: &str = "(()=>{const p=window.__mlb||document.getElementById(location.pathname.startsWith('/shorts/')?'shorts-player':'movie_player');\
+const v=(p&&p.querySelector&&p.querySelector('video'))||document.querySelector('video');\
+const D=window.dailymotion;const dm=D&&D.getPlayer&&/(^|\\.)dailymotion\\.com$/.test(location.hostname);\
+if(p&&p.getPlayerState){const s=p.getPlayerState();if(s===1||s===3)p.pauseVideo();else p.playVideo();return;}\
+if(dm){D.getPlayer().then(x=>x.getState().then(s=>{if(s.playerIsPlaying)x.pause();else x.play();})).catch(()=>{});return;}\
+if(v){if(v.paused)v.play().catch(()=>{});else v.pause();}})()";
+
+/// (v353) Les flèches gauche et droite sur un écran visé : la vidéo reculée ou avancée de
+/// `d` secondes (jamais au-delà de sa fin).
+pub fn seek_by_js(d: f32) -> String {
+    format!(
+        "(()=>{{const d={d:.1};{LECTEUR_DE_LA_PAGE}\
+         if(p&&p.getCurrentTime&&p.seekTo){{let t=+p.getCurrentTime()+d;const du=p.getDuration?+p.getDuration():-1;\
+         if(du>0)t=Math.min(t,du-0.5);p.seekTo(Math.max(0,t),true);return;}}\
+         if(dm){{D.getPlayer().then(x=>x.getState().then(s=>x.seek(Math.max(0,(s.videoTime||0)+d)))).catch(()=>{{}});return;}}\
+         if(v){{const du=isFinite(v.duration)?v.duration:1e9;v.currentTime=Math.max(0,Math.min(v.currentTime+d,du-0.5));}}}})()"
+    )
+}
+
+/// (v353) Le volume `v` (0 à 1) donné à la vidéo de la page : le lecteur du jeu ou celui du
+/// site de YouTube (en pour cent), le lecteur du site de Dailymotion (son API), sinon les
+/// balises vidéo et audio de la page.
+pub fn volume_js(v: f32) -> String {
+    let v = v.clamp(0.0, 1.0);
+    let pct = (v * 100.0).round() as u32;
+    format!(
+        "(()=>{{const w={v:.2};{LECTEUR_DE_LA_PAGE}\
+         if(p&&p.setVolume){{p.setVolume({pct});if(p.unMute&&w>0)p.unMute();}}\
+         else document.querySelectorAll('video,audio').forEach(m=>{{m.volume=w;}});\
+         if(dm)D.getPlayer().then(x=>{{if(x.setVolume)x.setVolume(w);}}).catch(()=>{{}});}})()"
+    )
+}
+
 /// (v210) Lecture automatique permise sur la page du lecteur de l'écran regardé.
 /// (v246) Et sur un Short du site, en ligne : le Short de l'écran regardé se lance.
 const REGARDE_JS: &str =
@@ -642,6 +688,8 @@ pub struct Displays {
     /// avant de lui redonner l'accord.
     regarde: Option<u32>,
     regarde_in: f32,
+    /// (v353) Son de tous les écrans coupé chez soi (le menu en ligne).
+    muet: bool,
 }
 
 impl Displays {
@@ -661,6 +709,7 @@ impl Displays {
             orders: Vec::new(),
             regarde: None,
             regarde_in: 0.0,
+            muet: false,
         }
     }
 
@@ -755,23 +804,23 @@ impl Displays {
     }
 
     /// (v257) Ouvre (`on`) ou ferme la recherche à côté du lecteur de l'écran `id` (le bouton
-    /// de la file). Fermée, elle rentre sous la file, puis son onglet est fermé ; rouverte,
-    /// elle revient là où elle en était.
-    /// (v265) `site` : où chercher (`yt`, `dm`, `vm`) ; `None` : la fermer. Passer d'un site
-    /// à l'autre garde la page où on en était sur chacun.
+    /// de la file). Fermée, elle rentre sous la file, puis son onglet est fermé.
+    /// (v265) `site` : où chercher (`yt`, `dm`, `vm`) ; `None` : la fermer. (v353) Un site
+    /// demandé s'ouvre toujours sur sa page d'accueil, même s'il était déjà là.
     pub fn recherche(&mut self, id: u32, site: Option<&'static str>) {
         let bid = self.cote_bid(id);
         let Some(tab) = self.tabs.get_mut(&id) else {
             return;
         };
-        let depart = |tab: &Tab, s: &str| {
-            tab.cote_urls.get(s).cloned().unwrap_or_else(|| {
-                SITES_RECHERCHE
-                    .iter()
-                    .find(|(c, _)| *c == s)
-                    .map_or(RECHERCHE_VIDEO, |(_, u)| *u)
-                    .to_string()
-            })
+        // (v353) Un bouton de site mène toujours à sa page d'accueil (demande du propriétaire :
+        // « si je clique sur YouTube, même si je suis déjà sur YouTube, tu recharges YouTube
+        // dans le navigateur de la playlist »).
+        let accueil = |s: &str| {
+            SITES_RECHERCHE
+                .iter()
+                .find(|(c, _)| *c == s)
+                .map_or(RECHERCHE_VIDEO, |(_, u)| *u)
+                .to_string()
         };
         match (site, tab.cote.is_some()) {
             (None, true) => {
@@ -782,21 +831,14 @@ impl Displays {
             }
             (None, false) => return,
             (Some(s), false) => {
-                let url = depart(tab, s);
-                tab.cote = Some(Cote::new(bid, s, &url));
+                tab.cote = Some(Cote::new(bid, s, &accueil(s)));
             }
             (Some(s), true) => {
-                let ancien = tab.cote.as_ref().map(|c| (c.site, c.url.clone()));
-                if let Some((a, u)) = ancien.filter(|(a, _)| *a != s) {
-                    tab.cote_urls.insert(a, u);
-                    let url = depart(tab, s);
-                    if let Some(c) = tab.cote.as_mut() {
-                        c.site = s;
-                        c.url = url.clone();
-                        c.change = Some(url);
-                    }
-                }
+                let url = accueil(s);
                 if let Some(c) = tab.cote.as_mut() {
+                    c.site = s;
+                    c.url.clone_from(&url);
+                    c.change = Some(url);
                     c.voulue = true;
                     c.fermee = 0.0;
                 }
@@ -875,9 +917,22 @@ impl Displays {
         let v = v.clamp(0.0, 1.0);
         if (v - self.volume).abs() > 1e-4 {
             self.volume = v;
-            if let Some(b) = self.browser.as_mut() {
+            if let Some(b) = self.browser.as_mut().filter(|_| !self.muet) {
                 b.send(&format!("volume 0 {}", volume_pct(v)));
             }
+        }
+    }
+
+    /// (v353) Le son de tous les écrans coupé (`on`) ou rendu, chez soi seulement : le menu
+    /// en ligne (une pause partirait chez les autres ; la vidéo continue pour tous).
+    pub fn couper_son(&mut self, on: bool) {
+        if self.muet == on {
+            return;
+        }
+        self.muet = on;
+        let pct = if on { 0 } else { volume_pct(self.volume) };
+        if let Some(b) = self.browser.as_mut() {
+            b.send(&format!("volume 0 {pct}"));
         }
     }
 
@@ -1083,7 +1138,8 @@ impl Displays {
                 return;
             }
         }
-        match Browser::start(self.cache, self.filtre, self.volume) {
+        let volume = if self.muet { 0.0 } else { self.volume };
+        match Browser::start(self.cache, self.filtre, volume) {
             Err(Launch::Absent) => {
                 log::info!("écrans vidéo : navigateur absent (dossier « cef »), mires affichées");
                 self.absent = true;
@@ -1400,6 +1456,28 @@ impl Displays {
         }
     }
 
+    /// (v353) La page de l'écran `id` montre-t-elle une vidéo (le lecteur, un Short, une
+    /// vidéo de YouTube, de Dailymotion ou de Vimeo sur leur site) ?
+    pub fn montre_video(&self, id: u32) -> bool {
+        self.tabs
+            .get(&id)
+            .is_some_and(|t| t.opened && crate::watch::video_of(&t.addr).is_some())
+    }
+
+    /// (v353) Le volume de l'écran `id` monté ou baissé de `dv` (pour soi seul) : redonné
+    /// tout de suite à sa page, et à chaque page qui s'y ouvrira. Rend le nouveau volume.
+    pub fn change_volume(&mut self, id: u32, dv: f32) -> f32 {
+        let Some(tab) = self.tabs.get_mut(&id) else {
+            return 1.0;
+        };
+        // Par pas ronds (5 %), entre 0 et 100 %.
+        tab.vol = ((tab.vol + dv) * 20.0).round().clamp(0.0, 20.0) / 20.0;
+        let v = tab.vol;
+        tab.vol_pour.clone_from(&tab.addr);
+        self.eval(id, &volume_js(v));
+        v
+    }
+
     /// Met en pause les vidéos et les sons en cours sur tous les écrans (sans rien
     /// relancer ensuite).
     pub fn pause_all(&mut self) {
@@ -1466,7 +1544,6 @@ impl Displays {
                 if c.opened {
                     fermees.push(c.bid);
                 }
-                tab.cote_urls.insert(c.site, c.url.clone());
                 tab.cote = None;
                 tab.dirty = true;
             }
@@ -1702,6 +1779,12 @@ impl Displays {
                             }
                             tab.playing = page_playing(&s);
                             tab.panel_page = page_panel(&s);
+                            // (v353) Une page qui s'ouvre (vidéo suivante, autre site) : le
+                            // volume de l'écran lui est redonné, s'il n'est pas à fond.
+                            if tab.vol < 0.999 && tab.vol_pour != tab.addr {
+                                tab.vol_pour.clone_from(&tab.addr);
+                                b.send(&format!("eval {id} {}", volume_js(tab.vol)));
+                            }
                             self.states.push((id, s))
                         }
                         Event::Scroll(f) => tab.scroll = f,
@@ -2011,6 +2094,11 @@ struct Tab {
     url: String,
     /// (v210) Adresse de la page, telle qu'elle la rapporte.
     addr: String,
+    /// (v353) Volume de cet écran (0 à 1, les flèches haut et bas), pour soi seul ; redonné
+    /// à chaque page qui s'ouvre (une vidéo suivante repart au volume du lecteur), et
+    /// l'adresse à laquelle il l'a été.
+    vol: f32,
+    vol_pour: String,
     /// Image affichée (BGRA), de taille `size`.
     pixels: Vec<u8>,
     size: (u32, u32),
@@ -2051,10 +2139,9 @@ struct Tab {
     panel_page: Option<(bool, &'static str)>,
     panel_sent: Option<(bool, &'static str)>,
     panel_ago: f32,
-    /// (v257) La recherche à côté, si elle est ouverte (ou en train de rentrer), et où elle
-    /// en était quand elle a été fermée (rouverte là).
+    /// (v257) La recherche à côté, si elle est ouverte (ou en train de rentrer). (v353) Un
+    /// bouton de site la rouvre toujours sur sa page d'accueil.
     cote: Option<Cote>,
-    cote_urls: std::collections::HashMap<&'static str, String>,
     /// (v289) Le volet (son onglet), créé la première fois qu'on le fait venir.
     volet: Option<Volet>,
     /// (v289) Où en sont les glissements, de 0 à 1 (sans la douceur, voir [`doux`]) : le
@@ -2104,6 +2191,8 @@ impl Tab {
         let mut t = Self {
             url: url.to_string(),
             addr: url.to_string(),
+            vol: 1.0,
+            vol_pour: String::new(),
             pixels: Vec::new(),
             size: (W, H),
             page: Vec::new(),
@@ -2126,7 +2215,6 @@ impl Tab {
             panel_sent: None,
             panel_ago: 0.0,
             cote: None,
-            cote_urls: std::collections::HashMap::new(),
             volet: None,
             o: 0.0,
             s: 0.0,
@@ -3221,7 +3309,13 @@ mod tests {
         d.press(1, [0.9, 0.5]);
         assert!(d.tabs[&1].appui == Cible::Page && d.tabs[&1].typing_ok > 0.0);
         assert_eq!(d.clavier(1), 1);
-        // Fermée : elle rentre, puis son onglet est fermé ; rouverte là où elle en était.
+        // (v353) Le bouton d'un site la ramène toujours à sa page d'accueil, même si elle y
+        // était déjà (« tu recharges YouTube »).
+        d.tabs.get_mut(&1).unwrap().cote.as_mut().unwrap().url = "https://www.youtube.com/results?search_query=x".into();
+        d.recherche(1, Some("yt"));
+        let c = d.tabs[&1].cote.as_ref().unwrap();
+        assert_eq!((c.url.as_str(), c.change.as_deref()), (RECHERCHE_VIDEO, Some(RECHERCHE_VIDEO)));
+        // Fermée : elle rentre, puis son onglet est fermé ; rouverte sur la page d'accueil.
         d.tabs.get_mut(&1).unwrap().cote.as_mut().unwrap().url = "https://www.youtube.com/results?search_query=x".into();
         d.recherche(1, None);
         d.update(0.2);
@@ -3229,7 +3323,7 @@ mod tests {
         d.update(COTE_FERME_S);
         assert!(d.tabs[&1].cote.is_none());
         d.recherche(1, Some("yt"));
-        assert_eq!(d.tabs[&1].cote.as_ref().unwrap().url, "https://www.youtube.com/results?search_query=x");
+        assert_eq!(d.tabs[&1].cote.as_ref().unwrap().url, RECHERCHE_VIDEO);
         assert_eq!(ordre_recherche(r#"{"recherche":true}"#), Some(Some("yt")));
         assert_eq!(ordre_recherche(r#"{"recherche":"dm"}"#), Some(Some("dm")));
         assert_eq!(ordre_recherche(r#"{"recherche":false}"#), Some(None));
@@ -3243,6 +3337,49 @@ mod tests {
         assert_eq!(page_panel(r#"{"o":true,"r":true}"#), Some((true, "yt")));
         assert_eq!(page_panel(r#"{"o":true,"r":"vm"}"#), Some((true, "vm")));
         assert_eq!(page_panel(r#"{"o":true}"#), Some((true, "")));
+    }
+
+    /// (v353) Les flèches et Entrée sur un écran visé : le volume de l'écran (pour soi, par
+    /// pas de 5 %, entre 0 et 100 %), reculer ou avancer, la pause ; seulement sur une page qui
+    /// montre une vidéo. Les scripts tiennent sur une ligne et passent par les lecteurs.
+    #[test]
+    fn fleches_et_entree_sur_la_video_d_un_ecran() {
+        let mut d = Displays::new();
+        let url = crate::watch::watch_url("dQw4w9WgXcQ", 0.0);
+        let mut t = Tab::new(&url);
+        t.addr = url;
+        t.opened = true;
+        d.tabs.insert(1, t);
+        let mut g = Tab::new("https://www.google.com/");
+        g.opened = true;
+        d.tabs.insert(2, g);
+        assert!(d.montre_video(1) && !d.montre_video(2) && !d.montre_video(3));
+        assert_eq!(d.change_volume(1, -0.05), 0.95);
+        for _ in 0..30 {
+            d.change_volume(1, -0.05);
+        }
+        assert_eq!(d.change_volume(1, 0.0), 0.0);
+        assert_eq!(d.change_volume(1, 0.051), 0.05);
+        for _ in 0..30 {
+            d.change_volume(1, 0.05);
+        }
+        assert_eq!(d.change_volume(1, 0.0), 1.0);
+        for js in [seek_by_js(-5.0), volume_js(0.4), TOGGLE_JS.to_string(), PAUSE_JS.to_string()] {
+            assert!(!js.contains('\n'), "{js}");
+            assert!(js.starts_with("(()=>{") && js.ends_with("})()"), "{js}");
+        }
+        let js = seek_by_js(-5.0);
+        assert!(js.contains("const d=-5.0;") && js.contains("p.seekTo(Math.max(0,t),true)"));
+        assert!(js.contains("t=Math.min(t,du-0.5)"), "jamais au-delà de la fin");
+        let js = volume_js(0.4);
+        assert!(js.contains("p.setVolume(40)") && js.contains("m.volume=w") && js.contains("x.setVolume(w)"));
+        assert!(TOGGLE_JS.contains("getPlayerState") && TOGGLE_JS.contains("playerIsPlaying"));
+        // (v353) Le menu en ligne coupe le son de tous les écrans chez soi, puis le rend.
+        d.couper_son(true);
+        assert!(d.muet);
+        d.set_volume(0.8);
+        d.couper_son(false);
+        assert!(!d.muet && (d.volume - 0.8).abs() < 1e-6);
     }
 
     /// (v289) Le volet est créé la première fois qu'on le fait venir, et reçoit ce qu'il
