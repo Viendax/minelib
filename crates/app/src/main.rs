@@ -962,6 +962,11 @@ impl Game {
             height,
             at: self.time,
         });
+        // (v371) Essais : une suite de captures (`MINELIB_CAPTURES`) n'écrit rien dans le tchat
+        // (ses lignes se retrouvaient sur les captures suivantes).
+        if std::env::var_os("MINELIB_CAPTURES").is_some() {
+            return;
+        }
         match &mut self.session {
             Some(s) => s.chat.say_link(
                 format!("Capture enregistrée : {name} (Ctrl+C, ou T puis clic : copier)"),

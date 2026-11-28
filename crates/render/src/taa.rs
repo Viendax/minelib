@@ -10,6 +10,25 @@ use crate::DEPTH_FORMAT;
 
 pub const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 pub const MOTION_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
+
+/// (v371) Mélange d'une lumière ajoutée à l'image du monde sans profondeur à elle (les rayons
+/// des lumières, les boules de lumière) : la couleur s'ajoute, et l'alpha garde la plus grande
+/// des marques (`light_mark` des shaders : 1 + la lumière ajoutée ; le monde écrit au plus 1).
+/// L'anticrénelage y lit la part de cette lumière dans le pixel (taa.wgsl, `light_share`) :
+/// elle n'a pas le mouvement de ce qu'il y a derrière elle, et traînait quand la caméra se
+/// déplace vite.
+pub const LIGHT_LAYER: wgpu::BlendState = wgpu::BlendState {
+    color: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::One,
+        dst_factor: wgpu::BlendFactor::One,
+        operation: wgpu::BlendOperation::Add,
+    },
+    alpha: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::One,
+        dst_factor: wgpu::BlendFactor::One,
+        operation: wgpu::BlendOperation::Max,
+    },
+};
 /// (v199) Ce que les translucides (eau, verre, glace) laissent pour l'éclairage différé de
 /// leur face : profondeur, albédo, normale et poids (voir `fs_water`, dyn_deferred.wgsl).
 pub const WATER_GB_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Uint;

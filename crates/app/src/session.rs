@@ -6888,18 +6888,24 @@ impl Session {
         }
         // (v305) Essais : MINELIB_GLISSE=<amplitude blocs>,<période s> : le joueur glisse de
         // gauche à droite autour de sa place de départ (passer vite à côté d'un bloc : « pas net
-        // quand je passe rapidement à côté »), sans tourner.
-        static SLIDE: std::sync::OnceLock<Option<(f32, f32)>> = std::sync::OnceLock::new();
+        // quand je passe rapidement à côté »), sans tourner. (v371) Un troisième nombre : il
+        // s'arrête net après tant de secondes de glisse, là où il est (l'image en plein
+        // mouvement, puis la même une fois posée, pour les comparer).
+        static SLIDE: std::sync::OnceLock<Option<(f32, f32, f32)>> = std::sync::OnceLock::new();
         static SLIDE_AT: std::sync::Mutex<Option<(Vec3, f32)>> = std::sync::Mutex::new(None);
         let slide = SLIDE.get_or_init(|| {
             let v = std::env::var("MINELIB_GLISSE").ok()?;
-            let (a, p) = v.split_once(',')?;
-            Some((a.trim().parse().ok()?, p.trim().parse().ok()?))
+            let mut n = v.split(',').map(|x| x.trim().parse::<f32>().ok());
+            Some((n.next()??, n.next()??, n.next().flatten().unwrap_or(f32::MAX)))
         });
-        if let (Some((amp, period)), Ok(mut at)) = (*slide, SLIDE_AT.lock()) {
+        if let (Some((amp, period, stop)), Ok(mut at)) = (*slide, SLIDE_AT.lock()) {
             if self.loading.is_none() {
                 let (base, clock) = at.get_or_insert((self.player.pos, 0.0));
-                *clock += dt;
+                if *clock < stop && *clock + dt >= stop {
+                    // (Dans le journal, entre les captures d'avant et celles d'après.)
+                    log::info!("glisse : arrêtée");
+                }
+                *clock = (*clock + dt).min(stop);
                 let phase = *clock * std::f32::consts::TAU / period.max(0.05);
                 let right = Vec3::new(self.player.yaw.cos(), 0.0, self.player.yaw.sin());
                 self.player.pos = *base + right * (amp * phase.sin());

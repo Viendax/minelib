@@ -4184,19 +4184,13 @@ impl Renderer {
             };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("boules de lumière"),
-                // (v305) Et l'image du mouvement : la boule y met le sien (voir `fs_ball`).
-                color_attachments: &[
-                    Some(wgpu::RenderPassColorAttachment {
-                        view: &t.color_view,
-                        resolve_target: None,
-                        ops: keep,
-                    }),
-                    Some(wgpu::RenderPassColorAttachment {
-                        view: &t.motion_view,
-                        resolve_target: None,
-                        ops: keep,
-                    }),
-                ],
+                // (v371) L'image du monde seule (de la v305 à la v370 : aussi celle du
+                // mouvement, voir `vs_ball`).
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &t.color_view,
+                    resolve_target: None,
+                    ops: keep,
+                })],
                 // Profondeur en lecture seule : celle du monde, relue ensuite par le TAA.
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &t.depth_views[taa.depth_index()],

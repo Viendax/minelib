@@ -2156,6 +2156,7 @@ pub(crate) fn light_pipes(
         });
         let composite = sc.spawn(|| {
             timed("recomposition des rayons", || {
+                // (v371) Avec leur marque dans l'alpha de l'image du monde (`LIGHT_LAYER`).
                 fullscreen_pipeline(
                     device,
                     "volumétrique : recomposition",
@@ -2164,7 +2165,7 @@ pub(crate) fn light_pipes(
                     "vs_tiles",
                     "fs_composite",
                     COLOR_FORMAT,
-                    additive,
+                    Some(crate::taa::LIGHT_LAYER),
                 )
             })
         });
@@ -2299,8 +2300,10 @@ fn pair_pipeline(
 /// (De la v151 à la v186, les rayons n'écrivaient pas leur alpha, la profondeur de leurs
 /// pixels : la recomposition ne savait plus séparer un objet du fond, d'où des bords sombres
 /// en escalier autour des blocs.)
-fn write_mask(format: wgpu::TextureFormat) -> wgpu::ColorWrites {
-    if format == COLOR_FORMAT {
+/// (v371) Sauf la lumière sans profondeur (`taa::LIGHT_LAYER`, les rayons) : elle met sa marque
+/// dans l'alpha de l'image du monde.
+fn write_mask(format: wgpu::TextureFormat, blend: Option<wgpu::BlendState>) -> wgpu::ColorWrites {
+    if format == COLOR_FORMAT && blend != Some(crate::taa::LIGHT_LAYER) {
         wgpu::ColorWrites::COLOR
     } else {
         wgpu::ColorWrites::ALL
@@ -2374,7 +2377,7 @@ fn stencil_variant(
             targets: &[Some(wgpu::ColorTargetState {
                 format,
                 blend,
-                write_mask: write_mask(format),
+                write_mask: write_mask(format, blend),
             })],
         }),
         multiview: None,
@@ -4650,9 +4653,12 @@ mod tests {
     fn side_images_are_written_whole() {
         // Rayons (lumière et profondeur de chaque couche), éclairage en demi-résolution :
         // tous les canaux. L'image du monde : sans son alpha.
-        assert_eq!(write_mask(VL_FORMAT), wgpu::ColorWrites::ALL);
-        assert_eq!(write_mask(HALF_LIGHT_FORMAT), wgpu::ColorWrites::ALL);
-        assert_eq!(write_mask(COLOR_FORMAT), wgpu::ColorWrites::COLOR);
+        assert_eq!(write_mask(VL_FORMAT, None), wgpu::ColorWrites::ALL);
+        assert_eq!(write_mask(HALF_LIGHT_FORMAT, None), wgpu::ColorWrites::ALL);
+        assert_eq!(write_mask(COLOR_FORMAT, None), wgpu::ColorWrites::COLOR);
+        // (v371) Les rayons ajoutés à l'image du monde y mettent leur marque (l'alpha).
+        let rays = Some(crate::taa::LIGHT_LAYER);
+        assert_eq!(write_mask(COLOR_FORMAT, rays), wgpu::ColorWrites::ALL);
     }
 
     #[test]

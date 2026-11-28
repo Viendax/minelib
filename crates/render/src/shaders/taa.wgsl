@@ -173,12 +173,16 @@ fn fs_resolve(i: FsOut) -> @location(0) vec4<f32> {
     var best_depth = d_cur;
     var best = p;
     var center = vec3<f32>(0.0);
+    // (v371) Part de la lumière sans profondeur (rayons, boules de lumière) dans ce pixel.
+    var lit = 0.0;
     for (var k = 0; k < 9; k++) {
         let q = clamp(p + vec2<i32>(k % 3 - 1, k / 3 - 1), vec2<i32>(0), size - 1);
         let d = depths[k];
-        let rgb = seen(textureLoad(cur_color, q, 0).rgb, d);
+        let texel = textureLoad(cur_color, q, 0);
+        let rgb = seen(texel.rgb, d);
         if k == 4 {
             center = rgb;
+            lit = light_share(texel);
         }
         let c = to_ycocg(rgb);
         m1 += c;
@@ -280,7 +284,11 @@ fn fs_resolve(i: FsOut) -> @location(0) vec4<f32> {
     // d'un pixel par image : là où il était, plus rien ne bouge, mais l'historique a
     // encore sa couleur.
     let was_moving = hist4.a;
-    let flag = max(select(0.0, 1.0, near_motion), was_moving * 0.5);
+    // (v371) Et là où de la lumière sans profondeur comptait pendant que la caméra se
+    // déplaçait (voir `tight`, plus bas) : le pixel qu'un faisceau ou une boule vient de
+    // quitter n'a plus leur marque, mais l'image d'avant a encore leur lueur.
+    let lit_now = lit * smoothstep(0.0, LIT_STEP, params.still.z);
+    let flag = max(max(select(0.0, 1.0, near_motion), was_moving * 0.5), lit_now);
     let recent = near_motion || was_moving > 0.2;
     // Immobile : la géométrie a-t-elle changé ici (bloc posé, chunk chargé) ? On compare la
     // profondeur courante à celles de l'image précédente autour du pixel. Si rien n'a
@@ -312,7 +320,19 @@ fn fs_resolve(i: FsOut) -> @location(0) vec4<f32> {
         recent,
     );
     // Près d'un objet qui bouge : bornes serrées et mélange rapide, comme en mouvement.
-    let tight = max(moving, select(0.0, 1.0, recent));
+    var tight = max(moving, select(0.0, 1.0, recent));
+    // (v371) « Améliore le rendu des lumières sur les déplacements rapides » : les rayons d'une
+    // lumière et sa boule sont ajoutés à l'image du monde sans profondeur ni mouvement à eux ;
+    // leurs pixels ont le mouvement de ce qu'il y a derrière : devant le ciel ou un paysage
+    // lointain, aucun quand la caméra se déplace sans tourner. L'image d'avant y était donc
+    // reprise au même endroit, bornes larges, un neuvième d'image nouvelle à chaque image : en
+    // passant vite, la boule laissait sa lueur derrière elle (et le motif des trous du
+    // feuillage qui la cache), les faisceaux bavaient sur une dizaine d'images. Là où cette
+    // lumière compte dans le pixel, et seulement quand la caméra se déplace : bornes serrées
+    // (ce que montrent les voisins de l'image courante), comme pour ce qui bouge. Les rayons
+    // ont déjà leur propre reprise d'une image à l'autre, faite à leur distance
+    // (vl_composite.wgsl, `fs_temporal`). Caméra immobile : rien ne change.
+    tight = max(tight, lit_now);
     let span = cmax - cmin;
     let margin = select(span * 0.1, span + vec3<f32>(mean.x * 0.5 + 0.02), same_geometry);
     let lo = mix(cmin - margin, max(mean - sigma, cmin), tight);
@@ -326,6 +346,22 @@ fn fs_resolve(i: FsOut) -> @location(0) vec4<f32> {
     // (v268) Image d'avant d'une autre surface (voir `conf`) : l'image courante.
     let out = mix(hist, to_ycocg(cur), mix(1.0, alpha, conf));
     return vec4<f32>(from_ycocg(out), flag);
+}
+
+/// (v371) Pas de la caméra d'une image à l'autre (rapporté au plan proche, `still.z`) à partir
+/// duquel la lumière sans profondeur n'est plus reprise de l'image d'avant qu'entre des bornes
+/// serrées : 0,1, soit un deux-centième de bloc par image (1,5 bloc/s à 300 images/s).
+const LIT_STEP: f32 = 0.1;
+
+/// (v371) Part (0 … 1) de la lumière sans profondeur dans un pixel de l'image du monde : les
+/// rayons et les boules de lumière y laissent leur marque dans l'alpha (1 + la lumière ajoutée,
+/// `taa::LIGHT_LAYER` ; le monde y écrit au plus 1). De 2 % de la lumière du pixel (rien) à
+/// 15 % (tout) : en dessous, une traînée ne se verrait pas, et le paysage derrière garde son
+/// lissage de pixel immobile.
+fn light_share(texel: vec4<f32>) -> f32 {
+    let added = max(texel.a - 1.0, 0.0);
+    let all = max(max(texel.r, max(texel.g, texel.b)), 1e-4);
+    return smoothstep(0.02, 0.15, added / all);
 }
 
 /// (v268) La profondeur `dp` de l'image d'avant est-elle celle de la même surface que `d` (Z

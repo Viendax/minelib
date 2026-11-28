@@ -226,25 +226,19 @@ fn vl_keep(ray: vec3<f32>) -> VlTap {
     return out;
 }
 
-/// (v251) Droite épipolaire du pixel `p` (pixels des rayons, centre à l'entier) : celle qui va
-/// au point de l'écran de la lumière posée qui compte le plus le long de son regard (`ray`,
-/// surface à la profondeur `z`, Z inversé). Les ombres d'une lumière sont faites de ses rayons
-/// (des droites qui passent par elle) : vues de la caméra, ce sont des droites de l'écran qui
-/// passent toutes par son point de l'écran. La lumière diffusée change donc doucement le long
-/// de ces droites, et d'un coup en travers (les bords des faisceaux). Rend la direction de la
-/// droite (unitaire) et la demi-longueur du lissage (0 : aucun ; la moitié de la distance au
-/// point de la lumière au plus, pour ne pas mêler les faisceaux qui s'y croisent).
-fn vl_epipolar(ray: vec3<f32>, z: f32, p: vec2<f32>) -> vec3<f32> {
+/// (v251) Lumière posée qui compte le plus le long du regard `ray` (surface à la profondeur `z`,
+/// Z inversé) : son indice dans `vf.lights`, ou −1 (aucune ne l'éclaire avant la surface).
+fn vl_main_light(ray: vec3<f32>, z: f32) -> i32 {
     let n = u32(vf.epi.x);
     if n == 0u {
-        return vec3<f32>(0.0);
+        return -1;
     }
     let len = length(ray);
     let d = ray / max(len, 1e-6);
     // Distance de la surface le long du regard (ciel : sans fin).
     let t_surf = select(1e9, len * vf.cur_rel[3][2] / z, z > 0.0);
     var best = 0.0;
-    var bi = 0u;
+    var bi = -1;
     for (var i = 0u; i < 8u; i++) {
         if i >= n {
             break;
@@ -267,16 +261,28 @@ fn vl_epipolar(ray: vec3<f32>, z: f32, p: vec2<f32>) -> vec3<f32> {
         let w = strength * r * k * k * k;
         if w > best {
             best = w;
-            bi = i;
+            bi = i32(i);
         }
     }
-    if best <= 0.0 {
+    return bi;
+}
+
+/// (v251) Droite épipolaire du pixel `p` (pixels des rayons, centre à l'entier) : celle qui va
+/// au point de l'écran de la lumière posée `bi` (`vl_main_light` : celle qui compte le plus le
+/// long de son regard). Les ombres d'une lumière sont faites de ses rayons (des droites qui
+/// passent par elle) : vues de la caméra, ce sont des droites de l'écran qui passent toutes par
+/// son point de l'écran. La lumière diffusée change donc doucement le long de ces droites, et
+/// d'un coup en travers (les bords des faisceaux). Rend la direction de la droite (unitaire) et
+/// la demi-longueur du lissage (0 : aucun ; la moitié de la distance au point de la lumière au
+/// plus, pour ne pas mêler les faisceaux qui s'y croisent).
+fn vl_epipolar(bi: i32, p: vec2<f32>) -> vec3<f32> {
+    if bi < 0 {
         return vec3<f32>(0.0);
     }
     // Son point de l'écran, en coordonnées homogènes de pixels des rayons : aussi quand elle est
     // derrière la caméra (les mêmes droites), ou dans le plan de la caméra (w nul : droites
     // parallèles).
-    let e = vf.cur_rel * vec4<f32>(vf.lights[2u * bi].xyz, 1.0);
+    let e = vf.cur_rel * vec4<f32>(vf.lights[2u * u32(bi)].xyz, 1.0);
     let k = max(vf.margin.z, 1.0);
     let sz = vf.size.xy / k;
     let ex = (0.5 * e.x + 0.5 * e.w) * sz.x + (vf.margin.x - 0.5) * e.w;
@@ -288,6 +294,25 @@ fn vl_epipolar(ray: vec3<f32>, z: f32, p: vec2<f32>) -> vec3<f32> {
     }
     let dist = select(1e9, dl / abs(e.w), abs(e.w) > 1e-6);
     return vec3<f32>(dir / dl, min(vf.epi.y, 0.5 * dist));
+}
+
+/// (v371) Là où est, le long du regard `ray`, la lumière de la lumière posée `bi` (profondeur,
+/// Z inversé ; 0 : aucune lumière posée ici) : le point du regard le plus proche d'elle (elle
+/// tombe en carré de la distance : c'est là qu'on en reçoit le plus), pas plus loin que la
+/// surface (profondeur `z`) ; derrière la caméra ou tout près : à la moitié de sa distance au
+/// moins. Sert à la reprise d'une image à l'autre là où la marche n'a rien reçu à cette image
+/// (voir `fs_temporal`).
+fn vl_light_depth(bi: i32, ray: vec3<f32>, z: f32) -> f32 {
+    if bi < 0 {
+        return 0.0;
+    }
+    let len = length(ray);
+    let d = ray / max(len, 1e-6);
+    let unit = len * vf.cur_rel[3][2];
+    let t_surf = select(1e9, unit / z, z > 0.0);
+    let a = vf.lights[2u * u32(bi)].xyz;
+    let t = clamp(max(dot(a, d), 0.5 * length(a)), 1e-2, t_surf);
+    return unit / t;
 }
 
 /// (v251) Moyenne et variance (pondérées) d'une couche le long de la droite épipolaire.
@@ -393,6 +418,12 @@ fn fs_temporal(@builtin(position) frag: vec4<f32>) -> TemporalOut {
     var n_hi = vec3<f32>(0.0);
     var f_lo = vec3<f32>(1e9);
     var f_hi = vec3<f32>(0.0);
+    // (v371) Les neuf voisins à parts égales (voir `fresh_n`, plus bas), et la distance de la
+    // lumière reçue chez ceux qui en ont reçu (voir `zn`).
+    var box_n = vec4<f32>(0.0);
+    var box_f = vec4<f32>(0.0);
+    var zl_n = vec2<f32>(0.0);
+    var zl_f = vec2<f32>(0.0);
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
             let qi = clamp(c + vec2<i32>(x, y), vec2<i32>(0), hd - 1);
@@ -407,6 +438,14 @@ fn fs_temporal(@builtin(position) frag: vec4<f32>) -> TemporalOut {
             let af = exp(-abs(q.df - s.df) / max(max(q.df, s.df), 1e-6) * 24.0);
             near += vec4<f32>(q.n * b * an, b * an);
             far += vec4<f32>(q.f * b * af, b * af);
+            box_n += vec4<f32>(q.n * an, an);
+            box_f += vec4<f32>(q.f * af, af);
+            if qd.dn > 0.0 {
+                zl_n += vec2<f32>(qd.dn, 1.0) * (b * an);
+            }
+            if qd.df > 0.0 {
+                zl_f += vec2<f32>(qd.df, 1.0) * (b * af);
+            }
             near_d += vec4<f32>(qd.n * b * an, b * an);
             far_d += vec4<f32>(qd.f * b * af, b * af);
             if an > 0.5 {
@@ -426,9 +465,28 @@ fn fs_temporal(@builtin(position) frag: vec4<f32>) -> TemporalOut {
     // Image précédente, ramenée à cette caméra.
     var hn = vec4<f32>(0.0);
     var hf = vec4<f32>(0.0);
+    let main_n = vl_main_light(ray, s.dn);
     if vf.delta.w > 0.5 {
-        hn = vl_history(ray, s.dn, cd.dn, false);
-        hf = vl_history(ray, s.df, cd.df, true);
+        // (v371) « Les lumières, quand je me déplace, ont une légère rémanence (on y fait plus
+        // attention quand c'est la pointe d'un projecteur) » : l'image d'avant est lue là où
+        // était la lumière reçue (v242), à sa distance mesurée par la marche de ce pixel ; un
+        // pixel qui n'a rien reçu à cette image (juste à côté d'un faisceau, ou dans l'ombre
+        // d'un feuillage où un pas sur dix seulement tombe dans un rai de lumière) la lisait à
+        // la distance de la surface : devant le ciel, au même endroit de l'écran. En se
+        // déplaçant, il y reprenait le faisceau tel qu'il était à l'image d'avant, d'où la
+        // pointe d'un projecteur qui traîne derrière elle, et dans les ombres un semis de
+        // points (les pixels qui avaient reçu de la lumière lisaient au bon endroit, leurs
+        // voisins non). La distance vient maintenant des voisins qui ont reçu de la lumière
+        // (les neuf, pondérés comme le lissage) ; s'il n'y en a aucun, de la lumière posée qui
+        // compte le plus le long du regard (`vl_light_depth`) ; sinon de la surface.
+        let zn = select(vl_light_depth(main_n, ray, s.dn), zl_n.x / max(zl_n.y, 1e-9), zl_n.y > 0.0);
+        let zf = select(
+            vl_light_depth(vl_main_light(ray, s.df), ray, s.df),
+            zl_f.x / max(zl_f.y, 1e-9),
+            zl_f.y > 0.0,
+        );
+        hn = vl_history(ray, s.dn, zn, false);
+        hf = vl_history(ray, s.df, zf, true);
     }
     let a = clamp(vf.jitter.z, 0.02, 1.0);
     let kn = clamp(hn.w * 1.25 - 0.25, 0.0, 1.0);
@@ -451,7 +509,7 @@ fn fs_temporal(@builtin(position) frag: vec4<f32>) -> TemporalOut {
     // droite épipolaire de la lumière qui compte le plus ici (les faisceaux restent nets en
     // travers), et l'historique est borné par ce qu'elle y montre (moyenne ± 1,5 écart type) :
     // des rayons d'avant mal repris en se déplaçant ne restent pas à côté des nouveaux.
-    let ep = vl_epipolar(ray, s.dn, vec2<f32>(c));
+    let ep = vl_epipolar(main_n, vec2<f32>(c));
     if ep.z >= 1.0 {
         let line = vl_line(c, s, ep, margin_now);
         cur_n = line.n;
@@ -484,8 +542,15 @@ fn fs_temporal(@builtin(position) frag: vec4<f32>) -> TemporalOut {
     // stries verticales, le tramage des pas variant surtout d'une colonne à l'autre). Elle
     // garde donc la part nouvelle lissée, comme en se déplaçant vite.
     let moving = select(smoothstep(0.1, 0.3, a), 1.0, !vl_on_screen(c));
-    let fresh_n = mix(cur_n, 0.5 * (cur_n + sn), moving);
-    let fresh_f = mix(cur_f, 0.5 * (cur_f + sf), moving);
+    // (v371) Avec les neuf voisins à parts égales (avant : le milieu comptait pour un quart).
+    // Le tramage des pas est fait pour ça (neuf décalages bien répartis dans tout carré de
+    // 3 × 3) : la moyenne à parts égales l'efface, l'autre en laissait des stries le long des
+    // faisceaux. L'anticrénelage ne lisse plus les rayons quand la caméra se déplace (taa.wgsl,
+    // `light_share` : il les faisait traîner) : ils doivent être propres en sortant d'ici.
+    let bn = box_n.rgb / max(box_n.w, 1e-6);
+    let bf = box_f.rgb / max(box_f.w, 1e-6);
+    let fresh_n = mix(cur_n, 0.5 * (cur_n + bn), moving);
+    let fresh_f = mix(cur_f, 0.5 * (cur_f + bf), moving);
     // Historique bon : la nouvelle valeur (son échantillon bouge à chaque image) ; sinon
     // lissée.
     let out_n = mix(smooth_n, mix(fresh_n, cn, 1.0 - a), kn);
@@ -522,5 +587,8 @@ fn fs_composite(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         + vl_pick(s10, d, fw.x * (1.0 - fw.y))
         + vl_pick(s01, d, (1.0 - fw.x) * fw.y)
         + vl_pick(s11, d, fw.x * fw.y);
-    return vec4<f32>(acc.rgb / max(acc.w, 1e-6), 0.0);
+    // (v371) L'alpha : la marque de la lumière sans profondeur (voir `light_mark`, bolt.wgsl ;
+    // `taa::LIGHT_LAYER` garde la plus grande). Sans rayons ici (plus haut) : 0, rien de marqué.
+    let rays = acc.rgb / max(acc.w, 1e-6);
+    return vec4<f32>(rays, 1.0 + max(rays.r, max(rays.g, rays.b)));
 }
