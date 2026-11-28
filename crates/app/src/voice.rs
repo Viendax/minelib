@@ -21,6 +21,23 @@ use minelib_net::voice::{self, Identity, VoiceMsg, FRAME, RATE};
 const HELLO_EVERY: f32 = 30.0;
 /// Un joueur « parle » encore tant qu'un paquet est arrivé depuis…
 const SPEAKING_S: f32 = 0.3;
+/// (v356) Vitesse à laquelle le niveau d'une voix redescend (par seconde).
+const LEVEL_FALL: f32 = 2.5;
+
+/// (v356) À quel point une voix est forte (0..1) d'après un paquet : sa puissance en décibels
+/// (pleine échelle), de -55 dB (rien) à -12 dB (très fort).
+pub fn loudness(pcm: &[i16]) -> f32 {
+    if pcm.is_empty() {
+        return 0.0;
+    }
+    let sum: f64 = pcm.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+    let rms = (sum / pcm.len() as f64).sqrt() / 32768.0;
+    if rms <= 0.0 {
+        return 0.0;
+    }
+    let db = 20.0 * rms.log10();
+    ((db + 55.0) / 43.0).clamp(0.0, 1.0) as f32
+}
 /// Construction (v137) : un message peut se perdre en route (un joueur pas encore relié au
 /// relais de région de celui qui parle). Paquets reçus sans la clé pour les lire, ou
 /// auditeur dont on n'a pas la clé publique : on le lui demande (`VoiceMsg::Ask`), au plus
@@ -240,6 +257,9 @@ pub struct Voice {
     pub talking: bool,
     /// Qui parle (temps depuis le dernier paquet).
     pub speaking: HashMap<u64, f32>,
+    /// (v356) À quel point chacun parle fort (0..1, d'après ce qu'on reçoit de lui, avant le
+    /// volume qu'on lui a choisi) : monte tout de suite, redescend doucement.
+    pub levels: HashMap<u64, f32>,
     /// Essais : paquets de voix reçus et déchiffrés, et de qui (depuis le début).
     #[cfg(test)]
     pub frames: usize,
@@ -288,6 +308,7 @@ impl Voice {
             phase: 0.0,
             talking: false,
             speaking: HashMap::new(),
+            levels: HashMap::new(),
             #[cfg(test)]
             frames: 0,
             #[cfg(test)]
@@ -372,6 +393,11 @@ impl Voice {
             *t += dt;
         }
         self.speaking.retain(|_, t| *t < SPEAKING_S);
+        // (v356) Le niveau de chacun redescend (en ~0,4 s de tout à rien).
+        for l in self.levels.values_mut() {
+            *l = (*l - dt * LEVEL_FALL).max(0.0);
+        }
+        self.levels.retain(|_, l| *l > 0.0);
         // Ma clé publique : à chaque nouveau voisin, puis de temps en temps.
         let near: HashSet<u64> = everyone.iter().copied().collect();
         self.hello.retain(|p, _| near.contains(p));
@@ -573,13 +599,17 @@ impl Voice {
                     return;
                 };
                 self.speaking.insert(from, 0.0);
+                let pcm = voice::decode(&plain, FRAME);
+                let l = loudness(&pcm);
+                let e = self.levels.entry(from).or_insert(0.0);
+                *e = e.max(l);
                 #[cfg(test)]
                 {
                     self.frames += 1;
                     self.heard.insert(from);
                 }
                 if gain > 0.0 {
-                    crate::audio::voice(from, voice::decode(&plain, FRAME), gain.min(2.0));
+                    crate::audio::voice(from, pcm, gain.min(2.0));
                 }
             }
         }
@@ -589,6 +619,23 @@ impl Voice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (v356) Le niveau d'une voix : rien pour le silence, presque tout pour une voix très
+    /// forte, entre les deux pour une voix normale.
+    #[test]
+    fn le_niveau_d_une_voix() {
+        let sine = |amp: f32| -> Vec<i16> {
+            (0..960)
+                .map(|i| ((i as f32 * 0.06).sin() * amp * 32767.0) as i16)
+                .collect()
+        };
+        assert_eq!(loudness(&[]), 0.0);
+        assert_eq!(loudness(&[0; 960]), 0.0);
+        assert!(loudness(&sine(0.9)) > 0.95, "{}", loudness(&sine(0.9)));
+        let normale = loudness(&sine(0.05));
+        assert!(normale > 0.3 && normale < 0.8, "{normale}");
+        assert!(loudness(&sine(0.001)) < 0.05);
+    }
 
     /// Bonjours envoyés (destinataires de chaque `Hello`).
     fn hellos(rx: &std::sync::mpsc::Receiver<Inbound>) -> Vec<Vec<u64>> {

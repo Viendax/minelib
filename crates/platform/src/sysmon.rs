@@ -40,6 +40,9 @@ pub struct SysStats {
     pub vram_used: Option<u64>,
     pub vram_total: Option<u64>,
     pub vram_budget: Option<u64>,
+    /// (v356) Température du processeur (°C), d'après les zones thermiques que Windows donne
+    /// sans droits d'administrateur (compteur « Thermal Zone Information ») : la plus chaude.
+    pub cpu_temp: Option<f32>,
 }
 
 pub struct SysMonitor {
@@ -238,6 +241,8 @@ mod gpu {
         query: isize,
         engines: isize,
         memory: isize,
+        /// (v356) Zones thermiques (en kelvins), 0 si Windows ne les donne pas.
+        thermal: isize,
         primed: bool,
     }
 
@@ -267,7 +272,19 @@ mod gpu {
                     0,
                     &mut memory,
                 );
-                if e != 0 && m != 0 {
+                // (v356) La température : celle des zones thermiques de l'ACPI (souvent celle
+                // du processeur sur un portable).
+                let mut thermal = 0isize;
+                let t = PdhAddEnglishCounterW(
+                    query,
+                    windows::core::w!("\\Thermal Zone Information(*)\\Temperature"),
+                    0,
+                    &mut thermal,
+                );
+                if t != 0 {
+                    thermal = 0;
+                }
+                if e != 0 && m != 0 && t != 0 {
                     let _ = PdhCloseQuery(query);
                     return None;
                 }
@@ -276,6 +293,7 @@ mod gpu {
                     query,
                     engines,
                     memory,
+                    thermal,
                     primed: false,
                 })
             }
@@ -316,6 +334,19 @@ mod gpu {
             if let Some(items) = read_array(self.memory) {
                 let used = items.iter().map(|(_, v)| *v).fold(0.0, f64::max);
                 s.vram_used = Some(used as u64);
+            }
+            if self.thermal != 0 {
+                if let Some(items) = read_array(self.thermal) {
+                    // En kelvins ; de 0 à 125 °C (une zone sans sonde dit souvent 0).
+                    let k = items
+                        .iter()
+                        .map(|(_, v)| *v)
+                        .filter(|k| (273.2..398.2).contains(k))
+                        .fold(f64::NAN, f64::max);
+                    if k.is_finite() {
+                        s.cpu_temp = Some((k - 273.15) as f32);
+                    }
+                }
             }
         }
     }

@@ -48,6 +48,96 @@ pub struct Overlay {
     pub right: Vec<Line>,
 }
 
+/// (v356) Une colonne du F3 ne passe pas à la ligne sous tant de caractères de large.
+const WRAP_MIN: usize = 16;
+
+/// (v356) Les lignes du F3 coupées à `max` caractères, entre deux mots quand c'est possible ;
+/// la suite d'une ligne coupée est décalée de deux espaces, de la même couleur.
+pub fn wrap_lines(lines: &[Line], max: usize) -> Vec<Line> {
+    let max = max.max(4);
+    let mut out = Vec::new();
+    for line in lines {
+        if line.text.chars().count() <= max {
+            out.push(line.clone());
+            continue;
+        }
+        let mut rows: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        for word in line.text.split(' ') {
+            let mut word: Vec<char> = word.chars().collect();
+            loop {
+                // (La suite d'une ligne a deux espaces devant.)
+                let cap = if rows.is_empty() { max } else { max - 2 };
+                let len = cur.chars().count();
+                let need = if len == 0 { word.len() } else { len + 1 + word.len() };
+                if need <= cap {
+                    if len > 0 {
+                        cur.push(' ');
+                    }
+                    cur.extend(word.iter());
+                    break;
+                }
+                if len > 0 {
+                    rows.push(std::mem::take(&mut cur));
+                    continue;
+                }
+                // Un mot plus long que la ligne : coupé.
+                cur.extend(word[..cap].iter());
+                word.drain(..cap);
+                rows.push(std::mem::take(&mut cur));
+                if word.is_empty() {
+                    break;
+                }
+            }
+        }
+        if !cur.trim().is_empty() {
+            rows.push(cur);
+        }
+        for (k, r) in rows.into_iter().enumerate() {
+            let r = r.trim_end();
+            out.push(Line {
+                text: if k == 0 { r.to_string() } else { format!("  {}", r.trim_start()) },
+                color: line.color,
+            });
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod wrap_tests {
+    use super::*;
+
+    /// (v356) Une ligne trop longue passe à la ligne entre deux mots, sa suite décalée ; un mot
+    /// trop long est coupé ; rien ne dépasse ; les lignes courtes ne bougent pas.
+    #[test]
+    fn une_ligne_trop_longue_passe_a_la_ligne() {
+        let l = |t: &str| Line {
+            text: t.into(),
+            color: [1.0; 4],
+        };
+        let out = wrap_lines(
+            &[
+                l("Court"),
+                l("Écran : branché sur « NVIDIA GeForce RTX 4070 Laptop GPU », images recopiées"),
+                l("abcdefghijklmnopqrstuvwxyz0123456789"),
+            ],
+            20,
+        );
+        assert_eq!(out[0].text, "Court");
+        assert!(out.iter().all(|x| x.text.chars().count() <= 20), "{out:?}");
+        assert_eq!(out[1].text, "Écran : branché sur");
+        assert!(out[2].text.starts_with("  « NVIDIA"), "{out:?}");
+        let joined: String = out[1..]
+            .iter()
+            .map(|x| x.text.trim().to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(joined.contains("images recopiées"), "{joined}");
+        assert!(out.iter().any(|x| x.text == "abcdefghijklmnopqrst"), "{out:?}");
+    }
+}
+
 /// Interface 2D décrite par le jeu : coordonnées en pixels, origine en haut à gauche.
 /// Les images sont désignées par leur nom dans l'atlas (`gui/button`, `icon/block/3`…).
 #[derive(Clone, Debug, Default)]
@@ -720,14 +810,36 @@ impl OverlayRenderer {
                     * glyph
                     + 2.0 * pad
             };
-            let side_by_side = col_w(&overlay.left) + col_w(&overlay.right) + 3.0 * margin <= w;
-            let right_first_row = if side_by_side {
-                0
+            // (v356) « Si une information prend trop de place, elle doit aller à la ligne : ce
+            // n'est pas la partie de droite qui doit bouger. » Trop larges pour tenir côte à
+            // côte, les colonnes passent à la ligne (celle qui tient garde sa largeur, l'autre
+            // prend le reste ; sinon la moitié chacune). Seulement dans une fenêtre trop étroite
+            // même pour ça, la droite passe sous la gauche.
+            let avail = w - 3.0 * margin;
+            let (lw, rw) = (col_w(&overlay.left), col_w(&overlay.right));
+            let (lmax, rmax) = if lw + rw <= avail {
+                (lw, rw)
+            } else if lw <= avail / 2.0 {
+                (lw, avail - lw)
+            } else if rw <= avail / 2.0 {
+                (avail - rw, rw)
             } else {
-                overlay.left.len() + 1
+                (avail / 2.0, avail / 2.0)
             };
+            let chars = |max: f32| ((max - 2.0 * pad) / glyph).floor().max(0.0) as usize;
+            let wraps = lw + rw > avail && chars(lmax) >= WRAP_MIN && chars(rmax) >= WRAP_MIN;
+            let (left, right) = if wraps {
+                (
+                    wrap_lines(&overlay.left, chars(lmax)),
+                    wrap_lines(&overlay.right, chars(rmax)),
+                )
+            } else {
+                (overlay.left.clone(), overlay.right.clone())
+            };
+            let side_by_side = lw + rw <= avail || wraps;
+            let right_first_row = if side_by_side { 0 } else { left.len() + 1 };
 
-            for (lines, right) in [(&overlay.left, false), (&overlay.right, true)] {
+            for (lines, right) in [(&left, false), (&right, true)] {
                 let first_row = if right { right_first_row } else { 0 };
                 for (i, line) in lines.iter().enumerate() {
                     if line.text.is_empty() {

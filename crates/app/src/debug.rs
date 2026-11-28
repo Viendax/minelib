@@ -271,12 +271,19 @@ pub fn build(d: &DebugInfo) -> Overlay {
     let na = || "n/d".to_string();
     let (w, h) = r.size();
 
+    // (v356) Les températures, à droite de « CPU » et de « GPU », en degrés Celsius (quand le
+    // système les donne : zones thermiques de Windows pour le processeur, pilote NVIDIA pour la
+    // carte).
+    let deg = |t: Option<f32>| t.map_or_else(String::new, |t| format!(" {t:.0} °C"));
+    let gpu_deg = deg(minelib_render::thermal::gpu_temp());
     let mut right = vec![
         Line::new("Système", Line::TITLE),
         Line::new(
             format!(
-                "CPU : processus {:.1} %   système {:.1} %",
-                s.cpu_process, s.cpu_system
+                "CPU{} : processus {:.1} %   système {:.1} %",
+                deg(s.cpu_temp),
+                s.cpu_process,
+                s.cpu_system
             ),
             usage_color(s.cpu_system),
         ),
@@ -325,11 +332,11 @@ pub fn build(d: &DebugInfo) -> Overlay {
     }
     right.push(match (s.gpu_usage, s.gpu_process) {
         (Some(all), Some(me)) => Line::new(
-            format!("GPU : {all:.0} %   (processus {me:.0} %)"),
+            format!("GPU{gpu_deg} : {all:.0} %   (processus {me:.0} %)"),
             usage_color(all),
         ),
-        (Some(all), None) => Line::new(format!("GPU : {all:.0} %"), usage_color(all)),
-        _ => Line::new("GPU : n/d sur ce système", Line::DIM),
+        (Some(all), None) => Line::new(format!("GPU{gpu_deg} : {all:.0} %"), usage_color(all)),
+        _ => Line::new(format!("GPU{gpu_deg} : n/d sur ce système"), Line::DIM),
     });
     let vram_line = match (s.vram_process, s.vram_used, s.vram_total) {
         (None, None, None) => Line::new("VRAM : n/d sur ce système", Line::DIM),

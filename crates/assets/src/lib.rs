@@ -92,7 +92,10 @@ pub struct Options {
     pub sensitivity: f32,
     /// Sensibilité en mode FPS (réglée à part de la construction).
     pub sensitivity_fps: f32,
-    /// Reflets en raytracing (miroir, métal, eau…).
+    /// Reflets en raytracing (miroir, métal, eau…). (v356) Non par défaut, enregistré sous
+    /// `reflets_raytracing` : l'ancienne clé (`raytracing`, oui par défaut jusqu'en v355) n'est
+    /// pas relue, chacun repart sans (demande du propriétaire : « désactive le raytracing par
+    /// défaut »).
     pub raytracing: bool,
     /// (v201) Torches en lumières ponctuelles : autour de soi, chaque torche (et chaque bloc
     /// lumineux) éclaire comme une lumière ponctuelle de l'éditeur, au lieu de la lumière
@@ -207,7 +210,7 @@ impl Default for Options {
             fps_color: 255,
             fps_team: 5,
             language: "fr".into(),
-            raytracing: true,
+            raytracing: false,
             point_torches: false,
             igpu: false,
             invisible: false,
@@ -257,8 +260,8 @@ impl Options {
             if let Some(v) = kv.get("reflex") {
                 o.low_latency = v == "true";
             }
-            if let Some(v) = kv.get("raytracing") {
-                o.raytracing = v != "false";
+            if let Some(v) = kv.get("reflets_raytracing") {
+                o.raytracing = v == "true";
             }
             if let Some(v) = kv.get("torches_ponctuelles") {
                 o.point_torches = v == "true";
@@ -401,7 +404,7 @@ impl Options {
         fs::write(
             path,
             format!(
-                "resource_pack={}\nrender_distance={}\nreflex={}\nsensitivity={}\nraytracing={}\nrender_scale={}\ncpu_sharing={}\nfullscreen={}\nvolume={}\naudio_out={}\naudio_in={}\nvolume_mic={}\nvolume_tele={}\nvolume_voice={}\nfps_max={}\nrelay={}\nrelay_key={}\npseudo={}\ngarant={}\nsensitivity_fps={}\nfps_color={}\nlanguage={}\nmute_screens_menu={}\ntorches_ponctuelles={}\ncarte_integree={}\ninvisible={}\nvolume_meteo={}\nhote_direct={}\ninvitation={}\njournal_reseau={}\nrecevoir_journaux={}\npasseur={}\nequipe_fps={}\nplace_mondes_mo={}\npartage_cartes_mo={}\npartage_cartes_ko={}\ncouper_arriere_plan={}\n",
+                "resource_pack={}\nrender_distance={}\nreflex={}\nsensitivity={}\nreflets_raytracing={}\nrender_scale={}\ncpu_sharing={}\nfullscreen={}\nvolume={}\naudio_out={}\naudio_in={}\nvolume_mic={}\nvolume_tele={}\nvolume_voice={}\nfps_max={}\nrelay={}\nrelay_key={}\npseudo={}\ngarant={}\nsensitivity_fps={}\nfps_color={}\nlanguage={}\nmute_screens_menu={}\ntorches_ponctuelles={}\ncarte_integree={}\ninvisible={}\nvolume_meteo={}\nhote_direct={}\ninvitation={}\njournal_reseau={}\nrecevoir_journaux={}\npasseur={}\nequipe_fps={}\nplace_mondes_mo={}\npartage_cartes_mo={}\npartage_cartes_ko={}\ncouper_arriere_plan={}\n",
                 self.resource_pack, self.render_distance, self.low_latency, self.sensitivity, self.raytracing, self.render_scale, if self.cpu_uniform { "uniform" } else { "reserved" }, self.fullscreen,
                 self.volume,
                 self.audio_out.replace('\n', " "),
@@ -1121,6 +1124,23 @@ mod tests {
         o.volume_screens = 1.0;
         o.save(&f).unwrap();
         assert_eq!(Options::load(&f).volume_screens, 1.0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// (v356) Le raytracing est désactivé par défaut, aussi pour qui l'avait de l'ancien
+    /// défaut ; un choix fait depuis se garde.
+    #[test]
+    fn le_raytracing_est_desactive_par_defaut() {
+        let dir = std::env::temp_dir().join(format!("minelib-rt-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("options.txt");
+        assert!(!Options::load(&dir.join("absent.txt")).raytracing);
+        fs::write(&f, "raytracing=true\n").unwrap();
+        assert!(!Options::load(&f).raytracing);
+        let mut o = Options::load(&f);
+        o.raytracing = true;
+        o.save(&f).unwrap();
+        assert!(Options::load(&f).raytracing);
         let _ = fs::remove_dir_all(&dir);
     }
 

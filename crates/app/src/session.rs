@@ -721,6 +721,8 @@ pub struct Session {
     pub voice_dirty: bool,
     /// Tab + clic droit : souris libre pour régler les volumes.
     pub cursor_free: bool,
+    /// (v356) Un clic tenu depuis que Tab a libéré la souris : rien n'est posé ni cassé avec.
+    clic_apres_tab: bool,
     /// Taille de la fenêtre (pour les curseurs de volume).
     screen_size: (f32, f32),
     /// Mort en ligne : coéquipier suivi (pseudo) et rang dans la liste.
@@ -1394,6 +1396,7 @@ impl Session {
             voice_volumes: HashMap::new(),
             voice_dirty: false,
             cursor_free: false,
+            clic_apres_tab: false,
             screen_size: (1280.0, 720.0),
             room_started: None,
             room_paused: None,
@@ -3831,6 +3834,7 @@ impl Session {
             && !typing
             && !self.inventory.open
             && self.game.mode != GameMode::Spectator
+            && !self.clics_pour_tab(input)
         {
             // (v353) Un joueur ou un PNJ devant l'écran : c'est lui qu'on touche (« je ne dois
             // pas pouvoir casser en tapant un joueur devant l'écran »).
@@ -4934,7 +4938,9 @@ impl Session {
         let dig = self.dig.take();
         // (Essais : avec MINELIB_CLIC, sans la souris prise non plus.)
         let free = !input.grabbed && std::env::var_os("MINELIB_CLIC").is_none();
-        if free || self.inventory.open {
+        // (v356) Tab tenu (liste des joueurs : clic droit y libère la souris pour les volumes) :
+        // rien n'est posé ni cassé, ni par ce clic droit, ni par les clics sur les curseurs.
+        if free || self.inventory.open || self.clics_pour_tab(input) {
             return;
         }
         // (v220) Clic gauche ou droit : la main frappe (arc), sauf si un bloc se casse (coup
@@ -12429,6 +12435,34 @@ impl Session {
     }
 
     /// Pseudo d'un joueur qui parle, et sa distance (construction seulement).
+    /// (v356) Tab tenu (liste des joueurs, où clic droit libère la souris pour régler les
+    /// volumes), ou un clic encore tenu depuis : les clics ne sont ni pour les blocs ni pour les
+    /// écrans (« quand je fais Tab et clic droit, je ne dois pas pouvoir poser ou casser un
+    /// bloc »).
+    fn clics_pour_tab(&self, input: &Input) -> bool {
+        (!self.chat.open && input.held(KeyCode::Tab)) || self.cursor_free || self.clic_apres_tab
+    }
+
+    /// (v356) À quel point `pseudo` parle fort en ce moment (0..1 ; 0 s'il ne parle pas).
+    fn voice_level_of(&self, pseudo: &str) -> f32 {
+        let Some(v) = &self.voice else {
+            return 0.0;
+        };
+        let id = if self.build.is_some() {
+            Some(crate::voice::key_of(pseudo))
+        } else {
+            self.net.as_ref().and_then(|n| {
+                n.rows()
+                    .into_iter()
+                    .find(|r| r.pseudo.eq_ignore_ascii_case(pseudo))
+                    .map(|r| r.id)
+            })
+        };
+        id.and_then(|id| v.levels.get(&id).copied())
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0)
+    }
+
     fn speaker(&self, id: u64) -> (String, Option<f32>) {
         if let Some(b) = &self.build {
             return b
@@ -12580,8 +12614,18 @@ impl Session {
         if tab && input.mouse_pressed(minelib_platform::Mouse::Right) {
             self.cursor_free = true;
         }
+        let clic = input.mouse_held(minelib_platform::Mouse::Left)
+            || input.mouse_held(minelib_platform::Mouse::Right);
         if !tab {
+            // (v356) Tab lâché, un clic encore tenu (sur un curseur de volume) : il ne casse ni
+            // ne pose rien une fois la souris reprise (`handle_blocks`).
+            if self.cursor_free && clic {
+                self.clic_apres_tab = true;
+            }
             self.cursor_free = false;
+        }
+        if !clic {
+            self.clic_apres_tab = false;
         }
         if self.cursor_free && input.mouse_held(minelib_platform::Mouse::Left) {
             if let Some((cx, cy)) = input.cursor {
@@ -12754,6 +12798,12 @@ impl Session {
                 h * 0.3,
                 [0.5, 0.8, 0.5, 0.95],
             );
+            // (v356) Par-dessus toute la longueur de la barre : à quel point il parle fort en ce
+            // moment (noir à 50 %).
+            let parle = self.voice_level_of(&name);
+            if parle > 0.0 {
+                ui.rect(x, y + h * 0.35, w * parle, h * 0.3, [0.0, 0.0, 0.0, 0.5]);
+            }
             ui.rect(x + w * vol / 2.0 - s, y, 2.0 * s, h, [1.0, 1.0, 1.0, 1.0]);
             ui.text(
                 x + w + 3.0 * s,
@@ -14456,9 +14506,22 @@ const NAME_FADE: f32 = 4.0;
 /// la police (8 pixels de haut) : lisible jusqu'au bout.
 fn name_label(d: f32, s: f32) -> Option<(f32, f32)> {
     let alpha = ((NAME_RANGE - d) / NAME_FADE).clamp(0.0, 1.0);
-    let ts = (s * (NAME_SIZE_AT / d.max(0.1)).min(4.0)).max(1.0);
+    // (v356) « Trop gros en dessous de 5 blocs, réduis légèrement » : plus près que
+    // `NAME_NEAR`, la taille grandit moins vite (puissance 0,7), et 3,2 fois au plus (4 avant).
+    let d = d.max(0.1);
+    let k = if d >= NAME_NEAR {
+        NAME_SIZE_AT / d
+    } else {
+        NAME_SIZE_AT / NAME_NEAR * (NAME_NEAR / d).powf(0.7)
+    };
+    let ts = (s * k.min(NAME_MAX)).max(1.0);
     (alpha > 0.0).then_some((ts, alpha))
 }
+
+/// (v356) Plus près que ça (blocs), les pseudos grandissent moins vite ; et pas plus que
+/// `NAME_MAX` fois la taille normale.
+const NAME_NEAR: f32 = 5.0;
+const NAME_MAX: f32 = 3.2;
 
 /// (v165) Ping montré dans la liste des joueurs : texte et couleur (vert, jaune, rouge
 /// selon sa valeur ; gris s'il n'est pas connu).
@@ -16533,7 +16596,7 @@ mod name_tests {
     fn names_are_a_bit_bigger_and_seen_from_further() {
         let s = 3.0; // écran de 1080 pixels de haut
         let before = |d: f32| s * (6.5 / d).min(4.0);
-        for d in [2.0, 6.5, 10.0, 18.0] {
+        for d in [6.5, 10.0, 18.0] {
             let (ts, a) = name_label(d, s).unwrap();
             assert!(
                 ts > before(d) * 1.2,
@@ -16556,8 +16619,28 @@ mod name_tests {
         assert!(a > 0.0 && a < 1.0, "{a}");
         assert!(name_label(32.0, s).is_none());
         assert!(name_label(40.0, s).is_none());
-        // Tout près : pas plus de 4 fois la taille normale.
-        assert_eq!(name_label(0.5, s).unwrap().0, s * 4.0);
+        // (v356) Tout près : pas plus de 3,2 fois la taille normale (4 avant).
+        assert_eq!(name_label(0.5, s).unwrap().0, s * 3.2);
+    }
+
+    /// (v356) Sous 5 blocs, un peu plus petits qu'avant (de plus en plus près), toujours plus
+    /// grands qu'à 5 blocs ; rien ne change au-delà.
+    #[test]
+    fn de_pres_les_pseudos_sont_un_peu_plus_petits() {
+        let s = 3.0;
+        let before = |d: f32| s * (8.0 / d).min(4.0);
+        let at5 = name_label(5.0, s).unwrap().0;
+        assert!((at5 - before(5.0)).abs() < 1e-4);
+        for d in [10.0, 20.0] {
+            assert!((name_label(d, s).unwrap().0 - before(d)).abs() < 1e-4);
+        }
+        let mut last = at5;
+        for d in [4.0, 3.0, 2.0, 1.0] {
+            let ts = name_label(d, s).unwrap().0;
+            assert!(ts < before(d) && ts > last, "{d} blocs : {ts} (avant {})", before(d));
+            assert!(ts > before(d) * 0.7, "{d} blocs : trop petit ({ts})");
+            last = ts;
+        }
     }
 }
 
