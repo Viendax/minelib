@@ -1231,6 +1231,12 @@ impl Lights {
                 self.auto = v;
                 self.auto_found = found;
                 self.auto_center = Some(cam);
+                // (v375) Dans le journal : les blocs lumineux trouvés autour de soi, les
+                // lumières qu'ils donnent (un amas : une seule) et celles qui ont leur lumière
+                // ponctuelle (la place manque pour les autres : voir `point_cap`).
+                minelib_render::perf::gauge("blocs lumineux trouvés", found as f32);
+                minelib_render::perf::gauge("lumières du jeu", self.auto.len() as f32);
+                minelib_render::perf::gauge("lumières du jeu allumées", self.auto_active() as f32);
             }
         } else if self.auto_center.is_some() || !self.auto.is_empty() {
             self.auto.clear();

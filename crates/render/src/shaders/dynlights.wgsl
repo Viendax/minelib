@@ -540,6 +540,12 @@ fn dl_shadow(L: DynLight, fr: DlFrame, p: vec3<f32>, n: vec3<f32>, noise: f32, s
     // 2. Pénombre : largeur (blocs) au niveau de la face, ramenée en angle.
     let pen = bulb * max(dist - db, 0.0) / db;
     let filt = clamp(0.5 * pen / dist, ang_texel, 0.45);
+    // (v375) Les huit lectures de la recherche toutes cachées, et un filtre pas plus large
+    // qu'elle : en pleine ombre, sans les douze lectures du filtre (elles auraient toutes été
+    // cachées aussi, à ce qui passe entre les points de la recherche près).
+    if cnt > 7.5 && filt <= search {
+        return 0.0;
+    }
     var vis = 0.0;
     a = vec2<f32>(cos(phi + 1.7), sin(phi + 1.7));
     for (var k = 0u; k < 12u; k++) {
@@ -708,7 +714,14 @@ fn dl_one(
                 diff = dl_toon(diff, dh.surf.z, dh.surf.w);
             }
             // (v251) Passée par du verre : de sa couleur. (v268) Exacte, à la forme des blocs.
-            let col = L.color.rgb * dl_surface_tint(L, fr, -l, d, r, p + n * 0.02);
+            // (v375) Seulement si la lumière arrive : la teinte du verre (neuf lectures de sa
+            // carte, puis le chemin suivi bloc par bloc) était cherchée aussi pour les lumières
+            // que l'ombre venait d'éteindre ici, la plupart sur une carte comme Nuke ; c'était
+            // la moitié du temps de cette passe.
+            var col = L.color.rgb;
+            if att > 0.0 {
+                col *= dl_surface_tint(L, fr, -l, d, r, p + n * 0.02);
+            }
             o.diffuse = col * diff;
             if spec_k > 0.0 {
                 // Blinn-Phong normalisé : tache nette sur un miroir, large et faible
@@ -752,7 +765,16 @@ fn dyn_light(
             }
             let b = firstTrailingBit(bits);
             bits = bits & (bits - 1u);
-            let c = dl_one(dlights[min(w * 32u + b, count - 1u)], p, n, v, gloss, entity, noise, true);
+            let idx = min(w * 32u + b, count - 1u);
+            // (v375) « 200 FPS avec les lumières ponctuelles » : la plupart des lumières d'une
+            // tuile de l'écran n'atteignent pas ce pixel (trop loin, ou derrière sa face) : on
+            // le voit à leur place et à leur portée seules, sans lire leurs 208 octets.
+            let pr = dlights[idx].pos_range;
+            let tl = pr.xyz - p;
+            if dot(tl, tl) >= pr.w * pr.w || dot(n, tl) <= 0.0 {
+                continue;
+            }
+            let c = dl_one(dlights[idx], p, n, v, gloss, entity, noise, true);
             o.diffuse += c.diffuse;
             o.specular += c.specular;
         }
