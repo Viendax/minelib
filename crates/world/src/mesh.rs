@@ -950,6 +950,45 @@ fn emit_box_t(
     }
 }
 
+/// (v376) Les faces d'un pavé vues de dedans : pour un bloc dont la texture est trouée de part
+/// en part (la poutre de scène, `registry::is_truss`), on voit par les trous de la face de
+/// devant le dedans de la face du fond. Chaque face est redessinée sur le plan d'en face,
+/// tournée vers l'intérieur (même sens, même texture tirée de sa place). `skip` : les faces
+/// du dehors qui ne sont pas dessinées ; leur dedans ne l'est pas non plus.
+fn emit_box_inside(
+    out: &mut MeshData,
+    min: [f32; 3],
+    max: [f32; 3],
+    id: BlockId,
+    tex_of: &dyn Fn(u32) -> u32,
+    light: [[u8; 4]; 6],
+    skip: impl Fn(usize) -> bool,
+) {
+    let e = [max[0] - min[0], max[1] - min[1], max[2] - min[2]];
+    let axis = |a: [i32; 3]| a.iter().position(|&c| c != 0).unwrap_or(0);
+    for (face, &(n, u, v)) in FACES.iter().enumerate() {
+        // Sur le plan de la face d'en face (`face ^ 1`).
+        if skip(face ^ 1) {
+            continue;
+        }
+        let base: [f32; 3] = std::array::from_fn(|i| min[i] + if n[i] < 0 { e[i] } else { 0.0 });
+        let (du, dv) = (e[axis(u)], e[axis(v)]);
+        let start = out.vertices.len() as u32;
+        let tex = tex_of(face as u32);
+        for (a, c) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+            let p: [f32; 3] =
+                std::array::from_fn(|i| base[i] + a * du * u[i] as f32 + c * dv * v[i] as f32);
+            out.vertices.push(Vertex {
+                pos: p,
+                data: Vertex::block_data(face as u32, 3, light[face ^ 1]) | reflect_bits(id),
+                tex,
+            });
+        }
+        out.indices
+            .extend_from_slice(&[0, 1, 2, 2, 3, 0].map(|i| start + i));
+    }
+}
+
 /// Bords des trous d'un bloc fin (pavé plein sur deux axes, mince sur le troisième) : pour
 /// chaque pixel transparent de sa grande face voisin d'un pixel plein, une petite face sur
 /// toute l'épaisseur, tournée vers le trou, de la couleur de ce pixel plein.
@@ -2035,6 +2074,20 @@ fn mesh_block(
                                     high,
                                 );
                                 continue;
+                            }
+                            // (v376) Poutre de scène : son treillis est troué de part en
+                            // part ; par les trous d'une face, on voit le dedans de celle du
+                            // fond.
+                            if crate::registry::is_truss(id) {
+                                emit_box_inside(
+                                    out,
+                                    [wx + lo[0], wy + lo[1], wz + lo[2]],
+                                    [wx + hi[0], wy + hi[1], wz + hi[2]],
+                                    id,
+                                    &tex_of,
+                                    face_light,
+                                    skip,
+                                );
                             }
                             emit_box_t(
                                 out,

@@ -71,6 +71,47 @@ const BITE_PITCH: f32 = -1.2;
 /// (v290) En mordant, sa tête vise le milieu du membre mordu, à la hauteur de l'endroit mordu
 /// ramenée de cette part vers ce milieu.
 const BITE_INWARD: f32 = 0.3;
+/// (v376) Le moins qu'il se penche en mordant (rad) : presque droit, pour un endroit haut
+/// (avant : 0,6 ; sa bouche ne montait pas à plus de 2,9 blocs de ses pieds).
+const LEAN_MIN: f32 = 0.05;
+/// (v376) Hauteurs que sa bouche atteint debout, depuis ses pieds (blocs) : plié jusqu'au sol,
+/// redressé.
+const MOUTH_LOW: f32 = 0.2;
+const MOUTH_HIGH: f32 = 3.2;
+/// (v376) Nos pieds plus haut que les siens de plus que ça (blocs) : sa bouche n'atteint plus
+/// que nos jambes.
+const LEGS_ONLY_ABOVE: f32 = 1.5;
+/// (v376) Il mord quand nos pieds sont entre tant de blocs sous les siens et tant au-dessus
+/// (au-delà, rien de nous n'est à portée de sa bouche : il vient par le chemin).
+const BITE_BELOW: f32 = -1.4;
+const BITE_ABOVE: f32 = 2.6;
+/// (v376) « Il tourne autour de moi pour pouvoir me manger s'il ne peut pas d'où il est » :
+/// pour mordre par une face de notre corps, il se tient à tant de blocs devant elle ; à moins
+/// de cet angle de son axe (son cosinus), il se penche et mord ; sinon il tourne autour de
+/// nous, à cette distance, au pas. Au bout de tant de secondes sans y arriver (un mur), il
+/// vise ailleurs.
+const STAND_OFF: f32 = 1.1;
+const SIDE_COS: f32 = 0.8;
+/// (v376) Une fois penché sur cette face, il y reste jusqu'à cet angle (son cosinus).
+const SIDE_KEEP: f32 = 0.45;
+const ORBIT_R: f32 = 1.45;
+const ORBIT_GIVE_UP_S: f32 = 2.5;
+/// (v376) Sa bouche se pose à tant de blocs devant l'endroit que la partie donne (notre peau,
+/// ou devant ce qui en dépasse : `player_model::bite_faces`) : jamais dedans. Passée de plus
+/// de `MOUTH_IN` derrière, il recule avant de se pencher davantage ; et il ne se penche pas
+/// plus vite que `BEND_SPEED` (blocs par seconde, à sa bouche).
+const MOUTH_OUT: f32 = 0.03;
+const MOUTH_IN: f32 = 0.02;
+const BEND_SPEED: f32 = 1.5;
+/// (v376) En se redressant après une morsure, son visage reste à plat devant la face tant que
+/// sa bouche est à moins de tant de blocs de l'endroit mordu.
+const FACE_ON: f32 = 0.7;
+/// (v376) RÈGLE DE VIENDAX (28 novembre) : « les items légendaires ne font pas non plus de
+/// dégâts à L'Évidé mais l'étourdissent 0,5 seconde ». La Foudre de Zeus (sa foudre, son
+/// petit éclair) : il ne bouge plus, ne mord plus, ce temps-là (`Evide::stun`).
+pub const STUN_S: f32 = 0.5;
+/// (v376) Baissé pour sauter une marche sous un plafond : il le reste ce temps-là (s).
+const DUCK_S: f32 = 0.7;
 /// (v299) Son cri : tant de secondes à faire sa gueule ronde, dont les dernières à la
 /// refermer.
 const SCREAM_S: f32 = 1.5;
@@ -1486,6 +1527,33 @@ pub struct Prey {
     /// (v357) Peut-il être visé ? Pas nous en créatif (« les monstres ne doivent pas nous
     /// viser ») : nous restons pourtant le centre où ils apparaissent et disparaissent.
     pub hunted: bool,
+    /// (v376) Par où mordre l'endroit visé : pour chaque face libre de ce morceau du corps
+    /// (`player_model::bite_faces`), le point de la peau où poser la bouche et vers où la face
+    /// regarde (à l'horizontale) ; la plus proche de l'endroit d'abord. Toutes `None` : on ne
+    /// sait pas (un PNJ), il vise `spot` d'où il est.
+    pub faces: [Option<(Vec3, Vec3)>; 4],
+    /// (v376) Lui reste-t-il de quoi manger : partout sur le corps, et sur les jambes seules
+    /// (ce qu'il atteint en rampant, ou quand on est bien plus haut que lui) ? « S'il n'y a
+    /// plus rien à manger sur mon corps, L'Évidé me regarde, me suit, mais arrête de
+    /// m'attaquer. »
+    pub food: [bool; 2],
+}
+
+impl Prey {
+    /// (v376) Une proie dont on ne sait que la place (un PNJ, un essai) : entière, rien de
+    /// visé.
+    pub fn at(feet: Vec3, eye: Vec3, tag: u16) -> Self {
+        Self {
+            feet,
+            eye,
+            spot: None,
+            limb: None,
+            tag,
+            hunted: true,
+            faces: [None; 4],
+            food: [true; 2],
+        }
+    }
 }
 
 /// Ce qui vient de se passer, pour la partie (sons, blessures).
@@ -1562,6 +1630,17 @@ pub struct Evide {
     aimed: bool,
     /// Il sursaute quand on le mord (s).
     flinch: f32,
+    /// (v376) Étourdi (la Foudre de Zeus) : ce qu'il en reste (s).
+    stun: f32,
+    /// (v376) Il tourne autour de nous pour arriver devant la face par où mordre, ou attend de
+    /// pouvoir : depuis tant de secondes.
+    orbit: f32,
+    /// (v376) De combien son buste s'est plié à l'image d'avant (rad/s).
+    leaning: f32,
+    /// (v376) Plus rien à manger sur nous : il nous regarde, sans mordre.
+    staring: bool,
+    /// (v376) Baissé pour sauter une marche sous un plafond : (sa hauteur, temps restant).
+    duck: (f32, f32),
     /// (v299) La forme de sa bouche (`mouth_of`).
     mouth_style: u8,
     /// (v299) Son cri : ce qu'il en reste (s) ; `maw` : il fait sa gueule ronde (`MAW_STYLE`).
@@ -1638,6 +1717,11 @@ impl Evide {
             feeding: false,
             aimed: false,
             flinch: 0.0,
+            stun: 0.0,
+            orbit: 0.0,
+            leaning: 0.0,
+            staring: false,
+            duck: (HEIGHT, 0.0),
             mouth_style: MOUTH_STYLE,
             scream: 0.0,
             maw: false,
@@ -1748,6 +1832,24 @@ impl Evide {
         self.dying.is_some()
     }
 
+    /// (v376) RÈGLE DE VIENDAX : un objet légendaire (la Foudre de Zeus) ne le blesse pas, il
+    /// l'étourdit `STUN_S` : il lâche prise, ne bouge plus, la bouche ouverte, la tête de côté.
+    pub fn stun(&mut self) {
+        if self.dying.is_some() || self.frozen {
+            return;
+        }
+        self.stun = STUN_S;
+        self.flinch = self.flinch.max(STUN_S);
+        let side = if self.unit() < 0.5 { -0.6 } else { 0.6 };
+        self.tic = (side, STUN_S);
+    }
+
+    /// (v376) Étourdi en ce moment ?
+    #[cfg(test)]
+    pub fn is_stunned(&self) -> bool {
+        self.stun > 0.0
+    }
+
     /// (v290) Le milieu de son pavé `part` (monde), dans sa posture du moment : ce vers quoi
     /// on tourne la tête en le mordant (« le centre du membre attaqué »).
     pub fn part_point(&self, part: usize) -> Vec3 {
@@ -1756,6 +1858,12 @@ impl Evide {
     }
 
     /// Son cou (à peu près) : d'où il regarde, vers où il se penche.
+    /// (v376) La longueur de son buste, des hanches au cou (blocs).
+    fn torso(&self) -> f32 {
+        let r = crate::player_model::rig();
+        r.body_h * TALL * r.px
+    }
+
     fn neck(&self) -> Vec3 {
         let r = crate::player_model::rig();
         let c = self.anim.crawl;
@@ -1999,6 +2107,22 @@ impl Evide {
         // (v272) En mordant : l'allure qui amène sa bouche sur l'endroit visé (il avance,
         // recule, suit le membre qui bouge).
         let mut shuffle: Option<f32> = None;
+        // (v376) Sa morsure : il n'atteint que les jambes (`low_aim`) ; il se penche et mord
+        // (`lunge`), ou tourne autour de nous pour arriver devant la face (`circling`) ; où
+        // se pose sa bouche (`bite_at`), si on le sait (`aim_at`), et vers où regarde la face
+        // (`bite_out`) ; plus rien à manger : il nous regarde (`staring`).
+        let mut low_aim = self.crawling;
+        let mut lunge = false;
+        let mut circling = false;
+        let mut staring = false;
+        let mut aim_at: Option<Vec3> = None;
+        let mut bite_at = Vec3::ZERO;
+        let mut bite_out: Option<Vec3> = None;
+        // (v376) Sa bouche est passée derrière notre peau : il ne se penche pas plus.
+        let mut inside = false;
+        // (v376) Étourdi (`stun`) : rien de tout cela.
+        let stunned = self.stun > 0.0;
+        self.stun = (self.stun - dt).max(0.0);
         match (self.mode, self.known) {
             (Mode::Chase, Some(target)) => {
                 let to = target - self.pos;
@@ -2008,28 +2132,126 @@ impl Evide {
                     wish = flat.x.atan2(-flat.z);
                 }
                 let hold = if self.crawling { CRAWL_NEAR } else { HOLD };
-                let slack = if self.feeding { 0.6 } else { 0.0 };
-                if seen && d <= hold + slack && (-2.0..=2.6).contains(&to.y) {
+                let slack = if self.feeding || self.staring { 0.6 } else { 0.0 };
+                // (v376) « Il doit manger à la bonne hauteur même quand je ne suis pas à la
+                // même hauteur que lui, l'inverse aussi » : nos pieds bien plus haut que les
+                // siens, sa bouche n'atteint que nos jambes (comme quand il rampe).
+                low_aim = self.crawling || to.y > LEGS_ONLY_ABOVE;
+                let near = seen && d <= hold + slack && (BITE_BELOW..=BITE_ABOVE).contains(&to.y);
+                if near && prey.is_some_and(|p| !p.food[usize::from(low_aim)]) {
+                    // (v376) « S'il n'y a plus rien à manger sur mon corps, L'Évidé me regarde,
+                    // me suit, mais arrête de m'attaquer » : il reste là, tourné vers nous.
+                    staring = true;
+                } else if near {
                     feeding = true;
-                    // Tourné vers l'endroit visé, sa bouche dessus.
-                    let spot = prey
-                        .and_then(|p| p.spot)
-                        .unwrap_or(target + Vec3::Y * 1.1);
+                    // (v376) Par où mordre : la face de ce morceau de notre corps du côté où
+                    // il est, s'il a la place de se tenir devant elle.
+                    let side = |f: &(Vec3, Vec3)| {
+                        let v = Vec3::new(self.pos.x - f.0.x, 0.0, self.pos.z - f.0.z);
+                        f.1.dot(v.normalize_or_zero())
+                    };
+                    let stand = |f: &(Vec3, Vec3)| {
+                        Vec3::new(f.0.x + f.1.x * STAND_OFF, self.pos.y, f.0.z + f.1.z * STAND_OFF)
+                    };
+                    let known = prey.is_some_and(|p| p.faces.iter().any(Option::is_some));
+                    let face = prey.and_then(|p| {
+                        p.faces
+                            .iter()
+                            .flatten()
+                            .copied()
+                            .filter(|f| self.crawling || fits(world, stand(f), CRAWL_H))
+                            .max_by(|a, b| side(a).total_cmp(&side(b)))
+                    });
+                    // Sa bouche se pose sur notre peau, jamais dedans.
+                    let spot = match face {
+                        Some((at, out)) => at + out * MOUTH_OUT,
+                        None => prey.and_then(|p| p.spot).unwrap_or(
+                            // (Sans endroit précis : notre poitrine ; nos jambes quand
+                            // nous sommes bien plus haut que lui.)
+                            target + Vec3::Y * if low_aim && !self.crawling { 0.5 } else { 1.1 },
+                        ),
+                    };
+                    if face.is_some() || prey.is_some_and(|p| p.spot.is_some()) {
+                        aim_at = Some(spot);
+                    }
+                    bite_at = spot;
+                    bite_out = face.map(|f| f.1);
                     let to = spot - self.pos;
                     let flat = Vec3::new(to.x, 0.0, to.z);
-                    if flat.length() > 0.2 {
-                        wish = flat.x.atan2(-flat.z);
-                    }
-                    shuffle = Some(if self.crawling {
-                        ((flat.length() - CRAWL_HOLD) * 3.0).clamp(-0.6, sneak)
-                    } else if self.feed % BITE_S >= BITE_BACK {
-                        // (v290) Redressé entre deux morsures : il reste où il est (sa bouche
-                        // n'est plus sur nous, il ne court pas après).
-                        0.0
+                    let reachable = self.crawling
+                        || (MOUTH_LOW - 0.25..=MOUTH_HIGH + 0.2).contains(&to.y);
+                    if self.crawling {
+                        // En rampant, seule sa tête vise : il mord d'où il est.
+                        lunge = true;
+                    } else if (known && face.is_none()) || !reachable {
+                        // Aucune face où se tenir, ou trop haut, trop bas d'ici : il attend,
+                        // tourné vers nous, puis vise ailleurs.
+                        self.orbit += dt;
+                    } else if let Some(f) = face.filter(|f| {
+                        // (Déjà en train de mordre par là : il y reste tant qu'il est à peu
+                        // près devant, sans hésiter d'une image à l'autre.)
+                        side(f) < if self.feed > 0.0 { SIDE_KEEP } else { SIDE_COS }
+                    }) {
+                        // Pas du bon côté : il tourne autour de nous jusque devant la face
+                        // (par le plus court, sans nous traverser).
+                        self.orbit += dt;
+                        let center = Vec3::new(target.x, self.pos.y, target.z);
+                        let (from, goal) = (self.pos - center, stand(&f) - center);
+                        let (a, b) = (from.z.atan2(from.x), goal.z.atan2(goal.x));
+                        let gap = (b - a + PI).rem_euclid(TAU) - PI;
+                        let next = if gap.abs() < 0.45 {
+                            center + goal
+                        } else {
+                            let at = a + gap.clamp(-0.8, 0.8);
+                            center + Vec3::new(at.cos(), 0.0, at.sin()) * ORBIT_R
+                        };
+                        let off = next - self.pos;
+                        if Vec3::new(off.x, 0.0, off.z).length() > 0.05 {
+                            wish = off.x.atan2(-off.z);
+                        }
+                        speed = walk;
+                        circling = true;
                     } else {
-                        let miss = spot - self.mouth_point();
-                        (miss.dot(forward(self.yaw)) * 5.0).clamp(-2.0, 3.0)
-                    });
+                        lunge = true;
+                    }
+                    if lunge {
+                        self.orbit = 0.0;
+                        // Tourné vers l'endroit visé, sa bouche dessus.
+                        if flat.length() > 0.2 {
+                            wish = flat.x.atan2(-flat.z);
+                        }
+                        shuffle = Some(if self.crawling {
+                            ((flat.length() - CRAWL_HOLD) * 3.0).clamp(-0.6, sneak)
+                        } else {
+                            // (v290) Redressé entre deux morsures (`back`) : il reste où il est
+                            // (sa bouche n'est plus sur nous, il ne court pas après).
+                            let back = self.feed % BITE_S >= BITE_BACK;
+                            let miss = spot - self.mouth_point();
+                            match bite_out {
+                                // (v376) Par une face de notre corps : ses pieds suivent ce que
+                                // son buste, en se pliant, fait avancer sa bouche (`leaning`),
+                                // et reculent d'abord dès qu'elle passe derrière notre peau ;
+                                // en se redressant, il ne fait que reculer.
+                                Some(out) => {
+                                    let deep = miss.dot(out);
+                                    inside = deep > MOUTH_IN;
+                                    let carried = self.torso() * self.anim.hunch.cos() * self.leaning;
+                                    let v = if deep > 0.0 {
+                                        -deep * 40.0
+                                    } else {
+                                        miss.dot(forward(self.yaw)) * 5.0
+                                    } - carried;
+                                    if back { v.min(0.0) } else { v }.clamp(-2.5, 3.0)
+                                }
+                                None if back => 0.0,
+                                None => (miss.dot(forward(self.yaw)) * 5.0).clamp(-2.0, 3.0),
+                            }
+                        });
+                    } else if self.orbit > ORBIT_GIVE_UP_S {
+                        // Il n'y arrive pas : un autre endroit.
+                        self.orbit = 0.0;
+                        self.aimed = false;
+                    }
                 } else if self.detour > 0.0 {
                     self.detour -= dt;
                     wish = self.heading;
@@ -2080,11 +2302,18 @@ impl Evide {
                 speed = if self.pausing { 0.0 } else { walk };
             }
         }
+        if stunned {
+            // (v376) Étourdi : il lâche prise et ne bouge plus.
+            (wish, speed, shuffle) = (self.yaw, 0.0, Some(0.0));
+            (feeding, lunge, circling, staring) = (false, false, false, false);
+        }
         if !feeding {
             self.feed = 0.0;
             self.aimed = false;
+            self.orbit = 0.0;
         }
         self.feeding = feeding;
+        self.staring = staring;
 
         // Pris dans un bloc (sorti d'un œuf tout contre un mur, bloc posé sur lui) : il s'en
         // dégage, par le côté le plus proche ou par le dessus.
@@ -2132,6 +2361,11 @@ impl Evide {
                     want = want.min(ahead);
                 }
             }
+        }
+        // (v376) Baissé pour sauter une marche sous un plafond : il le reste le temps du saut.
+        if self.duck.1 > 0.0 {
+            self.duck.1 -= dt;
+            want = want.min(self.duck.0);
         }
         let flat = legless || self.swimming;
         if flat {
@@ -2211,11 +2445,23 @@ impl Evide {
                     // Une marche d'un bloc : il saute, comme un joueur.
                     self.vel.y = jump;
                     self.on_ground = false;
-                } else if let Some(low) =
-                    room(world, up + ahead).filter(|r| *r < h && fits(world, up, *r))
+                } else if let Some(low) = room(world, up)
+                    .zip(room(world, up + ahead))
+                    .map(|(here, there)| here.min(there))
+                    .filter(|r| *r < h)
                 {
                     // Un passage bas en haut d'une marche : il se baisse d'abord, puis saute.
+                    // (v376) « Il doit pouvoir se baisser et sauter quand il est en dessous
+                    // de blocs et qu'il est trop grand pour passer » : aussi quand c'est le
+                    // plafond au-dessus de lui qui le gêne (avant : seulement celui du haut
+                    // de la marche) ; il se baisse à ce qui passe des deux côtés, saute
+                    // aussitôt et reste baissé le temps du saut (`duck` : avant, il se
+                    // redressait dès l'image suivante, et selon le nombre d'images par
+                    // seconde ne sautait jamais).
                     self.tall = low;
+                    self.duck = (low, DUCK_S);
+                    self.vel.y = jump;
+                    self.on_ground = false;
                 } else if self.blocked > 0.7 {
                     // Rien à faire ici : il longe l'obstacle un moment.
                     let side = if self.unit() < 0.5 { -1.0 } else { 1.0 };
@@ -2254,11 +2500,20 @@ impl Evide {
                 self.unit();
                 self.aim_seed = seed;
                 events.push(Event::Aims {
-                    low: self.crawling,
+                    low: low_aim,
                     seed,
                     victim: p.tag,
                 });
             }
+            if !lunge {
+                // (v376) Pas encore devant la face par où mordre : le geste attend.
+                self.feed = 0.0;
+                if circling {
+                    arms = 0.9;
+                }
+            }
+        }
+        if let (true, Some(p)) = (feeding && lunge, prey) {
             let was = self.feed % BITE_S;
             self.feed += dt;
             let t = self.feed % BITE_S;
@@ -2266,11 +2521,11 @@ impl Evide {
                 // (v272) « Si sa bouche se décolle avant, ça ne nous mange pas » : elle se
                 // referme dans le vide si l'endroit visé lui a échappé.
                 let mouth = self.mouth_point();
-                if p.spot.is_none_or(|s| s.distance(mouth) <= TOUCH) {
+                if aim_at.is_none_or(|s| s.distance(mouth) <= TOUCH) {
                     let seed = self.rng;
                     self.unit();
                     events.push(Event::Bites {
-                        low: self.crawling,
+                        low: low_aim,
                         at: mouth,
                         seed,
                         who: self.id,
@@ -2289,7 +2544,7 @@ impl Evide {
             } else {
                 -0.5 + 0.8 * (t - 1.3) / (BITE_S - 1.3)
             };
-            let at = p.spot.unwrap_or(p.feet + Vec3::Y * 1.1);
+            let at = bite_at;
             // (v290) « … et revient à sa position initiale à la fin de la morsure, pareil pour
             // le monstre » : la bouche refermée, il se redresse, lâche prise et nous regarde
             // (`BITE_BACK`), avant de se pencher pour la morsure suivante.
@@ -2304,13 +2559,26 @@ impl Evide {
                 // aux hanches de ce qu'il manque à sa bouche pour être à la hauteur visée
                 // (un cran d'un pas de Newton : sa bouche descend d'environ 1,4 bloc par
                 // radian), image après image : elle suit un bras qui monte et descend.
+                // (v376) Jusqu'à presque droit (`LEAN_MIN`) pour un endroit haut : « à la
+                // bonne hauteur même quand je ne suis pas à la même hauteur que lui ».
                 let miss = at.y - self.mouth_point().y;
-                lean = (self.anim.hunch - miss * 0.7).clamp(0.6, LEAN_MAX);
+                lean = (self.anim.hunch - miss * 0.7).clamp(LEAN_MIN, LEAN_MAX);
+                if inside {
+                    lean = lean.min(self.anim.hunch);
+                }
                 // Ses bras autour de nous ; plié bas, ils partent devant pour ne pas
                 // entrer dans le sol.
                 let shoulder = self.neck().y - self.pos.y - 0.25;
                 arms = (shoulder / 1.1).clamp(0.0, 1.0).acos().max(0.3);
             }
+        }
+        if staring {
+            // (v376) Plus rien à manger sur nous : il nous regarde, les bras le long du corps.
+            (mouth, lean, arms) = (0.0, 0.3, 0.1);
+        }
+        if stunned {
+            // (v376) Étourdi : affaissé, les bras ballants.
+            (lean, arms) = (0.55, 0.0);
         }
         if self.flinch > 0.0 {
             mouth = 1.0;
@@ -2362,6 +2630,16 @@ impl Evide {
                 }
                 look_pitch = to.y.atan2(flat.max(0.05)).clamp(BITE_PITCH, 0.9);
             }
+            // (v376) « Jamais sa tête à l'intérieur de moi, toujours en surface » : par une
+            // face de notre corps, son visage est droit sur elle, à plat (penché sur nous le
+            // visage vers le bas, sa tête entrait dans notre épaule, notre tête) ; en se
+            // redressant aussi, tant que sa bouche est encore près de nous.
+            if let Some(out) = bite_out.filter(|_| {
+                lunge && (spot.is_some() || self.mouth_point().distance(bite_at) < FACE_ON)
+            }) {
+                look_yaw = turn((-out.x).atan2(out.z), self.yaw).clamp(-1.3, 1.3);
+                look_pitch = 0.0;
+            }
         }
         self.look.0 = approach(self.look.0, look_yaw, dt * 8.0);
         self.look.1 = approach(self.look.1, look_pitch, dt * 8.0);
@@ -2379,7 +2657,19 @@ impl Evide {
 
         let a = &mut self.anim;
         a.crawl = approach(a.crawl, stoop, dt / 0.3);
-        a.hunch = approach(a.hunch, lean, dt * if feeding { 5.0 } else { 3.0 });
+        // (v376) Devant une face de notre corps : pas plus vite que ses pieds ne reculent pour
+        // garder sa bouche devant notre peau (sa bouche avance de la longueur de son buste
+        // par radian tant qu'il est peu penché).
+        let bend = if bite_out.is_some() {
+            (BEND_SPEED / a.hunch.cos().abs().max(0.25)).min(5.0)
+        } else if feeding {
+            5.0
+        } else {
+            3.0
+        };
+        let was = a.hunch;
+        a.hunch = approach(a.hunch, lean, dt * bend);
+        self.leaning = (a.hunch - was) / dt.max(1e-4);
         a.arms = approach(a.arms, arms, dt * 5.0);
         let grab = if holding { 1.0 } else { 0.0 };
         a.grab = approach(a.grab, grab, dt * 4.0);
@@ -3002,14 +3292,7 @@ mod tests {
     }
 
     fn prey(at: Vec3) -> Prey {
-        Prey {
-            feet: at,
-            eye: at + Vec3::Y * 1.62,
-            spot: None,
-            limb: None,
-            tag: 0,
-            hunted: true,
-        }
+        Prey::at(at, at + Vec3::Y * 1.62, 0)
     }
 
     fn run(e: &mut Evide, w: &World, secs: f32, p: Option<Prey>) -> Vec<Event> {
@@ -3902,6 +4185,374 @@ mod tests {
             }
         }
         assert!(bites >= 4, "{bites} morsures en 10 s sur un bras qui bouge");
+    }
+
+    /// (v376) « S'il n'y a plus rien à manger sur mon corps, L'Évidé me regarde, me suit, mais
+    /// arrête de m'attaquer » : sans rien à manger (`Prey::food`), il ne vise ni ne mord ; il
+    /// reste près de nous, tourné vers nous, et nous suit si on s'en va ; dès qu'il y a de
+    /// nouveau de quoi manger, il mord.
+    #[test]
+    fn with_nothing_left_to_eat_it_stares_and_follows_without_biting() {
+        let w = flat();
+        let mut e = Evide::new(Vec3::new(0.5, 11.0, 0.5), 0.0, 9);
+        let mut p = Prey {
+            food: [false, true],
+            ..prey(Vec3::new(0.5, 11.0, -1.5))
+        };
+        let attacks = |ev: &[Event]| {
+            ev.iter()
+                .filter(|e| matches!(e, Event::Bites { .. } | Event::Aims { .. }))
+                .count()
+        };
+        let ev = run(&mut e, &w, 6.0, Some(p));
+        assert_eq!(attacks(&ev), 0, "il attaque encore");
+        assert!(e.staring && !e.feeding && e.mode == Mode::Chase);
+        // Tourné vers nous, les bras le long du corps, à portée.
+        let to = (p.feet - e.pos).normalize();
+        assert!(forward(e.yaw).dot(to) > 0.95, "{}", forward(e.yaw).dot(to));
+        assert!(e.anim.arms < 0.3 && e.pos.distance(p.feet) < HOLD + 0.7);
+        // On s'en va : il suit, et s'arrête de nouveau près de nous, sans mordre.
+        p = Prey {
+            food: [false, true],
+            ..prey(Vec3::new(0.5, 11.0, -14.0))
+        };
+        let ev = run(&mut e, &w, 5.0, Some(p));
+        assert_eq!(attacks(&ev), 0);
+        assert!(e.pos.distance(p.feet) < HOLD + 0.7, "il n'a pas suivi : {}", e.pos);
+        assert!(e.staring);
+        // De nouveau de quoi manger (un morceau a repoussé) : il mord.
+        p.food = [true; 2];
+        let ev = run(&mut e, &w, 5.0, Some(p));
+        assert!(ev.iter().any(|e| matches!(e, Event::Bites { .. })));
+        assert!(!e.staring);
+    }
+
+    /// (v376) RÈGLE DE VIENDAX : « les items légendaires ne font pas non plus de dégâts à
+    /// L'Évidé mais l'étourdissent 0,5 seconde » : étourdi (`stun`), il ne perd rien, ne
+    /// bouge plus et ne mord plus pendant `STUN_S`, puis reprend.
+    #[test]
+    fn a_legendary_item_stuns_it_for_half_a_second_without_hurting_it() {
+        let w = flat();
+        assert_eq!(STUN_S, 0.5);
+        // En pleine course vers nous.
+        let p = prey(Vec3::new(0.5, 11.0, -20.0));
+        let mut e = Evide::new(Vec3::new(0.5, 11.0, 0.5), 0.0, 9);
+        run(&mut e, &w, 1.5, Some(p));
+        let (life, eaten) = (e.health(), e.flesh.eaten(&grids()));
+        let before = e.pos;
+        assert!(before.z < -3.0, "il court : {before}");
+        e.stun();
+        assert!(e.is_stunned());
+        run(&mut e, &w, 0.45, Some(p));
+        assert!(e.is_stunned());
+        let moved = Vec3::new(e.pos.x - before.x, 0.0, e.pos.z - before.z).length();
+        assert!(moved < 0.05, "étourdi, il a avancé de {moved}");
+        assert!(e.anim.mouth > 0.5, "la bouche ouverte : {}", e.anim.mouth);
+        run(&mut e, &w, 0.1, Some(p));
+        assert!(!e.is_stunned(), "fini au bout d'une demi-seconde");
+        run(&mut e, &w, 1.0, Some(p));
+        assert!(e.pos.z < before.z - 2.0, "il repart : {}", e.pos);
+        assert_eq!((e.health(), e.flesh.eaten(&grids())), (life, eaten), "aucun dégât");
+        // En train de mordre : il lâche prise, sa bouche ne se referme pas sur nous.
+        let p = prey(Vec3::new(0.5, 11.0, -1.5));
+        let mut e = Evide::new(Vec3::new(0.5, 11.0, 0.5), 0.0, 9);
+        let mut t = 0.0;
+        while !(e.feeding && e.feed > 0.6) {
+            e.update(&w, 1.0 / 60.0, Some(p));
+            t += 1.0 / 60.0;
+            assert!(t < 6.0, "il ne mord pas");
+        }
+        e.stun();
+        let ev = run(&mut e, &w, 0.48, Some(p));
+        assert!(ev.iter().all(|e| !matches!(e, Event::Bites { .. })));
+        assert!(!e.feeding && e.feed == 0.0);
+        // Un Évidé qui meurt ne se relève pas pour autant.
+        let mut dying = Evide::new(Vec3::new(0.5, 11.0, 0.5), 0.0, 9);
+        dying.dying = Some(0.0);
+        dying.stun();
+        assert!(!dying.is_stunned());
+    }
+
+    /// (v376) « L'Évidé ne doit jamais avoir sa tête à l'intérieur de moi quand il me mange,
+    /// toujours en surface ; il tourne autour de moi pour pouvoir me manger s'il ne peut pas
+    /// d'où il est » : l'endroit visé est de l'autre côté de notre corps ; il en fait le tour
+    /// (sans nous traverser), se place devant cette face et y pose sa bouche, la tête dehors.
+    /// Un mur devant cette face : il n'y arrive pas, et vise ailleurs.
+    #[test]
+    fn it_walks_around_us_to_bite_a_side_it_cannot_reach_and_keeps_its_head_outside() {
+        // La place que la partie garde à sa tête devant la face (`BITE_HEAD`) : sa tête y
+        // tient, autour de sa bouche.
+        {
+            let e = Evide::new(Vec3::new(0.5, 11.0, 0.5), 0.0, 9);
+            let (xf, lo, hi) = parts(e.pos, e.yaw, &Anim::default())[HEAD];
+            let size = xf.transform_vector3(Vec3::from(hi) - Vec3::from(lo)).abs();
+            let (half, down, up, deep) = crate::player_model::BITE_HEAD;
+            assert!(size.x / 2.0 <= half && size.z <= deep, "{size}");
+            assert!(size.y * 0.28 <= down && size.y * 0.72 <= up, "{size}");
+        }
+        let feet = Vec3::new(0.5, 11.0, -1.8);
+        // La face du dos de notre poitrine (elle regarde vers −z), lui devant nous (+z).
+        let out = Vec3::NEG_Z;
+        let at = feet + Vec3::new(0.05, 1.3, -0.1);
+        let p = Prey {
+            spot: Some(at),
+            limb: Some(feet + Vec3::Y * 1.38),
+            faces: [Some((at, out)), None, None, None],
+            ..prey(feet)
+        };
+        // Notre corps (à peu près : la poitrine et le ventre, les jambes, la tête).
+        let core = |q: Vec3| {
+            let d = q - feet;
+            d.x.abs() < 0.19 && d.z.abs() < 0.09 && (0.0..1.8).contains(&d.y)
+        };
+        let w = flat();
+        let mut e = Evide::new(Vec3::new(0.5, 11.0, 0.5), 0.0, 9);
+        let (mut bites, mut nearest) = (0, f32::MAX);
+        for _ in 0..(12 * 60) {
+            for ev in e.update(&w, 1.0 / 60.0, Some(p)) {
+                if let Event::Bites { at: mouth, .. } = ev {
+                    bites += 1;
+                    assert!(mouth.distance(at) <= TOUCH, "{}", mouth.distance(at));
+                    // Devant la face, de son côté.
+                    assert!((e.pos - at).dot(out) > 0.4, "il mord de {}", e.pos);
+                    assert!((mouth - at).dot(out) > -0.02, "sa bouche dans notre corps");
+                }
+            }
+            // Jamais à travers nous, ni la tête dans notre corps.
+            nearest = nearest.min(Vec3::new(e.pos.x - feet.x, 0.0, e.pos.z - feet.z).length());
+            let (xf, lo, hi) = parts(e.pos, e.yaw, &e.anim)[HEAD];
+            for k in 0..27 {
+                let t = Vec3::new((k % 3) as f32, (k / 3 % 3) as f32, (k / 9) as f32) / 2.0;
+                let q = xf.transform_point3(Vec3::from(lo) + (Vec3::from(hi) - Vec3::from(lo)) * t);
+                assert!(!core(q), "sa tête dans notre corps : {q} (lui en {}, penché de {})", e.pos, e.anim.hunch);
+            }
+        }
+        assert!(bites >= 2, "{bites} morsures en 12 s");
+        assert!(nearest > 0.6, "passé à {nearest} de nous");
+        // Un mur juste derrière nous : pas de place devant cette face. Il attend, puis vise
+        // ailleurs (la partie lui donnera un autre endroit).
+        let mut w = flat();
+        for x in -3..=3 {
+            for y in 11..16 {
+                w.set(x, y, -3, BlockId::STONE);
+            }
+        }
+        let mut e = Evide::new(Vec3::new(0.5, 11.0, 0.5), 0.0, 9);
+        let ev = run(&mut e, &w, 9.0, Some(p));
+        assert!(ev.iter().all(|e| !matches!(e, Event::Bites { .. })), "il mord à travers nous");
+        let aims = ev.iter().filter(|e| matches!(e, Event::Aims { .. })).count();
+        assert!(aims >= 3, "{aims} visées en 9 s");
+    }
+
+    /// (v376) « Jamais sa tête à l'intérieur de moi quand il me mange, toujours en surface » sur
+    /// un vrai corps : pour des endroits de notre poitrine (devant en haut, derrière en bas),
+    /// de notre ventre, d'un bras et d'une jambe, la partie lui donne les faces par où mordre
+    /// (`player_model::bite_faces`) ; il vient, se place, mord, et à aucune image un point de
+    /// sa tête n'est dans un morceau de notre corps (notre tête comprise).
+    #[test]
+    fn its_head_never_enters_a_real_body_while_it_eats_it() {
+        use crate::player_model as pm;
+        let w = flat();
+        let feet = Vec3::new(0.5, 11.0, -1.8);
+        let pose = pm::Pose {
+            feet,
+            yaw: 0.4,
+            pitch: 0.0,
+            walk: 0.0,
+            swing: 0.0,
+            crouch: 0.0,
+            light: [1.0; 3],
+            held: None,
+            skin: None,
+            bow: 0.0,
+            air: 0.0,
+            dir: 0.0,
+            run: 0.0,
+        };
+        let body = pm::shadow_boxes(&pose);
+        let inside = |q: Vec3| {
+            body.iter().any(|b| {
+                let u = Vec3::new(
+                    glam::Vec4::from(b.to_unit[0]).dot(q.extend(1.0)),
+                    glam::Vec4::from(b.to_unit[1]).dot(q.extend(1.0)),
+                    glam::Vec4::from(b.to_unit[2]).dot(q.extend(1.0)),
+                );
+                u.cmpgt(Vec3::splat(0.03)).all() && u.cmplt(Vec3::splat(0.97)).all()
+            })
+        };
+        let g = pm::flesh_grids();
+        let spots = [
+            (2usize, [g[2][0] / 2, g[2][1] - 2, 0]),
+            (2, [1, 1, g[2][2] - 1]),
+            (6, [g[6][0] / 2, g[6][1] / 2, 0]),
+            (3, [0, g[3][1] / 2, g[3][2] / 2]),
+            (4, [g[4][0] - 1, g[4][1] - 2, g[4][2] / 2]),
+            (0, [0, g[0][1] / 2, g[0][2] / 2]),
+        ];
+        for (n, (part, cell)) in spots.into_iter().enumerate() {
+            let faces = pm::bite_faces(&pose, part, cell);
+            assert!(!faces.is_empty(), "pavé {part}, cube {cell:?} : aucune face");
+            let mut p = prey(feet);
+            p.spot = Some(faces[0].0);
+            p.limb = Some(pm::part_point(&pose, part));
+            for (slot, f) in p.faces.iter_mut().zip(&faces) {
+                *slot = Some(*f);
+            }
+            // (Il arrive tantôt de face, tantôt de côté ou de dos.)
+            let from = Mat4::from_rotation_y(n as f32 * 1.9).transform_vector3(Vec3::Z * 2.6);
+            let mut e = Evide::new(feet + from, (-from.x).atan2(from.z), 9 + n as u32);
+            let mut bites = 0;
+            for frame in 0..(14 * 60) {
+                for ev in e.update(&w, 1.0 / 60.0, Some(p)) {
+                    if let Event::Bites { at, .. } = ev {
+                        bites += 1;
+                        assert!(faces.iter().any(|f| f.0.distance(at) <= TOUCH), "pavé {part}");
+                    }
+                }
+                let (xf, lo, hi) = parts(e.pos, e.yaw, &e.anim)[HEAD];
+                for k in 0..64 {
+                    let t = Vec3::new((k % 4) as f32, (k / 4 % 4) as f32, (k / 16) as f32) / 3.0;
+                    let q = xf.transform_point3(Vec3::from(lo) + (Vec3::from(hi) - Vec3::from(lo)) * t);
+                    assert!(
+                        !inside(q),
+                        "pavé {part}, cube {cell:?}, image {frame} : sa tête dans notre corps en {q} \
+                         (lui en {}, penché de {})",
+                        e.pos,
+                        e.anim.hunch
+                    );
+                }
+            }
+            assert!(
+                bites >= 2,
+                "pavé {part}, cube {cell:?} : {bites} morsures en 14 s (lui en {}, tourné de {}, \
+                 sa bouche à {} de l'endroit {:?}, faces {faces:?})",
+                e.pos - feet,
+                e.yaw,
+                e.mouth_point().distance(faces[0].0),
+                (e.feeding, e.feed, e.orbit, e.anim.hunch)
+            );
+        }
+    }
+
+    /// (v376) « Il doit manger à la bonne hauteur même quand je ne suis pas à la même hauteur
+    /// que lui, l'inverse aussi » : nous un bloc plus haut, il se redresse jusqu'à l'endroit ;
+    /// deux blocs plus haut, il n'atteint que nos jambes (`Aims::low`) ; nous un bloc plus bas,
+    /// il plonge jusqu'à notre poitrine, mais ne mord pas dans le vide ce qui est hors de sa
+    /// portée (nos jambes) : il vise ailleurs.
+    #[test]
+    fn it_bites_at_the_right_height_when_we_stand_higher_or_lower() {
+        let out = Vec3::Z;
+        // (nous plus haut de, hauteur de l'endroit sur nous, sur les jambes seulement)
+        for (up, height, legs) in [(1.0f32, 1.3f32, false), (1.0, 0.4, false), (2.0, 0.45, true)] {
+            let mut w = flat();
+            // Une estrade de `up` blocs, nous au bord, lui en bas devant.
+            for z in -8..=-2 {
+                for x in -3..=3 {
+                    for y in 0..up as i32 {
+                        w.set(x, 11 + y, z, BlockId::STONE);
+                    }
+                }
+            }
+            let feet = Vec3::new(0.5, 11.0 + up, -1.5);
+            let at = feet + Vec3::new(0.0, height, 0.1);
+            let p = Prey {
+                spot: Some(at),
+                limb: Some(feet + Vec3::Y * (height + 0.05)),
+                faces: [Some((at, out)), None, None, None],
+                ..prey(feet)
+            };
+            let mut e = Evide::new(Vec3::new(0.5, 11.0, 1.5), 0.0, 9);
+            let ev = run(&mut e, &w, 9.0, Some(p));
+            let bites: Vec<_> = ev
+                .iter()
+                .filter_map(|e| match e {
+                    Event::Bites { at, low, .. } => Some((*at, *low)),
+                    _ => None,
+                })
+                .collect();
+            assert!(bites.len() >= 2, "plus haut de {up}, à {height} : {} morsures", bites.len());
+            for (mouth, low) in bites {
+                assert!((mouth.y - at.y).abs() < 0.15, "plus haut de {up} : bouche à {}", mouth.y);
+                assert!(mouth.distance(at) <= TOUCH);
+                assert_eq!(low, legs, "plus haut de {up}");
+            }
+            assert!(ev.iter().all(|e| !matches!(e, Event::Aims { low, .. } if *low != legs)));
+            assert!((e.pos.y - 11.0).abs() < 0.05, "resté en bas : {}", e.pos);
+        }
+        // Nous un bloc plus bas, lui au bord de l'estrade.
+        let mut w = flat();
+        for z in -1..=6 {
+            for x in -3..=3 {
+                w.set(x, 11, z, BlockId::STONE);
+            }
+        }
+        let feet = Vec3::new(0.5, 11.0, -1.6);
+        for (height, reached) in [(1.45f32, true), (0.3, false)] {
+            let at = feet + Vec3::new(0.0, height, 0.1);
+            let p = Prey {
+                spot: Some(at),
+                limb: Some(feet + Vec3::Y * (height + 0.05)),
+                faces: [Some((at, out)), None, None, None],
+                ..prey(feet)
+            };
+            let mut e = Evide::new(Vec3::new(0.5, 12.0, 2.5), 0.0, 9);
+            let ev = run(&mut e, &w, 9.0, Some(p));
+            let bites: Vec<Vec3> = ev
+                .iter()
+                .filter_map(|e| match e {
+                    Event::Bites { at, .. } => Some(*at),
+                    _ => None,
+                })
+                .collect();
+            if reached {
+                assert!(bites.len() >= 2, "plus bas, à {height} : {} morsures", bites.len());
+                for mouth in &bites {
+                    assert!((mouth.y - at.y).abs() < 0.2, "bouche à {}", mouth.y);
+                }
+                assert!(e.pos.y > 11.9, "resté sur l'estrade : {}", e.pos);
+            } else {
+                assert!(bites.is_empty(), "il mord dans le vide : {bites:?}");
+                let aims = ev.iter().filter(|e| matches!(e, Event::Aims { .. })).count();
+                assert!(aims >= 2, "{aims} visées");
+            }
+        }
+    }
+
+    /// (v376) « Il doit pouvoir se baisser et sauter quand il est en dessous de blocs et qu'il
+    /// est trop grand pour passer » : une marche d'un bloc sous un plafond bas ; il se baisse
+    /// à ce qui passe, saute la marche et continue, quel que soit le nombre d'images par
+    /// seconde (avant, il se redressait à l'image suivante et ne sautait jamais).
+    #[test]
+    fn it_ducks_and_jumps_a_step_under_a_low_ceiling() {
+        for fps in [60.0f32, 200.0] {
+            let mut w = flat();
+            // Le plafond, trois blocs au-dessus du sol du bas ; la marche à partir de z = −5.
+            for z in -16..=1 {
+                for x in -48..48 {
+                    w.set(x, 14, z, BlockId::STONE);
+                    if z <= -5 {
+                        w.set(x, 11, z, BlockId::STONE);
+                    }
+                }
+            }
+            let p = prey(Vec3::new(0.5, 12.0, -12.0));
+            let mut e = Evide::new(Vec3::new(0.5, 11.0, 3.5), 0.0, 5);
+            e.mode = Mode::Chase;
+            e.known = Some(p.feet);
+            let mut lowest = f32::MAX;
+            for _ in 0..(8.0 * fps) as usize {
+                e.update(&w, 1.0 / fps, Some(p));
+                if e.pos.z < -5.5 {
+                    lowest = lowest.min(e.tall);
+                }
+                if e.feeding {
+                    break;
+                }
+            }
+            assert!(e.pos.y > 11.9 && e.pos.z < -8.0, "{fps} images/s : resté à {}", e.pos);
+            // Sous deux blocs de plafond : baissé, pas à plat ventre.
+            assert!((1.5..2.05).contains(&lowest), "{fps} images/s : haut de {lowest}");
+        }
     }
 
     /// (v272) Un mur entre lui et nous : il en fait le tour par le chemin le plus court au

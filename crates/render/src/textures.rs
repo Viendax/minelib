@@ -56,6 +56,31 @@ pub fn resolve(pack: &ResourcePack, src: &TexSrc) -> Rgba {
         TexSrc::Or(n, fallback) => pack
             .block_image(n)
             .unwrap_or_else(|| resolve(pack, fallback)),
+        TexSrc::Truss => truss(),
+    }
+}
+
+/// (v376) Le treillis de la poutre de scène (`registry::truss_pixel`) : des tubes d'aluminium
+/// brossé (trois clartés, un léger grain), transparent entre eux.
+fn truss() -> Rgba {
+    const TUBE: [[u8; 3]; 3] = [[118, 124, 132], [158, 164, 172], [206, 210, 216]];
+    let mut data = Vec::with_capacity(16 * 16 * 4);
+    for i in 0..256usize {
+        match minelib_world::registry::truss_pixel(i % 16, i / 16) {
+            Some(shade) => {
+                let h = ((i as u32).wrapping_mul(2654435761) >> 24) as f32 / 255.0;
+                let k = 0.95 + 0.08 * h;
+                let c = TUBE[usize::from(shade).min(2)];
+                data.extend(c.map(|v| (v as f32 * k).min(255.0) as u8));
+                data.push(255);
+            }
+            None => data.extend_from_slice(&[0, 0, 0, 0]),
+        }
+    }
+    Rgba {
+        width: 16,
+        height: 16,
+        data,
     }
 }
 

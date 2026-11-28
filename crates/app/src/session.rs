@@ -66,7 +66,14 @@ const BLEED_S: f32 = 12.0;
 /// (v272) Où sont l'endroit visé par L'Évidé et les morsures qui saignent, dans la pose
 /// dessinée : (l'endroit visé, (pavé, cube, position) de chaque morsure).
 /// (v290) Et le milieu du membre où est l'endroit visé.
-type BitePoints = (Option<Vec3>, Vec<(usize, [usize; 3], Vec3)>, Option<Vec3>);
+/// (v376) Et les faces de notre corps par où mordre cet endroit
+/// (`player_model::bite_faces`).
+type BitePoints = (
+    Option<Vec3>,
+    Vec<(usize, [usize; 3], Vec3)>,
+    Option<Vec3>,
+    [Option<(Vec3, Vec3)>; 4],
+);
 
 /// (v272) Les pavés du joueur que L'Évidé peut mordre : tout le tour du corps (jambes,
 /// poitrine, bras, ventre ; pas la tête), ou les jambes seulement quand il rampe.
@@ -75,6 +82,37 @@ fn bite_parts(low: bool) -> &'static [usize] {
         &[0, 1]
     } else {
         &[0, 1, 2, 3, 4, 6]
+    }
+}
+
+/// (v376) « Il mange en priorité le haut du corps » (Viendax, 28 novembre) : là où tombera la
+/// prochaine morsure de L'Évidé, tirée de `seed` : d'abord la poitrine, les bras et le ventre,
+/// tant qu'il y reste de quoi manger ; ensuite les jambes. `low` (il rampe, ou nous sommes
+/// bien plus haut que lui) : les jambes seulement. `None` : plus rien à manger là. La même
+/// fonction chez la victime et chez ceux qui la regardent (`bite_like_the_victim`).
+fn bite_pick(
+    flesh: &crate::flesh::Flesh,
+    low: bool,
+    seed: u32,
+) -> Option<(usize, [usize; 3])> {
+    let grids = crate::player_model::flesh_grids();
+    if low {
+        return flesh.pick(seed, bite_parts(true), &grids);
+    }
+    flesh
+        .pick(seed, UPPER_BODY, &grids)
+        .or_else(|| flesh.pick(seed, bite_parts(true), &grids))
+}
+
+/// (v376) Le haut du corps, que L'Évidé mange d'abord : poitrine, bras, ventre.
+const UPPER_BODY: &[usize] = &[2, 3, 4, 6];
+
+/// (v376) Reste-t-il de quoi manger sur ce corps : partout, sur les jambes seules
+/// (`evide::Prey::food`) ? Un corps jamais mordu : oui.
+fn food_left(flesh: Option<&crate::flesh::Flesh>) -> [bool; 2] {
+    match flesh {
+        Some(f) if !f.is_whole() => [false, true].map(|low| bite_pick(f, low, 1).is_some()),
+        _ => [true; 2],
     }
 }
 
@@ -94,10 +132,9 @@ fn bite_like_the_victim(
 ) -> Option<crate::flesh::Bite> {
     let grids = crate::player_model::flesh_grids();
     let size = bite_size(seed);
-    match flesh.pick(aim, bite_parts(low), &grids) {
-        Some((part, cell)) => flesh.bite_at(part, cell, size, &grids),
-        None => flesh.bite_somewhere(seed, size, bite_parts(low), &grids),
-    }
+    // (v376) Le haut du corps d'abord (`bite_pick`) ; plus rien à manger : rien.
+    let (part, cell) = bite_pick(flesh, low, aim)?;
+    flesh.bite_at(part, cell, size, &grids)
 }
 /// (v272) Notre bouchée : on mord à `EAT_IN` s, le geste dure `EAT_S` s ; vitesse à laquelle
 /// on se plie (rad/s). (v290) « Je n'arrive plus à manger le monstre […] que ça fonctionne
@@ -901,6 +938,9 @@ pub struct Session {
     /// (v272) L'endroit de notre corps que L'Évidé mordra ensuite (pavé, cube) : il le vise,
     /// se penche jusqu'à lui et le suit s'il bouge.
     evide_spot: Option<(usize, [usize; 3])>,
+    /// (v376) En ligne, l'endroit que nos Évidés visent sur chaque autre joueur (son pseudo en
+    /// minuscules) : (pavé, cube), tiré comme chez lui (`bite_pick`).
+    evide_aims: HashMap<String, (usize, [usize; 3])>,
     /// (v272) Nos morsures qui saignent : (pavé, cube d'où le sang goutte, âge en s, gouttes
     /// dues).
     bleeding: Vec<(usize, [usize; 3], f32, f32)>,
@@ -1525,6 +1565,7 @@ impl Session {
             hand_raise: 0.0,
             eat_turn: (0.0, 0.0),
             evide_spot: None,
+            evide_aims: HashMap::new(),
             bleeding: Vec::new(),
             bite_points: Default::default(),
             evide_seen: Default::default(),
@@ -2646,13 +2687,20 @@ impl Session {
                     && self.spectating.is_none()
                     && self.loading.is_none()
                 {
+                    // (v376) Par où mordre l'endroit visé (les faces libres de ce morceau de
+                    // notre corps), et s'il nous reste de quoi manger.
+                    let seen = self.bite_points.borrow();
+                    let faces = if self.evide_spot.is_some() { seen.3 } else { [None; 4] };
                     preys.push(crate::evide::Prey {
                         feet: self.player.pos,
                         eye: self.player.eye(),
-                        spot: self.evide_spot.and(self.bite_points.borrow().0),
-                        limb: self.evide_spot.and(self.bite_points.borrow().2),
+                        // Sur notre peau, par la face la plus proche du cube visé.
+                        spot: self.evide_spot.and(faces[0].map(|f| f.0).or(seen.0)),
+                        limb: self.evide_spot.and(seen.2),
                         tag: 0,
                         hunted: self.game.mode != GameMode::Creative,
+                        faces,
+                        food: food_left(self.flesh.get("")),
                     });
                 }
                 // (v312) En ligne, L'Évidé est partagé : ceux qu'on mène s'en prennent au
@@ -2662,14 +2710,30 @@ impl Session {
                 if let Some(b) = &self.build {
                     for o in b.others.values() {
                         names.push(o.pseudo.clone());
-                        preys.push(crate::evide::Prey {
-                            feet: o.pos,
-                            eye: eye_of(o.pos, o.crouch),
-                            spot: None,
-                            limb: None,
-                            tag: names.len() as u16,
-                            hunted: true,
-                        });
+                        let key = o.pseudo.to_lowercase();
+                        let mut prey = crate::evide::Prey::at(
+                            o.pos,
+                            eye_of(o.pos, o.crouch),
+                            names.len() as u16,
+                        );
+                        // (v376) « Il doit manger à la bonne hauteur » chez les autres aussi :
+                        // l'endroit visé sur un autre joueur se tire ici comme chez lui (son
+                        // corps tel qu'on le garde, la même graine : `evide_aims`), et se place
+                        // sur son modèle tel qu'on le voit. Et ce qu'il lui reste à manger.
+                        prey.food = food_left(self.flesh.get(&key));
+                        if let Some(&(part, cell)) = self.evide_aims.get(&key) {
+                            let pose = self.other_pose(o, None);
+                            let found = crate::player_model::bite_faces(&pose, part, cell);
+                            for (slot, f) in prey.faces.iter_mut().zip(&found) {
+                                *slot = Some(*f);
+                            }
+                            prey.spot = Some(found.first().map_or_else(
+                                || crate::player_model::cell_point(&pose, part, cell),
+                                |f| f.0,
+                            ));
+                            prey.limb = Some(crate::player_model::part_point(&pose, part));
+                        }
+                        preys.push(prey);
                     }
                 }
                 // (v357) « Les monstres visent les PNJ, comme les joueurs » : en solo, ceux de
@@ -2681,14 +2745,11 @@ impl Session {
                             if n.hidden {
                                 continue;
                             }
-                            preys.push(crate::evide::Prey {
-                                feet: n.pos,
-                                eye: n.pos + Vec3::Y * 1.62,
-                                spot: None,
-                                limb: None,
-                                tag: i as u16 + 1,
-                                hunted: true,
-                            });
+                            preys.push(crate::evide::Prey::at(
+                                n.pos,
+                                n.pos + Vec3::Y * 1.62,
+                                i as u16 + 1,
+                            ));
                         }
                     }
                 }
@@ -6684,6 +6745,7 @@ impl Session {
                     if let Some(target) = npc {
                         self.hit_npc_for(target, f32::from(crate::zeus::ARC_DAMAGE));
                     }
+                    self.stun_evides_on(tip, to);
                 }
             }
             // Chargée, rien à viser (rien de chargé par là) : rien ne part.
@@ -6827,6 +6889,14 @@ impl Session {
             if touched {
                 let d = if mine { 0.0 } else { at.distance(me) };
                 crate::audio::zeus_hit(d, crate::storm::HIT_AFTER);
+            }
+            // (v376) RÈGLE DE VIENDAX : « les items légendaires ne font pas non plus de dégâts
+            // à L'Évidé mais l'étourdissent 0,5 seconde » : la foudre qui tombe sur lui (ceux
+            // qu'on mène ; les pantins suivent leur meneur, chez qui elle tombe aussi).
+            for e in &mut self.evides.list {
+                if e.lead.is_none() && hurts(e.pos) {
+                    e.stun();
+                }
             }
             if let Some(b) = &self.build {
                 for (owner, id) in sends {
@@ -7130,6 +7200,22 @@ impl Session {
         best
     }
 
+    /// (v376) RÈGLE DE VIENDAX : « les items légendaires ne font pas non plus de dégâts à
+    /// L'Évidé mais l'étourdissent 0,5 seconde » : le petit éclair de la Foudre de Zeus, parti
+    /// de `from`, qui finit en `to` sur un Évidé qu'on mène l'étourdit (`evide::STUN_S`).
+    fn stun_evides_on(&mut self, from: Vec3, to: Vec3) {
+        let len = (to - from).length();
+        if len < 1e-3 {
+            return;
+        }
+        let dir = (to - from) / len;
+        for e in &mut self.evides.list {
+            if e.lead.is_none() && !e.is_dying() && e.aimed(from, dir, len + 0.4).is_some() {
+                e.stun();
+            }
+        }
+    }
+
     /// (v281) Quelqu'un est-il à mi-corps en `at` (à moins d'un bloc) : un autre joueur, un PNJ
     /// (le petit éclair d'un autre joueur qui s'arrête là l'a touché) ?
     fn someone_at(&self, at: Vec3) -> bool {
@@ -7315,6 +7401,8 @@ impl Session {
                             if show {
                                 self.storm.strike_arc_seeded(from, to, seed, ours, hit);
                             }
+                            // (v376) Il étourdit L'Évidé sur lequel il finit.
+                            self.stun_evides_on(from, to);
                             if let Some(target) = asked.and_then(|p| p.npc) {
                                 self.hit_npc_for(target, f32::from(crate::zeus::ARC_DAMAGE));
                             } else if on_me {
@@ -8977,16 +9065,37 @@ impl Session {
                 count,
                 spurt,
             } => self.fps.ooze(liquid, at, Vec3::ZERO, usize::from(count), spurt),
-            // (v312) Il vise un autre joueur : rien à suivre chez nous.
-            crate::evide::Event::Aims { victim, .. } if victim != 0 => {}
+            // (v312) Il vise un autre joueur. (v376) L'endroit se tire ici comme chez lui, sur
+            // son corps tel qu'on le garde : notre monstre s'y penche à la bonne hauteur, du
+            // bon côté (`Prey::faces`). Un PNJ (en solo) n'a pas de chair à mordre.
+            crate::evide::Event::Aims { low, seed, victim } if victim != 0 => {
+                if self.build.is_some() {
+                    if let Some(name) = names.get(usize::from(victim) - 1) {
+                        let key = name.to_lowercase();
+                        let spot = match self.flesh.get(&key) {
+                            Some(f) => bite_pick(f, low, seed),
+                            None => bite_pick(
+                                &crate::flesh::Flesh::of(crate::flesh::Hard::Bones),
+                                low,
+                                seed,
+                            ),
+                        };
+                        match spot {
+                            Some(s) => self.evide_aims.insert(key, s),
+                            None => self.evide_aims.remove(&key),
+                        };
+                    }
+                }
+            }
             crate::evide::Event::Aims { low, seed, .. } => {
-                let grids = crate::player_model::flesh_grids();
-                self.evide_spot = self
+                let flesh = self
                     .flesh
                     .entry(String::new())
-                    .or_insert_with(|| crate::flesh::Flesh::of(crate::flesh::Hard::Bones))
-                    .pick(seed, bite_parts(low), &grids);
-                self.bite_points.borrow_mut().0 = None;
+                    .or_insert_with(|| crate::flesh::Flesh::of(crate::flesh::Hard::Bones));
+                // (v376) Le haut du corps d'abord (`bite_pick`).
+                self.evide_spot = bite_pick(flesh, low, seed);
+                let mut seen = self.bite_points.borrow_mut();
+                (seen.0, seen.3) = (None, [None; 4]);
             }
             crate::evide::Event::Bites {
                 low,
@@ -9069,11 +9178,20 @@ impl Session {
             .flesh
             .entry(String::new())
             .or_insert_with(|| crate::flesh::Flesh::of(crate::flesh::Hard::Bones));
-        let bite = match self.evide_spot.take() {
-            Some((part, cell)) => flesh.bite_at(part, cell, size, &grids),
-            None => flesh.bite_somewhere(seed, size, bite_parts(low), &grids),
+        // (v376) Sans endroit visé : le haut du corps d'abord (`bite_pick`).
+        let bite = self
+            .evide_spot
+            .take()
+            .or_else(|| bite_pick(flesh, low, seed))
+            .and_then(|(part, cell)| flesh.bite_at(part, cell, size, &grids));
+        // (v376) « S'il n'y a plus rien à manger sur mon corps, L'Évidé arrête de
+        // m'attaquer » : une morsure qui n'a plus rien à arracher ne fait ni mal ni dégât
+        // (le nôtre ne mord plus alors, `Prey::food` ; celui que mène un autre joueur ne le
+        // sait pas toujours).
+        let Some(b) = bite else {
+            return;
         };
-        if let Some(b) = bite {
+        {
             // Le sang part du bas de la morsure : un jet tout de suite, puis des
             // gouttes.
             let mid = |a: usize| ((b.lo[a] + b.hi[a]) / 2) as usize;
@@ -9168,12 +9286,11 @@ impl Session {
             if victim.eq_ignore_ascii_case(&me) {
                 // Mené par un autre : l'endroit visé se tire comme chez lui.
                 if self.evide_spot.is_none() {
-                    let grids = crate::player_model::flesh_grids();
-                    self.evide_spot = self
+                    let flesh = self
                         .flesh
                         .entry(String::new())
-                        .or_insert_with(|| crate::flesh::Flesh::of(crate::flesh::Hard::Bones))
-                        .pick(aim, bite_parts(low), &grids);
+                        .or_insert_with(|| crate::flesh::Flesh::of(crate::flesh::Hard::Bones));
+                    self.evide_spot = bite_pick(flesh, low, aim);
                 }
                 let chest = self.player.pos + Vec3::Y * 1.1;
                 self.evide_bitten(low, mouth.unwrap_or(chest), seed);
@@ -9189,6 +9306,8 @@ impl Session {
                     .entry(victim.to_lowercase())
                     .or_insert_with(|| crate::flesh::Flesh::of(crate::flesh::Hard::Bones));
                 bite_like_the_victim(flesh, low, aim, seed);
+                // (v376) Sa morsure est faite : l'endroit qu'on visait sur lui est oublié.
+                self.evide_aims.remove(&victim.to_lowercase());
             }
         }
         for (owner, id, part, cell, by, _health) in eats {
@@ -13961,6 +14080,14 @@ impl Session {
             seen.2 = self
                 .evide_spot
                 .map(|(p, _)| crate::player_model::part_point(&pose, p));
+            // (v376) Les faces de notre corps par où mordre cet endroit.
+            seen.3 = [None; 4];
+            if let Some((p, c)) = self.evide_spot {
+                let found = crate::player_model::bite_faces(&pose, p, c);
+                for (slot, f) in seen.3.iter_mut().zip(found) {
+                    *slot = Some(f);
+                }
+            }
             seen.1 = self
                 .bleeding
                 .iter()
@@ -16898,18 +17025,40 @@ mod loading_tests {
             x ^= x << 5;
             x
         };
-        for k in 0..12 {
-            let (low, aim, seed) = (k % 4 == 3, next(), next());
+        // (v376) « Il mange en priorité le haut du corps » : tant qu'il y reste de quoi
+        // manger, aucune morsure debout ne tombe sur une jambe ; ensuite, les jambes ; à la
+        // fin, plus rien (`food_left`), et la morsure ne retire plus rien.
+        assert_eq!(food_left(None), [true; 2]);
+        let (mut upper_done, mut legs_after) = (false, 0);
+        for k in 0..400 {
+            let (low, aim, seed) = (k < 12 && k % 4 == 3, next(), next());
             // Chez lui (`evides_online` puis `evide_bitten`) : l'endroit visé, puis la
             // morsure de la taille tirée.
-            let spot = his.pick(aim, bite_parts(low), &grids);
-            let at_his = match spot {
-                Some((part, cell)) => his.bite_at(part, cell, bite_size(seed), &grids),
-                None => his.bite_somewhere(seed, bite_size(seed), bite_parts(low), &grids),
-            };
+            let upper = bite_pick(&his, false, 1).is_some_and(|(p, _)| UPPER_BODY.contains(&p));
+            let at_his = bite_pick(&his, low, aim)
+                .and_then(|(part, cell)| his.bite_at(part, cell, bite_size(seed), &grids));
             let here = bite_like_the_victim(&mut ours, low, aim, seed);
             assert_eq!(at_his, here, "morsure {k}");
+            match at_his {
+                Some(b) if !low && upper => {
+                    assert!(UPPER_BODY.contains(&usize::from(b.part)), "morsure {k} : {b:?}");
+                    assert!(!upper_done, "le haut du corps après les jambes");
+                }
+                Some(b) => {
+                    assert!(usize::from(b.part) < 2, "morsure {k} : {b:?}");
+                    if !low {
+                        upper_done = true;
+                        legs_after += 1;
+                    }
+                }
+                None => {
+                    assert!(!food_left(Some(&his))[usize::from(low)]);
+                }
+            }
         }
+        assert!(upper_done && legs_after > 3, "{legs_after} morsures aux jambes à la fin");
+        assert_eq!(food_left(Some(&his)), [false; 2], "tout est mangé, sauf les os");
+        assert!(bite_pick(&his, false, 7).is_none());
         assert!(!ours.is_whole());
         let src = include_str!("session.rs");
         let online = &src[src

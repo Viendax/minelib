@@ -36,6 +36,26 @@ pub enum TexSrc {
     /// (v179) Texture d'un bloc récent : `<nom>` du pack (ou du pack par défaut) s'il l'a,
     /// sinon la source de repli (texture proche teintée, couleur…).
     Or(&'static str, Box<TexSrc>),
+    /// (v376) Treillis de la poutre de scène, dessiné par le jeu (pas d'image dans le pack) :
+    /// des tubes d'aluminium, du vide entre eux (`truss_pixel`).
+    Truss,
+}
+
+/// (v376) Le treillis de la poutre de scène, pixel par pixel (16 × 16) : `None` pour le vide,
+/// sinon la clarté du tube (0 sombre … 2 clair). Les membrures sont aux pixels 4 et 11, dans
+/// les deux sens (le poteau d'un muret montre les colonnes 4 à 11 de l'image, sa poutre
+/// couchée les rangées 4 à 11) ; entre elles, deux diagonales qui se croisent ; l'image est
+/// la même tournée d'un quart de tour : une seule texture pour la poutre debout et couchée.
+pub fn truss_pixel(x: usize, y: usize) -> Option<u8> {
+    let (x, y) = (x % 16, y % 16);
+    let chord = |v: usize| v == 4 || v == 11;
+    if chord(x) || chord(y) {
+        // Un tube rond : clair d'un côté (la membrure du pixel 4), moins de l'autre.
+        return Some(if x == 4 || y == 4 { 2 } else { 1 });
+    }
+    // Les diagonales : une croix par carré de 8 pixels entre deux membrures.
+    let (u, v) = ((x + 4) % 8, (y + 4) % 8);
+    (u == v || u + v == 7).then_some(0)
 }
 
 /// (v165) Objets (pas des blocs) que les cadres des cartes peuvent montrer avec l'image du
@@ -354,8 +374,14 @@ pub fn shape_boxes(
     if let Shape::Post(kind) = id.def().shape {
         let mut any = false;
         for (side, dx, dz) in [(0u8, 1, 0), (1, -1, 0), (4, 0, 1), (5, 0, -1)] {
-            if post_connects(kind, get(dx, 0, dz)) {
+            let n = get(dx, 0, dz);
+            if post_connects(kind, n) {
                 boxes.extend(post_arms(kind, side));
+                any = true;
+            } else if kind == PostKind::Wall && lying_wall_axis(n).is_some() {
+                // (v376) Un muret couché à côté d'un muret debout : le muret debout va
+                // jusqu'à lui, de la section de la poutre.
+                boxes.push(wall_stub(side));
                 any = true;
             }
         }
@@ -364,8 +390,47 @@ pub fn shape_boxes(
                 boxes.extend(post_arms(kind, side));
             }
         }
+    } else if let Some(axis) = lying_wall_axis(id) {
+        // (v376) « Fais que le muret que je vise se connecte horizontalement et verticalement
+        // vers les murets présents » (Viendax, 28 novembre) : un muret couché va jusqu'aux
+        // murets voisins, debout ou couchés, sur ses deux flancs, dessus et dessous (ses
+        // deux bouts touchent déjà le bord de sa case).
+        let flanks: [(u8, i32, i32); 2] = if axis == 1 {
+            [(4, 0, 1), (5, 0, -1)]
+        } else {
+            [(0, 1, 0), (1, -1, 0)]
+        };
+        for (side, dx, dz) in flanks {
+            if is_wall(get(dx, 0, dz)) {
+                boxes.push(wall_stub(side));
+            }
+        }
+        for (side, dy) in [(2u8, 1), (3, -1)] {
+            if is_wall(get(0, dy, 0)) {
+                boxes.push(wall_stub(side));
+            }
+        }
     }
     boxes
+}
+
+/// (v376) Un muret, debout ou couché (de n'importe quelle pierre) ?
+pub fn is_wall(id: BlockId) -> bool {
+    matches!(id.def().shape, Shape::Post(PostKind::Wall)) || lying_wall_axis(id).is_some()
+}
+
+/// (v376) Le bout de poutre (8 × 8 pixels, la section d'un muret couché) qui relie le milieu
+/// d'une case à sa face `side` (0 +X, 1 −X, 2 +Y, 3 −Y, 4 +Z, 5 −Z) : du poteau d'un muret
+/// debout, ou de la poutre d'un muret couché, jusqu'au muret voisin.
+pub fn wall_stub(side: u8) -> ([u8; 3], [u8; 3]) {
+    match side {
+        0 => ([12, 4, 4], [16, 12, 12]),
+        1 => ([0, 4, 4], [4, 12, 12]),
+        2 => ([4, 12, 4], [12, 16, 12]),
+        3 => ([4, 0, 4], [12, 4, 12]),
+        4 => ([4, 4, 12], [12, 12, 16]),
+        _ => ([4, 4, 0], [12, 12, 4]),
+    }
 }
 
 pub fn post_center(k: PostKind) -> ([u8; 3], [u8; 3]) {
@@ -1948,7 +2013,54 @@ fn build() -> Registry {
     carpet_stacks(&mut b);
     // (v368) Murets couchés : à la fin aussi.
     lying_walls(&mut b);
+    // (v376) Poutre de scène : après tout le reste (les numéros d'avant ne changent pas).
+    stage_truss(&mut b);
     b.r
+}
+
+/// (v376) « Ajoute une poutre structurelle de scène avec les mêmes propriétés que les murets,
+/// sauf qu'elle est en partie transparente » (Viendax, 28 novembre) : un muret (`PostKind::
+/// Wall` : son poteau, ses bras vers ses voisins, ses deux variantes couchées `truss:x` et
+/// `truss:z`, les mêmes raccords) dont la texture est un treillis de tubes (`TexSrc::Truss`) :
+/// on voit au travers entre les tubes.
+fn stage_truss(b: &mut Builder) {
+    let tex = [TexSrc::Truss, TexSrc::Truss, TexSrc::Truss];
+    let id = b.add(
+        "truss".into(),
+        "poutre de scène".into(),
+        Shape::Post(PostKind::Wall),
+        &tex,
+        PART,
+    );
+    let base = b.r.defs[id as usize].clone();
+    for (axis, min, max) in [
+        ("x", [0u8, 4, 4], [16u8, 12, 12]),
+        ("z", [4, 4, 0], [12, 12, 16]),
+    ] {
+        let key = format!("{}:{axis}", base.key);
+        if b.r.keys.contains_key(&key) {
+            continue;
+        }
+        let id = b.r.defs.len() as u16;
+        b.r.defs.push(BlockDef {
+            key: key.clone(),
+            shape: Shape::Box { min, max },
+            full: false,
+            ..base.clone()
+        });
+        b.r.keys.insert(key, id);
+    }
+}
+
+/// (v376) La poutre de scène, debout ou couchée : son treillis laisse voir au travers (ses
+/// faces du fond se dessinent aussi : `mesh`).
+pub fn is_truss(id: BlockId) -> bool {
+    static T: OnceLock<[u16; 3]> = OnceLock::new();
+    let t = T.get_or_init(|| {
+        let reg = registry();
+        ["truss", "truss:x", "truss:z"].map(|k| reg.by_key(k).map_or(u16::MAX, |b| b.0))
+    });
+    t.contains(&id.0)
 }
 
 /// (v368) « Les murets doivent pouvoir se poser horizontalement vers un mur […] couchés,
@@ -4453,6 +4565,137 @@ mod lying_wall_tests {
             let d = reg.by_key(k).unwrap().def();
             assert!(matches!(d.shape, Shape::Air | Shape::Invisible), "{k}");
         }
+    }
+
+    /// (v376) « Fais que le muret que je vise se connecte horizontalement et verticalement
+    /// vers les murets présents ; pareil si le muret est droit et que j'en colle un
+    /// horizontalement à côté » : un muret couché va jusqu'aux murets voisins (debout ou
+    /// couchés) sur ses flancs, dessus et dessous ; un muret debout va jusqu'au muret couché
+    /// posé à côté de lui, de la section de la poutre. Rien vers un bloc qui n'est pas un
+    /// muret (un muret couché), et la forme sert à tout (dessin, visée, collisions).
+    #[test]
+    fn walls_reach_the_walls_next_to_them_lying_or_standing() {
+        let reg = registry();
+        let stone = reg.by_key("stone").unwrap();
+        let up = reg.by_key("wall_cobblestone").unwrap();
+        let mossy = reg.by_key("wall_cobblestone_mossy").unwrap();
+        let (lx, lz) = (lying_wall(up, 1).unwrap(), lying_wall(mossy, 2).unwrap());
+        assert!(is_wall(up) && is_wall(lx) && is_wall(lz) && !is_wall(stone));
+        let around = |at: &[((i32, i32, i32), BlockId)]| {
+            let at = at.to_vec();
+            move |dx: i32, dy: i32, dz: i32| {
+                at.iter()
+                    .find(|(p, _)| *p == (dx, dy, dz))
+                    .map_or(BlockId::AIR, |(_, b)| *b)
+            }
+        };
+        let beam_x = ([0, 4, 4], [16, 12, 12]);
+        // Seul : sa poutre.
+        assert_eq!(shape_boxes(lx, around(&[])), vec![beam_x]);
+        // Comme sur la capture : un muret couché, un poteau dessous, un autre muret couché
+        // sur son flanc : il descend jusqu'au poteau et va jusqu'à la poutre voisine.
+        let got = shape_boxes(lx, around(&[((0, -1, 0), up), ((0, 0, 1), lz)]));
+        assert_eq!(got, vec![beam_x, wall_stub(4), wall_stub(3)]);
+        // De tous les côtés, avec des murets de toutes sortes ; dans son axe, rien de plus (ses
+        // bouts touchent déjà le bord).
+        let all = [
+            ((1, 0, 0), up),
+            ((-1, 0, 0), lz),
+            ((0, 0, 1), up),
+            ((0, 0, -1), lx),
+            ((0, 1, 0), lz),
+            ((0, -1, 0), lx),
+        ];
+        let got = shape_boxes(lx, around(&all));
+        assert_eq!(got, vec![beam_x, wall_stub(4), wall_stub(5), wall_stub(2), wall_stub(3)]);
+        // Le long de Z : ses flancs sont en X.
+        let got = shape_boxes(lz, around(&all));
+        let beam_z = ([4, 4, 0], [12, 12, 16]);
+        assert_eq!(got, vec![beam_z, wall_stub(0), wall_stub(1), wall_stub(2), wall_stub(3)]);
+        // Pas vers un bloc plein, ni vers une clôture.
+        let fence = reg.by_key("fence_oak").unwrap();
+        let got = shape_boxes(lx, around(&[((0, 0, 1), stone), ((0, 1, 0), fence)]));
+        assert_eq!(got, vec![beam_x]);
+        // Un muret debout : vers un muret couché à côté, un bout de poutre (8 × 8, de 4 à
+        // 12 de haut) ; vers un muret debout ou un bloc plein, son bras de toujours.
+        let post = post_center(PostKind::Wall);
+        let got = shape_boxes(up, around(&[((1, 0, 0), lx), ((0, 0, -1), lz), ((-1, 0, 0), up)]));
+        let mut want = vec![post, wall_stub(0)];
+        want.extend(post_arms(PostKind::Wall, 1));
+        want.push(wall_stub(5));
+        assert_eq!(got, want);
+        // Les bouts se rejoignent au bord des cases : celui du muret debout touche la face de
+        // sa case, là où commence la poutre (ou le bout) du voisin.
+        for side in 0..6u8 {
+            let (lo, hi) = wall_stub(side);
+            let axis = usize::from(side / 2);
+            assert_eq!(if side % 2 == 0 { hi[axis] } else { lo[axis] }, if side % 2 == 0 { 16 } else { 0 });
+            for k in (0..3).filter(|k| *k != axis) {
+                assert_eq!((lo[k], hi[k]), (4, 12), "côté {side}");
+            }
+        }
+        // Une clôture ne va pas vers un muret couché.
+        assert_eq!(shape_boxes(fence, around(&[((1, 0, 0), lx)])).len(), 1);
+    }
+
+    /// (v376) « Ajoute une poutre structurelle de scène avec les mêmes propriétés que les
+    /// murets, sauf qu'elle est en partie transparente » : un muret de plus (son poteau, ses
+    /// variantes couchées, ses raccords avec tous les murets), tout à la fin du registre (les
+    /// numéros des blocs d'avant ne changent pas), dont la texture est un treillis : des tubes,
+    /// du vide entre eux, le même dessin debout et couché.
+    #[test]
+    fn the_stage_truss_is_a_wall_one_sees_through() {
+        let reg = registry();
+        let n = reg.defs.len();
+        let truss = reg.by_key("truss").unwrap();
+        let (tx, tz) = (reg.by_key("truss:x").unwrap(), reg.by_key("truss:z").unwrap());
+        assert_eq!([truss.0, tx.0, tz.0].map(usize::from), [n - 3, n - 2, n - 1]);
+        // Les murets couchés d'avant (v368) sont juste avant elle : rien n'a bougé.
+        assert!(lying_wall_axis(BlockId((n - 4) as u16)).is_some());
+        let d = truss.def();
+        assert_eq!(d.name, "poutre de scène");
+        assert!(matches!(d.shape, Shape::Post(PostKind::Wall)));
+        assert!(d.solid && !d.full && d.target && !d.translucent);
+        assert!(is_wall(truss) && is_truss(truss) && is_truss(tx) && is_truss(tz));
+        assert!(!is_truss(reg.by_key("wall_cobblestone").unwrap()));
+        assert_eq!((lying_wall(truss, 1), lying_wall(truss, 2)), (Some(tx), Some(tz)));
+        assert_eq!((standing_wall(tx), lying_wall_axis(tz)), (truss, Some(2)));
+        assert_eq!(tx.def().tex, d.tex);
+        assert!(matches!(reg.textures[d.tex[1] as usize], TexSrc::Truss));
+        // Elle se raccorde aux murets de pierre comme eux entre eux.
+        let stone_wall = reg.by_key("wall_cobblestone").unwrap();
+        let got = shape_boxes(tx, |dx, dy, dz| match (dx, dy, dz) {
+            (0, -1, 0) => stone_wall,
+            (0, 0, 1) => tz,
+            _ => BlockId::AIR,
+        });
+        assert_eq!(got, vec![([0, 4, 4], [16, 12, 12]), wall_stub(4), wall_stub(3)]);
+        // Le raytracing la voit sous la forme d'un muret d'avant.
+        for id in [truss, tx, tz] {
+            let s = rt_stand_in(id);
+            assert!(s != BlockId::AIR && (s.0 as usize) < RT_IDS, "{}", id.def().key);
+        }
+        // Le treillis : des membrures sur les bords du poteau et de la poutre (pixels 4 et
+        // 11), dans les deux sens ; du vide entre les tubes ; le même tourné d'un quart de tour.
+        let (mut full, mut empty) = (0, 0);
+        for y in 0..16 {
+            for x in 0..16 {
+                assert_eq!(truss_pixel(x, y).is_some(), truss_pixel(y, x).is_some());
+                if x == 4 || x == 11 || y == 4 || y == 11 {
+                    assert!(truss_pixel(x, y).is_some(), "membrure en {x}, {y}");
+                }
+                match truss_pixel(x, y) {
+                    Some(_) => full += 1,
+                    None => empty += 1,
+                }
+            }
+        }
+        assert!(empty > 90 && full > 90, "{full} pleins, {empty} vides");
+        // Ce que montre le poteau (colonnes 4 à 11) : du vide entre ses deux membrures.
+        let seen: usize = (0..16)
+            .map(|y| (5..11).filter(|x| truss_pixel(*x, y).is_none()).count())
+            .sum();
+        assert!(seen >= 40, "{seen} pixels vides sur une face du poteau");
     }
 }
 

@@ -521,6 +521,96 @@ pub fn cell_point(pose: &Pose, part: usize, cell: [usize; 3]) -> Vec3 {
     xf.transform_point3(lo + (hi - lo) * t)
 }
 
+/// (v376) « L'Évidé ne doit jamais avoir sa tête à l'intérieur de moi quand il me mange,
+/// toujours en surface ; il tourne autour de moi pour pouvoir me manger s'il ne peut pas d'où
+/// il est » (Viendax, 28 novembre) : par où mordre le cube `cell` du pavé `part` d'un joueur
+/// dans cette pose. Pour chaque face debout du pavé (devant, derrière, les deux côtés) : où
+/// poser la bouche, droit devant le cube, et vers où cette face regarde (à l'horizontale,
+/// longueur 1 : de quel côté il doit se tenir).
+///
+/// La bouche se pose sur la peau de la face, ou un peu devant elle (`BITE_GAP` au plus) quand
+/// un autre morceau du corps dépasse là où serait sa tête (`BITE_HEAD` : notre tête dépasse de
+/// notre poitrine) : sa tête, posée là bien droite, ne touche aucun morceau de notre corps.
+/// Une face où il faudrait s'écarter davantage n'est pas donnée (l'intérieur d'un bras contre
+/// la poitrine, d'une jambe contre l'autre, un flanc de la poitrine derrière le bras). De la
+/// plus proche du cube à la plus lointaine ; quatre au plus.
+pub fn bite_faces(pose: &Pose, part: usize, cell: [usize; 3]) -> Vec<(Vec3, Vec3)> {
+    let all = parts(pose);
+    let part = part.min(all.len() - 1);
+    let (xf, lo, hi, _) = all[part];
+    let d = ZONES[part].size;
+    let xf = lowers(pose, &all)[part]
+        .filter(|_| cell[1] < d[1] / 2)
+        .map_or(xf, |(low, _)| low);
+    let (lo, hi) = (Vec3::from(lo), Vec3::from(hi));
+    let c = lo
+        + (hi - lo)
+            * Vec3::new(
+                (cell[0] as f32 + 0.5) / d[0] as f32,
+                (cell[1] as f32 + 0.5) / d[1] as f32,
+                (cell[2] as f32 + 0.5) / d[2] as f32,
+            );
+    // Notre corps : des points sur chacun de ses morceaux (ses coins, ses bords, son milieu ;
+    // plus serrés que la tête de L'Évidé n'est large).
+    let mut body: Vec<Vec3> = Vec::with_capacity(11 * 45);
+    for s in segments(pose) {
+        let (mn, mx) = (Vec3::from(s.min), Vec3::from(s.max));
+        for k in 0..45 {
+            let t = Vec3::new((k % 3) as f32 / 2.0, (k / 3 % 5) as f32 / 4.0, (k / 15) as f32 / 2.0);
+            body.push(s.xf.transform_point3(mn + (mx - mn) * t));
+        }
+    }
+    let (half, down, up, deep) = BITE_HEAD;
+    let mut out: Vec<(f32, Vec3, Vec3)> = Vec::with_capacity(4);
+    for (axis, sign) in [(2usize, -1.0f32), (2, 1.0), (0, 1.0), (0, -1.0)] {
+        let mut m = c;
+        m[axis] = if sign > 0.0 { hi[axis] } else { lo[axis] };
+        let mut n = Vec3::ZERO;
+        n[axis] = sign;
+        let n = xf.transform_vector3(n);
+        let flat = Vec3::new(n.x, 0.0, n.z);
+        // Une face couchée (un bras tendu devant soi) : pas par là.
+        if flat.length() < 0.6 * n.length() {
+            continue;
+        }
+        let n = flat.normalize();
+        let side = Vec3::new(-n.z, 0.0, n.x);
+        let at = xf.transform_point3(m);
+        // Ce qui dépasse de cette face là où serait sa tête : de combien (devant la peau).
+        let mut ahead: Vec<f32> = body
+            .iter()
+            .filter_map(|p| {
+                let v = *p - at;
+                let u = v.dot(n);
+                (u > 0.005 && v.dot(side).abs() < half && (-down..up).contains(&v.y)).then_some(u)
+            })
+            .collect();
+        ahead.sort_by(f32::total_cmp);
+        // Le plus petit écart où sa tête (profonde de `deep`) tient sans rien toucher.
+        let free = |g: f32| !ahead.iter().any(|u| *u > g - 0.005 && *u < g + deep);
+        let gap = std::iter::once(0.0)
+            .chain(ahead.iter().map(|u| u + BITE_SKIN))
+            .take_while(|g| *g <= BITE_GAP)
+            .find(|g| free(*g));
+        let Some(gap) = gap else {
+            continue;
+        };
+        out.push(((m[axis] - c[axis]).abs() * PX + gap, at + n * gap, n));
+    }
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    out.into_iter().map(|(_, at, n)| (at, n)).collect()
+}
+
+/// (v376) La tête de L'Évidé autour de sa bouche, posée bien droite sur une face (blocs) : sa
+/// demi-largeur, ce qu'elle descend sous la bouche, monte au-dessus, et sa profondeur (un peu
+/// plus que ses mesures : `evide::tests` le vérifie).
+pub const BITE_HEAD: (f32, f32, f32, f32) = (0.25, 0.27, 0.66, 0.48);
+/// (v376) De combien, au plus, sa bouche s'écarte de la peau pour que sa tête ne touche rien
+/// de notre corps (blocs : notre tête dépasse de notre poitrine de 0,11) ; et la marge gardée
+/// devant ce qui dépasse.
+pub const BITE_GAP: f32 = 0.17;
+const BITE_SKIN: f32 = 0.02;
+
 /// (v269) Les mesures du modèle (pixels), pour L'Évidé : le même corps, étiré en hauteur.
 pub(crate) struct Rig {
     /// Taille d'un pixel, en blocs.
@@ -3151,10 +3241,12 @@ pub fn first_person_feet(pose: &Pose) -> Vec3 {
 
 /// (v373) Le regard baissé de moins que ça (radians) : le modèle vu de ses propres yeux n'est
 /// pas reculé (la main et l'objet tenu là où ils ont toujours été à l'écran).
-const FIRST_PERSON_NEAR: f32 = 0.2;
-/// (v373) Baissé d'autant ou plus : reculé de tout `FIRST_PERSON_BACK` (avant que la poitrine
-/// et l'épaule n'entrent dans l'image).
-const FIRST_PERSON_FULL: f32 = 0.7;
+const FIRST_PERSON_NEAR: f32 = 0.0;
+/// (v373) Baissé d'autant ou plus : reculé de tout `FIRST_PERSON_BACK`.
+/// (v376) Dès que le corps est dessiné (`FIRST_PERSON_PITCH`), et plus à 0,7 rad : entre les
+/// deux (le regard baissé de 9 à 25°), la caméra, à 2 cm au-dessus de la poitrine, était
+/// dedans, et une bande de la couleur du haut du corps couvrait la moitié basse de l'image.
+const FIRST_PERSON_FULL: f32 = -FIRST_PERSON_PITCH;
 
 /// (v373) De combien le modèle vu de ses propres yeux est reculé (blocs) pour ce regard
 /// (tangage, radians) : rien en regardant devant soi ou en l'air (on ne voit que la main :
@@ -5438,10 +5530,36 @@ mod tests {
             assert!((first_person_back(pitch) - FIRST_PERSON_BACK).abs() < 1e-6, "{pitch}");
         }
         let mut last = 0.0;
-        for k in 0..=50 {
-            let b = first_person_back(-(k as f32) * 0.02);
+        for k in 0..=200 {
+            let b = first_person_back(-(k as f32) * 0.005);
             assert!(b >= last && b - last < 0.012, "à {k} : {last} puis {b}");
             last = b;
+        }
+        // (v376) Dès que le corps est dessiné (`FIRST_PERSON_PITCH`), il est reculé de tout : la
+        // caméra (à la verticale des pieds, à hauteur des yeux, 2 cm au-dessus de la poitrine)
+        // est devant la poitrine et le ventre, jamais dedans. (La v373 ne le reculait en
+        // entier qu'à 0,7 rad : entre les deux, la moitié basse de l'image était de la couleur
+        // du haut du corps.)
+        for k in 0..=28 {
+            let pitch = FIRST_PERSON_PITCH - k as f32 * 0.05;
+            assert!((first_person_back(pitch) - FIRST_PERSON_BACK).abs() < 1e-6, "{pitch}");
+            let pose = standing(0.9, pitch, Some(Held::Block(BlockId::STONE)));
+            let seen = pose.at(first_person_feet(&pose));
+            let eye = pose.feet + Vec3::Y * crate::player::EYE;
+            let forward = Vec3::new(pose.yaw.sin(), 0.0, -pose.yaw.cos());
+            let all = parts(&seen);
+            for part in [CHEST, 6] {
+                let (xf, lo, hi, _) = all[part];
+                for c in 0..8 {
+                    let p = Vec3::new(
+                        if c & 1 == 0 { lo[0] } else { hi[0] },
+                        if c & 2 == 0 { lo[1] } else { hi[1] },
+                        if c & 4 == 0 { lo[2] } else { hi[2] },
+                    );
+                    let ahead = (xf.transform_point3(p) - eye).dot(forward);
+                    assert!(ahead < -0.03, "pavé {part} à {ahead} devant la caméra ({pitch})");
+                }
+            }
         }
         // Le regard baissé, un objet en main : le bras tendu est au corps qu'on voit ce qu'il
         // est au modèle en F5 (son épaule à la même place contre la poitrine) ; le bras d'avant,
@@ -5465,6 +5583,91 @@ mod tests {
             let item = |p: &Pose| held_item_matrix(p).unwrap().transform_point3(Vec3::splat(0.5));
             let moved = (item(&pose) - item(&seen)).dot(forward);
             assert!((moved - FIRST_PERSON_BACK).abs() < 1e-4, "{held:?} : {moved}");
+        }
+    }
+
+    /// (v376) « L'Évidé ne doit jamais avoir sa tête à l'intérieur de moi quand il me mange,
+    /// toujours en surface » : pour un cube de notre corps, les faces par où le mordre
+    /// (`bite_faces`) sont sur notre peau (ou juste devant ce qui en dépasse : notre tête, de
+    /// notre poitrine), droit devant le cube, la plus proche d'abord ; elles regardent dehors,
+    /// à l'horizontale, et là où serait sa tête il n'y a rien de notre corps : jamais
+    /// l'intérieur d'un bras (contre la poitrine) ni d'une jambe (contre l'autre), ni les
+    /// flancs de la poitrine (derrière les bras).
+    #[test]
+    fn a_bite_lands_on_our_skin_from_a_free_side() {
+        for (yaw, held) in [(0.7f32, None), (2.4, Some(Held::Block(BlockId::STONE)))] {
+            let pose = standing(yaw, 0.0, held);
+            let grids = flesh_grids();
+            let feet = pose.feet;
+            let forward = Vec3::new(yaw.sin(), 0.0, -yaw.cos());
+            let boxes = shadow_boxes(&pose);
+            let inside = |q: Vec3| {
+                boxes.iter().any(|b| {
+                    let u = Vec3::new(
+                        Vec4::from(b.to_unit[0]).dot(q.extend(1.0)),
+                        Vec4::from(b.to_unit[1]).dot(q.extend(1.0)),
+                        Vec4::from(b.to_unit[2]).dot(q.extend(1.0)),
+                    );
+                    u.cmpgt(Vec3::splat(0.01)).all() && u.cmplt(Vec3::splat(0.99)).all()
+                })
+            };
+            for part in [0usize, 1, 2, 3, 4, 6] {
+                let d = grids[part];
+                let mid = part_point(&pose, part);
+                let side = Vec3::new(mid.x - feet.x, 0.0, mid.z - feet.z);
+                for cell in [
+                    [0, d[1] / 2, 0],
+                    [d[0] - 1, d[1] - 1, d[2] - 1],
+                    [d[0] / 2, 1, d[2] / 2],
+                    [0, 0, d[2] - 1],
+                    [d[0] - 1, d[1] / 3, 0],
+                ] {
+                    let c = cell_point(&pose, part, cell);
+                    let faces = bite_faces(&pose, part, cell);
+                    // (Le bras tendu qui tient un objet : ses faces sont couchées, on ne le
+                    // mord pas par là ; les autres morceaux ont toujours une face libre.)
+                    if !(part == RIGHT_ARM && held.is_some()) {
+                        assert!(!faces.is_empty(), "pavé {part}, cube {cell:?} : aucune face");
+                    }
+                    assert!(faces.len() <= 4);
+                    let mut last = 0.0;
+                    for (at, out) in faces {
+                        assert!(out.y.abs() < 1e-5 && (out.length() - 1.0).abs() < 1e-4);
+                        // Sur la peau (ou juste devant ce qui en dépasse), droit devant le
+                        // cube ; la plus proche d'abord.
+                        let depth = (at - c).dot(out);
+                        assert!((0.0..0.45 + BITE_GAP).contains(&depth), "pavé {part} : à {depth}");
+                        assert!(((at - c) - out * depth).length() < 0.04);
+                        assert!(depth >= last - 0.02, "pavé {part} : {depth} après {last}");
+                        last = depth;
+                        // Là où serait la tête de L'Évidé, la bouche posée là : rien de notre
+                        // corps.
+                        let flank = Vec3::new(-out.z, 0.0, out.x);
+                        for k in 0..(5 * 7 * 5) {
+                            let (i, j, l) = (k % 5, k / 5 % 7, k / 35);
+                            let q = at
+                                + flank * (-0.2 + 0.1 * i as f32)
+                                + Vec3::Y * (-0.22 + 0.82 * j as f32 / 6.0)
+                                + out * (0.03 + 0.37 * l as f32 / 4.0);
+                            assert!(!inside(q), "pavé {part}, cube {cell:?}, par {out} : {q}");
+                        }
+                        match part {
+                            // La poitrine : par devant ou par derrière (les bras sont sur ses
+                            // flancs).
+                            CHEST if held.is_none() => {
+                                assert!(out.dot(forward).abs() > 0.9, "poitrine par {out}");
+                            }
+                            // Un membre le long du corps : jamais par sa face tournée vers
+                            // le corps. (Le bras tendu devant nous, qui tient un objet : sa
+                            // face du dedans est libre, devant notre poitrine.)
+                            0 | 1 | 3 | 4 if side.length() > 0.05 && (part != RIGHT_ARM || held.is_none()) => {
+                                assert!(out.dot(side.normalize()) > -0.5, "pavé {part} par {out}");
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
         }
     }
 
