@@ -413,6 +413,12 @@ impl Fallen {
         self.age >= BONES_S
     }
 
+    /// (v370) Il a fini de tomber : sa chair fondrait maintenant. Sous les 18 ans, il s'en va
+    /// là, entier, sans sang (`parental::gore`).
+    pub fn settled(&self) -> bool {
+        self.age >= BLOOD_WAIT || self.rag.still()
+    }
+
     pub fn middle(&self) -> Vec3 {
         self.rag.middle()
     }
@@ -588,6 +594,29 @@ mod tests {
         assert!(!f.done());
         f.update(&w, BONES_S);
         assert!(f.done());
+    }
+
+    /// (v370) Sous les 18 ans, le corps s'en va dès qu'il a fini de tomber (`settled`), avant
+    /// qu'une seule goutte ne parte : il tombe d'abord, puis il est retiré là.
+    #[test]
+    fn a_body_settles_before_its_first_drop_of_blood() {
+        let w = flat();
+        let s = standing(Vec3::new(4.5, 11.0, 4.5));
+        let flesh = crate::flesh::Flesh::of(crate::flesh::Hard::Bones);
+        let mut f = Fallen::new(&s, Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), 9, flesh, None, 78);
+        assert!(!f.settled());
+        let mut t = 0.0;
+        // Tant qu'il tombe, pas de sang ; au pas où il est posé, la chair commencerait à fondre.
+        loop {
+            let drops = f.update(&w, 1.0 / 60.0);
+            t += 1.0 / 60.0;
+            if f.settled() {
+                break;
+            }
+            assert!(drops.is_empty(), "{t}");
+            assert!(t < BLOOD_WAIT + 0.1);
+        }
+        assert!(t > 0.2, "{t} s : il a eu le temps de tomber");
     }
 
     /// Au bord d'un trou : il y tombe (il ne flotte pas à sa hauteur de départ) ; contre un

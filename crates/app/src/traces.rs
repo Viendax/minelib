@@ -409,6 +409,10 @@ impl Traces {
     /// le mur ou le sol derrière lui s'il y en a un à portée. `knife` : un coup de couteau
     /// (moins de force, plus large).
     pub fn blood(&mut self, world: &World, at: Vec3, from: Vec3, knife: bool) {
+        // (v370) 18 ans et plus (`parental::gore`) : en dessous, le mode FPS est sans sang.
+        if !crate::parental::gore() {
+            return;
+        }
         if !(at.is_finite() && from.is_finite()) {
             return;
         }
@@ -537,6 +541,10 @@ impl Traces {
     /// gouttes, de ce liquide (la gelée de L'Évidé, ce que portent ses veines) ; elles
     /// tachent le sol de leur couleur.
     pub fn ooze(&mut self, liquid: Liquid, at: Vec3, vel: Vec3, count: usize, spurt: bool) {
+        // (v370) Le sang, la gelée et les veines : 18 ans et plus (`parental::gore`).
+        if !crate::parental::gore() {
+            return;
+        }
         if !(at.is_finite() && vel.is_finite()) {
             return;
         }
@@ -643,6 +651,29 @@ mod tests {
             }
         }
         w
+    }
+
+    /// (v370) Sous les 18 ans (contrôle parental, `parental::gore`) : ni sang, ni gelée, ni
+    /// jet de sang à un coup ; les impacts de balles restent.
+    #[test]
+    fn no_blood_below_eighteen() {
+        let w = room();
+        for p in [crate::parental::Palier::ToutPublic, crate::parental::Palier::Douze] {
+            crate::parental::essai(Some(p));
+            let mut t = Traces::default();
+            t.hole(&w, Vec3::new(5.5, 11.0, 5.5), Vec3::Y);
+            t.bleed(Vec3::new(6.0, 12.2, 8.0), Vec3::ZERO, 14, true);
+            t.ooze(Liquid::Jelly, Vec3::new(6.0, 12.2, 8.0), Vec3::ZERO, 6, false);
+            t.blood(&w, Vec3::new(6.0, 12.0, 8.0), Vec3::new(3.0, 12.0, 8.0), false);
+            assert!(t.drops().is_empty(), "{p:?}");
+            for _ in 0..120 {
+                t.tick(&w, 1.0 / 60.0);
+            }
+            let (list, ..) = t.list();
+            assert!(list.iter().all(|d| d.kind == KIND_HOLE), "{p:?}");
+            assert_eq!(list.len(), 1);
+        }
+        crate::parental::essai(None);
     }
 
     /// (v272) Une morsure saigne : les gouttes tombent et tachent le sol sous elle ; hors

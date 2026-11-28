@@ -2532,7 +2532,8 @@ impl Session {
                 for at in drops {
                     self.fps.bleed(at, Vec3::ZERO, 1, false);
                 }
-                self.fallen.retain(|f| !f.done());
+                let gore = crate::parental::gore();
+                self.fallen.retain(|f| !f.done() && (gore || !f.settled()));
             } else if !self.fallen.is_empty() {
                 self.fallen.clear();
             }
@@ -2618,7 +2619,12 @@ impl Session {
             // ceux de ce joueur seulement : rien n'est partagé, le relais n'a rien à valider) ;
             // pas en partie FPS. La nuit, il en vient tout seuls, rarement
             // (`evide::SPAWN_EVERY_S`).
-            if self.net.is_none() {
+            // (v370) L'Évidé (il mange la chair jusqu'aux organes) : 18 ans et plus. Sous ce
+            // palier, ceux du monde attendent, ni menés ni dessinés ; ceux des autres et leurs
+            // morsures ne sont pas pris (`evides_skip`).
+            if self.net.is_none() && !crate::parental::gore() {
+                self.evides_skip();
+            } else if self.net.is_none() {
                 let mut preys = Vec::new();
                 // (v357) « En créatif, les monstres ne doivent pas nous viser » (en `/god`, si :
                 // ils veulent attaquer, sans faire de mal).
@@ -3933,7 +3939,14 @@ impl Session {
         // noire), en solo comme en ligne. En ligne, une session du navigateur à part (son
         // propre compte, s'il s'y connecte) ; chacun voit ses pubs.
         let en_ligne = self.build.is_some() || self.net.is_some();
-        let mode = if en_ligne { "en_ligne" } else { self.solo_filter() };
+        // (v370) Tout public et 12 ans : la liste blanche, YouTube en mode restreint strict,
+        // pas de compte, une session du navigateur à part (`parental::web_ouvert`).
+        let mode = match (crate::parental::web_ouvert(), en_ligne) {
+            (false, false) => "famille",
+            (false, true) => "famille_en_ligne",
+            (true, true) => "en_ligne",
+            (true, false) => self.solo_filter(),
+        };
         self.displays.set_filter(mode);
         // Une page par écran : onglets ouverts et fermés avec les écrans.
         let ids: Vec<u32> = self.shown.iter().map(|s| s.0.id()).collect();
@@ -4443,7 +4456,11 @@ impl Session {
                 garde(t);
             }
         }
-        if let Some(a) = self.evides.aimed(eye, dir, range) {
+        if let Some(a) = self
+            .evides
+            .aimed(eye, dir, range)
+            .filter(|_| crate::parental::gore())
+        {
             garde(a.1);
         }
         if let Some(b) = &self.build {
@@ -6744,7 +6761,8 @@ impl Session {
                     .build
                     .as_ref()
                     .is_some_and(|b| b.others.values().any(|o| hurts(o.pos)))
-                || self.evides.list.iter().any(|e| !e.is_dying() && hurts(e.pos));
+                || (crate::parental::gore()
+                    && self.evides.list.iter().any(|e| !e.is_dying() && hurts(e.pos)));
             if touched {
                 let d = if mine { 0.0 } else { at.distance(me) };
                 crate::audio::zeus_hit(d, crate::storm::HIT_AFTER);
@@ -7028,7 +7046,11 @@ impl Session {
                 }
             }
         }
-        if let Some((id, t, _, _)) = self.evides.aimed(eye, dir, limit) {
+        if let Some((id, t, _, _)) = self
+            .evides
+            .aimed(eye, dir, limit)
+            .filter(|_| crate::parental::gore())
+        {
             if let Some(e) = self.evides.list.iter().find(|e| e.id == id) {
                 keep(e.pos, eye + dir * t, None, t);
             }
@@ -8080,6 +8102,14 @@ impl Session {
 
     /// Change le mode de jeu du joueur.
     pub fn set_mode(&mut self, mode: GameMode) {
+        // (v370) Le mode FPS : 12 ans et plus (`parental`).
+        if mode == GameMode::Fps && !crate::parental::fps() {
+            self.chat.say(
+                crate::parental::refus("Le mode FPS", crate::parental::Palier::Douze),
+                chat::RED,
+            );
+            return;
+        }
         // (v322) Le mode FPS se joue partout, loin du centre du monde aussi (v309 : refusé
         // au-delà de 32 768 blocs) : la partie contre les bots repart d'abord d'une origine
         // proche de ses départs s'il le faut (`solo_fps_far`), la partie FPS d'un serveur se
@@ -8815,6 +8845,13 @@ impl Session {
 
     /// (v269) Œuf de L'Évidé : il sort là où l'on a cliqué, tourné vers nous.
     fn hatch_evide(&mut self, hit: minelib_world::raycast::Hit) {
+        if !crate::parental::gore() {
+            self.chat.say(
+                crate::parental::refus("L'Évidé", crate::parental::Palier::DixHuit),
+                chat::RED,
+            );
+            return;
+        }
         if self.net.is_some() || self.game.mode == GameMode::Fps {
             self.chat
                 .say("L'Évidé ne vient pas en partie FPS.", chat::RED);
@@ -8967,6 +9004,18 @@ impl Session {
     /// sont dits au relais vingt fois par seconde ; ceux des autres arrivent publiés par lui
     /// (leurs pantins : `Horde::remote`) ; une morsure ou une bouchée n'a lieu que quand le
     /// relais la publie.
+    /// (v370) Sous les 18 ans (`parental::gore`) : ce qu'envoient les autres de leurs Évidés
+    /// (leurs pantins, leurs morsures, les bouchées) est laissé, sans s'entasser ; ceux d'ici
+    /// attendent, ni menés ni dessinés.
+    fn evides_skip(&mut self) {
+        if let Some(b) = self.build.as_mut() {
+            let _ = b.take_evides();
+            b.evide_bites.clear();
+            b.evide_eats.clear();
+        }
+        self.evide_spot = None;
+    }
+
     fn evides_online(&mut self, dt: f32) {
         // (v355) Juste revenu au jeu : les morsures et bouchées de l'intervalle ne font pas
         // leurs bruits tous d'un coup.
@@ -9104,6 +9153,12 @@ impl Session {
         }
     }
 
+    /// (v370) Ce que L'Évidé nous a mangé, à dessiner : rien sous les 18 ans
+    /// (`parental::gore`).
+    fn shown_flesh(&self) -> Option<&crate::flesh::Flesh> {
+        self.flesh.get("").filter(|_| crate::parental::gore())
+    }
+
     /// (v299) Un mort tombe là, dans la posture `pose` (en construction seulement) : son corps
     /// (`flesh` : ce qu'il lui en restait ; rien : entier) s'effondre selon les blocs autour de
     /// lui, fond en sang, laisse ses os 5 minutes. Au plus `FALLEN_MAX` à la fois (le plus
@@ -9123,8 +9178,11 @@ impl Session {
             self.fallen.remove(0);
         }
         self.fallen_next += 1;
-        let flesh =
-            flesh.unwrap_or_else(|| crate::flesh::Flesh::of(crate::flesh::Hard::Bones));
+        // (v370) Sous les 18 ans, entier (`parental::gore`) : il tombe, puis s'en va au lieu de
+        // fondre en sang (`Fallen::settled`).
+        let flesh = flesh
+            .filter(|_| crate::parental::gore())
+            .unwrap_or_else(|| crate::flesh::Flesh::of(crate::flesh::Hard::Bones));
         self.fallen.push(crate::corpse::Fallen::new(
             &crate::player_model::stance(pose),
             vel,
@@ -13677,7 +13735,10 @@ impl Session {
             return;
         }
         let seed = (hit.x * 977.0 + hit.y * 613.0 + hit.z * 331.0).to_bits() ^ 0x5bd1_e995;
-        if let Some(w) = crate::player_model::wound_at(&pose, hit, from, knife, seed) {
+        // (v370) Les plaies (du sang) : 18 ans et plus (`parental::gore`).
+        let wound = crate::player_model::wound_at(&pose, hit, from, knife, seed)
+            .filter(|_| crate::parental::gore());
+        if let Some(w) = wound {
             let list = self.wounds.entry(who).or_default();
             if list.len() >= 12 {
                 list.remove(0);
@@ -13786,14 +13847,14 @@ impl Session {
         if third != 0 && visible {
             let body = |p: &crate::player_model::Pose| {
                 // (v269) Avec ce que L'Évidé lui a mangé.
-                let mut m = crate::player_model::build_bitten(p, self.flesh.get(""));
-                // (v264) Ses plaies (partie FPS), sur son corps.
-                if let Some(w) = self.wounds.get("") {
+                let mut m = crate::player_model::build_bitten(p, self.shown_flesh());
+                // (v264) Ses plaies (partie FPS), sur son corps. (v370) À 18 ans et plus.
+                if let Some(w) = self.wounds.get("").filter(|_| crate::parental::gore()) {
                     m.extend(crate::player_model::wound_model(p, w));
                 }
                 // (v305) Les genoux et les coudes pleins : vus d'en dessous (la caméra
                 // descendue au sol), plus de fente.
-                m.extend(crate::player_model::joint_sections(p, self.flesh.get("")));
+                m.extend(crate::player_model::joint_sections(p, self.shown_flesh()));
                 m
             };
             let m = body(&pose);
@@ -13836,7 +13897,7 @@ impl Session {
             // au sol, dans ses jambes) est plein, à la couleur de son skin à cet endroit. La
             // coupe suit l'écran : à l'image d'avant, elle était à la même place devant la
             // caméra d'avant. (v323) Ce qu'il tient aussi (le bloc, à sa texture).
-            let cut = crate::player_model::cut(&pose, self.flesh.get(""), cam, cam_look, CUT_AT);
+            let cut = crate::player_model::cut(&pose, self.shown_flesh(), cam, cam_look, CUT_AT);
             let back = self.cut_view.replace(Some(view)).map(|v| v.inverse() * view);
             moved_prev.extend(cut.iter().map(|v| {
                 back.map_or(v.pos, |b| b.transform_point3(Vec3::from(v.pos)).to_array())
@@ -13969,7 +14030,7 @@ impl Session {
                 let near = v.pos.distance_squared(cam) < GEAR_DETAIL * GEAR_DETAIL;
                 model.extend(crate::player_model::held_model(&other, near));
                 // (v264) Ses plaies, sur son corps (pas de trop loin : 40 blocs).
-                if let Some(w) = self.wounds.get(&v.pseudo) {
+                if let Some(w) = self.wounds.get(&v.pseudo).filter(|_| crate::parental::gore()) {
                     if v.pos.distance_squared(cam) < 40.0 * 40.0 {
                         model.extend(crate::player_model::wound_model(&other, w));
                     }
@@ -14038,7 +14099,13 @@ impl Session {
         let evides_scope = minelib_render::perf::scope("monstres : maillage");
         let evides_before = self.evide_seen.borrow();
         let mut evides_now = HashMap::new();
-        for e in &self.evides.list {
+        // (v370) Sous les 18 ans, aucun (`parental::gore`).
+        let evides: &[crate::evide::Evide] = if crate::parental::gore() {
+            &self.evides.list
+        } else {
+            &[]
+        };
+        for e in evides {
             if e.pos.distance(self.player.pos) > EVIDE_DRAWN {
                 continue;
             }
@@ -14221,7 +14288,8 @@ impl Session {
                 };
                 // (v344) Mordu par L'Évidé : son corps avec ses morceaux en moins (il n'est pas
                 // dessiné en instance, qui le montrerait entier).
-                if let Some(f) = o.flesh.filter(|f| !f.is_whole()) {
+                // (v370) À 18 ans et plus (`parental::gore`) ; sinon dessiné entier.
+                if let Some(f) = o.flesh.filter(|f| !f.is_whole() && crate::parental::gore()) {
                     if shadow && d2 <= shadow_d2 {
                         shadows.push((o.pos, boxes_of(&other), None));
                     }
@@ -14529,8 +14597,8 @@ impl Session {
             }
             arm.extend(crate::player_model::first_person_body(
                 &body,
-                wounds,
-                self.flesh.get(""),
+                if crate::parental::gore() { wounds } else { &[] },
+                self.shown_flesh(),
                 world_proj * view,
                 // (v290) La main vide au repos : le bras droit pend, avec le corps.
                 (empty_hand && self.hand_raise <= 0.0) || hud_off,
@@ -16710,7 +16778,7 @@ mod loading_tests {
         assert!(other.contains(".entry(victim.to_lowercase())"));
         assert!(other.contains("bite_like_the_victim(flesh, low, aim, seed)"));
         let draw = &src[src
-            .find("if let Some(f) = o.flesh.filter(|f| !f.is_whole()) {")
+            .find("if let Some(f) = o.flesh.filter(|f| !f.is_whole() && crate::parental::gore()) {")
             .unwrap()..];
         let draw = &draw[..draw.find("continue;").unwrap()];
         assert!(draw.contains("build_bitten(&other, Some(f))") && !draw.contains("players.push"));

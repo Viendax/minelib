@@ -65,6 +65,9 @@
 //!   MINELIB_UI=lumieres         éditeur de lumières ouvert en entrant dans le monde (essais)
 //!   MINELIB_UI=settings|graphics paramètres, ou paramètres graphiques, au lancement (essais)
 //!   MINELIB_UI=reglages_lumieres paramètres graphiques → lumières, au lancement (essais)
+//!   MINELIB_UI=avances|contenu|contenu_code|age  (v370) paramètres avancés (verrouillés s'il
+//!                               y a un code), la page du contenu du jeu, son formulaire du
+//!                               code, la confirmation des 18 ans, au lancement (essais)
 //!   MINELIB_LUMIERES_LENTES=<s> shaders des lumières prêts <s> secondes plus tard (essais)
 //!   MINELIB_SMOKE=<x>,<y>,<z>   mode FPS : fumigène posée là toutes les 18 s (essais)
 //!   MINELIB_SMOKE_Q=<n>,<pas>   qualité des fumigènes : pas max et longueur (essais)
@@ -124,6 +127,7 @@ mod menu;
 mod multiplayer;
 mod netgame;
 mod online_copies;
+mod parental;
 mod passkeys;
 mod player;
 mod player_model;
@@ -282,6 +286,38 @@ enum Open {
     Wake { title: String, world: String },
 }
 
+/// (v370) Paramètres avancés : le contenu du jeu et le contrôle parental (voir `parental`).
+#[derive(Default)]
+struct ParentalUi {
+    /// Les verrous de ce PC : relus en ouvrant les paramètres avancés et après la fenêtre de
+    /// Windows.
+    verrous: parental::Verrous,
+    /// Paramètres avancés ouverts pour cette visite (le code, ou l'administrateur).
+    ouvert: bool,
+    /// La page du contenu du jeu et du contrôle parental est à l'écran.
+    page: bool,
+    /// Monter à ce palier : la confirmation d'âge est à l'écran.
+    age: Option<parental::Palier>,
+    /// Le formulaire du code (poser ou remplacer) est ouvert.
+    formulaire: bool,
+    /// Saisie : le code, le même encore ; le champ actif (0, 1).
+    code: String,
+    code2: String,
+    focus: u8,
+    /// Le palier le plus haut du verrou qu'on pose.
+    max: parental::Palier,
+    /// Mot de la dernière action (texte, en rouge ?).
+    mot: Option<(String, bool)>,
+    /// Codes faux de suite, et l'heure du jeu (`Game::time`) jusqu'à laquelle attendre.
+    rates: u32,
+    attente: f32,
+    /// La fenêtre de Windows est ouverte : ce qu'on lui a demandé, sa réponse à venir.
+    demande: Option<(
+        parental::Demande,
+        std::sync::mpsc::Receiver<Result<(), String>>,
+    )>,
+}
+
 /// (v326) Nouveau monde à la limite : ce que le relais demande de confirmer.
 struct LimitAsk {
     /// La copie qui attend d'être ouverte, faite pour cette ouverture ou non, et sa carte.
@@ -375,6 +411,8 @@ struct Game {
     limit_ask: Option<LimitAsk>,
     /// (v329) Liens directs demandés : la confirmation est à l'écran.
     direct_confirm: bool,
+    /// (v370) Contenu du jeu et contrôle parental (Paramètres avancés).
+    parental: ParentalUi,
     fps_status: Option<String>,
     /// Mise à jour automatique (GitHub).
     updater: update::Updater,
@@ -556,6 +594,17 @@ impl Game {
         online_copies::tidy(&paths.root);
         let keys = keys::Bindings::load(&paths.root.join("keys.txt"));
         let options = Options::load(&paths.options);
+        // (v370) Le contenu du jeu : le palier choisi, borné par le contrôle parental de ce PC.
+        let verrous = parental::lire();
+        let palier = parental::appliquer(
+            parental::Palier::from_nom(&options.palier).unwrap_or_default(),
+            &verrous,
+        );
+        log::info!(
+            "contenu du jeu : {}{}",
+            palier.libelle(),
+            if verrous.actif() { " (contrôle parental de ce PC)" } else { "" }
+        );
         minelib_p2p::set_hosts_direct(options.host_direct);
         // (v329) Les nœuds du jeu prennent une adresse chez un serveur TURN
         // (`relais_turn.txt`) : un chemin de plus pour les tunnels, sans passeur.
@@ -642,6 +691,10 @@ impl Game {
             wake_confirm: None,
             limit_ask: None,
             direct_confirm: false,
+            parental: ParentalUi {
+                verrous: verrous.clone(),
+                ..Default::default()
+            },
             fps_status: None,
             updater: update::Updater::new(),
             was_playing: false,
@@ -769,6 +822,22 @@ impl Game {
             // (v215) Paramètres graphiques → Lumières au lancement (essais de l'interface).
             if std::env::var("MINELIB_UI").is_ok_and(|v| v == "reglages_lumieres") {
                 g.screen = Screen::Lights;
+            }
+            // (v370) Paramètres avancés, contenu du jeu, contrôle parental (essais).
+            match std::env::var("MINELIB_UI").as_deref() {
+                Ok("avances") => g.screen = Screen::Advanced,
+                Ok("contenu") | Ok("contenu_code") => {
+                    g.screen = Screen::Advanced;
+                    g.parental.ouvert = true;
+                    g.parental.page = true;
+                    g.parental.formulaire = std::env::var("MINELIB_UI").is_ok_and(|v| v == "contenu_code");
+                }
+                Ok("age") => {
+                    g.screen = Screen::Advanced;
+                    g.parental.ouvert = true;
+                    g.parental.age = Some(parental::Palier::DixHuit);
+                }
+                _ => {}
             }
             // Essais de l'interface : écran FPS avec un lobby d'exemple.
             if std::env::var("MINELIB_UI").is_ok_and(|v| v == "lobby") {
@@ -1014,6 +1083,16 @@ impl Game {
                 s.voice_volume = self.options.volume_voice;
                 s.set_screens_volume(self.options.volume_screens);
                 s.keys = self.keys.clone();
+                // (v370) Un monde enregistré en mode FPS, sous les 12 ans : dans son autre mode,
+                // ou en créatif (`parental`).
+                if s.game.mode == save::GameMode::Fps && !parental::fps() {
+                    let back = s.saved_mode.take().unwrap_or(save::GameMode::Creative);
+                    s.set_mode(back);
+                    s.chat.say(
+                        parental::refus("Le mode FPS", parental::Palier::Douze),
+                        crate::chat::RED,
+                    );
+                }
                 // Essais de l'interface : éditeur de lumières ouvert, première lumière choisie.
                 if std::env::var("MINELIB_UI").is_ok_and(|v| v == "lumieres") {
                     s.light_editor.open = true;
@@ -2746,6 +2825,11 @@ impl Game {
     /// (v232) Ouvre ce monde en mode FPS : partie contre des bots. Un monde qui n'était pas
     /// en mode FPS garde le sien dans son fichier.
     fn play_vs_bots(&mut self, dir: PathBuf) {
+        // (v370) Le mode FPS : 12 ans et plus (`parental`).
+        if !parental::fps() {
+            self.notify(parental::refus("Le mode FPS", parental::Palier::Douze));
+            return;
+        }
         self.fps_status = None;
         // (v322) En solo : compté depuis près du joueur, la partie contre les bots se place
         // d'elle-même près des départs de la carte (`Session::solo_fps_far`).
@@ -2761,6 +2845,11 @@ impl Game {
     /// Écran FPS : classement et cartes à jour.
     fn open_fps_home(&mut self) {
         use minelib_net::client::Cmd;
+        // (v370) Le mode FPS : 12 ans et plus (`parental`).
+        if !parental::fps() {
+            self.notify(parental::refus("Le mode FPS", parental::Palier::Douze));
+            return;
+        }
         self.fps_status = None;
         self.searching = None;
         self.accounts.room(Cmd::Maps);
@@ -3283,6 +3372,10 @@ impl Game {
     /// Ouvre la partie FPS trouvée par la recherche, dont ce jeu est l'hôte (seul en
     /// attendant les autres).
     fn host_world(&mut self, dir: PathBuf, sig: [u8; 32]) {
+        if !parental::fps() {
+            self.notify(parental::refus("Le mode FPS", parental::Palier::Douze));
+            return;
+        }
         let Some(link) = self.accounts.link.clone() else {
             self.notify("Connecte-toi d'abord à ton compte.".to_string());
             return;
@@ -3311,6 +3404,10 @@ impl Game {
 
     /// Partie FPS rejointe : même carte (signature vérifiée par l'hôte).
     fn join_world(&mut self, dir: PathBuf, sig: [u8; 32], host: String) {
+        if !parental::fps() {
+            self.notify(parental::refus("Le mode FPS", parental::Palier::Douze));
+            return;
+        }
         let Some(link) = self.accounts.link.clone() else {
             return;
         };
@@ -4363,6 +4460,12 @@ impl Game {
         if advanced {
             self.screen = Screen::Advanced;
             self.direct_confirm = false;
+            // (v370) Verrouillés de nouveau à chaque visite, le verrou relu.
+            self.parental = ParentalUi {
+                verrous: parental::lire(),
+                ..Default::default()
+            };
+            self.apply_palier();
         }
         if sound {
             // (v215) Le dernier relevé tout de suite (le refaire prend jusqu'à une seconde
@@ -4537,6 +4640,21 @@ impl Game {
     /// partager avec le relais (la question posée une fois au menu d'accueil), et, quand ce
     /// PC est le relais, recevoir ceux des joueurs qui les partagent.
     fn advanced_screen(&mut self, input: &Input, size: (u32, u32), over_game: bool) {
+        // (v370) Le contrôle parental : la réponse de Windows, la confirmation d'âge, le code
+        // qui verrouille ces paramètres, la page du contenu du jeu.
+        self.parental_answer();
+        if self.parental.age.is_some() {
+            self.age_confirm_screen(input, size, over_game);
+            return;
+        }
+        if self.parental.verrous.actif() && !self.parental.ouvert {
+            self.parental_lock_screen(input, size, over_game);
+            return;
+        }
+        if self.parental.page {
+            self.parental_screen(input, size, over_game);
+            return;
+        }
         if self.direct_confirm {
             self.direct_confirm_screen(input, size, over_game);
             return;
@@ -4552,6 +4670,21 @@ impl Game {
         c.text_center("Paramètres avancés", c.h * 0.18, s * 2.0, WHITE);
         let cx = c.w / 2.0;
         let mut y = c.h * 0.28;
+        // (v370) Le contenu du jeu (paliers d'âge) et le contrôle parental.
+        let label = format!(
+            "Contenu du jeu : {}{}",
+            parental::effectif().libelle(),
+            if self.parental.verrous.actif() { " (code)" } else { "" }
+        );
+        let open_parental = c.button(&label, cx, y, 300.0, true);
+        y += 23.0 * s;
+        c.text_center(
+            "Tout public, 12 ans et plus (le mode FPS), 18 ans et plus (tout), et le contrôle parental.",
+            y,
+            ds,
+            GREY,
+        );
+        y += 7.0 * ds + 12.0 * s;
         let share = self.options.share_netlog == Some(true);
         let label = if share {
             "Partager mon journal réseau : oui"
@@ -4623,6 +4756,11 @@ impl Game {
         }
         y += 14.0 * s;
         let done = c.button("Terminé", cx, (c.h * 0.78).max(y), 200.0, true);
+        if open_parental {
+            self.parental.page = true;
+            self.parental.mot = None;
+            return;
+        }
         // (v329) Les mettre à oui se confirme (ce que ça montre, redit) ; les ôter, non.
         if flip_direct && !direct {
             self.direct_confirm = true;
@@ -4657,6 +4795,421 @@ impl Game {
         }
         if done || input.pressed(KeyCode::Escape) {
             self.screen = Screen::Settings;
+        }
+    }
+
+    /// (v370) Met en vigueur le palier choisi, borné par le contrôle parental de ce PC.
+    fn apply_palier(&mut self) {
+        let choisi = parental::Palier::from_nom(&self.options.palier).unwrap_or_default();
+        parental::appliquer(choisi, &self.parental.verrous);
+    }
+
+    /// (v370) Change le palier choisi (enregistré) et le met en vigueur.
+    fn set_palier(&mut self, p: parental::Palier) {
+        self.options.palier = p.nom().to_string();
+        if let Err(e) = self.options.save(&self.paths.options) {
+            log::error!("options : {e:#}");
+        }
+        self.apply_palier();
+        log::info!("contenu du jeu : {} choisi", p.libelle());
+    }
+
+    /// (v370) La fenêtre administrateur de Windows a répondu : le verrou relu, et ce qui suit.
+    fn parental_answer(&mut self) {
+        let Some((ask, rx)) = &self.parental.demande else {
+            return;
+        };
+        let answer = match rx.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(_) => Err("la demande s'est arrêtée".into()),
+        };
+        let ask = ask.clone();
+        let p = &mut self.parental;
+        p.demande = None;
+        p.verrous = parental::lire();
+        p.code.clear();
+        p.code2.clear();
+        p.mot = Some(match (ask, answer) {
+            (parental::Demande::Preuve, Ok(())) => {
+                p.ouvert = true;
+                p.page = true;
+                p.formulaire = true;
+                p.max = parental::effectif();
+                (
+                    "Administrateur reconnu : choisis un nouveau code, ou enlève le contrôle parental."
+                        .into(),
+                    false,
+                )
+            }
+            (parental::Demande::Poser { .. }, Ok(())) if p.verrous.compte.is_some() => {
+                p.formulaire = false;
+                (
+                    "Code posé : le contenu est borné, et ces paramètres verrouillés.".into(),
+                    false,
+                )
+            }
+            (parental::Demande::Poser { .. }, Ok(())) => (
+                "Windows a accepté, mais le jeu ne retrouve pas le code dans le registre.".into(),
+                true,
+            ),
+            (parental::Demande::Enlever, Ok(())) => {
+                p.formulaire = false;
+                ("Contrôle parental enlevé de ce compte.".into(), false)
+            }
+            (_, Err(e)) => (format!("Rien n'a changé : {e}."), true),
+        });
+        log::info!(
+            "contrôle parental : {}",
+            self.parental.mot.as_ref().map_or("", |m| m.0.as_str())
+        );
+        self.apply_palier();
+    }
+
+    /// (v370) Paramètres avancés verrouillés par un code de contrôle parental ou scolaire :
+    /// le code, ou (code oublié) la fenêtre administrateur de Windows.
+    fn parental_lock_screen(&mut self, input: &Input, size: (u32, u32), over_game: bool) {
+        let time = self.time;
+        let mut c = Ctx::new(&mut self.ui, input, size);
+        if over_game {
+            c.dim(0.8);
+        } else {
+            c.background();
+        }
+        let s = c.s;
+        let ds = (s / 2.0).floor().max(1.0);
+        let cx = c.w / 2.0;
+        let p = &mut self.parental;
+        c.text_center("Paramètres avancés", c.h * 0.18, s * 2.0, WHITE);
+        let mut y = c.h * 0.30;
+        let max = p.verrous.max().unwrap_or_default();
+        for line in [
+            "Verrouillés par le contrôle parental ou scolaire de ce PC.".to_string(),
+            format!("Contenu du jeu permis : {}.", max.libelle()),
+        ] {
+            c.text_center(&line, y, ds, GREY);
+            y += 7.0 * ds;
+        }
+        y += 18.0 * s;
+        let shown = "*".repeat(p.code.len());
+        let field = c.text_field("Code", &shown, "le code", cx, y, 160.0, true, time);
+        let _ = field;
+        if p.demande.is_none() {
+            menu::edit_text(&mut p.code, input, 8);
+            p.code.retain(|ch| ch.is_ascii_digit());
+        }
+        y += 30.0 * s;
+        let waiting = p.demande.is_some();
+        let unlock = c.button("Déverrouiller", cx, y, 240.0, !waiting && !p.code.is_empty());
+        y += 24.0 * s;
+        let forgot = c.button(
+            "Code oublié ? Administrateur de Windows",
+            cx,
+            y,
+            340.0,
+            !waiting,
+        );
+        y += 24.0 * s;
+        let back = c.button("Retour", cx, y, 240.0, true);
+        y += 30.0 * s;
+        if waiting {
+            c.text_center(
+                "Windows demande un administrateur de ce PC : réponds dans sa fenêtre.",
+                y,
+                ds,
+                GOLD,
+            );
+        } else if let Some((m, bad)) = &p.mot {
+            c.text_center(m, y, ds, if *bad { RED } else { GOLD });
+        }
+        let enter = input.pressed(KeyCode::Enter) || input.pressed(KeyCode::NumpadEnter);
+        if (unlock || (enter && !p.code.is_empty())) && !waiting {
+            if time < p.attente {
+                p.mot = Some((
+                    format!(
+                        "Trop d'essais : attends encore {} s.",
+                        (p.attente - time).ceil() as u32
+                    ),
+                    true,
+                ));
+            } else if p.verrous.accepte(&p.code) {
+                p.ouvert = true;
+                p.rates = 0;
+                p.mot = None;
+            } else {
+                p.rates += 1;
+                p.mot = Some(if p.rates >= 5 {
+                    p.rates = 0;
+                    p.attente = time + 30.0;
+                    ("Code faux. Trop d'essais : attends 30 secondes.".into(), true)
+                } else {
+                    ("Code faux.".into(), true)
+                });
+            }
+            p.code.clear();
+        } else if forgot {
+            p.demande = Some((
+                parental::Demande::Preuve,
+                parental::demander(parental::Demande::Preuve),
+            ));
+            p.mot = None;
+        } else if back || input.pressed(KeyCode::Escape) {
+            p.code.clear();
+            self.screen = Screen::Settings;
+        }
+    }
+
+    /// (v370) Contenu du jeu (le palier) et contrôle parental : poser, changer ou enlever le
+    /// code (la fenêtre administrateur de Windows).
+    fn parental_screen(&mut self, input: &Input, size: (u32, u32), over_game: bool) {
+        use parental::Palier;
+        let time = self.time;
+        let mut c = Ctx::new(&mut self.ui, input, size);
+        if over_game {
+            c.dim(0.8);
+        } else {
+            c.background();
+        }
+        let s = c.s;
+        let ds = (s / 2.0).floor().max(1.0);
+        let cx = c.w / 2.0;
+        let p = &mut self.parental;
+        c.text_center("Contenu du jeu", c.h * 0.12, s * 2.0, WHITE);
+        let mut y = c.h * 0.20;
+        let choisi = Palier::from_nom(&self.options.palier).unwrap_or_default();
+        let max = p.verrous.max();
+        let shown = parental::borne(choisi, &p.verrous);
+        let waiting = p.demande.is_some();
+        let cycle = c.button(
+            &format!("Contenu du jeu : {}", shown.libelle()),
+            cx,
+            y,
+            300.0,
+            !waiting,
+        );
+        y += 23.0 * s;
+        let mut lines = vec![
+            "Tout public : la construction, sans gore ; les écrans sur des sites pour enfants"
+                .to_string(),
+            "(YouTube en mode restreint, sans compte). 12 ans et plus : en plus, le mode FPS, sans sang."
+                .to_string(),
+            "18 ans et plus : tout (L'Évidé, le sang, les écrans sur le web ouvert).".to_string(),
+        ];
+        if let Some(m) = max {
+            lines.push(format!("Le contrôle parental de ce PC permet au plus : {}.", m.libelle()));
+        }
+        for line in &lines {
+            c.text_center(line, y, ds, GREY);
+            y += 7.0 * ds;
+        }
+        y += 14.0 * s;
+        c.text_center("Contrôle parental ou scolaire", y, s, WHITE);
+        y += 14.0 * s;
+        let (mut set, mut change, mut remove) = (false, false, false);
+        if let Some(m) = &p.verrous.machine {
+            c.text_center(
+                &format!(
+                    "Posé par l'administrateur de ce PC pour tous ses comptes : au plus {}.",
+                    m.max.libelle()
+                ),
+                y,
+                ds,
+                GREY,
+            );
+            y += 7.0 * ds + 4.0 * s;
+        }
+        if let Some(v) = &p.verrous.compte {
+            c.text_center(
+                &format!("Actif sur ce compte Windows : au plus {}.", v.max.libelle()),
+                y,
+                ds,
+                GREY,
+            );
+            y += 7.0 * ds + 6.0 * s;
+            change = c.button("Changer le code ou le palier", cx, y, 260.0, !waiting && !p.formulaire);
+            y += 24.0 * s;
+            remove = c.button("Enlever le contrôle parental", cx, y, 260.0, !waiting);
+            y += 24.0 * s;
+        } else {
+            c.text_center(
+                "Aucun code sur ce compte. Un code borne le contenu et verrouille les paramètres avancés.",
+                y,
+                ds,
+                GREY,
+            );
+            y += 7.0 * ds + 6.0 * s;
+            if !p.formulaire {
+                set = c.button("Poser un code", cx, y, 260.0, !waiting);
+                y += 24.0 * s;
+            }
+        }
+        let mut send = false;
+        let mut cycle_max = false;
+        if p.formulaire {
+            y += 4.0 * s;
+            cycle_max = c.button(
+                &format!("Au plus : {}", p.max.libelle()),
+                cx,
+                y,
+                260.0,
+                !waiting,
+            );
+            y += 34.0 * s;
+            let a = "*".repeat(p.code.len());
+            if c.text_field("Code (4 à 8 chiffres)", &a, "", cx, y, 160.0, p.focus == 0, time) {
+                p.focus = 0;
+            }
+            y += 34.0 * s;
+            let b = "*".repeat(p.code2.len());
+            if c.text_field("Retape le code", &b, "", cx, y, 160.0, p.focus == 1, time) {
+                p.focus = 1;
+            }
+            if input.pressed(KeyCode::Tab) {
+                p.focus = 1 - p.focus.min(1);
+            }
+            if !waiting {
+                let field = if p.focus == 0 { &mut p.code } else { &mut p.code2 };
+                menu::edit_text(field, input, 8);
+                field.retain(|ch| ch.is_ascii_digit());
+            }
+            y += 28.0 * s;
+            let label = if p.verrous.compte.is_some() {
+                "Remplacer le code"
+            } else {
+                "Poser le code"
+            };
+            send = c.button(label, cx, y, 300.0, !waiting)
+                || (!waiting
+                    && (input.pressed(KeyCode::Enter) || input.pressed(KeyCode::NumpadEnter)));
+            y += 24.0 * s;
+        }
+        y += 6.0 * s;
+        for line in [
+            "Poser, changer ou enlever le code : Windows demande un administrateur de ce PC (un enfant",
+            "sur un compte standard ne le peut pas). Code oublié : l'administrateur ouvre ces paramètres.",
+        ] {
+            c.text_center(line, y, ds, GREY);
+            y += 7.0 * ds;
+        }
+        y += 8.0 * s;
+        if waiting {
+            c.text_center(
+                "Windows demande un administrateur de ce PC : réponds dans sa fenêtre.",
+                y,
+                ds,
+                GOLD,
+            );
+        } else if let Some((m, bad)) = &p.mot {
+            c.text_center(m, y, ds, if *bad { RED } else { GOLD });
+        }
+        y += 14.0 * s;
+        let back = c.button("Retour", cx, (c.h * 0.88).max(y), 200.0, !waiting);
+        if cycle {
+            // Le suivant que le verrou permet ; monter se confirme (son âge).
+            let mut next = shown.suivant();
+            if max.is_some_and(|m| next > m) {
+                next = Palier::ToutPublic;
+            }
+            if next > choisi.min(shown) && next.age() > 0 {
+                p.age = Some(next);
+            } else {
+                self.set_palier(next);
+            }
+        } else if set || change {
+            p.formulaire = true;
+            p.focus = 0;
+            p.max = shown;
+            p.code.clear();
+            p.code2.clear();
+            p.mot = None;
+        } else if cycle_max {
+            p.max = p.max.suivant();
+        } else if remove {
+            p.demande = Some((
+                parental::Demande::Enlever,
+                parental::demander(parental::Demande::Enlever),
+            ));
+            p.mot = None;
+        } else if send {
+            if !parental::code_valide(&p.code) {
+                p.mot = Some(("Le code fait de 4 à 8 chiffres.".into(), true));
+            } else if p.code != p.code2 {
+                p.mot = Some(("Les deux codes ne sont pas les mêmes.".into(), true));
+                p.code2.clear();
+                p.focus = 1;
+            } else {
+                let ask = parental::Demande::Poser {
+                    max: p.max,
+                    garde: parental::hacher(&p.code),
+                };
+                p.demande = Some((ask.clone(), parental::demander(ask)));
+                p.mot = None;
+            }
+        } else if (back || input.pressed(KeyCode::Escape)) && !waiting {
+            p.page = false;
+            p.formulaire = false;
+            p.code.clear();
+            p.code2.clear();
+            p.mot = None;
+        }
+    }
+
+    /// (v370) Monter le contenu du jeu à un palier d'âge : ce qu'il ouvre, et l'âge à confirmer.
+    fn age_confirm_screen(&mut self, input: &Input, size: (u32, u32), over_game: bool) {
+        use parental::Palier;
+        let Some(want) = self.parental.age else {
+            return;
+        };
+        let mut c = Ctx::new(&mut self.ui, input, size);
+        if over_game {
+            c.dim(0.85);
+        } else {
+            c.background();
+        }
+        let s = c.s;
+        let ds = (s / 2.0).floor().max(1.0);
+        let cx = c.w / 2.0;
+        c.text_center(
+            &format!("Contenu « {} » ?", want.libelle()),
+            c.h * 0.22,
+            s * 2.0,
+            WHITE,
+        );
+        let mut y = c.h * 0.34;
+        let lines: &[&str] = if want == Palier::DixHuit {
+            &[
+                "L'Évidé, qui mange la chair jusqu'aux organes ; le sang ; les morts qui fondent en sang ;",
+                "les écrans sur le web ouvert (sauf les interdits), YouTube sans mode restreint, un compte Google.",
+                "Et tout ce que permettent les 12 ans et plus (le mode FPS).",
+            ]
+        } else {
+            &["Le mode FPS : des armes contre d'autres joueurs, sans sang."]
+        };
+        for line in lines {
+            c.text_center(line, y, ds, GREY);
+            y += 7.0 * ds;
+        }
+        y += 6.0 * s;
+        c.text_center(
+            &format!("Ce contenu est réservé aux {} ans et plus.", want.age()),
+            y,
+            ds,
+            WHITE,
+        );
+        y += 22.0 * s;
+        let yes = c.button(
+            &format!("Oui, j'ai {} ans ou plus", want.age()),
+            cx,
+            y,
+            240.0,
+            true,
+        );
+        let no = c.button("Non", cx, y + 24.0 * s, 240.0, true);
+        if yes {
+            self.parental.age = None;
+            self.set_palier(want);
+        } else if no || input.pressed(KeyCode::Escape) {
+            self.parental.age = None;
         }
     }
 
@@ -6495,6 +7048,11 @@ fn main() -> anyhow::Result<()> {
         if args.nth(1).is_some_and(|a| a == edge::ARG) {
             std::process::exit(edge::main(args.collect()));
         }
+    }
+    // (v370) Le jeu relancé élevé par la fenêtre administrateur de Windows (contrôle parental) :
+    // il écrit le verrou de la machine et s'arrête, sans rien ouvrir d'autre.
+    if let Some(code) = parental::aide(&std::env::args().collect::<Vec<_>>()) {
+        std::process::exit(code);
     }
     // Version annoncée au relais (parties FPS entre jeux de la même version).
     minelib_net::client::GAME_VERSION.store(update::VERSION, std::sync::atomic::Ordering::Relaxed);

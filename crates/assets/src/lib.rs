@@ -192,6 +192,9 @@ pub struct Options {
     pub fps_team: u8,
     /// Langue de l'interface (code : « fr », « en »…).
     pub language: String,
+    /// (v370) Palier du contenu choisi (`palier=tout_public`, `12` ou `18`) : tout public par
+    /// défaut ; le contrôle parental de la machine peut le borner (voir `parental` du jeu).
+    pub palier: String,
 }
 
 /// Sensibilité par défaut de Counter-Strike 2.
@@ -210,6 +213,7 @@ impl Default for Options {
             fps_color: 255,
             fps_team: 5,
             language: "fr".into(),
+            palier: "tout_public".into(),
             raytracing: false,
             point_torches: false,
             igpu: false,
@@ -396,6 +400,11 @@ impl Options {
                     o.language = v.to_string();
                 }
             }
+            if let Some(v) = kv.get("palier") {
+                if matches!(v.as_str(), "tout_public" | "12" | "18") {
+                    o.palier = v.clone();
+                }
+            }
         }
         o
     }
@@ -404,7 +413,7 @@ impl Options {
         fs::write(
             path,
             format!(
-                "resource_pack={}\nrender_distance={}\nreflex={}\nsensitivity={}\nreflets_raytracing={}\nrender_scale={}\ncpu_sharing={}\nfullscreen={}\nvolume={}\naudio_out={}\naudio_in={}\nvolume_mic={}\nvolume_tele={}\nvolume_voice={}\nfps_max={}\nrelay={}\nrelay_key={}\npseudo={}\ngarant={}\nsensitivity_fps={}\nfps_color={}\nlanguage={}\nmute_screens_menu={}\ntorches_ponctuelles={}\ncarte_integree={}\ninvisible={}\nvolume_meteo={}\nhote_direct={}\ninvitation={}\njournal_reseau={}\nrecevoir_journaux={}\npasseur={}\nequipe_fps={}\nplace_mondes_mo={}\npartage_cartes_mo={}\npartage_cartes_ko={}\ncouper_arriere_plan={}\n",
+                "resource_pack={}\nrender_distance={}\nreflex={}\nsensitivity={}\nreflets_raytracing={}\nrender_scale={}\ncpu_sharing={}\nfullscreen={}\nvolume={}\naudio_out={}\naudio_in={}\nvolume_mic={}\nvolume_tele={}\nvolume_voice={}\nfps_max={}\nrelay={}\nrelay_key={}\npseudo={}\ngarant={}\nsensitivity_fps={}\nfps_color={}\nlanguage={}\nmute_screens_menu={}\ntorches_ponctuelles={}\ncarte_integree={}\ninvisible={}\nvolume_meteo={}\nhote_direct={}\ninvitation={}\njournal_reseau={}\nrecevoir_journaux={}\npasseur={}\nequipe_fps={}\nplace_mondes_mo={}\npartage_cartes_mo={}\npartage_cartes_ko={}\ncouper_arriere_plan={}\npalier={}\n",
                 self.resource_pack, self.render_distance, self.low_latency, self.sensitivity, self.raytracing, self.render_scale, if self.cpu_uniform { "uniform" } else { "reserved" }, self.fullscreen,
                 self.volume,
                 self.audio_out.replace('\n', " "),
@@ -447,6 +456,7 @@ impl Options {
                 self.map_share_mb,
                 self.map_share_kbps,
                 self.mute_background,
+                self.palier,
             ),
         )?;
         Ok(())

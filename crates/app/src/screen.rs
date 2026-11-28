@@ -2633,9 +2633,18 @@ impl Browser {
         // reste connecté à YouTube en passant de l'un à l'autre. Rien n'en sort : chaque
         // joueur a son navigateur, et « regarder ensemble » ne partage qu'un numéro de
         // vidéo ; le compte (et le Premium) ne sert qu'à celui à qui il est.
-        let en_ligne = filtre == "en_ligne";
+        // (v370) Tout public et 12 ans (`parental::web_ouvert`) : la liste blanche, YouTube en
+        // mode restreint strict, aucune connexion à un compte, dans une session à part (pas
+        // celle où un adulte se serait connecté à son compte).
+        let famille = filtre.starts_with("famille");
+        let en_ligne = filtre == "en_ligne" || filtre == "famille_en_ligne";
         // (v261) La session d'Edge, à part de celle de l'ancien Chromium.
-        let base = if cfg!(windows) { "ecrans-edge" } else { "cef-cache" };
+        let base = match (cfg!(windows), famille) {
+            (true, false) => "ecrans-edge",
+            (true, true) => "ecrans-edge-famille",
+            (false, false) => "cef-cache",
+            (false, true) => "cef-cache-famille",
+        };
         let session = match cache {
             0 => base.to_string(),
             n => format!("{base}-{}", n + 1),
@@ -2678,11 +2687,16 @@ impl Browser {
             // restreint de YouTube, connexion à un compte permise. Les listes sont dans
             // `.minelib\\filtres`.
             .arg("--filtre")
-            .arg(if en_ligne { "noire" } else { filtre })
+            .arg(match (famille, en_ligne) {
+                (true, _) => "blanche",
+                (false, true) => "noire",
+                (false, false) => filtre,
+            })
             .arg("--listes")
             .arg(data.join("filtres"))
             .arg("--restreint")
-            .arg("non")
+            .arg(if famille { "strict" } else { "non" })
+            .args(famille.then_some("--sans-compte"))
             // (v246) En solo, le site complet de YouTube, pas le lecteur embarqué (demande
             // du propriétaire).
             .args((!en_ligne).then_some("--site-complet"))

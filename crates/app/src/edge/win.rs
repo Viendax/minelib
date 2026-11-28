@@ -1410,14 +1410,22 @@ fn fenetre() -> windows::core::Result<HWND> {
 }
 
 /// Les arguments de Chromium pour Edge : lecture sans clic (le jeu décide quel écran joue),
-/// rien de ralenti pour une fenêtre cachée, SafeSearch par le nom de Google.
-fn arguments() -> String {
-    let mut a = String::from(
+/// rien de ralenti pour une fenêtre cachée, SafeSearch par le nom de Google. (v370) Avec un mode
+/// restreint de YouTube (tout public et 12 ans), les noms que Google donne pour lui menés à
+/// `restrict.youtube.com` (ou sa version modérée), comme le ferait le DNS d'une école.
+fn arguments(restreint: filtre::Restreint) -> String {
+    let mut regles = String::from("MAP www.google.com forcesafesearch.google.com");
+    if let Some(vers) = restreint.hote_dns() {
+        for hote in filtre::HOTES_YOUTUBE {
+            regles.push_str(&format!(", MAP {hote} {vers}"));
+        }
+    }
+    let mut a = format!(
         "--autoplay-policy=no-user-gesture-required \
          --disable-features=CalculateNativeWinOcclusion,msSmartScreenProtection \
          --disable-background-timer-throttling --disable-renderer-backgrounding \
          --disable-backgrounding-occluded-windows \
-         --host-resolver-rules=\"MAP www.google.com forcesafesearch.google.com\"",
+         --host-resolver-rules=\"{regles}\""
     );
     // (v248) Diagnostic à la demande : `logs\journal-reseau.demande`.
     let logs = minelib_assets::data_dir().join("logs");
@@ -1506,7 +1514,7 @@ pub fn main(opts: Options) -> i32 {
     let options = CoreWebView2EnvironmentOptions::default();
     // SAFETY : réglages de l'objet d'options, avant la création.
     unsafe {
-        options.set_additional_browser_arguments(arguments());
+        options.set_additional_browser_arguments(arguments(opts.restreint));
         options.set_language("fr".to_string());
         options.set_are_browser_extensions_enabled(false);
     }
@@ -1543,8 +1551,16 @@ pub fn main(opts: Options) -> i32 {
     };
     eprintln!("minelib-browser : prêt (Edge {version}, session {})", session.display());
 
-    let (filtre, mot) = Filtre::charge(opts.filtre, opts.listes.as_deref());
-    eprintln!("filtrage des pages : {mot} ; DNS familial de Cloudflare vérifié par le navigateur");
+    let (mut filtre, mot) = Filtre::charge(opts.filtre, opts.listes.as_deref());
+    // (v370) Tout public et 12 ans : aucune page de connexion à un compte.
+    if opts.sans_compte {
+        filtre = filtre.sans_compte();
+    }
+    eprintln!(
+        "filtrage des pages : {mot} ; YouTube restreint : {:?} ; connexion à un compte : {} ; DNS familial de Cloudflare vérifié par le navigateur",
+        opts.restreint,
+        if opts.sans_compte { "non" } else { "oui" }
+    );
     let volume = volume::Volume::new(volume::from_pct(opts.volume));
     volume.start();
 

@@ -41,6 +41,9 @@ pub struct Options {
     pub volume: i32,
     /// Solo : le site complet de YouTube, jamais le lecteur embarqué.
     pub site: bool,
+    /// (v370) Aucune page de connexion à un compte (Google) : le contenu tout public et 12 ans
+    /// (`--sans-compte`, voir `parental` du jeu).
+    pub sans_compte: bool,
 }
 
 impl Options {
@@ -56,6 +59,7 @@ impl Options {
             restreint: Restreint::Non,
             volume: 50,
             site: false,
+            sans_compte: false,
         };
         let mut args = args.peekable();
         while let Some(a) = args.next() {
@@ -69,6 +73,7 @@ impl Options {
                 "--filtre" => o.filtre = Mode::from_name(&value()).unwrap_or(o.filtre),
                 "--listes" => o.listes = Some(PathBuf::from(value())),
                 "--site-complet" => o.site = true,
+                "--sans-compte" => o.sans_compte = true,
                 "--volume" => o.volume = value().parse().unwrap_or(o.volume).clamp(0, 100),
                 "--restreint" => {
                     o.restreint = Restreint::from_name(&value()).unwrap_or(o.restreint)
