@@ -1003,8 +1003,14 @@ pub struct Renderer {
     page_groups: Vec<(usize, u32, u32)>,
     /// La carte sait dessiner plusieurs maillages en un appel (`MULTI_DRAW_INDIRECT`).
     multi_draw: bool,
-    /// Images restantes pendant lesquelles l'anticrénelage considère la scène modifiée.
-    mesh_changes: u32,
+    /// (v374) Ce qui a changé dans la scène depuis la dernière image, pour l'anticrénelage :
+    /// la boîte (dans le monde) de chaque maillage posé ou retiré et de chaque lumière
+    /// modifiée. Projetées à l'image suivante, leurs cases de l'écran sont traitées « comme en
+    /// mouvement » quelques images (`taa::TILES`). Jusqu'à la v373 : un compteur pour tout
+    /// l'écran (`mesh_changes`, `dyn_changes`).
+    changed_boxes: Vec<(Vec3, Vec3)>,
+    /// (v374) Tout a changé (un réglage commun des lumières, trop de boîtes).
+    changed_all: bool,
     draw_list: Vec<(f32, MeshKey)>,
     /// (v197) Dessins des chunks qui reflètent et des translucides, préparés par `cull`
     /// (page, premier indice, nombre d'indices, premier sommet) : les passes parcouraient
@@ -1044,9 +1050,6 @@ pub struct Renderer {
     /// (v201) Torches en lumières ponctuelles : centre et rayon de la sphère où chaque bloc
     /// lumineux a sa lumière dynamique (voir `set_torch_swap`).
     torch_swap: Option<(Vec3, f32)>,
-    /// Images restantes pendant lesquelles l'anticrénelage considère que les lumières ont
-    /// changé (déplacées, réglées) : comme `mesh_changes`.
-    dyn_changes: u32,
     /// Skin des reflets envoyé à la carte (voir `set_skin`).
     skin_key: Option<usize>,
     gpu_timer: Option<gpu_timer::GpuTimer>,
@@ -1646,7 +1649,6 @@ impl Renderer {
             ],
             planar_lit: None,
             torch_swap: None,
-            dyn_changes: 0,
             skin_key: None,
             lights_pos: [[0.0; 4]; MAX_LIGHTS],
             lights_col: [[0.0; 4]; MAX_LIGHTS],
@@ -1686,7 +1688,8 @@ impl Renderer {
             indirect_cap: 4096,
             page_groups: Vec::new(),
             multi_draw,
-            mesh_changes: 0,
+            changed_boxes: Vec::new(),
+            changed_all: false,
             draw_list: Vec::new(),
             reflect_draws: Vec::new(),
             translucent_draws: Vec::new(),
@@ -1745,6 +1748,16 @@ impl Renderer {
         }
     }
 
+    /// (v374) La scène a changé dans cette boîte du monde (maillage posé ou retiré, lumière
+    /// modifiée) : dit à l'anticrénelage à la prochaine image (`changed_boxes`).
+    fn scene_changed_in(&mut self, min: Vec3, max: Vec3) {
+        if self.changed_boxes.len() < MAX_CHANGED_BOXES {
+            self.changed_boxes.push((min, max));
+        } else {
+            self.changed_all = true;
+        }
+    }
+
     pub fn remove_chunk(&mut self, pos: ChunkPos) {
         self.drop_mesh(MeshKey::Chunk(pos));
     }
@@ -1752,7 +1765,7 @@ impl Renderer {
     fn drop_mesh(&mut self, key: MeshKey) {
         if let Some(c) = self.meshes.remove(&key) {
             self.arena.free(c.slot);
-            self.mesh_changes = 8;
+            self.scene_changed_in(c.min, c.max);
             self.mesh_version += 1;
         }
         let MeshKey::Chunk(p) = key;
@@ -1848,7 +1861,7 @@ impl Renderer {
             max = max.max(p);
         }
         let bytes = slot.vlen * std::mem::size_of::<Vertex>() as u64 + slot.ilen * 4;
-        self.mesh_changes = 8;
+        self.scene_changed_in(min, max);
         self.mesh_version += 1;
         self.meshes.insert(
             key,
@@ -2101,8 +2114,15 @@ impl Renderer {
             let _ = self.warm_dyn_lights();
         }
         let ready = self.lit_pipes().is_some();
-        if self.dyn_gpu.set(if ready { lights } else { &[] }, settings) {
-            self.dyn_changes = 8;
+        // (v374) Ce qui change à l'image : autour des lumières modifiées seulement.
+        match self.dyn_gpu.set(if ready { lights } else { &[] }, settings) {
+            lights::LightChange::None => {}
+            lights::LightChange::All => self.changed_all = true,
+            lights::LightChange::Boxes(boxes) => {
+                for (min, max) in boxes {
+                    self.scene_changed_in(min, max);
+                }
+            }
         }
     }
 
@@ -2315,7 +2335,7 @@ impl Renderer {
     pub fn set_gobos(&mut self, images: &[GoboImage]) {
         self.dyn_gpu.set_gobos(&self.device, &self.queue, images);
         self.rebuild_world_groups();
-        self.dyn_changes = 8;
+        self.changed_all = true;
     }
 
     /// Prépare les lumières dynamiques de l'image (cartes d'ombre à calculer, tuiles).
@@ -3765,12 +3785,43 @@ impl Renderer {
             (Some(m), Some(e)) if !still => camera_motion(m, e, view_proj, p.eye),
             _ => (0.0, 0.0),
         };
-        // Chunk chargé ou bloc modifié : quelques images « en mouvement » (pas de fantômes).
-        taa.scene_changed = self.mesh_changes > 0;
-        if taa.scene_changed {
-            self.mesh_changes -= 1;
-            taa.still_frames = 0;
+        // Chunk chargé ou bloc modifié, lumière réglée : quelques images « en mouvement » (pas
+        // de fantômes). (v374) Là où c'est à l'écran seulement (`taa::TILES`) : avant, tout
+        // l'écran, où que ce soit dans le monde, et la moyenne de toute l'image repartait de
+        // zéro (« le monde entier peut vibrer légèrement »).
+        // (v374) Essais : MINELIB_REMAILLE=<x>,<y>,<z>,<demi-côté>,<n>[,tout] : toutes les
+        // <n> images, comme si un chunk était remaillé dans cette boîte du monde (« tout » :
+        // comme jusqu'à la v373, l'écran entier), pour mesurer ce que la caméra immobile en voit.
+        static FAKE: std::sync::OnceLock<Option<(Vec3, f32, u32, bool)>> =
+            std::sync::OnceLock::new();
+        static FAKE_FRAME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let fake = FAKE.get_or_init(|| {
+            let v = std::env::var("MINELIB_REMAILLE").ok()?;
+            let mut it = v.split(',');
+            let mut n = || it.next()?.trim().parse::<f32>().ok();
+            let (c, half, every) = (Vec3::new(n()?, n()?, n()?), n()?, n()?);
+            Some((c, half, (every as u32).max(1), it.next().is_some()))
+        });
+        if let Some((c, half, every, all)) = *fake {
+            let f = FAKE_FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if f.is_multiple_of(every) {
+                if all {
+                    self.changed_all = true;
+                } else {
+                    self.scene_changed_in(c - Vec3::splat(half), c + Vec3::splat(half));
+                }
+            }
         }
+        if std::mem::take(&mut self.changed_all) {
+            self.changed_boxes.clear();
+            taa.mark_all();
+        }
+        for (min, max) in self.changed_boxes.drain(..) {
+            if let Some(rect) = screen_rect(view_proj, min, max) {
+                taa.mark(rect);
+            }
+        }
+        let mesh_marked = taa.marked;
         let (sel_min, sel_max) = selection(p.selected);
         self.outline = p.selected.is_some();
         let rg = ray_globals(p.ray_boxes, p.ray_light);
@@ -3880,25 +3931,26 @@ impl Renderer {
         // caméra ne bouge pas. Sans cela, l'anticrénelage garde l'ancienne image (caméra
         // immobile : moyenne jusqu'à 1/64, historique accepté tant que la géométrie ne
         // change pas) et la lumière semble ne pas suivre.
-        let mesh_changed = taa.scene_changed;
-        if self.dyn_changes > 0 || self.dyn_gpu.stats.baked > 0 {
-            self.dyn_changes = self.dyn_changes.saturating_sub(1);
-            taa.scene_changed = true;
-            taa.still_frames = 0;
+        // (v374) Autour des lumières dont la carte d'ombre est refaite à cette image (les
+        // lumières déplacées ou réglées : `set_dyn_lights`).
+        for (min, max) in self.dyn_gpu.baked_boxes() {
+            if let Some(rect) = screen_rect(view_proj, min, max) {
+                taa.mark(rect);
+            }
         }
         // (v305) Essais : MINELIB_TAA_JOURNAL=1 : pourquoi l'anticrénelage reprend (ou non)
         // l'image d'avant, image par image.
         static TAA_LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *TAA_LOG.get_or_init(|| std::env::var_os("MINELIB_TAA_JOURNAL").is_some()) {
             log::info!(
-                "TAA : immobile {} ({} images), pas {:.5}, tour {:.5}, scène changée {} (maillages {}, lumières {}, cartes d'ombre {})",
+                "TAA : immobile {} ({} images), pas {:.5}, tour {:.5}, cases de l'écran où la scène a changé {} sur {} (dont maillages et lumières réglées {}, cartes d'ombre refaites {})",
                 still,
                 taa.still_frames,
                 taa.cam_step,
                 taa.cam_turn,
-                taa.scene_changed,
-                mesh_changed,
-                self.dyn_changes,
+                taa.marked,
+                taa::TILES.0 * taa::TILES.1,
+                mesh_marked,
                 self.dyn_gpu.stats.baked
             );
         }
@@ -4818,6 +4870,69 @@ fn create_depth(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> w
 
 /// Plans latéraux du frustum (normales vers l'intérieur). Pas de plan proche/lointain :
 /// la projection est infinie et le brouillard borne déjà la distance.
+/// (v374) Boîtes de la scène changée gardées d'une image à l'autre (`Renderer::changed_boxes`) ;
+/// au-delà (l'arrivée dans un monde : des centaines de maillages par image), tout l'écran.
+const MAX_CHANGED_BOXES: usize = 256;
+
+/// (v374) Rectangle de l'écran (0 … 1, y vers le bas : x0, y0, x1, y1) que couvre la boîte
+/// `min` … `max` du monde vue par `view_proj` ; rien si elle est hors du champ. Ses douze arêtes
+/// sont coupées au plan de la caméra (une boîte qui contient la caméra couvre tout l'écran) puis
+/// projetées : un calcul de la caméra vers l'écran seulement.
+pub fn screen_rect(view_proj: Mat4, min: Vec3, max: Vec3) -> Option<[f32; 4]> {
+    if !(min.cmple(max).all() && min.is_finite() && max.is_finite()) {
+        return None;
+    }
+    if !aabb_visible(&frustum_planes(view_proj), min, max) {
+        return None;
+    }
+    let corner = |i: usize| {
+        let p = Vec3::new(
+            if i & 1 == 0 { min.x } else { max.x },
+            if i & 2 == 0 { min.y } else { max.y },
+            if i & 4 == 0 { min.z } else { max.z },
+        );
+        view_proj * p.extend(1.0)
+    };
+    // Devant la caméra d'au moins ça (w = distance le long du regard).
+    const FRONT: f32 = 1e-3;
+    let (mut lo, mut hi) = (glam::Vec2::splat(f32::MAX), glam::Vec2::splat(f32::MIN));
+    let mut put = |q: Vec4| {
+        let n = glam::Vec2::new(q.x, q.y) / q.w;
+        lo = lo.min(n);
+        hi = hi.max(n);
+    };
+    for i in 0..8usize {
+        for axis in [1usize, 2, 4] {
+            if i & axis != 0 {
+                continue;
+            }
+            let (a, b) = (corner(i), corner(i | axis));
+            match (a.w >= FRONT, b.w >= FRONT) {
+                (true, true) => {
+                    put(a);
+                    put(b);
+                }
+                (false, false) => {}
+                (fa, _) => {
+                    // Le bout de derrière est ramené sur le plan de la caméra.
+                    let t = (FRONT - a.w) / (b.w - a.w);
+                    put(a + (b - a) * t);
+                    put(if fa { a } else { b });
+                }
+            }
+        }
+    }
+    if lo.x > hi.x || hi.x < -1.0 || lo.x > 1.0 || hi.y < -1.0 || lo.y > 1.0 {
+        return None;
+    }
+    Some([
+        (lo.x * 0.5 + 0.5).clamp(0.0, 1.0),
+        (0.5 - hi.y * 0.5).clamp(0.0, 1.0),
+        (hi.x * 0.5 + 0.5).clamp(0.0, 1.0),
+        (0.5 - lo.y * 0.5).clamp(0.0, 1.0),
+    ])
+}
+
 fn frustum_planes(m: Mat4) -> [Vec4; 4] {
     let (r0, r1, r3) = (m.row(0), m.row(1), m.row(3));
     [r3 + r0, r3 - r0, r3 + r1, r3 - r1]
@@ -4862,6 +4977,48 @@ mod tests {
         assert!((turn - std::f32::consts::FRAC_PI_2).abs() < 1e-3, "{turn}");
         let (_, turn) = camera_motion(vp(ahead, eye), eye, vp(up, eye), eye);
         assert!((turn - std::f32::consts::FRAC_PI_4).abs() < 1e-3, "{turn}");
+    }
+
+    /// (v374) « Le monde entier peut vibrer légèrement » : ce qui change dans la scène (un chunk
+    /// remaillé, une lumière réglée) n'est dit à l'anticrénelage que là où c'est à l'écran. Une
+    /// boîte devant la caméra : son rectangle, autour du milieu ; plus loin : plus petit ;
+    /// derrière ou hors du champ : rien ; autour de la caméra : tout l'écran ; qui passe à côté
+    /// d'elle : le bord de l'écran de ce côté, pas l'autre.
+    #[test]
+    fn a_change_of_the_scene_is_placed_on_the_screen() {
+        let proj = Mat4::perspective_infinite_reverse_rh(1.2, 16.0 / 9.0, NEAR);
+        let eye = Vec3::new(100.5, 70.0, -40.25);
+        let vp = proj * Mat4::look_to_rh(eye, Vec3::new(0.0, 0.0, -1.0), Vec3::Y);
+        let cube = |c: Vec3, half: f32| (c - Vec3::splat(half), c + Vec3::splat(half));
+        let area = |r: [f32; 4]| (r[2] - r[0]) * (r[3] - r[1]);
+        // Un chunk droit devant, à 40 blocs.
+        let (min, max) = cube(eye + Vec3::new(0.0, 0.0, -40.0), 8.0);
+        let near = screen_rect(vp, min, max).expect("devant la caméra");
+        assert!(near[0] < 0.5 && near[2] > 0.5 && near[1] < 0.5 && near[3] > 0.5, "{near:?}");
+        assert!(area(near) < 0.5, "{near:?}");
+        // Le même à 300 blocs : bien plus petit.
+        let (min, max) = cube(eye + Vec3::new(0.0, 0.0, -300.0), 8.0);
+        let far = screen_rect(vp, min, max).expect("devant la caméra");
+        assert!(area(far) < area(near) / 20.0, "{far:?} {near:?}");
+        // Derrière soi, au-dessus de soi, sur le côté hors du champ : rien.
+        for off in [
+            Vec3::new(0.0, 0.0, 40.0),
+            Vec3::new(0.0, 200.0, -10.0),
+            Vec3::new(-200.0, 0.0, -10.0),
+        ] {
+            let (min, max) = cube(eye + off, 8.0);
+            assert_eq!(screen_rect(vp, min, max), None, "{off:?}");
+        }
+        // Le chunk où l'on est : tout l'écran.
+        let (min, max) = cube(eye, 8.0);
+        assert_eq!(screen_rect(vp, min, max), Some([0.0, 0.0, 1.0, 1.0]));
+        // À gauche, à cheval sur le plan de la caméra : le bord gauche de l'écran, pas le droit.
+        let (min, max) = cube(eye + Vec3::new(-12.0, 0.0, -2.0), 8.0);
+        let left = screen_rect(vp, min, max).expect("en partie dans le champ");
+        assert!(left[0] == 0.0 && left[2] < 0.5, "{left:?}");
+        // Une boîte sans volume ou sans nombres : rien, sans panique.
+        assert_eq!(screen_rect(vp, Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), None);
+        assert_eq!(screen_rect(vp, Vec3::splat(f32::NAN), Vec3::ONE), None);
     }
 
     /// (v254) « En 40 000 40 000 je suis déjà dans les farlands » : les matrices comptées depuis

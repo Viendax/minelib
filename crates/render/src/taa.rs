@@ -50,6 +50,18 @@ const BLEND: f32 = 0.1;
 /// Longueur de la séquence de décalages.
 const PHASES: u32 = 8;
 
+/// (v374) « Le monde entier peut vibrer légèrement » : cases de l'écran (colonnes, lignes) dont
+/// l'anticrénelage sait depuis combien d'images la scène y a changé (`Taa::mark`,
+/// `Taa::tile_age`). Avant, un seul drapeau pour tout l'écran : un chunk remaillé ou une
+/// lumière réglée n'importe où (derrière soi, à 200 blocs) faisait traiter toute l'image
+/// « comme en mouvement » pendant 8 images et repartir la moyenne de zéro ; à 144 images par
+/// seconde et dix maillages par seconde, plus de la moitié du temps. Tant que la moyenne est
+/// courte, le décalage sous-pixel se voit : chaque bord ondule de 8 à 13 % de son contraste, 18
+/// fois par seconde (1 à 2 % une fois la moyenne posée).
+pub const TILES: (usize, usize) = (16, 9);
+/// (v374) Âge d'une case où rien n'a changé depuis longtemps (images).
+pub const TILE_OLD: u16 = 255;
+
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 struct Params {
@@ -59,6 +71,9 @@ struct Params {
     internal: [f32; 4],
     /// xy = décalage sous-pixel de cette image (pixels du monde).
     jitter: [f32; 4],
+    /// (v374) Par case de l'écran (`TILES`, ligne par ligne) : images écoulées depuis que la
+    /// scène y a changé (`TILE_OLD` : rien depuis longtemps).
+    tiles: [[f32; 4]; TILES.0 * TILES.1 / 4],
 }
 
 pub struct Targets {
@@ -98,8 +113,11 @@ pub struct Taa {
     frame: u32,
     /// Nombre d'images depuis que la caméra ne bouge plus.
     pub still_frames: u32,
-    /// La scène vient de changer : traiter les pixels comme en mouvement.
-    pub scene_changed: bool,
+    /// (v374) Cases de l'écran marquées à cette image (`mark`) : pour le journal d'essai.
+    pub marked: u32,
+    /// (v374) Par case de l'écran (`TILES`, ligne par ligne) : images écoulées depuis que la
+    /// scène y a changé (chunk remaillé, lumière réglée, carte d'ombre refaite).
+    pub tile_age: [u16; TILES.0 * TILES.1],
     /// (v268) Pas de la caméra depuis l'image d'avant, rapporté au plan proche (blocs / 0,05),
     /// et angle dont elle a tourné (rad) : marge de la comparaison des profondeurs (taa.wgsl,
     /// `conf`). Zéro : immobile.
@@ -112,6 +130,21 @@ pub struct Taa {
     /// (v254) Et sa caméra : les shaders la reçoivent comptée depuis celle d'aujourd'hui.
     pub prev_eye: Option<glam::Vec3>,
     pub reset: bool,
+}
+
+/// (v374) Cases de l'écran (`TILES` : colonnes, lignes) que touche un rectangle de l'écran
+/// (0 … 1, y vers le bas : x0, y0, x1, y1).
+pub fn tiles_of(
+    rect: [f32; 4],
+) -> (
+    std::ops::RangeInclusive<usize>,
+    std::ops::RangeInclusive<usize>,
+) {
+    let cell = |v: f32, n: usize| ((v.clamp(0.0, 1.0) * n as f32) as usize).min(n - 1);
+    (
+        cell(rect[0], TILES.0)..=cell(rect[2], TILES.0),
+        cell(rect[1], TILES.1)..=cell(rect[3], TILES.1),
+    )
 }
 
 /// Suite de Halton (bases 2 et 3) : décalages bien répartis dans le pixel, dans [-0,5 ; 0,5].
@@ -549,7 +582,8 @@ impl Taa {
             frame: 0,
             written: 0,
             still_frames: 0,
-            scene_changed: false,
+            marked: 0,
+            tile_age: [TILE_OLD; TILES.0 * TILES.1],
             cam_step: 0.0,
             cam_turn: 0.0,
             prev_view_proj: None,
@@ -699,6 +733,24 @@ impl Taa {
         halton_jitter(self.frame % if scaled { PHASES * 4 } else { PHASES })
     }
 
+    /// (v374) La scène a changé dans ce rectangle de l'écran (0 … 1, y vers le bas : x0, y0, x1,
+    /// y1) : ses cases repartent de zéro (voir `TILES`).
+    pub fn mark(&mut self, rect: [f32; 4]) {
+        let (xs, ys) = tiles_of(rect);
+        for y in ys {
+            for x in xs.clone() {
+                self.tile_age[y * TILES.0 + x] = 0;
+                self.marked += 1;
+            }
+        }
+    }
+
+    /// (v374) La scène a changé partout (un réglage des lumières, par exemple).
+    pub fn mark_all(&mut self) {
+        self.tile_age = [0; TILES.0 * TILES.1];
+        self.marked += (TILES.0 * TILES.1) as u32;
+    }
+
     /// Passe de résolution : écrit le nouvel historique.
     pub fn resolve(
         &mut self,
@@ -721,15 +773,17 @@ impl Taa {
                 if reset { 1.0 } else { 0.0 },
                 BLEND,
             ],
-            still: [
-                still,
-                if self.scene_changed { 1.0 } else { 0.0 },
-                self.cam_step,
-                self.cam_turn,
-            ],
+            // (v374) y : plus lu (la scène changée est dite case par case, `tiles`).
+            still: [still, 0.0, self.cam_step, self.cam_turn],
             internal: [t.internal.0 as f32, t.internal.1 as f32, scale, 0.0],
             jitter: [jx, jy, 0.0, 0.0],
+            tiles: std::array::from_fn(|i| std::array::from_fn(|k| self.tile_age[i * 4 + k] as f32)),
         };
+        // Une image de plus depuis le dernier changement de chaque case.
+        for a in &mut self.tile_age {
+            *a = a.saturating_add(1).min(TILE_OLD);
+        }
+        self.marked = 0;
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("TAA"),
@@ -770,6 +824,34 @@ impl Taa {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (v374) Un changement de la scène ne touche que ses cases de l'écran : un rectangle au
+    /// milieu, ses cases ; un point dans un coin, une seule ; tout l'écran, toutes. La taille du
+    /// tableau envoyé à la carte (quatre cases par vecteur) est celle des cases.
+    #[test]
+    fn a_change_of_the_scene_touches_only_its_tiles() {
+        assert_eq!(TILES.0 * TILES.1 % 4, 0);
+        assert_eq!(
+            std::mem::size_of::<Params>(),
+            4 * 16 + TILES.0 * TILES.1 * 4,
+            "taa.wgsl : `tiles: array<vec4<f32>, 36>`"
+        );
+        assert_eq!(tiles_of([0.0, 0.0, 1.0, 1.0]), (0..=15, 0..=8));
+        assert_eq!(tiles_of([0.0, 0.0, 0.0, 0.0]), (0..=0, 0..=0));
+        assert_eq!(tiles_of([1.0, 1.0, 1.0, 1.0]), (15..=15, 8..=8));
+        // Du milieu de la 8e colonne au début de la 10e, dans la 5e ligne.
+        let (xs, ys) = tiles_of([7.5 / 16.0, 4.2 / 9.0, 9.1 / 16.0, 4.8 / 9.0]);
+        assert_eq!((xs, ys), (7..=9, 4..=4));
+        // Hors de l'écran : ramené au bord.
+        assert_eq!(tiles_of([-3.0, 0.5, -1.0, 0.5]).0, 0..=0);
+        // Le shader découpe l'écran pareil.
+        let shader = include_str!("shaders/taa.wgsl");
+        let (w, h) = TILES;
+        assert!(shader.contains(&format!("tiles: array<vec4<f32>, {}>", w * h / 4)));
+        assert!(shader.contains(&format!("uv * vec2<f32>({w}.0, {h}.0)")));
+        assert!(shader.contains(&format!("vec2<i32>({}, {})", w - 1, h - 1)));
+        assert!(shader.contains(&format!("let k = t.y * {w} + t.x;")));
+    }
 
     #[test]
     fn jitter_stays_inside_the_pixel_and_averages_to_zero() {

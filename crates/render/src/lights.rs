@@ -21,7 +21,7 @@
 //!   recomposée en tenant compte de la profondeur (`vl_composite.wgsl`) ; le TAA lisse le
 //!   tramage.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, Vec4};
@@ -202,6 +202,43 @@ pub enum DynKind {
     Point,
     /// Projecteur : dans un cône.
     Spot,
+}
+
+/// (v374) Ce qu'un envoi des lumières (`DynGpu::set`) change à l'image : rien, tout (un
+/// réglage commun), ou seulement autour des lumières ajoutées, retirées ou modifiées (la boîte
+/// de chacune, centre ± portée, dans le monde ; celle d'avant et celle de maintenant).
+/// L'anticrénelage ne traite « comme en mouvement » que ces endroits-là (`taa::TILES`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum LightChange {
+    None,
+    All,
+    Boxes(Vec<(Vec3, Vec3)>),
+}
+
+/// (v374) Boîtes (centre ± portée) des lumières qui diffèrent entre deux listes, reconnues par
+/// leur identifiant : ajoutées, retirées, modifiées (alors celle d'avant et celle de
+/// maintenant). L'ordre de la liste ne compte pas.
+fn changed_light_boxes(old: &[DynLight], new: &[DynLight]) -> Vec<(Vec3, Vec3)> {
+    let around = |l: &DynLight| {
+        let c = Vec3::from(l.pos);
+        (c - Vec3::splat(l.range), c + Vec3::splat(l.range))
+    };
+    let before: HashMap<u64, &DynLight> = old.iter().map(|l| (l.id, l)).collect();
+    let mut seen = HashSet::with_capacity(new.len());
+    let mut out = Vec::new();
+    for l in new {
+        seen.insert(l.id);
+        match before.get(&l.id) {
+            Some(o) if **o == *l => {}
+            Some(o) => {
+                out.push(around(o));
+                out.push(around(l));
+            }
+            None => out.push(around(l)),
+        }
+    }
+    out.extend(old.iter().filter(|l| !seen.contains(&l.id)).map(around));
+    out
 }
 
 /// Une lumière dynamique pour une image (coordonnées monde).
@@ -3003,15 +3040,31 @@ impl DynGpu {
 
     /// Lumières et réglages de la prochaine image. Renvoie vrai si quelque chose a changé
     /// depuis l'image précédente (lumière déplacée, réglée, ajoutée ou retirée).
-    pub fn set(&mut self, lights: &[DynLight], settings: &DynSettings) -> bool {
+    /// Les lumières de la prochaine image. Rend ce que cet envoi change à l'image
+    /// (`LightChange`).
+    pub fn set(&mut self, lights: &[DynLight], settings: &DynSettings) -> LightChange {
         let lights = &lights[..lights.len().min(MAX_DYN_LIGHTS)];
-        let changed = self.lights.as_slice() != lights || self.settings != *settings;
-        if changed {
-            self.lights.clear();
-            self.lights.extend_from_slice(lights);
-            self.settings = *settings;
-        }
-        changed
+        let change = if self.settings != *settings {
+            LightChange::All
+        } else if self.lights.as_slice() == lights {
+            return LightChange::None;
+        } else {
+            LightChange::Boxes(changed_light_boxes(&self.lights, lights))
+        };
+        self.lights.clear();
+        self.lights.extend_from_slice(lights);
+        self.settings = *settings;
+        change
+    }
+
+    /// (v374) Les lumières dont une carte d'ombre est refaite à cette image (`jobs`, remplies
+    /// par `prepare`) : la boîte de chacune (centre ± portée). Leur ombre change alors que
+    /// rien d'autre ne bouge.
+    pub fn baked_boxes(&self) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
+        self.jobs.iter().map(|(_, j, _)| {
+            let c = Vec3::new(j.pos_range[0], j.pos_range[1], j.pos_range[2]);
+            (c - Vec3::splat(j.pos_range[3]), c + Vec3::splat(j.pos_range[3]))
+        })
     }
 
     /// Des lumières à dessiner cette image ?
@@ -4647,6 +4700,34 @@ mod tests {
             (0..3).all(|k| lo[k] <= w[k] && w[k] < hi[k]),
             "{lo:?} {hi:?} {w:?}"
         );
+    }
+
+    /// (v374) Un envoi des lumières ne dit à l'anticrénelage que ce qui a changé : rien pour la
+    /// même liste, même dans un autre ordre ; la boîte d'une lumière ajoutée ou retirée ; pour
+    /// une lumière déplacée, celle d'avant et celle de maintenant ; un réglage commun : tout.
+    #[test]
+    fn only_the_lights_that_changed_are_reported() {
+        let light = |id: u64, x: f32, range: f32| DynLight {
+            id,
+            pos: [x, 64.0, 0.0],
+            range,
+            ..DynLight::default()
+        };
+        let (a, b, c) = (light(1, 0.0, 8.0), light(2, 50.0, 4.0), light(3, 90.0, 6.0));
+        assert!(changed_light_boxes(&[a, b], &[a, b]).is_empty());
+        assert!(changed_light_boxes(&[a, b], &[b, a]).is_empty());
+        let around = |l: &DynLight| {
+            let p = Vec3::from(l.pos);
+            (p - Vec3::splat(l.range), p + Vec3::splat(l.range))
+        };
+        assert_eq!(changed_light_boxes(&[a, b], &[a, b, c]), vec![around(&c)]);
+        assert_eq!(changed_light_boxes(&[a, b, c], &[a, c]), vec![around(&b)]);
+        let moved = light(2, 55.0, 4.0);
+        assert_eq!(
+            changed_light_boxes(&[a, b], &[a, moved]),
+            vec![around(&b), around(&moved)]
+        );
+        assert_eq!(changed_light_boxes(&[], &[]), vec![]);
     }
 
     #[test]

@@ -20,14 +20,17 @@ struct TaaParams {
     // quand ça bouge
     size: vec4<f32>,
     // x = part de l'image courante pour un pixel immobile (baisse tant que la caméra
-    // reste immobile : moyenne de plus en plus longue, image stable) ; y = 1 : la scène vient
-    // de changer ; (v268) z = pas de la caméra depuis l'image d'avant, rapporté au plan proche,
-    // w = angle dont elle a tourné (rad)
+    // reste immobile : moyenne de plus en plus longue, image stable) ; y : plus lu (jusqu'à la
+    // v373 : 1 quand la scène venait de changer, voir `tiles`) ; (v268) z = pas de la caméra
+    // depuis l'image d'avant, rapporté au plan proche, w = angle dont elle a tourné (rad)
     still: vec4<f32>,
     // Échelle de rendu : xy = taille de l'image du monde, z = échelle (1 = pleine taille)
     internal: vec4<f32>,
     // xy = décalage sous-pixel de l'image courante (pixels du monde)
     jitter: vec4<f32>,
+    // (v374) Par case de l'écran (16 × 9, ligne par ligne, quatre par vecteur) : images écoulées
+    // depuis que la scène y a changé (voir `scene_age`).
+    tiles: array<vec4<f32>, 36>,
 };
 
 struct FsOut {
@@ -275,8 +278,10 @@ fn fs_resolve(i: FsOut) -> @location(0) vec4<f32> {
     // mélange lent) pour que la moyenne converge sans scintiller. En mouvement, boîte plus
     // serrée (écart type) et rejet plus rapide, pour éviter les traînées.
     let speed = length(motion);
-    // still.y = 1 : la scène vient de changer (chunk chargé, bloc posé) : comme en mouvement.
-    let moving = max(smoothstep(0.05, 1.0, speed), params.still.y);
+    // La scène vient de changer ici (chunk chargé, bloc posé, lumière réglée) : comme en
+    // mouvement. (v374) « Ici » : dans cette case de l'écran, plus sur tout l'écran.
+    let age = scene_age(i.uv);
+    let moving = max(smoothstep(0.05, 1.0, speed), select(0.0, 1.0, age < SCENE_FRESH));
     let hist4 = sample_history(prev_uv);
     let hist_raw = to_ycocg(hist4.rgb);
     // (v202) Alpha de l'historique : 1 là où un objet bougeait à l'image d'avant (et sur
@@ -341,11 +346,28 @@ fn fs_resolve(i: FsOut) -> @location(0) vec4<f32> {
 
     // Historique très corrigé (objet apparu, chunk chargé…) : on reprend l'image courante.
     let rejected = abs(hist_raw.x - hist.x) / max(mean.x, 0.05);
-    let base = mix(params.still.x, params.size.w, tight);
+    // (v374) La moyenne d'une case où la scène a changé repart de là (1/9, puis de plus en plus
+    // longue), celle des autres continue.
+    let still_part = max(params.still.x, 1.0 / min(9.0 + age, 64.0));
+    let base = mix(still_part, params.size.w, tight);
     let alpha = clamp(base + speed * 0.01 + rejected * mix(0.5, 2.0, tight), base, 0.8);
     // (v268) Image d'avant d'une autre surface (voir `conf`) : l'image courante.
     let out = mix(hist, to_ycocg(cur), mix(1.0, alpha, conf));
     return vec4<f32>(from_ycocg(out), flag);
+}
+
+/// (v374) Images pendant lesquelles une case où la scène a changé est traitée comme en
+/// mouvement (bornes serrées, mélange rapide), comme l'était tout l'écran jusqu'à la v373.
+const SCENE_FRESH: f32 = 8.0;
+
+/// (v374) Images écoulées depuis que la scène a changé à cet endroit de l'écran (`uv`, 0 … 1) :
+/// celles de sa case (`TaaParams::tiles`, 16 × 9 ; `taa::TILES`).
+fn scene_age(uv: vec2<f32>) -> f32 {
+    let t = clamp(vec2<i32>(uv * vec2<f32>(16.0, 9.0)), vec2<i32>(0), vec2<i32>(15, 8));
+    let k = t.y * 16 + t.x;
+    let v = params.tiles[k / 4];
+    let m = k % 4;
+    return select(select(select(v.x, v.y, m == 1), v.z, m == 2), v.w, m == 3);
 }
 
 /// (v371) Pas de la caméra d'une image à l'autre (rapporté au plan proche, `still.z`) à partir
