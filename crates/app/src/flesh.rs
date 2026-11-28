@@ -168,6 +168,12 @@ impl Flesh {
         out
     }
 
+    /// (v362) Les cubes mangés du pavé `part`, un bit par cube : pour savoir d'une image à
+    /// l'autre si ce pavé a changé (`evide::Kept`).
+    pub fn gone_bits(&self, part: usize) -> &[u64] {
+        &self.gone[part]
+    }
+
     /// Le cube `c` du pavé `part` (grille `dims`) a-t-il été mangé ?
     pub fn gone(&self, part: usize, dims: [usize; 3], c: [usize; 3]) -> bool {
         let i = index(dims, c);

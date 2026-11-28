@@ -45,8 +45,10 @@ impl EntityVertex {
 
 /// Au plus tant de sommets d'entités par image.
 const MAX_VERTICES: usize = 1_048_576;
-/// (v290) Sommets au plus des entités qui disent leur mouvement (L'Évidé : 20 000 environ).
-const MAX_MOVED: usize = 262_144;
+/// (v290) Sommets au plus des entités qui disent leur mouvement (L'Évidé : 17 000 environ).
+/// (v362) 524 288 (262 144 avant) : seize Évidés en font 272 000, et au-delà plus aucun ne
+/// disait son mouvement (rémanence sur tous).
+const MAX_MOVED: usize = 524_288;
 
 /// (v172) Sommet du modèle des autres joueurs (envoyé une fois) : position en pixels dans le
 /// repère de sa partie, coordonnées dans l'image du skin (0..1), partie (0 jambe gauche,

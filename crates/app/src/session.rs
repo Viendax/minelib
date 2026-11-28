@@ -912,6 +912,10 @@ pub struct Session {
     /// de chaque Évidé dessiné à l'image d'avant (par numéro), et la pose du joueur local
     /// dessiné en F5 à l'image d'avant (avec sa révérence), voir `entities_moved`.
     evide_seen: std::cell::RefCell<HashMap<u32, Vec<Mat4>>>,
+    /// (v362) Les sommets des entités de l'image (ceux qui disent leur mouvement, leur place
+    /// d'avant, puis toute la liste), gardés d'une image à l'autre avec leur place déjà
+    /// réservée : seize Évidés en font 11 Mo, redemandés et recopiés à chaque image avant.
+    mesh_scratch: std::cell::RefCell<MeshScratch>,
     /// (v299) Les morts (joueur, PNJ) tombés là, en construction : leur corps fond en sang,
     /// leurs os restent 5 minutes (`corpse::Fallen`) ; le numéro du prochain.
     fallen: Vec<crate::corpse::Fallen>,
@@ -1523,6 +1527,7 @@ impl Session {
             bleeding: Vec::new(),
             bite_points: Default::default(),
             evide_seen: Default::default(),
+            mesh_scratch: Default::default(),
             fallen: Vec::new(),
             fallen_next: 0,
             own_seen: Default::default(),
@@ -13779,8 +13784,11 @@ impl Session {
         // (v290) Ce qui dit son mouvement à l'anticrénelage (sa place à l'image d'avant,
         // sommet par sommet) : le corps du joueur local en F5, les Évidés. Mis à la fin des
         // entités de l'image (`entities_moved`).
-        let mut moved: Vec<minelib_render::EntityVertex> = Vec::new();
-        let mut moved_prev: Vec<[f32; 3]> = Vec::new();
+        // (v362) Dans les tableaux de l'image d'avant (`mesh_scratch`), vidés.
+        let (mut moved, mut moved_prev, mut model) = std::mem::take(&mut *self.mesh_scratch.borrow_mut());
+        moved.clear();
+        moved_prev.clear();
+        model.clear();
         if third != 0 && visible {
             let body = |p: &crate::player_model::Pose| {
                 // (v269) Avec ce que L'Évidé lui a mangé.
@@ -13844,7 +13852,6 @@ impl Session {
             self.own_seen.set(None);
             self.cut_view.set(None);
         }
-        let mut model: Vec<minelib_render::EntityVertex> = Vec::new();
         // (Avant la v290, le corps du joueur local était en tête, sans mouvement : « il suit
         // la caméra ».) Le reste est fixé dans le monde.
         let follow = 0;
@@ -14029,7 +14036,9 @@ impl Session {
                 model.extend(crate::player_model::bomb(at, blink, light));
             }
         }
-        // (v269) Les Évidés : leur corps cube par cube, leur ombre.
+        // (v269) Les Évidés : leur corps cube par cube, leur ombre. (v362) Mesuré à part au
+        // journal (ce temps passait dans « hors mesure »), avec leur nombre.
+        let evides_scope = minelib_render::perf::scope("monstres : maillage");
         let evides_before = self.evide_seen.borrow();
         let mut evides_now = HashMap::new();
         for e in &self.evides.list {
@@ -14050,7 +14059,11 @@ impl Session {
             }
         }
         drop(evides_before);
+        if !evides_now.is_empty() {
+            minelib_render::perf::gauge("monstres dessinés", evides_now.len() as f32);
+        }
         self.evide_seen.replace(evides_now);
+        drop(evides_scope);
         // Construction en ligne (et, en solo, la foule d'essai : dessinée pareil).
         // (v197) Sa place d'un coup : 4 000 joueurs, c'était une douzaine
         // d'agrandissements et autant de recopies par image.
@@ -14560,7 +14573,7 @@ impl Session {
         let far_ground =
             crate::storm::far_ground(&self.world, cam, fog_end, &|layer| renderer.layer_mean(layer));
         // (v290) Ce qui dit son mouvement : à la fin des entités.
-        model.extend(moved);
+        model.extend_from_slice(&moved);
         let params = FrameParams {
             ray_boxes: &ray_boxes,
             smokes: &smokes,
@@ -14673,6 +14686,7 @@ impl Session {
         // (v197) Les tableaux retournent au tas de l'image suivante, avec leur place déjà
         // réservée (voir `Scratch`).
         drop(params);
+        *self.mesh_scratch.borrow_mut() = (moved, moved_prev, model);
         scratch.players = players;
         scratch.shadows = shadows;
         scratch.boxes = shadow_boxes;
@@ -15302,6 +15316,13 @@ fn stairs_placement(hit: &Hit, item: BlockId, look: Vec3, point: Vec3) -> Option
     let half = if top { "top" } else { "bottom" };
     minelib_world::registry::registry().by_key(&format!("stairs:{mat}:{dir}:{half}"))
 }
+
+/// (v362) Voir `Session::mesh_scratch`.
+type MeshScratch = (
+    Vec<minelib_render::EntityVertex>,
+    Vec<[f32; 3]>,
+    Vec<minelib_render::EntityVertex>,
+);
 
 /// (v197) Tableaux de l'image, réutilisés (voir `Session::scratch`).
 #[derive(Default)]

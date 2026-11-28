@@ -939,10 +939,187 @@ fn grow_veins() -> [Vec<bool>; PARTS] {
     })
 }
 
+/// (v362) Les six côtés d'un cube : (axe, sens), dans l'ordre des faces de `skin`.
+const SIDES: [(usize, i32); 6] = [(2, -1), (2, 1), (0, 1), (0, -1), (1, 1), (1, -1)];
+
+/// (v362) Une face d'un cube d'un morceau de L'Évidé, dans le repère de ce morceau : ses
+/// quatre coins, son côté (`SIDES`), sa couleur sans l'ombrage de son orientation, son grain.
+#[derive(Clone, Copy, Debug)]
+struct Face {
+    q: [Vec3; 4],
+    side: u8,
+    base: [f32; 3],
+    grain: f32,
+}
+
+/// (v362) L'ouverture de la bouche telle qu'elle est dessinée : par pas de 1/256. Sans cela
+/// la tête d'un pantin (dont la bouche glisse sans fin vers sa valeur) serait refaite à
+/// chaque image pour un écart qui ne déplace aucun cube.
+fn drawn_mouth(open: f32) -> f32 {
+    (open * 256.0).round() / 256.0
+}
+
 /// Un pavé de L'Évidé, cube par cube : sa peau au-dehors, le noir de sa bouche dans le creux
-/// de la tête, de la gelée (`flesh::jelly`) là où on l'a mangé.
+/// de la tête, de la gelée (`flesh::jelly`) là où on l'a mangé. (v362) Ses faces dans son
+/// propre repère : elles ne changent que si on le mord ou si sa bouche bouge, et sont
+/// gardées d'une image à l'autre (`Kept`) ; `push_faces` les pose dans le monde.
 #[allow(clippy::too_many_arguments)]
-fn emit_part(
+fn faces_of(
+    min: [f32; 3],
+    max: [f32; 3],
+    part: usize,
+    dims: [usize; 3],
+    flesh: &Flesh,
+    open: f32,
+    rows: std::ops::Range<usize>,
+    style: u8,
+) -> Vec<Face> {
+    // (v290) `rows` : les rangées de cubes (de bas en haut) dessinées dans ce repère ; un
+    // membre plié est dessiné en deux fois, le bas dans son repère à lui.
+    let (lo, hi) = (Vec3::from(min), Vec3::from(max));
+    let step = (hi - lo) / Vec3::new(dims[0] as f32, dims[1] as f32, dims[2] as f32);
+    let at = |c: [usize; 3]| (c[2] * dims[1] + c[1]) * dims[0] + c[0];
+    // (v362) La mâchoire de chaque cube de la tête, calculée une fois (avant : pour chaque
+    // cube et pour chacun de ses six voisins).
+    let jaws: Vec<Jaw> = if part == HEAD {
+        let mut v = vec![Jaw::Flesh; dims[0] * dims[1] * dims[2]];
+        for z in 0..dims[2] {
+            for y in 0..dims[1] {
+                for x in 0..dims[0] {
+                    v[at([x, y, z])] = jaw_of(style, [x, y, z], dims, open);
+                }
+            }
+        }
+        v
+    } else {
+        Vec::new()
+    };
+    let jaw = |c: [usize; 3]| if part == HEAD { jaws[at(c)] } else { Jaw::Flesh };
+    let hollow = |c: [usize; 3]| jaw(c) == Jaw::Hollow;
+    let mut out = Vec::new();
+    for z in 0..dims[2] {
+        for y in rows.clone() {
+            for x in 0..dims[0] {
+                let c = [x, y, z];
+                let own = jaw(c);
+                if flesh.gone(part, dims, c) || own == Jaw::Hollow {
+                    continue;
+                }
+                for (k, (axis, sign)) in SIDES.into_iter().enumerate() {
+                    let n = c[axis] as i32 + sign;
+                    let outside = n < 0 || n >= dims[axis] as i32;
+                    let mut nc = c;
+                    if !outside {
+                        nc[axis] = n as usize;
+                    }
+                    let rgb = if outside {
+                        if own == Jaw::Tooth {
+                            TOOTH[0]
+                        } else {
+                            skin(part, c, dims, k)
+                        }
+                    } else if hollow(nc) {
+                        if own == Jaw::Tooth {
+                            // (v299) Une dent : claire devant, dans l'ombre sur ses côtés.
+                            TOOTH[(axis != 2 || z > 0) as usize]
+                        } else {
+                            // Plus noir au fond de la gorge.
+                            MOUTH[(z * 8 / dims[2].max(1)).min(4) / 2]
+                        }
+                    } else if flesh.gone(part, dims, nc) {
+                        // De la gelée, ou une veine mise à nu.
+                        inside(part, c, dims)
+                    } else {
+                        continue;
+                    };
+                    let grain = 0.97 + (hash(part * 7 + k, x, y, z) >> 24) as f32 / 255.0 * 0.06;
+                    let mut o = lo + Vec3::new(x as f32, y as f32, z as f32) * step;
+                    if sign > 0 {
+                        o[axis] += step[axis];
+                    }
+                    let (a1, a2) = ((axis + 1) % 3, (axis + 2) % 3);
+                    let (mut e1, mut e2) = (Vec3::ZERO, Vec3::ZERO);
+                    e1[a1] = step[a1];
+                    e2[a2] = step[a2];
+                    let p = |s: f32, t: f32| o + e1 * s + e2 * t;
+                    out.push(Face {
+                        q: [p(0.0, 0.0), p(1.0, 0.0), p(1.0, 1.0), p(0.0, 1.0)],
+                        side: k as u8,
+                        base: srgb(rgb),
+                        grain,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// (v362) Les faces d'un morceau posées dans le monde par son repère `xf` : deux triangles
+/// par face, ombrés selon leur orientation. Les mêmes sommets, au bit près, que cube par cube
+/// (essai `the_kept_mesh_is_the_one_built_cube_by_cube`).
+fn push_faces(out: &mut Vec<EntityVertex>, xf: Mat4, lit: [u8; 4], faces: &[Face]) {
+    let shades: [f32; 6] = std::array::from_fn(|k| {
+        let (axis, sign) = SIDES[k];
+        let mut normal = Vec3::ZERO;
+        normal[axis] = sign as f32;
+        crate::player_model::face_shade(xf.transform_vector3(normal).normalize_or_zero())
+    });
+    out.reserve(faces.len() * 6);
+    for f in faces {
+        let shade = shades[f.side as usize];
+        let color = f.base.map(|v| v * shade * f.grain);
+        let q = f.q.map(|p| xf.transform_point3(p).to_array());
+        for pos in [q[0], q[1], q[2], q[2], q[3], q[0]] {
+            out.push(EntityVertex {
+                pos,
+                color,
+                uv: [0.0; 2],
+                layer: -1,
+                light: lit,
+            });
+        }
+    }
+}
+
+/// (v362) Un pavé gardé : ce dont ses faces dépendent (ce qu'on lui a mangé ; pour la tête,
+/// l'ouverture et la forme de la bouche), et ses faces, en un ou deux morceaux.
+#[derive(Default)]
+struct KeptPart {
+    ready: bool,
+    gone: Vec<u64>,
+    open: u32,
+    style: u8,
+    split: bool,
+    lo: [f32; 3],
+    hi: [f32; 3],
+    pieces: [Vec<Face>; 2],
+}
+
+/// (v362) Le maillage gardé d'un Évidé (voir `Evide::mesh_moved`). Jusqu'à la v361 ses 3 056
+/// cubes étaient refaits à chaque image (peau, mâchoire, couleurs : 1,5 ms par monstre sur
+/// le PC de Viendax, 25 ms par image avec seize monstres : 33 images par seconde).
+#[derive(Default)]
+pub struct Kept(std::cell::RefCell<[KeptPart; PARTS]>);
+
+impl Clone for Kept {
+    /// Une copie d'un Évidé refait son maillage (il ne se copie pas).
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl std::fmt::Debug for Kept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Kept")
+    }
+}
+
+/// (v362) Un pavé de L'Évidé refait cube par cube, comme jusqu'à la v361 : gardé pour vérifier
+/// que le maillage gardé (`faces_of`, `push_faces`) donne les mêmes sommets, au bit près.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn emit_part_direct(
     out: &mut Vec<EntityVertex>,
     xf: Mat4,
     min: [f32; 3],
@@ -1415,6 +1592,12 @@ pub struct Evide {
     frozen: bool,
     /// (v290) Essais : il va et vient autour de ce point (voir `update`).
     shuttle: Option<Vec3>,
+    /// (v362) Venu tout seul, la nuit (pas sorti d'un œuf) : compté dans `NATURAL_MAX`, et
+    /// enregistré avec lui (avant, le compte repartait de zéro à chaque ouverture du monde :
+    /// deux de plus à chaque partie, jusqu'à seize).
+    pub wild: bool,
+    /// (v362) Son maillage gardé d'une image à l'autre.
+    kept: Kept,
 }
 
 impl Evide {
@@ -1469,6 +1652,8 @@ impl Evide {
             cry: false,
             frozen: false,
             shuttle: None,
+            wild: false,
+            kept: Kept::default(),
         };
         e.voice = 2.0 + 4.0 * e.unit();
         e
@@ -2221,6 +2406,9 @@ impl Evide {
     ) -> Vec<Mat4> {
         let dims = grids();
         let l = self.body();
+        let lit = EntityVertex::light(light, true);
+        let (open, style) = (drawn_mouth(self.anim.mouth), self.face());
+        let mut kept = self.kept.0.borrow_mut();
         let mut frames = Vec::with_capacity(2 * PARTS);
         for (i, (xf, lo, hi)) in l.parts.into_iter().enumerate() {
             // Deux morceaux rigides par pavé (deux repères rendus, même pour un pavé d'un
@@ -2230,25 +2418,42 @@ impl Evide {
                 Some(low) => [(xf, rows / 2..rows), (low, 0..rows / 2)],
                 None => [(xf, 0..rows), (xf, 0..0)],
             };
-            for (k, (m, rows)) in pieces.into_iter().enumerate() {
+            // (v362) Ses faces, dans le repère de chaque morceau, ne sont refaites que si ce
+            // dont elles dépendent a changé : ce qu'on lui a mangé et, pour la tête, sa bouche.
+            let k = &mut kept[i];
+            let split = l.lower[i].is_some();
+            let mouth = if i == HEAD { (open.to_bits(), style) } else { (0, 0) };
+            if !k.ready
+                || k.split != split
+                || (k.open, k.style) != mouth
+                || k.lo != lo
+                || k.hi != hi
+                || k.gone != self.flesh.gone_bits(i)
+            {
+                for (n, (_, rows)) in pieces.iter().enumerate() {
+                    k.pieces[n] = faces_of(lo, hi, i, dims[i], &self.flesh, open, rows.clone(), style);
+                }
+                k.gone.clear();
+                k.gone.extend_from_slice(self.flesh.gone_bits(i));
+                (k.open, k.style) = mouth;
+                (k.split, k.lo, k.hi, k.ready) = (split, lo, hi, true);
+            }
+            for (n, (m, _)) in pieces.into_iter().enumerate() {
                 let from = out.len();
-                let (flesh, open) = (&self.flesh, self.anim.mouth);
-                emit_part(out, m, lo, hi, i, dims[i], light, flesh, open, rows, self.face());
-                // Chaque morceau est rigide : d'où vient un de ses points = repère d'avant ×
-                // (repère d'aujourd'hui)⁻¹. En double précision : en simple, loin du centre
-                // du monde, un morceau immobile aurait un mouvement d'arrondi. Le même
-                // repère : la même place, au bit près.
-                let step = before
-                    .and_then(|b| b.get(2 * i + k))
-                    .filter(|b| **b != m)
-                    .map(|b| b.as_dmat4() * m.as_dmat4().inverse());
-                prev.extend(out[from..].iter().map(|v| match step {
-                    Some(m) => m
-                        .transform_point3(Vec3::from(v.pos).as_dvec3())
-                        .as_vec3()
-                        .to_array(),
-                    None => v.pos,
-                }));
+                push_faces(out, m, lit, &k.pieces[n]);
+                // Chaque morceau est rigide : la place d'un de ses points à l'image d'avant =
+                // repère d'avant × sa place dans le morceau. Le même repère : la même place,
+                // au bit près (un morceau immobile ne dit aucun mouvement).
+                match before.and_then(|b| b.get(2 * i + n)).filter(|b| **b != m) {
+                    Some(b) => {
+                        prev.reserve(k.pieces[n].len() * 6);
+                        for f in &k.pieces[n] {
+                            let q = f.q.map(|p| b.transform_point3(p).to_array());
+                            prev.extend([q[0], q[1], q[2], q[2], q[3], q[0]]);
+                        }
+                    }
+                    None => prev.extend(out[from..].iter().map(|v| v.pos)),
+                }
                 frames.push(m);
             }
         }
@@ -2474,8 +2679,6 @@ impl Evide {
 #[derive(Default)]
 pub struct Horde {
     pub list: Vec<Evide>,
-    /// Combien sont venus tout seuls (les autres sortent d'un œuf).
-    natural: usize,
     /// (v272) Combien il y en a eu en tout (leurs numéros).
     count: u32,
     rng: u32,
@@ -2548,26 +2751,29 @@ impl Horde {
             events.extend(e.update(world, dt, prey));
         }
         let prey = preys.iter().copied().find(|p| p.tag == 0);
-        let before = self.list.len();
         self.list.retain(|e| {
             !e.is_dead()
                 && e.pos.y > -80.0
                 && (e.lead.is_none() || e.dying.is_some() || e.silent < PUPPET_GONE_S)
                 && prey.is_none_or(|p| e.frozen || p.feet.distance(e.pos) < DESPAWN)
         });
-        self.natural = self.natural.saturating_sub(before - self.list.len());
         if let (true, Some(p)) = (night, prey) {
             self.wait -= dt;
             if self.wait <= 0.0 {
                 self.wait = SPAWN_TICK;
-                if self.natural < NATURAL_MAX
+                // (v362) Comptés d'après la liste (`Evide::wild`), plus par un compteur à
+                // part qui repartait de zéro à chaque ouverture du monde.
+                let wild = self.list.iter().filter(|e| e.wild && e.lead.is_none()).count();
+                if wild < NATURAL_MAX
                     && self.list.len() < MAX
                     && self.unit() < SPAWN_TICK / SPAWN_EVERY_S
                 {
                     if let Some(at) = self.natural_spot(world, p.feet) {
                         let yaw = self.unit() * TAU;
                         if self.spawn(at, yaw) {
-                            self.natural += 1;
+                            if let Some(e) = self.list.last_mut() {
+                                e.wild = true;
+                            }
                         }
                     }
                 }
@@ -2588,7 +2794,9 @@ impl Horde {
             // (v309) Sur la carte bouclée.
             let wrap = minelib_world::lap::wrap_f64;
             let (x, z) = (wrap(p.x as f64 + origin[0] as f64), wrap(p.z as f64 + origin[2] as f64));
-            text += &format!("e {} {} {} {} {}\n", x, p.y, z, e.yaw, e.crawling as u8);
+            // (v362) Le dernier nombre : venu tout seul (1) ou sorti d'un œuf (0).
+            let (crawl, wild) = (e.crawling as u8, e.wild as u8);
+            text += &format!("e {} {} {} {} {} {}\n", x, p.y, z, e.yaw, crawl, wild);
             for b in e.flesh.bites() {
                 let n: Vec<String> = [b.lo, b.hi, b.start].iter().flatten().map(u8::to_string).collect();
                 text += &format!("b {} {}\n", b.part, n.join(" "));
@@ -2633,6 +2841,9 @@ impl Horde {
                         let n: Vec<f32> = n.iter().map(|&v| v as f32).collect();
                         if horde.spawn(at, n[3]) {
                             if let Some(e) = horde.list.last_mut() {
+                                // (v362) Un fichier d'avant ne le dit pas : compté comme
+                                // venu tout seul (aucun autre ne vient tant qu'ils sont là).
+                                e.wild = n.get(5).is_none_or(|w| *w != 0.0);
                                 e.crawling = n[4] != 0.0;
                                 e.tall = if e.crawling { CRAWL_H } else { HEIGHT };
                                 e.anim.crawl = n[4].clamp(0.0, 1.0);
@@ -3752,11 +3963,13 @@ mod tests {
             h.list[1].flesh.bite_somewhere(k * 31 + 5, OUR_BITE, &[0, 2, 3, 5], &grids);
         }
         h.list[1].crawling = true;
+        h.list[1].wild = true;
         h.save(&dir, [0; 3]);
         let back = Horde::load(&dir, [0; 3]);
         assert_eq!(back.list.len(), 2);
         for (a, b) in h.list.iter().zip(&back.list) {
             assert_eq!((a.pos, a.yaw, a.crawling), (b.pos, b.yaw, b.crawling));
+            assert_eq!(a.wild, b.wild);
             assert_eq!(a.flesh.bites(), b.flesh.bites());
             assert_eq!(a.flesh.eaten(&grids), b.flesh.eaten(&grids));
         }
@@ -3765,6 +3978,217 @@ mod tests {
         h.save(&dir, [0; 3]);
         assert!(!dir.join("evides.txt").exists() && Horde::load(&dir, [0; 3]).list.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (v362) Rouvrir le monde ne remet pas le compte des venus tout seuls à zéro (avant : deux
+    /// de plus à chaque partie, jusqu'à seize autour d'un joueur en créatif, qu'ils ne visent
+    /// plus) ; ceux d'un fichier d'avant, qui ne dit pas d'où ils viennent, comptent aussi.
+    #[test]
+    fn reopening_the_world_does_not_let_more_come() {
+        let dir = std::env::temp_dir().join(format!("minelib-evide-wild-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let w = flat();
+        // En créatif : pas visé (il ne vient pas, on ne le mange pas), mais le centre des
+        // apparitions.
+        let p = Prey {
+            hunted: false,
+            ..prey(Vec3::new(0.5, 11.0, 0.5))
+        };
+        let mut h = Horde::default();
+        for round in 0..6 {
+            // Vingt heures de nuit par partie.
+            for _ in 0..(72_000.0 / SPAWN_TICK) as usize {
+                h.update(&w, SPAWN_TICK, &[p], true);
+            }
+            assert_eq!(h.list.len(), NATURAL_MAX, "partie {round}");
+            h.save(&dir, [0; 3]);
+            h = Horde::load(&dir, [0; 3]);
+            assert!(h.list.iter().all(|e| e.wild));
+        }
+        // Un fichier d'avant la v362 : cinq nombres par monstre.
+        let old: String = (0..5).map(|k| format!("e {}.5 11 0.5 0 0\n", 30 + k * 4)).collect();
+        std::fs::write(dir.join("evides.txt"), old).unwrap();
+        let mut h = Horde::load(&dir, [0; 3]);
+        assert_eq!(h.list.len(), 5);
+        assert!(h.list.iter().all(|e| e.wild));
+        for _ in 0..(72_000.0 / SPAWN_TICK) as usize {
+            h.update(&w, SPAWN_TICK, &[p], true);
+        }
+        assert_eq!(h.list.len(), 5, "aucun de plus tant qu'ils sont là");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (v362) Le maillage gardé d'une image à l'autre est, au bit près, celui qu'on refaisait
+    /// cube par cube à chaque image : dans toutes ses postures, mordu, la bouche ouverte ou
+    /// fermée, sa gueule ronde ; il n'est refait que si on le mord ou si sa bouche bouge.
+    #[test]
+    fn the_kept_mesh_is_the_one_built_cube_by_cube() {
+        let light = [0.8, 0.9, 1.0];
+        let direct = |e: &Evide| {
+            let dims = grids();
+            let l = e.body();
+            let mut out = Vec::new();
+            for (i, (xf, lo, hi)) in l.parts.into_iter().enumerate() {
+                let rows = dims[i][1];
+                let pieces = match l.lower[i] {
+                    Some(low) => [(xf, rows / 2..rows), (low, 0..rows / 2)],
+                    None => [(xf, 0..rows), (xf, 0..0)],
+                };
+                for (m, rows) in pieces {
+                    let open = drawn_mouth(e.anim.mouth);
+                    emit_part_direct(&mut out, m, lo, hi, i, dims[i], light, &e.flesh, open, rows, e.face());
+                }
+            }
+            out
+        };
+        let bits = |v: &[EntityVertex]| -> Vec<[u32; 7]> {
+            v.iter()
+                .map(|v| {
+                    let (p, c) = (v.pos.map(f32::to_bits), v.color.map(f32::to_bits));
+                    [p[0], p[1], p[2], c[0], c[1], c[2], u32::from_le_bytes(v.light)]
+                })
+                .collect()
+        };
+        let same = |e: &Evide, what: &str| {
+            let (mut out, mut prev) = (Vec::new(), Vec::new());
+            let frames = e.mesh_moved(light, None, &mut out, &mut prev);
+            assert_eq!(frames.len(), 2 * PARTS);
+            assert!(out.len() > 12_000 && out.len() % 6 == 0, "{what} : {}", out.len());
+            assert!(bits(&out) == bits(&direct(e)), "{what}");
+            // Pas dessiné à l'image d'avant : aucun mouvement.
+            assert!(prev.iter().zip(&out).all(|(p, v)| *p == v.pos) && prev.len() == out.len());
+            (out, frames)
+        };
+        let grids = grids();
+        for pose in ["debout", "court", "rampe", "mord", "mange", "bouche8", "bouche8r", "bouche8f", "bouche12"] {
+            let mut e = Evide::posed(Vec3::new(3.5, 20.0, -7.25), 0.7, pose);
+            same(&e, pose);
+            // Gardé : la deuxième fois, les mêmes sommets, sans rien refaire.
+            let made = |e: &Evide| e.kept.0.borrow().iter().map(|k| k.pieces[0].as_ptr() as usize).collect::<Vec<_>>();
+            let before = made(&e);
+            same(&e, pose);
+            assert_eq!(made(&e), before, "{pose} : refait sans raison");
+            // Déplacé et tourné : les mêmes faces, posées ailleurs.
+            e.pos += Vec3::new(0.3, 0.0, -0.2);
+            e.yaw += 0.4;
+            e.anim.walk += 0.7;
+            same(&e, pose);
+            assert_eq!(made(&e), before, "{pose} : refait pour un déplacement");
+            // Mordu : refait, et toujours le même que cube par cube.
+            for k in 0..6u32 {
+                e.flesh.bite_somewhere(k * 31 + 5, OUR_BITE, &[0, 1, 2, 3, 4, 5, 6], &grids);
+                same(&e, pose);
+            }
+            // Sa bouche bouge, sa gueule ronde.
+            for open in [-0.5, -0.2, 0.1, 0.35, 0.7, 1.0] {
+                e.anim.mouth = open;
+                same(&e, pose);
+            }
+            e.maw = !e.maw;
+            same(&e, pose);
+        }
+        // Une bouche qui glisse sans fin vers sa valeur (un pantin) ne fait pas refaire la
+        // tête pour un écart qui ne se voit pas.
+        let mut e = Evide::posed(Vec3::new(0.5, 11.0, 0.5), 0.0, "debout");
+        e.anim.mouth = 0.35;
+        same(&e, "pantin");
+        let head = |e: &Evide| e.kept.0.borrow()[HEAD].pieces[0].as_ptr() as usize;
+        let before = head(&e);
+        for k in 1..40 {
+            e.anim.mouth = 0.35 + 0.0015 * 0.5f32.powi(k);
+            same(&e, "pantin");
+            assert_eq!(head(&e), before);
+        }
+        // Son mouvement : la place de chaque sommet à l'image d'avant, d'après les repères
+        // d'avant ; un morceau qui n'a pas bougé n'en dit aucun.
+        let mut e = Evide::posed(Vec3::new(3.5, 20.0, -7.25), 0.7, "court");
+        let (was, frames) = same(&e, "avant");
+        e.pos += Vec3::new(0.25, 0.1, -0.15);
+        e.yaw += 0.2;
+        e.anim.walk += 0.5;
+        let (mut out, mut prev) = (Vec::new(), Vec::new());
+        e.mesh_moved(light, Some(&frames), &mut out, &mut prev);
+        assert_eq!(out.len(), was.len());
+        let mut moved = 0.0f32;
+        for ((p, v), w) in prev.iter().zip(&out).zip(&was) {
+            assert!(Vec3::from(*p).distance(Vec3::from(w.pos)) < 2e-4, "{p:?} {:?}", w.pos);
+            moved = moved.max(Vec3::from(*p).distance(Vec3::from(v.pos)));
+        }
+        assert!(moved > 0.2, "{moved}");
+        let (mut again, mut still) = (Vec::new(), Vec::new());
+        let now = e.mesh_moved(light, None, &mut again, &mut still);
+        let (mut out, mut prev) = (Vec::new(), Vec::new());
+        e.mesh_moved(light, Some(&now), &mut out, &mut prev);
+        assert!(prev.iter().zip(&out).all(|(p, v)| *p == v.pos), "immobile");
+    }
+
+    /// (v362) Le temps de son maillage (essai à lancer à la main, en `--release`, avec
+    /// `--ignored --nocapture`) : refait cube par cube comme jusqu'à la v361, puis gardé.
+    #[test]
+    #[ignore]
+    fn mesh_timing() {
+        let light = [0.8, 0.9, 1.0];
+        let mobs: Vec<Evide> = (0..16)
+            .map(|k| {
+                let mut e = Evide::posed(Vec3::new(k as f32 * 3.0, 20.0, 0.5), k as f32, "court");
+                e.anim.walk = k as f32 * 0.37;
+                e
+            })
+            .collect();
+        let dims = grids();
+        let t = std::time::Instant::now();
+        let mut n = 0;
+        for _ in 0..20 {
+            // Comme jusqu'à la v361 : des tableaux neufs à chaque image, chaque pavé refait,
+            // la place d'avant de chaque sommet par un produit en double précision.
+            let (mut out, mut prev) = (Vec::new(), Vec::<[f32; 3]>::new());
+            for e in &mobs {
+                let l = e.body();
+                for (i, (xf, lo, hi)) in l.parts.into_iter().enumerate() {
+                    let rows = dims[i][1];
+                    let pieces = match l.lower[i] {
+                        Some(low) => [(xf, rows / 2..rows), (low, 0..rows / 2)],
+                        None => [(xf, 0..rows), (xf, 0..0)],
+                    };
+                    for (m, rows) in pieces {
+                        let from = out.len();
+                        emit_part_direct(&mut out, m, lo, hi, i, dims[i], light, &e.flesh, e.anim.mouth, rows, e.face());
+                        let step = (Mat4::from_translation(Vec3::X * 0.01) * m).as_dmat4() * m.as_dmat4().inverse();
+                        prev.extend(out[from..].iter().map(|v| {
+                            step.transform_point3(Vec3::from(v.pos).as_dvec3()).as_vec3().to_array()
+                        }));
+                    }
+                }
+            }
+            n += out.len();
+            let mut model: Vec<EntityVertex> = Vec::new();
+            model.extend(out);
+            std::hint::black_box((&model, &prev));
+        }
+        let direct = t.elapsed().as_secs_f64() * 1000.0 / 20.0;
+        let mut frames: Vec<Vec<Mat4>> = Vec::new();
+        let (mut out, mut prev) = (Vec::new(), Vec::new());
+        for e in &mobs {
+            frames.push(e.mesh_moved(light, None, &mut out, &mut prev));
+        }
+        let mut mobs = mobs;
+        let t = std::time::Instant::now();
+        for _ in 0..200 {
+            out.clear();
+            prev.clear();
+            for (e, f) in mobs.iter_mut().zip(&mut frames) {
+                e.pos.x += 0.01;
+                e.anim.walk += 0.05;
+                *f = e.mesh_moved(light, Some(f), &mut out, &mut prev);
+            }
+        }
+        std::hint::black_box((&out, &prev));
+        let kept = t.elapsed().as_secs_f64() * 1000.0 / 200.0;
+        println!(
+            "16 Évidés, {} sommets chacun : cube par cube {direct:.2} ms par image, gardé {kept:.2} ms par image (en mouvement)",
+            n / 20 / 16
+        );
     }
 
     /// Il apparaît tout seul la nuit, rarement (une fois par vingt minutes en moyenne), dans
@@ -3786,13 +4210,14 @@ mod tests {
                 let d = Vec3::new(e.pos.x - 0.5, 0.0, e.pos.z - 0.5).length();
                 assert!((SPAWN_NEAR - 1.0..=SPAWN_FAR + 1.0).contains(&d), "à {d}");
                 assert!((e.pos.y - 11.0).abs() < 0.01);
+                assert!(e.wild, "venu tout seul");
                 came += 1;
             }
-            h.natural = 0;
         }
         assert!((12..=55).contains(&came), "{came} en dix heures de nuit");
         assert!(h.spawn(Vec3::new(2.5, 11.0, 2.5), 0.0));
         assert_eq!(h.list.len(), 1);
+        assert!(!h.list[0].wild, "sorti d'un œuf");
         assert_eq!(egg_pixels().count(), EGG.iter().flat_map(|r| r.chars()).filter(|c| *c != '.').count());
         assert!(EGG.iter().all(|r| r.chars().count() == 16));
     }

@@ -3638,6 +3638,13 @@ impl Renderer {
         taa.prepare(&self.device, size, self.render_scale);
         // Taille du monde dessiné (plus petite que l'écran si l'échelle de rendu < 100 %).
         let world_size = taa.targets.as_ref().map_or(size, |t| t.internal);
+        // (v362) Au journal : la taille de l'image du monde. Les passes par pixel (lumières,
+        // rayons, TAA, affichage) coûtent en proportion : sans elle, deux parties dans des
+        // fenêtres de tailles différentes ne se comparent pas.
+        perf::gauge(
+            "milliers de pixels dessinés",
+            world_size.0 as f32 * world_size.1 as f32 / 1000.0,
+        );
         if self.refl.size != world_size {
             let rate = self.refl.rate;
             self.refl = reflections::Reflections::new(&self.device, world_size);
