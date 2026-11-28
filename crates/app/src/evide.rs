@@ -1296,8 +1296,12 @@ pub struct Prey {
     /// le centre du membre attaqué ».
     pub limb: Option<Vec3>,
     /// (v312) Qui c'est : 0 nous ; sinon un autre joueur du monde en ligne (son rang, plus
-    /// un, dans la liste que la partie a donnée à `Horde::update`).
+    /// un, dans la liste que la partie a donnée à `Horde::update`). (v357) En solo, un PNJ de
+    /// la foule (son rang, plus un).
     pub tag: u16,
+    /// (v357) Peut-il être visé ? Pas nous en créatif (« les monstres ne doivent pas nous
+    /// viser ») : nous restons pourtant le centre où ils apparaissent et disparaissent.
+    pub hunted: bool,
 }
 
 /// Ce qui vient de se passer, pour la partie (sons, blessures).
@@ -2536,7 +2540,11 @@ impl Horde {
         let mut events = Vec::new();
         for e in &mut self.list {
             let near = |p: &Prey| p.feet.distance_squared(e.pos);
-            let prey = preys.iter().copied().min_by(|a, b| near(a).total_cmp(&near(b)));
+            let prey = preys
+                .iter()
+                .copied()
+                .filter(|p| p.hunted)
+                .min_by(|a, b| near(a).total_cmp(&near(b)));
             events.extend(e.update(world, dt, prey));
         }
         let prey = preys.iter().copied().find(|p| p.tag == 0);
@@ -2772,6 +2780,7 @@ mod tests {
             spot: None,
             limb: None,
             tag: 0,
+            hunted: true,
         }
     }
 
@@ -3141,6 +3150,42 @@ mod tests {
     /// joueur, un pantin qui le suit (`Horde::remote`) : sa place, sa posture, les morceaux
     /// qu'on lui mange (les mêmes cubes), sa mort (il tombe aussi là-bas) ; le pantin ne pense
     /// pas, n'est pas compté parmi nos Évidés, et s'en va quand on n'en dit plus rien.
+    /// (v357) Un joueur en créatif n'est pas visé (il reste le centre des apparitions) ; un PNJ
+    /// l'est, comme un joueur : c'est lui qui est mordu.
+    #[test]
+    fn en_creatif_il_ne_vise_pas_mais_vise_les_pnj() {
+        let w = flat();
+        let me = Prey {
+            hunted: false,
+            ..prey(Vec3::new(0.5, 11.0, 4.5))
+        };
+        let mut horde = Horde::default();
+        assert!(horde.spawn(Vec3::new(0.5, 11.0, 6.5), 0.0));
+        let mut bites = 0;
+        for _ in 0..(6 * 60) {
+            for ev in horde.update(&w, 1.0 / 60.0, &[me], false) {
+                if matches!(ev, Event::Bites { .. }) {
+                    bites += 1;
+                }
+            }
+        }
+        assert_eq!(bites, 0, "le joueur en créatif a été mordu");
+        assert_eq!(horde.list.len(), 1, "il ne doit pas disparaître pour autant");
+        let npc = Prey {
+            tag: 7,
+            ..prey(Vec3::new(0.5, 11.0, 4.0))
+        };
+        let mut victims = Vec::new();
+        for _ in 0..(20 * 60) {
+            for ev in horde.update(&w, 1.0 / 60.0, &[me, npc], false) {
+                if let Event::Bites { victim, .. } = ev {
+                    victims.push(victim);
+                }
+            }
+        }
+        assert!(!victims.is_empty() && victims.iter().all(|&v| v == 7), "{victims:?}");
+    }
+
     #[test]
     fn a_puppet_follows_what_the_relay_publishes() {
         let w = flat();

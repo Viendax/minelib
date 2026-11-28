@@ -2390,6 +2390,16 @@ impl Game {
                 self.accounts
                     .room(Cmd::MatchResult(minelib_net::game::encode(&summary)));
             }
+            // (v357) `/fps certif` seule : bascule, d'après la liste des cartes du relais (pas
+            // dans la liste, ou liste pas encore reçue : certifiée).
+            if let Some(sig) = s.certif_bascule.take() {
+                let on = !self
+                    .accounts
+                    .maps
+                    .iter()
+                    .any(|m| m.sig == sig && m.certified);
+                s.relay_cmds.push(Cmd::MapCertify { sig, on });
+            }
             for cmd in std::mem::take(&mut s.relay_cmds) {
                 // (v340) `/fps certif` : sa réponse aussi est dite (tchat), même en solo.
                 if matches!(cmd, Cmd::MapCertify { .. }) {

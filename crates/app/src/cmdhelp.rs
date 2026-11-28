@@ -40,7 +40,7 @@ pub const HELP: &[Help] = &[
             ),
             ("/fps clear door [all]", "la retire (all : toutes)"),
             ("/fps set door on|off", "toutes les portes s'ouvrent en partie, ou seulement celles posées"),
-            ("/fps set doorsync on|off", "doubles portes ensemble ou séparées"),
+            ("/fps set doorsync [on|off]", "doubles portes ensemble ou séparées"),
             ("/fps set time <heure | default>", "heure de la carte en partie"),
             (
                 "/fps showelements on|off",
@@ -93,6 +93,16 @@ pub const HELP: &[Help] = &[
         forms: &[("/heal", "")],
     },
     Help {
+        names: &["god"],
+        what: "Invincible en survie : les monstres attaquent sans faire de mal (en ligne : OP)",
+        forms: &[("/god [on|off]", "seule : bascule")],
+    },
+    Help {
+        names: &["spawn"],
+        what: "Retour au point d'apparition du monde (en ligne : OP)",
+        forms: &[("/spawn", "")],
+    },
+    Help {
         names: &["tp", "teleport"],
         what: "Téléporter (en ligne : OP)",
         forms: &[
@@ -122,7 +132,7 @@ pub const HELP: &[Help] = &[
     Help {
         names: &["timefix"],
         what: "Arrête ou relance le temps qui passe",
-        forms: &[("/timefix on|off", "")],
+        forms: &[("/timefix [on|off]", "seule : bascule")],
     },
     Help {
         names: &["weather", "meteo", "météo"],
@@ -190,8 +200,8 @@ pub const HELP: &[Help] = &[
         names: &["npc"],
         what: "Essais de PNJ",
         forms: &[
-            ("/npc stresstest on|off", "foule d'essai (4 000 PNJ ; Pistache s'y cache)"),
-            ("/npc reflets on|off", "joueurs reflétés dans l'eau"),
+            ("/npc stresstest [on|off]", "foule d'essai (4 000 PNJ ; Pistache s'y cache)"),
+            ("/npc reflets [on|off]", "joueurs reflétés dans l'eau"),
         ],
     },
     Help {

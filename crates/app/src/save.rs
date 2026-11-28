@@ -144,6 +144,9 @@ pub struct GameState {
     pub mode: GameMode,
     pub can_fly: bool,
     pub health: u8,
+    /// (v357) `/god` : invincible en survie (les monstres peuvent vouloir l'attaquer, sans lui
+    /// faire de mal). Gardé avec le monde (`god=1`).
+    pub god: bool,
 }
 
 impl Default for GameState {
@@ -152,6 +155,7 @@ impl Default for GameState {
             mode: GameMode::Creative,
             can_fly: false,
             health: MAX_HEALTH,
+            god: false,
         }
     }
 }
@@ -443,6 +447,9 @@ fn write_level(dir: &Path, d: &SaveData) -> Result<()> {
         d.game.can_fly as u8,
         d.game.health
     );
+    if d.game.god {
+        s += "god=1\n";
+    }
     if let Some(p) = d.player {
         s += &format!(
             "player={},{},{},{},{},{}\n",
@@ -643,6 +650,7 @@ pub fn load_world(dir: &Path) -> Result<(SaveData, World)> {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(MAX_HEALTH)
                 .min(MAX_HEALTH),
+            god: kv.get("god").is_some_and(|v| v == "1"),
         },
         generator: kv
             .get("generator")

@@ -710,6 +710,9 @@ pub struct Session {
     feed: Vec<(crate::netgame::Kill, f32)>,
     /// Demandes pour le relais : signaler, amis.
     pub relay_cmds: Vec<minelib_net::client::Cmd>,
+    /// (v357) `/fps certif` seule : la carte (sa signature) dont la certification bascule ; le
+    /// jeu regarde dans la liste des cartes du relais si elle l'est déjà.
+    pub certif_bascule: Option<[u8; 32]>,
     /// Construction en ligne.
     pub build: Option<crate::buildnet::BuildNet>,
     /// Images par seconde moyennes (capacités de garant).
@@ -1387,6 +1390,7 @@ impl Session {
             feed: Vec::new(),
             kicked: None,
             relay_cmds: Vec::new(),
+            certif_bascule: None,
             build: None,
             fps_avg: 0.0,
             spectating: None,
@@ -2550,6 +2554,8 @@ impl Session {
             // (`evide::SPAWN_EVERY_S`).
             if self.net.is_none() {
                 let mut preys = Vec::new();
+                // (v357) « En créatif, les monstres ne doivent pas nous viser » (en `/god`, si :
+                // ils veulent attaquer, sans faire de mal).
                 if self.game.mode != GameMode::Spectator && self.spectating.is_none() {
                     preys.push(crate::evide::Prey {
                         feet: self.player.pos,
@@ -2557,6 +2563,7 @@ impl Session {
                         spot: self.evide_spot.and(self.bite_points.borrow().0),
                         limb: self.evide_spot.and(self.bite_points.borrow().2),
                         tag: 0,
+                        hunted: self.game.mode != GameMode::Creative,
                     });
                 }
                 // (v312) En ligne, L'Évidé est partagé : ceux qu'on mène s'en prennent au
@@ -2572,7 +2579,28 @@ impl Session {
                             spot: None,
                             limb: None,
                             tag: names.len() as u16,
+                            hunted: true,
                         });
+                    }
+                }
+                // (v357) « Les monstres visent les PNJ, comme les joueurs » : en solo, ceux de
+                // la foule (pas le personnage caché). (En ligne, le relais ne connaît que des
+                // joueurs.)
+                if self.build.is_none() {
+                    if let Some(c) = &self.crowd {
+                        for (i, n) in c.npcs.iter().enumerate().take(usize::from(u16::MAX) - 1) {
+                            if n.hidden {
+                                continue;
+                            }
+                            preys.push(crate::evide::Prey {
+                                feet: n.pos,
+                                eye: n.pos + Vec3::Y * 1.62,
+                                spot: None,
+                                limb: None,
+                                tag: i as u16 + 1,
+                                hunted: true,
+                            });
+                        }
                     }
                 }
                 let night = self.game.mode != GameMode::Fps
@@ -4259,6 +4287,11 @@ impl Session {
     }
 
     /// (v353) Sommes-nous OP du serveur de construction (le relais le dit) ?
+    /// (v357) `/god` en survie : rien ne blesse le joueur.
+    fn invincible(&self) -> bool {
+        self.game.god && self.game.mode == GameMode::Survival
+    }
+
     fn suis_op(&self) -> bool {
         self.build
             .as_ref()
@@ -8712,8 +8745,35 @@ impl Session {
                     });
                     return;
                 }
+                // (v357) En solo, un PNJ de la foule.
+                if victim != 0 {
+                    self.evide_bites_npc(usize::from(victim) - 1, at);
+                    return;
+                }
                 self.evide_bitten(low, at, seed);
             }
+        }
+    }
+
+    /// (v357) Un Évidé mord le PNJ `i` de la foule (en solo) : son bruit, son cri, et les points
+    /// de vie qu'une morsure ôte à un joueur.
+    fn evide_bites_npc(&mut self, i: usize, at: Vec3) {
+        let ear = self.player.eye();
+        let center = self.player.pos;
+        let Some(c) = self.crowd.as_mut() else {
+            return;
+        };
+        let Some(pos) = c.npcs.get(i).filter(|n| !n.hidden).map(|n| n.pos) else {
+            return;
+        };
+        crate::audio::jelly_bite(pos.distance(ear));
+        match c.hit_for(&self.world, i, at, center, f32::from(EVIDE_BITE)) {
+            crate::crowd::Hit::Npc | crate::crowd::Hit::Killed => {
+                if let Some(g) = npc_cry_gain(pos.distance(ear)) {
+                    self.fps.sounds.push((crate::audio::Sfx::Pain, 0.0, g));
+                }
+            }
+            crate::crowd::Hit::Hidden => {}
         }
     }
 
@@ -8722,7 +8782,11 @@ impl Session {
     fn evide_bitten(&mut self, low: bool, at: Vec3, seed: u32) {
         let ear = self.player.eye();
         crate::audio::jelly_bite(at.distance(ear));
-        if self.game.mode == GameMode::Spectator {
+        // (v357) Invincible (`/god`) ou en créatif : il a voulu mordre, rien n'est arraché.
+        if self.game.mode == GameMode::Spectator
+            || self.game.mode == GameMode::Creative
+            || self.invincible()
+        {
             return;
         }
         // (v272) « La morsure n'est pas assez grande » : un cube de 3 ou 4 de côté
@@ -8883,7 +8947,8 @@ impl Session {
     }
 
     fn damage(&mut self, amount: u8) {
-        if !self.game.mode.mortal() || amount == 0 {
+        // (v357) `/god` : invincible (en survie ; la partie FPS n'en a pas).
+        if !self.game.mode.mortal() || amount == 0 || self.invincible() {
             return;
         }
         self.game.health = self.game.health.saturating_sub(amount);
@@ -10554,7 +10619,10 @@ impl Session {
                 }
                 let lock = match (sub.as_str(), words.get(2).and_then(|w| chat::switch(w))) {
                     ("lock" | "verrou" | "verrouiller", Some(on)) => Some(on),
-                    ("lock" | "verrou" | "verrouiller", None) if words.len() == 2 => Some(true),
+                    // (v357) Seule, elle bascule (verrouillée si on ne sait pas encore).
+                    ("lock" | "verrou" | "verrouiller", None) if words.len() == 2 => {
+                        Some(!self.seed_lock.is_some_and(|(locked, _)| locked))
+                    }
                     ("unlock" | "deverrouiller" | "déverrouiller", None) => Some(false),
                     _ => None,
                 };
@@ -10866,21 +10934,30 @@ impl Session {
                 Some("certif" | "certify" | "certifier")
             )
         {
-            let Some(on) = args.get(1).and_then(|w| chat::switch(w)) else {
-                self.chat.say(
-                    "Usage : /fps certif true|false (la carte de ce monde en tête de la liste \
-                     FPS, ou plus).",
-                    chat::GREY,
-                );
-                return;
+            // (v357) Seule, elle bascule : le jeu regarde dans la liste des cartes du relais si
+            // celle-ci est déjà certifiée (`certif_bascule`).
+            let on = match args.get(1) {
+                None => None,
+                Some(w) => match chat::switch(w) {
+                    Some(on) => Some(on),
+                    None => {
+                        self.chat.say(
+                            "Usage : /fps certif [true|false] (la carte de ce monde en tête de la \
+                             liste FPS, ou plus ; seule : bascule).",
+                            chat::GREY,
+                        );
+                        return;
+                    }
+                },
             };
             match crate::fpsmap::package(&self.dir) {
-                Ok(p) => {
-                    self.relay_cmds.push(minelib_net::client::Cmd::MapCertify {
+                Ok(p) => match on {
+                    Some(on) => self.relay_cmds.push(minelib_net::client::Cmd::MapCertify {
                         sig: p.signature(),
                         on,
-                    });
-                }
+                    }),
+                    None => self.certif_bascule = Some(p.signature()),
+                },
                 Err(e) => self
                     .chat
                     .say(format!("Carte de ce monde illisible : {e:#}"), chat::RED),
@@ -11031,10 +11108,15 @@ impl Session {
                 Some("doorsync" | "doublesdoors" | "doubledoor" | "portesdoubles")
             )
         {
-            let Some(on) = lower.get(2).map(String::as_str).and_then(chat::switch) else {
+            // (v357) Seule, elle bascule.
+            let on = match lower.get(2).map(String::as_str) {
+                None => Some(!map.door_sync()),
+                Some(w) => chat::switch(w),
+            };
+            let Some(on) = on else {
                 self.chat.say(
                     format!(
-                        "Usage : /fps set doorsync on|off (actuellement : {}).",
+                        "Usage : /fps set doorsync [on|off] (seule : bascule ; actuellement : {}).",
                         on_off(map.door_sync())
                     ),
                     chat::GREY,
@@ -11345,7 +11427,15 @@ impl Session {
             // `/npc reflets on|off` : les joueurs reflétés dans l'eau, allumés par défaut.
             "npc" => {
                 let sub = arg.map(str::to_lowercase);
-                let value = parts.next().and_then(chat::switch);
+                // (v357) Sans true|false : bascule.
+                let value = match parts.next() {
+                    Some(w) => chat::switch(w),
+                    None => match sub.as_deref() {
+                        Some("stresstest") => Some(!self.crowd_on),
+                        Some("reflets" | "reflet" | "reflections") => Some(!self.water_mirror_on),
+                        _ => None,
+                    },
+                };
                 match (sub.as_deref(), value) {
                     (Some("stresstest"), Some(false)) => {
                         self.stop_crowd();
@@ -11394,14 +11484,19 @@ impl Session {
                         );
                     }
                     _ => self.chat.say(
-                        "Utilisation : /npc stresstest <on|off>, /npc reflets <on|off>",
+                        "Utilisation : /npc stresstest [on|off], /npc reflets [on|off] (seules : \
+                         basculent)",
                         chat::RED,
                     ),
                 }
             }
             // Compensation du retard mesuré de la touche « avancer » (voir `keycomp`).
             "compense" | "compensation" => {
-                let want = arg.and_then(chat::switch);
+                // (v357) Seule, elle bascule.
+                let want = match arg {
+                    Some(w) => chat::switch(w),
+                    None => self.key_lag.map(|s| !s.on),
+                };
                 let text = match (self.key_lag, want) {
                     (None, _) => "Aucun retard mesuré : fais d'abord /testtouche avec ta touche \
                                   avancer."
@@ -11421,7 +11516,7 @@ impl Session {
                     }
                     (Some(s), None) => format!(
                         "Retard mesuré de la touche avancer : {:.0} ms, {}. Utilisation : \
-                         /compense <on|off>",
+                         /compense [on|off] (seule : bascule)",
                         s.lag * 1000.0,
                         if s.on { "compensé" } else { "pas compensé" }
                     ),
@@ -11777,10 +11872,15 @@ impl Session {
             }
             // Arrête ou relance le temps qui passe.
             "timefix" => {
-                let Some(fixed) = arg.and_then(chat::switch) else {
+                // (v357) Seule, elle bascule.
+                let fixed = match arg {
+                    Some(w) => chat::switch(w),
+                    None => Some(!self.time_fixed),
+                };
+                let Some(fixed) = fixed else {
                     self.chat.say(
                         format!(
-                            "Utilisation : /timefix on|off (actuellement : {}).",
+                            "Utilisation : /timefix [on|off] (seule : bascule ; actuellement : {}).",
                             on_off(self.time_fixed)
                         ),
                         chat::RED,
@@ -11853,6 +11953,40 @@ impl Session {
                 self.tp_command(&args);
             }
             "setspawn" | "spawnpoint" => self.setspawn(),
+            // (v357) « /spawn pour les OP » : retour au point d'apparition du monde (en ligne,
+            // comme /tp : le relais vérifie que c'est un OP).
+            "spawn" => {
+                let p = self.spawn_pos();
+                let (x, y, z) = (format!("{:.2}", p.x), format!("{:.2}", p.y), format!("{:.2}", p.z));
+                self.tp_command(&[x.as_str(), y.as_str(), z.as_str()]);
+            }
+            // (v357) `/god [on|off]` (seule : bascule) : invincible en survie. Les monstres
+            // peuvent vouloir l'attaquer, sans lui faire de mal. En ligne : les OP.
+            "god" => {
+                let want = match arg {
+                    Some(w) => chat::switch(w),
+                    None => Some(!self.game.god),
+                };
+                if self.build.is_some() && !self.suis_op() {
+                    self.chat
+                        .say("/god est réservé aux OP de ce serveur.", chat::RED);
+                } else if let Some(on) = want {
+                    self.game.god = on;
+                    self.chat.say(
+                        match (on, self.game.mode) {
+                            (true, GameMode::Survival) => {
+                                "Invincible : rien ne te blesse (/god off pour l'enlever)."
+                            }
+                            (true, _) => "Invincible en survie (/gm 0) : rien ne te blessera.",
+                            (false, _) => "Plus invincible.",
+                        },
+                        chat::YELLOW,
+                    );
+                } else {
+                    self.chat
+                        .say("Utilisation : /god [on|off] (seule : bascule).", chat::RED);
+                }
+            }
             // Éditeur de lumières (touche L) ; `/lumieres effacer` les retire toutes.
             "lumieres" | "lumières" | "lights" => match arg.map(|a| a.to_lowercase()) {
                 // (v224) En ligne, pour tout le monde : seulement un OP (on le demande au
@@ -11880,12 +12014,14 @@ impl Session {
                     "/gm (ou /gamemode) <0|1|2|3> : survie, créatif, fps, spectateur",
                     "/fly [on|off] : autorise ou interdit le vol en survie",
                     "/heal : rend tous les coeurs",
+                    "/god [on|off] : invincible en survie (en ligne, OP)",
+                    "/spawn : retour au point d'apparition (en ligne, OP)",
                     "/tp <x y z | pseudo> ; /tp <pseudo> <x y z | pseudo> : téléporter (~ : par rapport à toi ; en ligne, OP)",
                     "/setspawn : point d'apparition là où tu es (en ligne, OP : pour qui arrive)",
                     "/worldname <nom> : renomme le monde",
                     "/seed : la graine du monde ; /seed lock true|false : la verrouiller ou non (en ligne, OP ; verrouillée par défaut : ni /seed ni « Télécharger la carte » pour qui n'est pas OP)",
                     "/timeset <heure | default> : règle l'heure (11, 11:20, 11.20, 11h20)",
-                    "/timefix on|off : arrête ou relance le temps",
+                    "/timefix [on|off] : arrête ou relance le temps",
                     "/weather clear|rain|storm : le temps qu'il fait ; /weather fix [on|off] : le fige (en ligne, OP : pour tout le serveur)",
                     "/thor : la foudre tombe là où tu vises (en ligne, OP : tous la voient) ; /give foudre : la Foudre de Zeus",
                     "/fusion [on|off] : fusionne les faces de blocs voisines (moins de triangles, plus d'images par seconde)",
@@ -11895,11 +12031,11 @@ impl Session {
                     "/give lampe : une lampe torche (clic droit : l'allumer ou l'éteindre)",
                     "/yt [recherche | adresse] : YouTube sur les écrans vidéo",
                     "/lumieres : éditeur de lumières (touche L) ; /lumieres effacer : les retire",
-                    "/npc reflets on|off : les joueurs reflétés dans l'eau (essai, allumé)",
+                    "/npc reflets [on|off] : les joueurs reflétés dans l'eau (essai, allumé)",
                     "Vol : deux appuis rapides sur Espace",
                     "Mode FPS : clic molette = ping (pas d'inventaire ni de blocs)",
                     "Spectateur (/gm 3) : vol forcé, on traverse les blocs",
-                    "Oui ou non dans une commande : on/off, true/false, 1/0 ou oui/non, au choix",
+                    "Oui ou non dans une commande : on/off, true/false, 1/0 ou oui/non, au choix ; sans rien, elle bascule",
                 ] {
                     self.chat.say(l, chat::GREY);
                 }
