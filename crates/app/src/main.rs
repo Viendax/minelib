@@ -328,6 +328,13 @@ struct Game {
     /// Son skin (`.minelib/skin.png`), envoyé au relais à la connexion ; fenêtre « Ouvrir »
     /// en cours ; message de l'écran des paramètres ; rotation de l'aperçu.
     my_skin: Option<std::sync::Arc<skin::Skin>>,
+    /// (v364) L'aperçu en 3D du skin des paramètres, tourné à la souris, et l'image où il a
+    /// été montré pour la dernière fois (pas montré à l'image d'avant : paramètres rouverts).
+    skin_spin: skin::Spin,
+    skin_spin_frame: u64,
+    /// (v364) Images depuis le lancement, et la durée de la dernière (s).
+    frame_no: u64,
+    frame_dt: f32,
     skin_sent: bool,
     skin_pick: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
     skin_msg: Option<(String, bool)>,
@@ -603,6 +610,10 @@ impl Game {
             fps_home: multiplayer::FpsHome::default(),
             friend_names: Vec::new(),
             my_skin: None,
+            skin_spin: skin::Spin::default(),
+            skin_spin_frame: 0,
+            frame_no: 0,
+            frame_dt: 0.0,
             skin_sent: false,
             skin_pick: None,
             skin_msg: None,
@@ -4283,7 +4294,26 @@ impl Game {
             let ph = (c.h * 0.42).min(150.0 * s);
             let py = c.h * 0.22;
             c.frame(px - 45.0 * s, py - 6.0 * s, 90.0 * s, ph + 60.0 * s);
-            let yaw = self.time * 0.8;
+            // (v364) « Mon skin en 3D, je dois pouvoir l'attraper avec ma souris pour le
+            // tourner moi-même à 360 degrés, à l'infini, sans bug » (`skin::Spin`) : clic
+            // gauche dessus, il suit la souris sans limite ; lâché, il reste là. Il tourne
+            // seul jusqu'à ce qu'on le touche, à chaque ouverture des paramètres. Un clic pris
+            // par un bouton ne l'attrape pas ; le cadre s'arrête au-dessus des siens.
+            if self.skin_spin_frame + 1 != self.frame_no {
+                self.skin_spin.reopened();
+            }
+            self.skin_spin_frame = self.frame_no;
+            let on_button =
+                graphics || controls || packs || prev || mid || next || sound || advanced || done;
+            self.skin_spin.update(
+                c.cursor,
+                c.click && !on_button,
+                c.held,
+                (px - 45.0 * s, py - 6.0 * s, 90.0 * s, ph + 12.0 * s),
+                std::f32::consts::PI / (90.0 * s),
+                self.frame_dt,
+            );
+            let yaw = self.skin_spin.yaw;
             c.ui.model(skin::preview(
                 self.my_skin.clone(),
                 px,
@@ -5646,6 +5676,8 @@ impl GameLoop for Game {
             })
             .map_or(dt, |n| 1.0 / n);
         self.time += dt;
+        self.frame_no += 1;
+        self.frame_dt = dt;
         // (v355) Fenêtre en arrière-plan : ses bruitages se taisent (réglage, oui par défaut).
         crate::audio::set_background(!input.focused());
         self.record_frame_time(dt);

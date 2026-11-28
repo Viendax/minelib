@@ -418,9 +418,11 @@ pub fn preview(
             let p = Vec3::new(p.x * persp, p.y * persp, p.z) + mid;
             minelib_render::VmVertex {
                 // Pixels de l'écran ; profondeur à l'envers (plus grand = plus proche, le
-                // regard du modèle est vers −z, vers nous).
+                // regard du modèle est vers −z, vers nous). (v364) Vu de face comme on voit
+                // quelqu'un en face : sa droite (+x) à notre gauche. Avant, l'aperçu était en
+                // miroir (son bras droit à droite de l'écran).
                 clip: [
-                    cx + p.x * k,
+                    cx - p.x * k,
                     cy + height / 2.0 - p.y * k,
                     0.5 - p.z * 0.1,
                     1.0,
@@ -432,6 +434,259 @@ pub fn preview(
             }
         })
         .collect()
+}
+
+/// (v364) L'aperçu en 3D du skin des paramètres, qu'on attrape à la souris : « je dois
+/// pouvoir l'attraper pour le tourner moi-même à 360 degrés, à l'infini, sans bug ».
+///
+/// - Il tourne seul tant qu'on ne l'a pas touché depuis l'ouverture des paramètres.
+/// - Clic gauche dessus (pas sur un bouton) : attrapé. Il suit la souris de gauche à
+///   droite, sans limite, tant que le bouton est tenu, même si le curseur sort du cadre ou
+///   de la fenêtre. Lâché (ou la fenêtre quittée), il reste où on l'a mis.
+/// - L'angle est toujours ramené dans [0, 2π[ : on peut tourner sans fin sans qu'il perde
+///   en précision, et une image sans curseur ou un pas absurde ne le fait pas sauter.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Spin {
+    /// Angle donné au modèle (`Pose::yaw`, radians), dans [0, 2π[.
+    pub yaw: f32,
+    /// Attrapé : la dernière place connue du curseur (x, pixels).
+    grab: Option<f32>,
+    /// Touché depuis l'ouverture des paramètres : il ne tourne plus seul.
+    touched: bool,
+}
+
+impl Spin {
+    /// Vitesse quand il tourne seul (radians par seconde, comme avant).
+    pub const AUTO: f32 = 0.8;
+
+    /// Une image. `area` : le cadre où on l'attrape (x, y, largeur, hauteur, pixels) ;
+    /// `press` : clic gauche de cette image, sur aucun bouton ; `held` : bouton gauche tenu ;
+    /// `per_px` : radians par pixel de souris ; `dt` : durée de l'image (s).
+    pub fn update(
+        &mut self,
+        cursor: Option<(f32, f32)>,
+        press: bool,
+        held: bool,
+        area: (f32, f32, f32, f32),
+        per_px: f32,
+        dt: f32,
+    ) {
+        if !held {
+            self.grab = None;
+        }
+        if press && self.grab.is_none() {
+            if let Some((x, y)) = cursor.filter(|&(x, y)| x.is_finite() && y.is_finite()) {
+                let (ax, ay, aw, ah) = area;
+                if x >= ax && x < ax + aw && y >= ay && y < ay + ah {
+                    self.grab = Some(x);
+                    self.touched = true;
+                }
+            }
+        }
+        if let Some(last) = &mut self.grab {
+            // Le modèle regarde vers −z, vers nous, et l'aperçu le montre de face (sa droite à
+            // notre gauche, `preview`) : son devant va vers la droite de l'écran quand son
+            // angle décroît. Ce qu'on tient suit donc la souris.
+            if let Some((x, _)) = cursor.filter(|&(x, _)| x.is_finite()) {
+                let turn = (x - *last) * per_px;
+                *last = x;
+                if turn.is_finite() {
+                    self.yaw -= turn;
+                }
+            }
+        } else if !self.touched && dt.is_finite() {
+            self.yaw += Self::AUTO * dt.clamp(0.0, 0.1);
+        }
+        self.yaw = self.yaw.rem_euclid(std::f32::consts::TAU);
+        if !self.yaw.is_finite() || self.yaw >= std::f32::consts::TAU {
+            self.yaw = 0.0;
+        }
+    }
+
+    /// Les paramètres viennent d'être rouverts : il tourne seul de nouveau, depuis là où il
+    /// est (sans sauter).
+    pub fn reopened(&mut self) {
+        self.grab = None;
+        self.touched = false;
+    }
+
+    /// Attrapé en ce moment.
+    #[cfg(test)]
+    pub fn grabbed(&self) -> bool {
+        self.grab.is_some()
+    }
+}
+
+#[cfg(test)]
+mod spin_tests {
+    use super::Spin;
+    use std::f32::consts::{PI, TAU};
+
+    const AREA: (f32, f32, f32, f32) = (100.0, 50.0, 90.0, 160.0);
+    const PER_PX: f32 = PI / 90.0;
+
+    /// Une image : curseur en (x, y), clic ou non, bouton tenu ou non.
+    fn frame(s: &mut Spin, x: f32, y: f32, press: bool, held: bool) {
+        s.update(Some((x, y)), press, held, AREA, PER_PX, 1.0 / 60.0);
+    }
+
+    fn near(a: f32, b: f32) -> bool {
+        let d = (a - b).rem_euclid(TAU);
+        d.min(TAU - d) < 1e-3
+    }
+
+    #[test]
+    fn it_turns_alone_until_grabbed_then_follows_the_mouse() {
+        let mut s = Spin::default();
+        for _ in 0..60 {
+            frame(&mut s, 0.0, 0.0, false, false);
+        }
+        assert!(near(s.yaw, Spin::AUTO), "une seconde seul : {}", s.yaw);
+        // Attrapé au milieu, glissé de 45 px vers la droite : un quart de tour.
+        let start = s.yaw;
+        frame(&mut s, 140.0, 120.0, true, true);
+        assert!(s.grabbed());
+        for k in 1..=9 {
+            frame(&mut s, 140.0 + 5.0 * k as f32, 120.0, false, true);
+        }
+        assert!(near(s.yaw, start - PI / 2.0), "{} {}", s.yaw, start);
+        // Lâché : il reste là, il ne tourne plus seul.
+        frame(&mut s, 185.0, 120.0, false, false);
+        let left_at = s.yaw;
+        for _ in 0..120 {
+            frame(&mut s, 185.0, 120.0, false, false);
+        }
+        assert_eq!(s.yaw, left_at);
+        // Paramètres rouverts : il tourne seul depuis là, sans sauter.
+        s.reopened();
+        frame(&mut s, 0.0, 0.0, false, false);
+        assert!(near(s.yaw, left_at + Spin::AUTO / 60.0));
+    }
+
+    #[test]
+    fn it_turns_without_end_and_stays_exact() {
+        let mut s = Spin::default();
+        frame(&mut s, 140.0, 120.0, true, true);
+        let start = s.yaw;
+        // Cent tours vers la droite (la souris sort du cadre et de la fenêtre : il suit),
+        // puis cent tours et demi vers la gauche.
+        let mut x = 140.0;
+        for _ in 0..100 * 180 {
+            x += 1.0;
+            frame(&mut s, x, 120.0, false, true);
+            assert!((0.0..TAU).contains(&s.yaw));
+        }
+        assert!(near(s.yaw, start), "{} {}", s.yaw, start);
+        for _ in 0..(100 * 180 + 90) {
+            x -= 1.0;
+            frame(&mut s, x, 120.0, false, true);
+            assert!((0.0..TAU).contains(&s.yaw));
+        }
+        assert!(near(s.yaw, start + PI), "{} {}", s.yaw, start);
+        // Un grand saut d'un coup (curseur passé d'un écran à l'autre) : un angle valide.
+        frame(&mut s, x + 1.0e7, 120.0, false, true);
+        assert!((0.0..TAU).contains(&s.yaw));
+    }
+
+    #[test]
+    fn only_a_click_on_it_grabs_it_and_nothing_makes_it_jump() {
+        let mut s = Spin::default();
+        s.reopened();
+        frame(&mut s, 0.0, 0.0, false, false);
+        let yaw = s.yaw;
+        // Clic hors du cadre, puis glissé dessus en tenant : rien.
+        frame(&mut s, 300.0, 120.0, true, true);
+        frame(&mut s, 150.0, 120.0, false, true);
+        frame(&mut s, 160.0, 120.0, false, true);
+        assert!(!s.grabbed());
+        // Clic sur un bouton au-dessus du cadre (`press` faux : il a pris le clic) : rien.
+        frame(&mut s, 150.0, 120.0, false, true);
+        assert!(!s.grabbed());
+        // Bouton tenu sans clic depuis avant (fenêtre revenue au premier plan) : rien.
+        assert!(near(s.yaw, yaw + 4.0 * Spin::AUTO / 60.0));
+        // Attrapé : une image sans curseur (sorti de la fenêtre) ne le fait pas sauter, et
+        // il reprend là où le curseur réapparaît.
+        frame(&mut s, 150.0, 120.0, false, false);
+        frame(&mut s, 150.0, 120.0, true, true);
+        let at = s.yaw;
+        s.update(None, false, true, AREA, PER_PX, 1.0 / 60.0);
+        assert_eq!(s.yaw, at);
+        frame(&mut s, 159.0, 120.0, false, true);
+        assert!(near(s.yaw, at - 9.0 * PER_PX));
+        // Coordonnées absurdes : rien ne bouge, aucun angle invalide.
+        s.update(Some((f32::NAN, 120.0)), false, true, AREA, PER_PX, 1.0 / 60.0);
+        s.update(Some((f32::INFINITY, 120.0)), false, true, AREA, PER_PX, f32::NAN);
+        assert!(near(s.yaw, at - 9.0 * PER_PX));
+        // Relâché (ou fenêtre quittée : la souris n'est plus tenue) : lâché, il ne bouge plus.
+        frame(&mut s, 159.0, 120.0, false, false);
+        assert!(!s.grabbed());
+        frame(&mut s, 250.0, 120.0, false, false);
+        assert!(near(s.yaw, at - 9.0 * PER_PX));
+        // Une image très longue ne le fait pas faire un bond quand il tourne seul.
+        let mut alone = Spin::default();
+        alone.update(Some((0.0, 0.0)), false, false, AREA, PER_PX, 30.0);
+        assert!(alone.yaw <= Spin::AUTO * 0.1 + 1e-6);
+    }
+
+    /// Un skin au bras droit rouge et au bras gauche bleu (le reste blanc, sans seconde
+    /// couche) : (x moyen à l'écran, profondeur moyenne) des sommets rouges, puis des bleus.
+    fn arms_on_screen(yaw: f32) -> ((f32, f32), (f32, f32)) {
+        let mut img = image::RgbaImage::new(64, 64);
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                let second = (y < 16 && x >= 32)
+                    || ((16..40).contains(&x) && (32..48).contains(&y))
+                    || ((40..56).contains(&x) && (32..48).contains(&y))
+                    || ((48..64).contains(&x) && (48..64).contains(&y))
+                    || (x < 16 && y >= 32);
+                let c = if second {
+                    [0, 0, 0, 0]
+                } else if (40..56).contains(&x) && (16..32).contains(&y) {
+                    [255, 0, 0, 255]
+                } else if (32..48).contains(&x) && (48..64).contains(&y) {
+                    [0, 0, 255, 255]
+                } else {
+                    [255, 255, 255, 255]
+                };
+                img.put_pixel(x, y, image::Rgba(c));
+            }
+        }
+        let mut bytes = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        let skin = super::Skin::from_png(&bytes).unwrap();
+        let mean = |pick: &dyn Fn([f32; 4]) -> bool| {
+            let v: Vec<[f32; 4]> = super::preview(Some(skin.clone()), 500.0, 300.0, 200.0, yaw)
+                .into_iter()
+                .filter(|v| pick(v.color))
+                .map(|v| v.clip)
+                .collect();
+            assert!(!v.is_empty());
+            let n = v.len() as f32;
+            (
+                v.iter().map(|c| c[0]).sum::<f32>() / n,
+                v.iter().map(|c| c[2]).sum::<f32>() / n,
+            )
+        };
+        (
+            mean(&|c| c[0] > 0.3 && c[1] < 0.1 && c[2] < 0.1),
+            mean(&|c| c[2] > 0.3 && c[0] < 0.1 && c[1] < 0.1),
+        )
+    }
+
+    #[test]
+    fn the_preview_shows_the_skin_from_the_front_and_turns_with_the_hand() {
+        // De face, comme quelqu'un en face : son bras droit (rouge) à notre gauche.
+        let (right, left) = arms_on_screen(0.0);
+        assert!(right.0 < 500.0 && left.0 > 500.0, "droit {right:?}, gauche {left:?}");
+        // Attrapé et glissé vers la droite : ce qu'on tient (son devant) part à droite, donc
+        // son côté droit, à notre gauche, vient vers nous et le gauche s'en va.
+        let mut s = Spin::default();
+        frame(&mut s, 140.0, 120.0, true, true);
+        frame(&mut s, 155.0, 120.0, false, true);
+        let (right, left) = arms_on_screen(s.yaw);
+        assert!(right.1 > left.1, "droit {right:?}, gauche {left:?}");
+    }
 }
 
 #[cfg(test)]
