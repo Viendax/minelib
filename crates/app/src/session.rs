@@ -216,6 +216,54 @@ fn drop_broken(
     items.drop_broken(at, Vec3::new(at.x, rest, at.z), pile);
 }
 
+/// (v358) La couche visée d'une pile de tapis (0 : celle du bas), d'après l'endroit où le
+/// rayon la touche : « un survol par couche de tapis, et les casser indépendamment ».
+/// `None` : pas une pile de tapis (un tapis seul, de la neige, autre chose).
+fn carpet_layer_aimed(hit: &Hit, eye: Vec3, dir: Vec3) -> Option<u8> {
+    use minelib_world::registry::Layers;
+    let Layers::Carpet { n, .. } = Layers::of(hit.id)? else {
+        return None;
+    };
+    if n < 2 {
+        return None;
+    }
+    let layer = match hit.normal {
+        [0, 1, 0] => n - 1,
+        [0, -1, 0] => 0,
+        _ => {
+            let y = (eye + dir * hit.distance).y - hit.block[1] as f32;
+            ((y * 16.0).floor() as i32).clamp(0, i32::from(n) - 1) as u8
+        }
+    };
+    Some(layer)
+}
+
+/// (v358) Le contour de la couche `layer` d'une pile de tapis en `at`.
+fn carpet_layer_box(at: [i32; 3], layer: u8) -> ([f32; 3], [f32; 3]) {
+    let [x, y, z] = at.map(|v| v as f32);
+    let (lo, hi) = (f32::from(layer) / 16.0, f32::from(layer + 1) / 16.0);
+    ([x, y + lo, z], [x + 1.0, y + hi, z + 1.0])
+}
+
+/// (v358) La pile de tapis en `at` sans sa couche `layer` : son nouveau bloc (une couche de
+/// moins, la sorte du dessus en haut ; un tapis seul s'il n'en reste qu'une), les sortes de
+/// ses couches, et la sorte de la couche ôtée.
+fn carpet_without(world: &World, at: [i32; 3], layer: u8) -> Option<(BlockId, Vec<u8>, u8)> {
+    use minelib_world::registry::Layers;
+    let mut layers = world.carpet_layers(at)?;
+    if usize::from(layer) >= layers.len() || layers.len() < 2 {
+        return None;
+    }
+    let gone = layers.remove(usize::from(layer));
+    let kind = *layers.last()?;
+    let id = Layers::Carpet {
+        n: layers.len() as u8,
+        kind,
+    }
+    .block()?;
+    Some((id, layers, gone))
+}
+
 /// (v283) Ce que rend une pile de neige fine ou de tapis cassée : une couche de neige par
 /// couche, un tapis de sa sorte par couche (avant de la casser : ses couleurs sont dans le
 /// monde). `None` : pas une pile.
@@ -821,6 +869,8 @@ pub struct Session {
     pub keys: Bindings,
     /// Écoulement de l'eau et de la lave.
     fluids: crate::fluids::Fluids,
+    /// (v358) L'herbe qui gagne la terre (en solo).
+    grass: crate::grass::Grass,
     /// Temps avant la prochaine brûlure dans la lave.
     lava_burn: f32,
     /// Têtes (blocs « tête », têtes des entités des cartes ; chargées au premier pas), et
@@ -1456,6 +1506,7 @@ impl Session {
             voice_volume: 1.0,
             keys: Bindings::default(),
             fluids: Default::default(),
+            grass: Default::default(),
             lava_burn: 0.0,
             heads: None,
             head_skins_at: None,
@@ -3051,6 +3102,15 @@ impl Session {
                 }
                 let dirty = self.fluids.update(&mut self.world, dt);
                 self.dirty.extend(dirty);
+                // (v358) L'herbe gagne la terre autour d'elle (en solo : en ligne, chacun la
+                // ferait pousser chez lui).
+                if self.build.is_none() {
+                    let c = self.player.pos.floor();
+                    let center = [c.x as i32, c.y as i32, c.z as i32];
+                    for [x, y, z] in self.grass.update(&self.world, center, dt) {
+                        self.dirty.extend(self.world.set(x, y, z, BlockId::GRASS));
+                    }
+                }
                 // (v185) Ce que l'eau emporte (torche, redstone, fleur) tombe en objet, en
                 // solo ; en ligne, le bloc part seulement (chacun ferait tomber le sien).
                 for (p, old) in std::mem::take(&mut self.fluids.washed) {
@@ -5342,6 +5402,32 @@ impl Session {
         } else {
             false
         };
+        // (v358) Une pile de tapis : seule la couche visée part (celles du dessus descendent
+        // d'une couche), et rend son tapis en survie.
+        if breaking && breakable {
+            let layer = carpet_layer_aimed(&hit, self.aim_eye(), self.player.look_dir());
+            if let Some((id, layers, gone)) =
+                layer.and_then(|l| carpet_without(&self.world, hit.block, l))
+            {
+                let [x, y, z] = hit.block;
+                self.dirty.extend(self.world.set(x, y, z, id));
+                self.world.set_carpet_layers(hit.block, &layers);
+                if layers.len() >= 2 {
+                    if let Some(b) = self.build.as_mut() {
+                        b.send_carpet(hit.block, layers);
+                    }
+                }
+                if self.game.mode != GameMode::Creative {
+                    use minelib_world::registry::Layers;
+                    if let Some(one) = (Layers::Carpet { n: 1, kind: gone }).block() {
+                        let at = Vec3::new(x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5);
+                        drop_broken(&self.world, &mut self.inventory, &mut self.items, at, Item::Block(one), 1);
+                    }
+                }
+                self.break_cooldown = 0.22;
+                return;
+            }
+        }
         if breaking && breakable {
             self.opened.remove(&hit.block);
             // Porte : les deux moitiés partent ensemble.
@@ -5618,9 +5704,15 @@ impl Session {
             } else if let Some(l) = minelib_world::registry::Layers::of(hit.id) {
                 // (v283) Neige fine : une couche ; pile de tapis : un tapis de la sorte du dessus.
                 use minelib_world::registry::Layers;
+                // (v358) La couche visée d'une pile de tapis, de sa sorte.
+                let aimed = carpet_layer_aimed(&hit, self.aim_eye(), self.player.look_dir())
+                    .and_then(|i| self.world.carpet_layers(hit.block)?.get(usize::from(i)).copied());
                 let one = match l {
                     Layers::Snow(_) => Layers::Snow(1),
-                    Layers::Carpet { kind, .. } => Layers::Carpet { n: 1, kind },
+                    Layers::Carpet { kind, .. } => Layers::Carpet {
+                        n: 1,
+                        kind: aimed.unwrap_or(kind),
+                    },
                 };
                 Item::Block(one.block().unwrap_or(hit.id))
             } else {
@@ -5762,6 +5854,13 @@ impl Session {
             .position(|s| s.is_some_and(|s| s.item == wanted))
         {
             self.inventory.select(i);
+            // (v358) « Clic molette sur un bloc en créatif : un objet, pas 64 » : la pile déjà
+            // dans la barre (une seule, d'un /give ou de la survie) remonte à 64.
+            if self.game.mode == GameMode::Creative {
+                if let Some(s) = self.inventory.slots[i].as_mut() {
+                    s.count = s.count.max(64);
+                }
+            }
         } else if self.game.mode == GameMode::Creative {
             // Emplacement vide de la barre s'il y en a un, sinon celui en main. (v247) Jamais
             // par-dessus la Foudre de Zeus (« j'ai réussi à supprimer la foudre en copiant un
@@ -14475,8 +14574,14 @@ impl Session {
                     })
                     .or_else(|| self.frame_aim.and_then(|i| self.frames.as_ref()?.bounds(i)))
                     .or_else(|| {
-                        self.hit
-                            .map(|h| minelib_world::raycast::selection_box(&self.world, h.block))
+                        self.hit.map(|h| {
+                            // (v358) Une pile de tapis : la couche visée seulement.
+                            carpet_layer_aimed(&h, self.aim_eye(), self.player.look_dir())
+                                .map_or_else(
+                                    || minelib_world::raycast::selection_box(&self.world, h.block),
+                                    |l| carpet_layer_box(h.block, l),
+                                )
+                        })
                     })
             } else {
                 None
@@ -16719,6 +16824,53 @@ mod zeus_click_tests {
         let f = &f[..f.find("\n    fn ").unwrap()];
         assert!(f.contains("&& !zeus;"), "le bloc se casse avec la Foudre en main");
         assert_eq!(f.matches("zeus_click(").count(), 2);
+    }
+}
+
+#[cfg(test)]
+mod carpet_layer_tests {
+    use super::*;
+    use minelib_world::registry::Layers;
+
+    /// (v358) Une pile de tapis : la couche visée (côté, dessus, dessous) ; sans elle, les
+    /// couches du dessus descendent, chacune de sa couleur ; il n'en reste qu'une : un tapis.
+    #[test]
+    fn on_vise_et_casse_une_couche_de_tapis() {
+        let mut w = World::new(0);
+        w.insert_empty(minelib_world::ChunkPos { x: 0, z: 0 });
+        let id = Layers::Carpet { n: 3, kind: 2 }.block().unwrap();
+        w.set(0, 10, 0, id);
+        w.set_carpet_layers([0, 10, 0], &[5, 1, 2]);
+        let side = Hit {
+            block: [0, 10, 0],
+            normal: [1, 0, 0],
+            id,
+            distance: 1.0,
+        };
+        let eye = Vec3::new(2.0, 10.0 + 1.5 / 16.0, 0.5);
+        assert_eq!(carpet_layer_aimed(&side, eye, Vec3::NEG_X), Some(1));
+        let top = Hit {
+            normal: [0, 1, 0],
+            ..side
+        };
+        assert_eq!(carpet_layer_aimed(&top, eye, Vec3::NEG_X), Some(2));
+        let (lo, hi) = carpet_layer_box([0, 10, 0], 1);
+        assert_eq!((lo[1], hi[1]), (10.0 + 1.0 / 16.0, 10.0 + 2.0 / 16.0));
+        let (new, layers, gone) = carpet_without(&w, [0, 10, 0], 1).unwrap();
+        assert_eq!((layers.clone(), gone), (vec![5, 2], 1));
+        assert_eq!(Layers::of(new), Some(Layers::Carpet { n: 2, kind: 2 }));
+        w.set(0, 10, 0, new);
+        w.set_carpet_layers([0, 10, 0], &layers);
+        assert_eq!(w.carpet_layers([0, 10, 0]), Some(vec![5, 2]));
+        let (one, rest, _) = carpet_without(&w, [0, 10, 0], 1).unwrap();
+        assert_eq!(rest, vec![5]);
+        assert_eq!(Layers::of(one), Some(Layers::Carpet { n: 1, kind: 5 }));
+        // Un tapis seul, ou autre chose : pas de couche à viser.
+        let single = Hit {
+            id: one,
+            ..side
+        };
+        assert_eq!(carpet_layer_aimed(&single, eye, Vec3::NEG_X), None);
     }
 }
 
