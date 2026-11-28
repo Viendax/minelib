@@ -5483,10 +5483,11 @@ impl Session {
                 }
             }
             // Une torche cassée rend une torche ordinaire : le sel restant est perdu.
+            // (v368) Un muret couché rend un muret (debout).
             let item = if hit.id.is_torch() {
                 Item::Torch(None)
             } else {
-                head.unwrap_or(Item::Block(hit.id))
+                head.unwrap_or(Item::Block(minelib_world::registry::standing_wall(hit.id)))
             };
             // (v283) Neige fine, tapis : la pile part entière et rend chacune de ses couches.
             let drops = layer_drops(&self.world, hit.block, hit.id).unwrap_or_else(|| vec![(item, 1)]);
@@ -5617,6 +5618,25 @@ impl Session {
                 == Some(minelib_world::registry::Layers::Snow(1));
             let [x, y, z] = if thin_snow { hit.block } else { hit.adjacent() };
             let free = thin_snow || !self.world.get(x, y, z).is_targetable();
+            // (v368) « Les murets doivent pouvoir se poser horizontalement vers un mur », « couchés,
+            // centrés sur le bloc du mur sur lequel on a cliqué » : contre le côté d'un bloc, le
+            // muret se couche dans l'axe de la face visée, au milieu de sa case, donc en face du
+            // milieu du bloc cliqué, où qu'on ait cliqué sur la face. Debout comme avant sur le
+            // dessus ou le dessous d'un bloc, contre un poteau (muret, clôture, vitre : on
+            // prolonge la ligne), ou en tenant Maj.
+            if let Some(Item::Block(b)) = self.inventory.selected_item() {
+                let sneaking = keys.held(input, Action::Sneak);
+                // (Debout avec un muret debout en main : la pose ordinaire, plus bas.)
+                let id = wall_placement(b, hit.normal, hit.id, sneaking, thin_snow);
+                if let Some(id) = id.filter(|&id| id != b) {
+                    if free && !self.player.overlaps_block([x, y, z]) {
+                        self.dirty.extend(self.world.set(x, y, z, id));
+                        self.use_selected();
+                    }
+                    self.place_cooldown = 0.22;
+                    return;
+                }
+            }
             // Bûche contre un mur : couchée, dans l'axe de la face visée (comme Minecraft).
             if let Some(Item::Block(b)) = self.inventory.selected_item() {
                 let key = &b.def().key;
@@ -5747,8 +5767,10 @@ impl Session {
                 };
                 Item::Block(one.block().unwrap_or(hit.id))
             } else {
-                // (v281) Une dalle ou un escalier retiré (déjà posé) : son bloc plein.
-                Item::Block(minelib_world::registry::retired_shape_base(hit.id).unwrap_or(hit.id))
+                // (v281) Une dalle ou un escalier retiré (déjà posé) : son bloc plein. (v368) Un
+                // muret couché : le muret.
+                let id = minelib_world::registry::standing_wall(hit.id);
+                Item::Block(minelib_world::registry::retired_shape_base(id).unwrap_or(id))
             };
             self.give_picked(wanted);
         }
@@ -5880,35 +5902,8 @@ impl Session {
     }
 
     fn give_picked(&mut self, wanted: Item) {
-        if let Some(i) = self.inventory.slots[..inventory::HOTBAR]
-            .iter()
-            .position(|s| s.is_some_and(|s| s.item == wanted))
-        {
-            self.inventory.select(i);
-            // (v358) « Clic molette sur un bloc en créatif : un objet, pas 64 » : la pile déjà
-            // dans la barre (une seule, d'un /give ou de la survie) remonte à 64.
-            if self.game.mode == GameMode::Creative {
-                if let Some(s) = self.inventory.slots[i].as_mut() {
-                    s.count = s.count.max(64);
-                }
-            }
-        } else if self.game.mode == GameMode::Creative {
-            // Emplacement vide de la barre s'il y en a un, sinon celui en main. (v247) Jamais
-            // par-dessus la Foudre de Zeus (« j'ai réussi à supprimer la foudre en copiant un
-            // bloc avec le clic molette ») : la case suivante de la barre qui ne la tient pas.
-            let inv = &self.inventory;
-            let Some(slot) = (0..inventory::HOTBAR)
-                .find(|&i| inv.slots[i].is_none())
-                .or_else(|| inv.replaceable_slot())
-            else {
-                return;
-            };
-            self.inventory.slots[slot] = Some(inventory::Stack {
-                item: wanted,
-                count: 64,
-            });
-            self.inventory.select(slot);
-        }
+        let creative = self.game.mode == GameMode::Creative;
+        give_picked_to(&mut self.inventory, wanted, creative);
     }
 
     /// Objet posé : retiré de la main, sauf en créatif (réserve illimitée).
@@ -15292,6 +15287,63 @@ fn slab_placement(
 
 /// Escalier à poser : la marche haute du côté où l'on regarde (le bas vers soi), à
 /// l'envers posé au plafond ou sur la moitié haute d'un côté. `None` : pas un escalier.
+/// « Copier le bloc » (clic molette) : `wanted` passe en main. Déjà dans la barre : cette case
+/// est prise. Sinon, en créatif seulement, il y est créé (une case vide, sinon celle en main,
+/// jamais celle de la Foudre de Zeus), (v368) un seul objet.
+fn give_picked_to(bag: &mut inventory::Inventory, wanted: Item, creative: bool) {
+    if let Some(i) = bag.slots[..inventory::HOTBAR]
+        .iter()
+        .position(|s| s.is_some_and(|s| s.item == wanted))
+    {
+        bag.select(i);
+    } else if creative {
+        // Emplacement vide de la barre s'il y en a un, sinon celui en main. (v247) Jamais
+        // par-dessus la Foudre de Zeus (« j'ai réussi à supprimer la foudre en copiant un
+        // bloc avec le clic molette ») : la case suivante de la barre qui ne la tient pas.
+        let inv = &*bag;
+        let Some(slot) = (0..inventory::HOTBAR)
+            .find(|&i| inv.slots[i].is_none())
+            .or_else(|| inv.replaceable_slot())
+        else {
+            return;
+        };
+        // (v368) « Clic molette sur un bloc en créatif : un objet, pas 64 », « un seul
+        // exemplaire en main » : un objet (la v358 en donnait 64 et remontait à 64 une
+        // pile déjà dans la barre, à l'envers de la demande). Une pile déjà dans la barre
+        // est seulement prise en main, telle quelle.
+        bag.slots[slot] = Some(inventory::Stack {
+            item: wanted,
+            count: 1,
+        });
+        bag.select(slot);
+    }
+}
+
+/// (v368) Le muret à poser avec `held` en main (`None` : pas un muret), contre la face de
+/// normale `normal` du bloc `on` : couché dans l'axe de la face s'il s'agit d'un côté, debout
+/// sur le dessus ou le dessous, contre un poteau (on prolonge la ligne), en tenant Maj
+/// (`sneaking`), ou à la place d'une neige fine (`thin_snow`). Un muret couché en main (copié
+/// d'un muret couché) se pose comme un muret.
+fn wall_placement(
+    held: BlockId,
+    normal: [i32; 3],
+    on: BlockId,
+    sneaking: bool,
+    thin_snow: bool,
+) -> Option<BlockId> {
+    use minelib_world::registry::{lying_wall, standing_wall, PostKind, Shape};
+    let wall = standing_wall(held);
+    if !matches!(wall.def().shape, Shape::Post(PostKind::Wall)) {
+        return None;
+    }
+    let side = normal[1] == 0 && !thin_snow;
+    let on_post = matches!(on.def().shape, Shape::Post(_));
+    if !side || on_post || sneaking {
+        return Some(wall);
+    }
+    lying_wall(wall, if normal[0] != 0 { 1 } else { 2 }).or(Some(wall))
+}
+
 fn stairs_placement(hit: &Hit, item: BlockId, look: Vec3, point: Vec3) -> Option<BlockId> {
     let key = &item.def().key;
     let rest = key.strip_prefix("stairs:")?;
@@ -17018,6 +17070,64 @@ mod name_tests {
 #[cfg(test)]
 mod stairs_tests {
     use super::*;
+
+    /// (v368) Clic molette en créatif : un seul objet en main, pas 64 ; une pile déjà dans la
+    /// barre est prise telle quelle ; en survie, rien n'est créé.
+    #[test]
+    fn creative_pick_gives_one_item() {
+        use crate::inventory::{Inventory, Stack};
+        let stone = Item::Block(BlockId::STONE);
+        let dirt = Item::Block(BlockId::DIRT);
+        let mut inv = Inventory::empty();
+        give_picked_to(&mut inv, stone, true);
+        let held = inv.slots[inv.selected].unwrap();
+        assert_eq!((held.item, held.count), (stone, 1));
+        // Déjà dans la barre (une pile de 12) : prise en main, telle quelle.
+        inv.slots[5] = Some(Stack { item: dirt, count: 12 });
+        give_picked_to(&mut inv, dirt, true);
+        assert_eq!(inv.selected, 5);
+        assert_eq!(inv.slots[5].unwrap().count, 12);
+        // En survie : seulement choisie si elle est dans la barre, jamais créée.
+        let mut surv = Inventory::empty();
+        give_picked_to(&mut surv, stone, false);
+        assert!(surv.slots.iter().all(|s| s.is_none()));
+    }
+
+    /// (v368) Contre le côté d'un mur, le muret se couche dans l'axe de la face visée ;
+    /// debout sur le dessus, contre un poteau, en tenant Maj ; un muret couché en main se pose
+    /// comme un muret ; rien pour un autre bloc.
+    #[test]
+    fn walls_lie_against_the_side_of_a_wall() {
+        use minelib_world::registry::{lying_wall, lying_wall_axis, registry};
+        let reg = registry();
+        let wall = reg.by_key("wall_cobblestone").unwrap();
+        let stone = BlockId::STONE;
+        let fence = reg.by_key("fence_oak").unwrap();
+        let x = lying_wall(wall, 1).unwrap();
+        let z = lying_wall(wall, 2).unwrap();
+        for n in [[1, 0, 0], [-1, 0, 0]] {
+            assert_eq!(wall_placement(wall, n, stone, false, false), Some(x));
+        }
+        for n in [[0, 0, 1], [0, 0, -1]] {
+            assert_eq!(wall_placement(wall, n, stone, false, false), Some(z));
+        }
+        assert_eq!(lying_wall_axis(x), Some(1));
+        // Debout : dessus, dessous, contre un poteau (muret, clôture), Maj, neige fine.
+        assert_eq!(wall_placement(wall, [0, 1, 0], stone, false, false), Some(wall));
+        assert_eq!(wall_placement(wall, [0, -1, 0], stone, false, false), Some(wall));
+        assert_eq!(wall_placement(wall, [1, 0, 0], wall, false, false), Some(wall));
+        assert_eq!(wall_placement(wall, [0, 0, 1], fence, false, false), Some(wall));
+        assert_eq!(wall_placement(wall, [1, 0, 0], stone, true, false), Some(wall));
+        assert_eq!(wall_placement(wall, [1, 0, 0], stone, false, true), Some(wall));
+        // Contre un muret couché : couché aussi (au bout, on prolonge la poutre).
+        assert_eq!(wall_placement(wall, [1, 0, 0], x, false, false), Some(x));
+        // Un muret couché en main : comme le muret.
+        assert_eq!(wall_placement(z, [0, 1, 0], stone, false, false), Some(wall));
+        assert_eq!(wall_placement(z, [1, 0, 0], stone, false, false), Some(x));
+        // Un autre bloc : la pose ordinaire.
+        assert_eq!(wall_placement(stone, [1, 0, 0], stone, false, false), None);
+        assert_eq!(wall_placement(fence, [1, 0, 0], stone, false, false), None);
+    }
 
     #[test]
     fn stairs_face_the_player_and_flip_on_ceilings_and_high_halves() {

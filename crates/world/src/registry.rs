@@ -1946,8 +1946,103 @@ fn build() -> Registry {
     recent_blocks(&mut b);
     // (v283) Piles de tapis : à la fin aussi.
     carpet_stacks(&mut b);
+    // (v368) Murets couchés : à la fin aussi.
+    lying_walls(&mut b);
     b.r
 }
+
+/// (v368) « Les murets doivent pouvoir se poser horizontalement vers un mur […] couchés,
+/// centrés sur le bloc du mur sur lequel on a cliqué pour les poser » : chaque muret a deux
+/// variantes couchées, `…:x` et `…:z`, une poutre de 8 × 8 pixels au milieu de sa case, sur
+/// toute sa longueur, le long de X ou de Z (comme le poteau du muret debout, couché). Même nom,
+/// mêmes textures ; elles rendent le muret debout (cassées, copiées).
+fn lying_walls(b: &mut Builder) {
+    let walls: Vec<usize> = (0..b.r.defs.len())
+        .filter(|&i| matches!(b.r.defs[i].shape, Shape::Post(PostKind::Wall)))
+        .collect();
+    for i in walls {
+        let base = b.r.defs[i].clone();
+        for (axis, min, max) in [
+            ("x", [0u8, 4, 4], [16u8, 12, 12]),
+            ("z", [4, 4, 0], [12, 12, 16]),
+        ] {
+            let key = format!("{}:{axis}", base.key);
+            let id = b.r.defs.len() as u16;
+            b.r.defs.push(BlockDef {
+                key: key.clone(),
+                shape: Shape::Box { min, max },
+                full: false,
+                ..base.clone()
+            });
+            b.r.keys.insert(key, id);
+        }
+    }
+}
+
+/// (v368) Muret couché : son axe (1 le long de X, 2 le long de Z) ; `None` pour tout autre
+/// bloc.
+pub fn lying_wall_axis(id: BlockId) -> Option<u8> {
+    lying_wall_table().0.get(id.0 as usize).copied().flatten().map(|(axis, _)| axis)
+}
+
+/// (v368) Le muret debout d'un muret couché ; tout autre bloc reste lui-même.
+pub fn standing_wall(id: BlockId) -> BlockId {
+    lying_wall_table()
+        .0
+        .get(id.0 as usize)
+        .copied()
+        .flatten()
+        .map_or(id, |(_, base)| base)
+}
+
+/// (v368) Le muret `wall` (debout ou couché) couché le long de l'axe `axis` (1 X, 2 Z) ;
+/// `None` si `wall` n'est pas un muret.
+pub fn lying_wall(wall: BlockId, axis: u8) -> Option<BlockId> {
+    let base = standing_wall(wall);
+    lying_wall_table().1.get(&(base, axis)).copied()
+}
+
+/// (v368) Pour chaque bloc : (axe, muret debout) s'il est un muret couché ; et les murets
+/// couchés de chaque muret debout.
+#[allow(clippy::type_complexity)]
+fn lying_wall_table() -> &'static (Vec<Option<(u8, BlockId)>>, HashMap<(BlockId, u8), BlockId>) {
+    static T: OnceLock<(Vec<Option<(u8, BlockId)>>, HashMap<(BlockId, u8), BlockId>)> =
+        OnceLock::new();
+    T.get_or_init(|| {
+        let reg = registry();
+        let mut of = vec![None; reg.defs.len()];
+        let mut back = HashMap::new();
+        for (i, d) in reg.defs.iter().enumerate() {
+            let Some((base, axis)) = d.key.rsplit_once(':') else {
+                continue;
+            };
+            let axis = match axis {
+                "x" => 1u8,
+                "z" => 2,
+                _ => continue,
+            };
+            let Some(&b) = reg.keys.get(base) else {
+                continue;
+            };
+            if !matches!(reg.defs[b as usize].shape, Shape::Post(PostKind::Wall))
+                || !matches!(d.shape, Shape::Box { .. })
+            {
+                continue;
+            }
+            of[i] = Some((axis, BlockId(b)));
+            back.insert((BlockId(b), axis), BlockId(i as u16));
+        }
+        (of, back)
+    })
+}
+
+/// (v368) Cases de la palette du raytracing qui montrent les murets couchés (le long de X,
+/// puis de Z) : leurs blocs (`reserved31`, `barrier`) ne sont jamais dans la grille (ni
+/// dessinés ni tracés, voir `minelib_render::rt::traced`), la palette y met la poutre couchée
+/// (`rt::upload_palette`). Les murets couchés viennent après le 4096ᵉ bloc et aucun bloc d'avant
+/// n'a leur forme : sans ces cases, les ombres des lumières et les reflets passeraient au
+/// travers. Leur texture y est celle du muret de pierre (comme les piles de tapis, `rt_stand_in`).
+pub const LYING_WALL_RT: [&str; 2] = ["reserved31", "barrier"];
 
 /// (v283) Sortes de tapis : les 16 teintures (`DYES`), puis la mousse et la mousse pâle. Leur
 /// numéro sert de couleur aux couches d'une pile (`Layers::Carpet`, `World::carpet_layers`).
@@ -2087,6 +2182,11 @@ pub const RT_IDS: usize = 4096;
 pub fn rt_stand_in(id: BlockId) -> BlockId {
     if (id.0 as usize) < RT_IDS {
         return id;
+    }
+    // (v368) Muret couché : la case de la palette réservée à sa forme.
+    if let Some(axis) = lying_wall_axis(id) {
+        let key = LYING_WALL_RT[usize::from(axis - 1)];
+        return registry().by_key(key).unwrap_or(BlockId::AIR);
     }
     static T: OnceLock<Vec<BlockId>> = OnceLock::new();
     let t = T.get_or_init(|| {
@@ -4307,6 +4407,56 @@ mod tests {
 }
 
 #[cfg(test)]
+mod lying_wall_tests {
+    use super::*;
+
+    #[test]
+    fn every_wall_lies_along_x_or_z_and_stands_back_up() {
+        let reg = registry();
+        let walls: Vec<BlockId> = (0..reg.defs.len())
+            .map(|i| BlockId(i as u16))
+            .filter(|id| matches!(id.def().shape, Shape::Post(PostKind::Wall)))
+            .collect();
+        assert!(walls.len() >= 20, "{} murets", walls.len());
+        for &w in &walls {
+            assert_eq!(lying_wall_axis(w), None);
+            assert_eq!(standing_wall(w), w);
+            for axis in [1u8, 2] {
+                let l = lying_wall(w, axis).unwrap_or_else(|| panic!("{}", w.def().key));
+                let d = l.def();
+                assert_eq!(lying_wall_axis(l), Some(axis));
+                assert_eq!(standing_wall(l), w);
+                assert_eq!(lying_wall(l, 3 - axis), lying_wall(w, 3 - axis));
+                assert_eq!((d.name.as_str(), d.tex), (w.def().name.as_str(), w.def().tex));
+                assert!(d.solid && !d.full && d.target);
+                // Centré dans sa case, sur toute sa longueur.
+                let b = d.boxes();
+                let want = if axis == 1 {
+                    ([0, 4, 4], [16, 12, 12])
+                } else {
+                    ([4, 4, 0], [12, 12, 16])
+                };
+                assert_eq!(b, vec![want], "{}", d.key);
+                // Après tous les blocs d'avant : leurs numéros ne changent pas.
+                assert!(l.0 as usize >= RT_IDS);
+            }
+        }
+        // Rien d'autre n'est un muret couché (bûches, paratonnerre couchés…).
+        for k in ["log_oak:x", "lightning_rod:z", "stone"] {
+            let id = reg.by_key(k).unwrap();
+            assert_eq!(lying_wall_axis(id), None, "{k}");
+            assert_eq!(standing_wall(id), id);
+            assert_eq!(lying_wall(id, 1), None);
+        }
+        // Les cases du raytracing réservées : jamais posées, jamais visibles.
+        for k in LYING_WALL_RT {
+            let d = reg.by_key(k).unwrap().def();
+            assert!(matches!(d.shape, Shape::Air | Shape::Invisible), "{k}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod count_tests {
     #[test]
     fn registry_fits_the_raytracing_palette() {
@@ -4323,6 +4473,12 @@ mod count_tests {
                 "{} sans bloc pour le raytracing",
                 reg.defs[i].key
             );
+            // (v368) Murets couchés : leur case réservée (la palette y met leur forme, voir
+            // `minelib_render::rt`).
+            if let Some(axis) = super::lying_wall_axis(id) {
+                assert_eq!(s.def().key, super::LYING_WALL_RT[usize::from(axis - 1)]);
+                continue;
+            }
             assert_eq!(s.def().boxes(), id.def().boxes(), "{}", reg.defs[i].key);
             assert_eq!(s.def().solid, id.def().solid);
         }
@@ -4343,3 +4499,4 @@ mod dump_keys {
         }
     }
 }
+

@@ -2,7 +2,7 @@
 //! joueur (texture 3D d'identifiants) et, pour chaque bloc, ses couches de texture.
 //! Les surfaces réfléchissantes y lancent un rayon, case par case, depuis le shader.
 
-use minelib_world::registry::{post_arms, registry, BlockDef, PostKind, Shape};
+use minelib_world::registry::{post_arms, registry, BlockDef, PostKind, Shape, LYING_WALL_RT};
 
 use crate::textures::BlockTextures;
 
@@ -113,33 +113,7 @@ impl Voxels {
     /// Couches de texture de chaque bloc (dessus, côtés, dessous) : le rayon touché lit la
     /// vraie texture du bloc.
     pub fn upload_palette(&self, queue: &wgpu::Queue, _tex: &BlockTextures) {
-        let reg = registry();
-        let mut data = vec![0u16; (PALETTE_W * 4) as usize];
-        for (i, def) in reg.defs.iter().enumerate().take(PALETTE as usize) {
-            data[i * 4] = def.tex[0];
-            data[i * 4 + 1] = def.tex[1];
-            data[i * 4 + 2] = def.tex[2];
-            // w : bit 0 = bloc lumineux, bits 4..7 = reflet, bits 8..10 = torche (1 droite,
-            // 2..5 murale contre le mur 0, 1, 4, 5).
-            let torch: u16 = match def.shape {
-                Shape::Torch => 1,
-                Shape::WallTorch(0) => 2,
-                Shape::WallTorch(1) => 3,
-                Shape::WallTorch(4) => 4,
-                Shape::WallTorch(_) => 5,
-                _ => 0,
-            };
-            let glow = (def.light.is_some() && torch == 0) as u16;
-            // (v251) Bit 11 : verre (voir `glass`) : les cartes d'ombre teintent la lumière
-            // qui le traverse ; les reflets et les rayons le traversent.
-            data[i * 4 + 3] = glow
-                | (def.reflect.min(15) as u16) << 4
-                | torch << 8
-                | (glass(def) as u16) << 11;
-            let shape = shape_texel(def);
-            let j = (PALETTE as usize + i) * 4;
-            data[j..j + 4].copy_from_slice(&shape);
-        }
+        let data = palette_data();
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.palette,
@@ -238,6 +212,56 @@ pub fn shape_texel(def: &BlockDef) -> [u16; 4] {
 /// dans le shader, voir `shape_texel`), torches et plantes en croix (elles font de l'ombre
 /// aux lumières de l'éditeur ; les reflets les traversent) ; pas les blocs translucides,
 /// (v251) sauf le verre (`glass`), qui teinte la lumière des lumières de l'éditeur.
+/// La palette du raytracing : couleurs de chaque bloc (4 × u16), puis leurs formes.
+pub fn palette_data() -> Vec<u16> {
+    let reg = registry();
+    let mut data = vec![0u16; (PALETTE_W * 4) as usize];
+    for (i, def) in reg.defs.iter().enumerate().take(PALETTE as usize) {
+        put_palette(&mut data, i, def);
+    }
+    // (v368) Murets couchés (après le 4096ᵉ bloc, d'une forme qu'aucun bloc d'avant n'a) :
+    // leurs cases réservées (`LYING_WALL_RT`, jamais dans la grille) prennent leur poutre,
+    // avec la texture du muret de pierre (voir `rt_stand_in`).
+    for (slot, axis) in LYING_WALL_RT.iter().zip([1u8, 2]) {
+        let Some(at) = reg.by_key(slot).filter(|b| (b.0 as u32) < PALETTE) else {
+            continue;
+        };
+        let Some(wall) = reg
+            .by_key("wall_cobblestone")
+            .and_then(|w| minelib_world::registry::lying_wall(w, axis))
+        else {
+            continue;
+        };
+        put_palette(&mut data, at.0 as usize, wall.def());
+    }
+    data
+}
+
+/// La case `i` de la palette (couleurs, puis forme à `PALETTE + i`) pour le bloc `def`.
+fn put_palette(data: &mut [u16], i: usize, def: &BlockDef) {
+    data[i * 4] = def.tex[0];
+    data[i * 4 + 1] = def.tex[1];
+    data[i * 4 + 2] = def.tex[2];
+    // w : bit 0 = bloc lumineux, bits 4..7 = reflet, bits 8..10 = torche (1 droite,
+    // 2..5 murale contre le mur 0, 1, 4, 5).
+    let torch: u16 = match def.shape {
+        Shape::Torch => 1,
+        Shape::WallTorch(0) => 2,
+        Shape::WallTorch(1) => 3,
+        Shape::WallTorch(4) => 4,
+        Shape::WallTorch(_) => 5,
+        _ => 0,
+    };
+    let glow = (def.light.is_some() && torch == 0) as u16;
+    // (v251) Bit 11 : verre (voir `glass`) : les cartes d'ombre teintent la lumière
+    // qui le traverse ; les reflets et les rayons le traversent.
+    data[i * 4 + 3] =
+        glow | (def.reflect.min(15) as u16) << 4 | torch << 8 | (glass(def) as u16) << 11;
+    let shape = shape_texel(def);
+    let j = (PALETTE as usize + i) * 4;
+    data[j..j + 4].copy_from_slice(&shape);
+}
+
 pub fn traced(def: &minelib_world::registry::BlockDef) -> bool {
     (matches!(
         def.shape,
@@ -324,6 +348,38 @@ impl RtQuality {
 
 #[cfg(test)]
 mod tests {
+    /// (v368) Les murets couchés sont dans la grille sous leurs cases réservées, jamais
+    /// occupées par leurs propres blocs, et la palette y a leur forme exacte : les ombres des
+    /// lumières et les reflets les voient comme le maillage.
+    #[test]
+    fn lying_walls_have_their_shape_in_the_palette() {
+        use minelib_world::registry::{lying_wall, rt_stand_in};
+        let reg = registry();
+        let data = palette_data();
+        let shape_at = |i: usize| {
+            let j = (PALETTE as usize + i) * 4;
+            [data[j], data[j + 1], data[j + 2], data[j + 3]]
+        };
+        for k in LYING_WALL_RT {
+            assert!(!traced(reg.by_key(k).unwrap().def()), "{k} serait dans la grille");
+        }
+        for (i, d) in reg.defs.iter().enumerate() {
+            if !matches!(d.shape, Shape::Post(PostKind::Wall)) {
+                continue;
+            }
+            for axis in [1u8, 2] {
+                let l = lying_wall(minelib_world::BlockId(i as u16), axis).unwrap();
+                assert!(traced(l.def()), "{}", l.def().key);
+                let slot = rt_stand_in(l).0 as usize;
+                assert!(slot < PALETTE as usize);
+                assert_eq!(shape_at(slot), shape_texel(l.def()), "{}", l.def().key);
+            }
+        }
+        // Les autres blocs gardent leur case.
+        let stone = reg.by_key("stone").unwrap().0 as usize;
+        assert_eq!(shape_at(stone), shape_texel(reg.by_key("stone").unwrap().def()));
+    }
+
     #[test]
     fn raytracing_quality_drops_on_gpu_spikes_and_recovers_slowly() {
         let mut q = super::RtQuality::default();
@@ -416,3 +472,4 @@ mod tests {
         }
     }
 }
+
