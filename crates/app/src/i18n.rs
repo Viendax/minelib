@@ -993,15 +993,6 @@ const TABLE: &[[&str; 7]] = &[
         "Elke fakkel en elk lichtgevend blok is een puntlicht zoals die van de editor: de instellingen, voor alle gelijk.",
     ],
     [
-        "Un gobo se projette dans un faisceau de moins de 180° : réduis l'angle du faisceau (onglet Base).",
-        "A gobo is projected in a beam narrower than 180°: reduce the beam angle (Base tab).",
-        "Un gobo se proyecta en un haz de menos de 180°: reduce el ángulo del haz (pestaña Base).",
-        "Ein Gobo wird in einem Strahl von weniger als 180° projiziert: Verringere den Abstrahlwinkel (Reiter Basis).",
-        "Un gobo si proietta in un fascio di meno di 180°: riduci l'angolo del fascio (scheda Base).",
-        "Um gobo projeta-se num feixe de menos de 180°: reduz o ângulo do feixe (separador Base).",
-        "Een gobo wordt geprojecteerd in een bundel van minder dan 180°: verklein de stralingshoek (tabblad Basis).",
-    ],
-    [
         "Dupliquer",
         "Duplicate",
         "Duplicar",

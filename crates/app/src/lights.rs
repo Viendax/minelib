@@ -1,7 +1,12 @@
 //! Lumières placées par le joueur (éditeur de lumières, touche L) : lumières ponctuelles et
 //! projecteurs, enregistrées avec chaque monde (`lumieres.json` dans son dossier), réglages
-//! généraux (`.minelib/lumieres.txt`), gobos (motifs fournis et images du dossier
-//! `.minelib/gobos`) et lumières automatiques sur les blocs lumineux.
+//! généraux (`.minelib/lumieres.txt`) et lumières automatiques sur les blocs lumineux.
+//!
+//! (v367) « Enlève le gobo » : plus de motif projeté par un projecteur (ni onglet, ni dossier
+//! `.minelib/gobos` relu, ni image envoyée à la carte graphique). Les champs `gobo…` d'une
+//! lumière restent dans le fichier, lus et écrits tels quels mais sans effet : le texte d'une
+//! lumière d'avant ne change pas (ni la signature d'une carte), et un jeu d'avant les lit
+//! encore.
 //!
 //! Version Minelib d'IRLights (mod Minecraft de qualet, licence MIT) : mêmes réglages et
 //! mêmes valeurs par défaut (voir `minelib_render::DynLight` pour le rendu).
@@ -16,7 +21,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use glam::Vec3;
-use minelib_render::{DynKind, DynLight, DynSettings, GoboImage};
+use minelib_render::{DynKind, DynLight, DynSettings};
 use minelib_world::World;
 use serde::{Deserialize, Serialize};
 
@@ -50,8 +55,6 @@ pub fn used_recently(root: &Path) -> bool {
         .and_then(|t| t.trim().parse::<u64>().ok())
         .is_some_and(|t| unix_now().saturating_sub(t) < USED_FOR_S)
 }
-/// Dossier des images de gobos du joueur (dans `.minelib`).
-pub const GOBO_DIR: &str = "gobos";
 /// Lumières placées au plus dans un monde. (v224) 1024 (192 avant) : seules les plus
 /// proches sont chargées (`LOADED_MAX`, à `LOADED_DIST` blocs au plus).
 pub const MAX_PLACED: usize = 1024;
@@ -72,9 +75,6 @@ pub const ANGLE_ALL: f32 = 360.0;
 /// (v365) Le plus large faisceau d'un projecteur (degrés) ; au-delà, c'est une lumière
 /// ponctuelle.
 pub const ANGLE_MAX: f32 = 359.0;
-/// (v365) Le plus large faisceau qui porte un gobo (degrés) : un motif se projette devant la
-/// lumière, pas derrière elle.
-pub const GOBO_MAX_ANGLE: f32 = 179.0;
 
 /// (v251) Boule de lumière d'une lumière ponctuelle, à dessiner (`Lights::balls`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -95,8 +95,8 @@ pub struct Ball {
 ///
 /// (v365) Une seule lumière, deux réglages de départ. Les deux sortes passent par le même
 /// calcul (même fenêtre de portée, même éclairage des surfaces, mêmes ombres, mêmes rayons) ;
-/// un projecteur a en plus un faisceau (un angle, un bord doux, un gobo s'il fait moins de
-/// 180°), une lumière ponctuelle est le même faisceau ouvert à 360°. L'une devient l'autre
+/// un projecteur a en plus un faisceau (un angle, un bord doux), une lumière ponctuelle est
+/// le même faisceau ouvert à 360°. L'une devient l'autre
 /// (`PlacedLight::set_kind`, `set_beam_angle`) en gardant tout le reste. Le fichier ne change
 /// pas (`sorte`, `rayon` pour l'une, `portee` pour l'autre).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,7 +168,8 @@ pub struct PlacedLight {
     pub entities_only: bool,
     #[serde(rename = "blocs_seulement")]
     pub blocks_only: bool,
-    /// Gobo (projecteur) : nom du motif ("" : aucun), rotation (degrés), échelle, inversé.
+    /// (v367) Plus utilisés (« enlève le gobo ») : l'ancien motif d'un projecteur, sa
+    /// rotation, son échelle, inversé. Gardés dans le fichier tels quels (voir l'en-tête).
     pub gobo: String,
     pub gobo_rotation: f32,
     pub gobo_echelle: f32,
@@ -382,18 +383,13 @@ impl PlacedLight {
         })
     }
 
-    /// (v365) Porte-t-elle un gobo ? Un projecteur de moins de 180°.
-    pub fn takes_gobo(&self) -> bool {
-        self.kind == Kind::Spot && self.angle <= GOBO_MAX_ANGLE
-    }
-
     /// Angle intérieur du cône (pleine lumière) : l'angle moins la douceur du bord.
     pub fn inner_angle(&self) -> f32 {
         (self.angle - self.edge).max(1.0).min(self.angle)
     }
 
-    /// Lumière pour le rendu ; `gobo` : couche du motif nommé, s'il existe.
-    pub fn to_dyn(&self, gobo: Option<u32>) -> DynLight {
+    /// Lumière pour le rendu. (v367) Sans gobo.
+    pub fn to_dyn(&self) -> DynLight {
         let lin = self.color.map(|c| c.clamp(0.0, 1.0).powf(2.2));
         DynLight {
             id: self.id,
@@ -418,10 +414,7 @@ impl PlacedLight {
             density: self.density,
             anisotropy: self.anisotropy,
             beam_fade: self.beam_fade,
-            gobo: if self.takes_gobo() { gobo } else { None },
-            gobo_rotation: self.gobo_rotation.to_radians(),
-            gobo_scale: self.gobo_echelle,
-            gobo_invert: self.gobo_inverse,
+            ..Default::default()
         }
     }
 }
@@ -839,180 +832,6 @@ pub fn apply_style(r: &mut DynSettings, i: usize) {
     }
 }
 
-// ---------------------------------------------------------------- gobos
-
-/// Un motif de gobo : fourni par le jeu ou image du dossier du joueur.
-pub struct Gobo {
-    pub name: String,
-    pub builtin: bool,
-    pub image: GoboImage,
-}
-
-/// Motifs fournis : (nom, dessin).
-const BUILTIN: [&str; 10] = [
-    "Fenêtre",
-    "Stores",
-    "Feuillage",
-    "Grille",
-    "Barreaux",
-    "Étoile",
-    "Anneaux",
-    "Points",
-    "Vitrail",
-    "Rond doux",
-];
-
-/// Dessine le motif fourni `k` (blanc : la lumière passe).
-fn builtin_gobo(k: usize) -> GoboImage {
-    const S: usize = 256;
-    let mut luma = vec![0u8; S * S];
-    let hash = |x: i32, y: i32| -> f32 {
-        let mut h = (x as u32).wrapping_mul(0x9e37_79b9) ^ (y as u32).wrapping_mul(0x85eb_ca6b);
-        h = (h ^ (h >> 15)).wrapping_mul(0x2c1b_3c6d);
-        h ^= h >> 12;
-        (h & 0xffff) as f32 / 65535.0
-    };
-    let noise = |x: f32, y: f32| -> f32 {
-        let (ix, iy) = (x.floor() as i32, y.floor() as i32);
-        let (fx, fy) = (x - x.floor(), y - y.floor());
-        let s = |t: f32| t * t * (3.0 - 2.0 * t);
-        let (ux, uy) = (s(fx), s(fy));
-        let a = hash(ix, iy) + (hash(ix + 1, iy) - hash(ix, iy)) * ux;
-        let b = hash(ix, iy + 1) + (hash(ix + 1, iy + 1) - hash(ix, iy + 1)) * ux;
-        a + (b - a) * uy
-    };
-    // Cellules du vitrail : 18 germes.
-    let seeds: Vec<(f32, f32)> = (0..18)
-        .map(|i| (hash(i, 7) * S as f32, hash(i, 13) * S as f32))
-        .collect();
-    for y in 0..S {
-        for x in 0..S {
-            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-            let (u, v) = (fx / S as f32 * 2.0 - 1.0, fy / S as f32 * 2.0 - 1.0);
-            let r = (u * u + v * v).sqrt();
-            let a = v.atan2(u);
-            let on = |b: bool| if b { 1.0 } else { 0.0 };
-            let val: f32 = match k {
-                // Fenêtre : quatre carreaux dans un cadre.
-                0 => {
-                    let m = 22.0;
-                    let bar = 10.0;
-                    let inside = fx > m && fx < S as f32 - m && fy > m && fy < S as f32 - m;
-                    let mid = (fx - S as f32 / 2.0).abs() < bar / 2.0
-                        || (fy - S as f32 / 2.0).abs() < bar / 2.0;
-                    on(inside && !mid)
-                }
-                // Stores : lames horizontales.
-                1 => on((fy / 24.0).fract() > 0.38),
-                // Feuillage : taches de lumière entre les feuilles.
-                2 => {
-                    let n = noise(fx / 22.0, fy / 22.0) * 0.6
-                        + noise(fx / 9.0 + 17.0, fy / 9.0 + 3.0) * 0.4;
-                    ((n - 0.52) * 9.0).clamp(0.0, 1.0)
-                }
-                // Grille : carreaux séparés par des traits.
-                3 => on((fx / 32.0).fract() > 0.14 && (fy / 32.0).fract() > 0.14),
-                // Barreaux : traits verticaux.
-                4 => on((fx / 36.0).fract() > 0.22),
-                // Étoile à cinq branches.
-                5 => {
-                    let k5 = (a + std::f32::consts::FRAC_PI_2)
-                        .rem_euclid(std::f32::consts::TAU / 5.0)
-                        / (std::f32::consts::TAU / 5.0);
-                    let edge = 0.42 + 0.48 * (1.0 - (k5 * 2.0 - 1.0).abs());
-                    on(r < edge * 0.95)
-                }
-                // Anneaux concentriques.
-                6 => on((r * 6.0).fract() > 0.45 && r < 1.0),
-                // Points.
-                7 => {
-                    let (cx, cy) = ((fx / 32.0).fract() - 0.5, (fy / 32.0).fract() - 0.5);
-                    on(cx * cx + cy * cy < 0.09)
-                }
-                // Vitrail : cellules séparées par des plombs, teintes de gris différentes.
-                8 => {
-                    let mut d1 = f32::MAX;
-                    let mut d2 = f32::MAX;
-                    let mut best = 0;
-                    for (i, (sx, sy)) in seeds.iter().enumerate() {
-                        let d = ((fx - sx).powi(2) + (fy - sy).powi(2)).sqrt();
-                        if d < d1 {
-                            d2 = d1;
-                            d1 = d;
-                            best = i;
-                        } else if d < d2 {
-                            d2 = d;
-                        }
-                    }
-                    if d2 - d1 < 4.0 || r > 0.98 {
-                        0.0
-                    } else {
-                        0.45 + 0.55 * hash(best as i32, 3)
-                    }
-                }
-                // Rond doux : un faisceau rond au bord estompé.
-                _ => (1.0 - ((r - 0.55) / 0.4).clamp(0.0, 1.0)).powf(1.5),
-            };
-            luma[y * S + x] = (val.clamp(0.0, 1.0) * 255.0).round() as u8;
-        }
-    }
-    GoboImage {
-        width: S as u32,
-        height: S as u32,
-        luma,
-    }
-}
-
-/// Motifs disponibles : ceux du jeu, puis les images PNG du dossier `gobos`.
-pub fn load_gobos(root: &Path) -> Vec<Gobo> {
-    let mut out: Vec<Gobo> = BUILTIN
-        .iter()
-        .enumerate()
-        .map(|(k, name)| Gobo {
-            name: (*name).into(),
-            builtin: true,
-            image: builtin_gobo(k),
-        })
-        .collect();
-    let dir = root.join(GOBO_DIR);
-    let _ = std::fs::create_dir_all(&dir);
-    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("png"))
-        })
-        .collect();
-    files.sort();
-    for p in files {
-        if out.len() >= minelib_render::MAX_GOBOS {
-            break;
-        }
-        match image::open(&p) {
-            Ok(img) => {
-                let g = img.to_luma8();
-                out.push(Gobo {
-                    name: p
-                        .file_name()
-                        .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
-                    builtin: false,
-                    image: GoboImage {
-                        width: g.width(),
-                        height: g.height(),
-                        luma: g.into_raw(),
-                    },
-                });
-            }
-            Err(e) => log::warn!("gobo {} illisible : {e}", p.display()),
-        }
-    }
-    out
-}
-
 // ---------------------------------------------------------------- lumières automatiques
 
 /// Lumière posée automatiquement sur un bloc lumineux.
@@ -1182,7 +1001,7 @@ pub fn held_torch(pos: Vec3, rgb: [u8; 3], s: &LightSettings) -> DynLight {
         // la flamme : `NEAR_FLAME`).
         shadows: true,
         owner: crate::flashlight::NEAR_FLAME,
-        ..model.to_dyn(None)
+        ..model.to_dyn()
     }
 }
 
@@ -1204,7 +1023,6 @@ fn auto_id(p: Vec3) -> u64 {
 pub struct Lights {
     pub scene: Vec<PlacedLight>,
     pub settings: LightSettings,
-    pub gobos: Vec<Gobo>,
     root: PathBuf,
     dir: PathBuf,
     next_id: u64,
@@ -1218,8 +1036,6 @@ pub struct Lights {
     auto_timer: f32,
     /// (v201) Où la dernière recherche a été faite (caméra), si elle l'a été.
     auto_center: Option<Vec3>,
-    /// Les gobos sont à envoyer à la carte graphique.
-    pub gobos_dirty: bool,
     /// (v201) Réglage vidéo « torches en lumières ponctuelles » : les lumières automatiques
     /// remplacent la lumière des blocs autour de soi (voir `torch_swap`).
     pub point_torches: bool,
@@ -1270,7 +1086,6 @@ impl Lights {
         let mut s = Self {
             scene: load_scene(dir),
             settings: LightSettings::load(root),
-            gobos: load_gobos(root),
             root: root.to_path_buf(),
             dir: dir.to_path_buf(),
             next_id: 1,
@@ -1281,7 +1096,6 @@ impl Lights {
             auto_found: 0,
             auto_timer: 0.0,
             auto_center: None,
-            gobos_dirty: true,
             point_torches: false,
             loaded: Vec::new(),
             scene_gen: 0,
@@ -1366,27 +1180,6 @@ impl Lights {
     pub fn touch_settings(&mut self) {
         self.settings_dirty = true;
         self.save_in = 1.0;
-    }
-
-    /// Relit le dossier des gobos (bouton « Actualiser »).
-    pub fn reload_gobos(&mut self) {
-        self.gobos = load_gobos(&self.root);
-        self.gobos_dirty = true;
-    }
-
-    pub fn gobo_dir(&self) -> PathBuf {
-        self.root.join(GOBO_DIR)
-    }
-
-    /// Couche du gobo nommé.
-    pub fn gobo_layer(&self, name: &str) -> Option<u32> {
-        if name.is_empty() {
-            return None;
-        }
-        self.gobos
-            .iter()
-            .position(|g| g.name == name)
-            .map(|i| i as u32)
     }
 
     /// Enregistre tout de suite ce qui a changé.
@@ -1546,7 +1339,7 @@ impl Lights {
             .loaded()
             .map(|i| &self.scene[i])
             .filter(|l| l.on)
-            .map(|l| l.to_dyn(self.gobo_layer(&l.gobo)))
+            .map(|l| l.to_dyn())
             .collect();
         let s = &self.settings;
         if self.auto_on() {
@@ -1569,7 +1362,7 @@ impl Lights {
                     // (Sa place telle quelle : celle du modèle passe par la double précision.)
                     pos: a.pos.to_array(),
                     inside_block: a.inside,
-                    ..l.to_dyn(None)
+                    ..l.to_dyn()
                 });
             }
         }
@@ -1717,7 +1510,7 @@ mod tests {
             gobo: "x".into(),
             ..Default::default()
         };
-        let d = l.to_dyn(Some(4));
+        let d = l.to_dyn();
         assert_eq!(d.kind, DynKind::Spot);
         assert_eq!(
             d.range, 20.0,
@@ -1725,21 +1518,21 @@ mod tests {
         );
         assert_eq!((d.outer_deg, d.inner_deg), (40.0, 25.0));
         assert_eq!(d.beam, 0.0, "rayons coupés");
-        assert_eq!(d.gobo, Some(4));
+        // (v367) Plus de gobo, même nommé dans le fichier.
+        assert_eq!(d.gobo, None);
         assert!((d.color[1] - 0.5f32.powf(2.2)).abs() < 1e-6);
         // Bord plus doux que l'angle : l'intérieur garde 1°.
         l.edge = 60.0;
         assert_eq!(l.inner_angle(), 1.0);
-        // Ponctuelle : son rayon, pas de gobo.
+        // Ponctuelle : son rayon.
         l.kind = Kind::Point;
-        let p = l.to_dyn(Some(4));
+        let p = l.to_dyn();
         assert_eq!((p.range, p.gobo), (3.0, None));
     }
 
     /// (v365) « Que l'un puisse se transformer en l'autre » : une lumière change de sorte en
     /// gardant sa portée et tout le reste ; l'angle du faisceau va de 1 à 360°, 360 : une
-    /// lumière ponctuelle ; au-delà de 179°, plus de gobo ; la boule de lumière vaut pour les
-    /// deux. Le texte du fichier ne change pas pour les lumières d'avant.
+    /// lumière ponctuelle ; la boule de lumière vaut pour les deux. Le texte du fichier ne change pas pour les lumières d'avant.
     #[test]
     fn a_light_turns_into_the_other_kind_and_keeps_the_rest() {
         let before = PlacedLight::default().to_text();
@@ -1755,12 +1548,11 @@ mod tests {
             ball: 1.5,
             ..Default::default()
         };
-        assert_eq!((l.beam_angle(), l.reach(), l.takes_gobo()), (64.0, 23.0, true));
-        // Projecteur → ponctuelle : la même portée, tout autour, plus de gobo.
+        assert_eq!((l.beam_angle(), l.reach()), (64.0, 23.0));
+        // Projecteur → ponctuelle : la même portée, tout autour.
         let was = l.clone();
         l.set_kind(Kind::Point);
         assert_eq!((l.kind, l.beam_angle(), l.reach()), (Kind::Point, ANGLE_ALL, 23.0));
-        assert!(!l.takes_gobo() && l.to_dyn(Some(4)).gobo.is_none());
         assert_eq!((l.intensity, l.color, l.ball, l.edge), (was.intensity, was.color, was.ball, was.edge));
         // … et retour : le même projecteur, son faisceau retrouvé (seul le rayon gardé de
         // côté pour sa forme ponctuelle a suivi la portée).
@@ -1774,11 +1566,10 @@ mod tests {
         l.set_reach(40.0);
         l.set_beam_angle(200.0);
         assert_eq!((l.kind, l.angle, l.reach()), (Kind::Spot, 200.0, 40.0));
-        let d = l.to_dyn(Some(4));
+        let d = l.to_dyn();
         assert_eq!((d.kind, d.outer_deg, d.inner_deg, d.range), (DynKind::Spot, 200.0, 188.0, 40.0));
-        assert!(d.gobo.is_none(), "pas de gobo au-delà de 179°");
-        l.set_beam_angle(179.0);
-        assert_eq!(l.to_dyn(Some(4)).gobo, Some(4));
+        // (v367) Le nom de son ancien gobo reste dans le fichier, sans effet.
+        assert!(d.gobo.is_none() && l.gobo == "x" && l.to_text().contains("\"gobo\":\"x\""));
         // Les bornes : un faisceau de 1 à 359°, la même portée au plus pour les deux sortes.
         l.angle = 500.0;
         l.radius = 500.0;
@@ -1787,13 +1578,13 @@ mod tests {
         assert_eq!((l.angle, l.radius, l.range), (ANGLE_MAX, REACH_MAX, REACH_MAX));
         // Ses rayons : la loi de sa sorte tant qu'on n'y touche pas, puis celle qu'on règle,
         // gardée d'une sorte à l'autre, bornée.
-        assert_eq!((l.beam_fade_shown(), l.to_dyn(None).beam_fade), (0.0, None));
+        assert_eq!((l.beam_fade_shown(), l.to_dyn().beam_fade), (0.0, None));
         l.set_kind(Kind::Point);
         assert_eq!(l.beam_fade_shown(), 1.0);
         l.beam_fade = Some(7.0);
         l.sanitize();
         l.set_kind(Kind::Spot);
-        assert_eq!((l.beam_fade_shown(), l.to_dyn(None).beam_fade), (1.0, Some(1.0)));
+        assert_eq!((l.beam_fade_shown(), l.to_dyn().beam_fade), (1.0, Some(1.0)));
         assert!(l.to_text().contains("\"rayons_pres_source\":1.0"), "{}", l.to_text());
         let back = PlacedLight::from_text(l.to_text().as_bytes()).unwrap();
         assert_eq!(back.beam_fade, Some(1.0));
@@ -1818,16 +1609,6 @@ mod tests {
         assert_eq!(PlacedLight::from_text(high.as_bytes()).unwrap().ball_edge, 1.0);
         let low = text.replace("\"bords_boule\":0.4", "\"bords_boule\":-2");
         assert_eq!(PlacedLight::from_text(low.as_bytes()).unwrap().ball_edge, 0.0);
-    }
-
-    #[test]
-    fn builtin_gobos_have_light_and_shadow() {
-        for (k, name) in BUILTIN.iter().enumerate() {
-            let g = builtin_gobo(k);
-            assert_eq!(g.luma.len(), (g.width * g.height) as usize);
-            let lit = g.luma.iter().filter(|&&v| v > 128).count() as f32 / g.luma.len() as f32;
-            assert!((0.05..0.95).contains(&lit), "{name} : {lit} de lumière");
-        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Éditeur de lumières (touche L), version Minelib de l'éditeur d'IRLights : un panneau à
 //! droite de l'écran pour ajouter, choisir et régler les lumières (placement, couleur,
-//! intensité, portée, cône, rayons volumétriques, ombres, gobo), des guides dans le monde
+//! intensité, portée, cône, rayons volumétriques, ombres), des guides dans le monde
 //! (portée, cône, poignées d'angle et de portée), des flèches pour déplacer la lumière
 //! choisie, une poignée pour orienter un projecteur, et une caméra libre (F) pour se placer
 //! où l'on veut sans bouger le joueur.
@@ -102,7 +102,6 @@ enum Tab {
     Base,
     Volume,
     Shadows,
-    Gobo,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,7 +131,6 @@ enum Drag {
     Range,
     /// Barres de défilement.
     ListBar,
-    GoboBar,
 }
 
 /// Éditeur de lumières.
@@ -149,7 +147,6 @@ pub struct Editor {
     drag_mouse: (f32, f32),
     drag_value: [f64; 3],
     list_scroll: usize,
-    gobo_scroll: usize,
     settings_scroll: f32,
     /// Saisie du nom de la lumière choisie.
     pub editing_name: bool,
@@ -159,9 +156,6 @@ pub struct Editor {
     hue: f32,
     /// Le curseur était au-dessus du panneau (ses clics ne vont pas au monde).
     pub over_panel: bool,
-    /// Boutons du gobo : relire le dossier, l'ouvrir.
-    gobo_reload: bool,
-    gobo_folder: bool,
     /// (v363) Ctrl+Z, Ctrl+Y : les changements faits dans l'éditeur (au plus `UNDO_MAX`),
     /// ceux qu'on a défaits, et celui en cours (un glissement entier, un nom tapé : un seul).
     undo: Vec<Step>,
@@ -305,14 +299,11 @@ impl Default for Editor {
             drag_mouse: (0.0, 0.0),
             drag_value: [0.0; 3],
             list_scroll: 0,
-            gobo_scroll: 0,
             settings_scroll: 0.0,
             editing_name: false,
             warn_auto: false,
             hue: 0.0,
             over_panel: false,
-            gobo_reload: false,
-            gobo_folder: false,
             undo: Vec::new(),
             redo: Vec::new(),
             pending: Step::default(),
@@ -1817,13 +1808,13 @@ impl Editor {
             }
         }
         // Onglets. (v365) Les mêmes pour les deux sortes : une seule lumière, réglée autrement.
+        // (v367) « Enlève le gobo » : plus d'onglet Gobo.
         let spot = lights.scene[i].kind == Kind::Spot;
         let tabs: &[(&str, Tab)] = &[
             ("Placement", Tab::Placement),
             ("Base", Tab::Base),
             ("Rayons", Tab::Volume),
             ("Ombres", Tab::Shadows),
-            ("Gobo", Tab::Gobo),
         ];
         let labels: Vec<&str> = tabs.iter().map(|t| t.0).collect();
         let cur = tabs.iter().position(|t| t.1 == self.tab);
@@ -2197,156 +2188,11 @@ impl Editor {
                     DIM,
                 );
             }
-            Tab::Gobo if !l.takes_gobo() => {
-                // (v365) L'onglet est là pour les deux sortes ; un motif ne se projette que
-                // devant la lumière.
-                p.note(
-                    "Un gobo se projette dans un faisceau de moins de 180° : réduis l'angle du faisceau (onglet Base).",
-                    DIM,
-                );
-            }
-            Tab::Gobo => {
-                changed |= self.gobo_tab(p, l, &lights.gobos);
-                let bw = (p.w - p.pad * 0.5) / 2.0;
-                let x0 = p.x;
-                if p.visible(row) {
-                    if p.button_at(x0, bw, "Actualiser", false, true) {
-                        self.gobo_reload = true;
-                    }
-                    if p.button_at(x0 + bw + p.pad * 0.5, bw, "Dossier", false, true) {
-                        self.gobo_folder = true;
-                    }
-                }
-                p.y += row;
-                let l = &mut lights.scene[i];
-                let has = !l.gobo.is_empty();
-                if has {
-                    if let Some(v) = self.slider(
-                        p,
-                        150,
-                        "Rotation",
-                        l.gobo_rotation,
-                        0.0,
-                        360.0,
-                        1.0,
-                        &fmt(l.gobo_rotation, 0, "°"),
-                    ) {
-                        l.gobo_rotation = v.round();
-                        changed = true;
-                    }
-                    if let Some(v) = self.slider(
-                        p,
-                        151,
-                        "Échelle",
-                        l.gobo_echelle,
-                        0.1,
-                        4.0,
-                        1.5,
-                        &fmt(l.gobo_echelle, 2, ""),
-                    ) {
-                        l.gobo_echelle = v;
-                        changed = true;
-                    }
-                    changed |= self.check(p, "Inverser", &mut l.gobo_inverse);
-                }
-                p.note(
-                    "Images PNG du dossier gobos (blanc : la lumière passe, noir : elle est arrêtée).",
-                    DIM,
-                );
-            }
         }
         if changed {
             lights.scene[i].sanitize();
             lights.touch_scene();
         }
-        if self.gobo_reload {
-            self.gobo_reload = false;
-            lights.reload_gobos();
-        }
-        if self.gobo_folder {
-            self.gobo_folder = false;
-            crate::open_folder(&lights.gobo_dir());
-        }
-    }
-
-    /// Liste des gobos (« aucun » puis les motifs) ; renvoie vrai si le choix a changé.
-    fn gobo_tab(&mut self, p: &mut P, l: &mut PlacedLight, gobos: &[lights::Gobo]) -> bool {
-        let visible = 6usize;
-        let rows = gobos.len() + 1;
-        let (ts, row) = (p.ts, p.row);
-        let y0 = p.y;
-        let h = row * visible as f32;
-        let mut changed = false;
-        p.ui.rect(p.x, y0, p.w, h, [0.0, 0.0, 0.0, 0.35]);
-        if p.hovered(p.x, y0, p.w, h) && p.wheel.abs() >= 1.0 {
-            self.gobo_scroll = if p.wheel > 0.0 {
-                self.gobo_scroll.saturating_sub(1)
-            } else {
-                self.gobo_scroll + 1
-            };
-        }
-        self.gobo_scroll = self.gobo_scroll.min(rows.saturating_sub(visible));
-        let bar_w = 4.0 * ts;
-        for k in self.gobo_scroll..(self.gobo_scroll + visible).min(rows) {
-            let y = y0 + (k - self.gobo_scroll) as f32 * row;
-            let (name, label) = if k == 0 {
-                (String::new(), "(aucun)".to_string())
-            } else {
-                let g = &gobos[k - 1];
-                (
-                    g.name.clone(),
-                    if g.builtin {
-                        tr(&g.name)
-                    } else {
-                        format!("{} ({})", g.name, tr("dossier"))
-                    },
-                )
-            };
-            let w = p.w - bar_w - p.pad;
-            let hover = p.hovered(p.x, y, w, row);
-            if l.gobo == name {
-                p.ui.rect(p.x, y, w, row, SELECT);
-            } else if hover {
-                p.ui.rect(p.x, y, w, row, [1.0, 1.0, 1.0, 0.06]);
-            }
-            p.ui.text(
-                p.x + p.pad,
-                y + (row - 8.0 * ts) / 2.0,
-                ts,
-                WHITE,
-                fit(&label, w - 2.0 * p.pad, ts),
-            );
-            if hover && p.click && l.gobo != name {
-                l.gobo = name;
-                changed = true;
-            }
-        }
-        if rows > visible {
-            let bx = p.x + p.w - bar_w;
-            p.ui.rect(bx, y0, bar_w, h, [0.04, 0.04, 0.05, 1.0]);
-            let shown = visible as f32 / rows as f32;
-            let start = self.gobo_scroll as f32 / rows as f32;
-            p.ui.rect(
-                bx,
-                y0 + h * start,
-                bar_w,
-                (h * shown).max(4.0 * ts),
-                [0.6, 0.6, 0.66, 1.0],
-            );
-            if p.click && p.hovered(bx - 2.0 * ts, y0, bar_w + 4.0 * ts, h) {
-                self.drag = Some(Drag::GoboBar);
-            }
-            if self.drag == Some(Drag::GoboBar) && p.held {
-                if let Some((_, my)) = p.cursor {
-                    let f = ((my - y0) / h).clamp(0.0, 1.0);
-                    self.gobo_scroll = ((f * rows as f32 - visible as f32 / 2.0).round().max(0.0)
-                        as usize)
-                        .min(rows - visible);
-                }
-            }
-        }
-        p.y = y0 + h + p.pad;
-        changed
     }
 
     /// (v215) Réglages de toutes les lumières (préréglages, rayons, ombres, surfaces,
@@ -2929,9 +2775,6 @@ impl Editor {
                     "Sans guides, seuls ceux de la lumière choisie sont dessinés.",
                     DIM,
                 );
-                if p.buttons(&["Dossier des gobos"], None).is_some() {
-                    crate::open_folder(&lights.gobo_dir());
-                }
             }
         }
         s.render = r;

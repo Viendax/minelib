@@ -3646,11 +3646,6 @@ impl Session {
             let cam = self.camera_pos();
             let allowed = self.lights_allowed();
             self.lights.update(dt, &self.world, cam, allowed);
-            if std::mem::take(&mut self.lights.gobos_dirty) {
-                let imgs: Vec<minelib_render::GoboImage> =
-                    self.lights.gobos.iter().map(|g| g.image.clone()).collect();
-                renderer.set_gobos(&imgs);
-            }
             let mut list = if allowed {
                 self.lights.frame_lights()
             } else {
