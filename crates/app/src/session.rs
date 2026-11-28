@@ -10129,6 +10129,7 @@ impl Session {
             trigger_down: k.held(input, Action::FpsFire),
             reload: free && k.pressed(input, Action::FpsReload),
             scope: free && k.pressed(input, Action::FpsScope),
+            scope_held: free && k.held(input, Action::FpsScope),
             slot: if !free {
                 None
             } else if k.pressed(input, Action::FpsPrimary) {

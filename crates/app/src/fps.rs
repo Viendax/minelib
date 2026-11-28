@@ -65,6 +65,8 @@ pub struct Controls {
     pub trigger_down: bool,
     pub reload: bool,
     pub scope: bool,
+    /// (v360) Bouton de la lunette tenu (une grenade part quand on le lâche).
+    pub scope_held: bool,
     pub slot: Option<usize>,
     /// Arme précédente (Q), arme suivante (bascule principale / secondaire).
     pub last_weapon: bool,
@@ -273,6 +275,9 @@ pub struct Fps {
     heavy: bool,
     /// Geste du lancer de grenade (1 → 0).
     toss: f32,
+    /// (v360) Grenade dégoupillée, tenue : quels boutons l'ont tenue (gauche, droit, les deux
+    /// en même temps). Elle part quand on les lâche.
+    nade_hold: Option<(bool, bool, bool)>,
     /// R8 : armement du chien en cours (s).
     r8: f32,
     /// Dégâts en fraction de point (feu, explosion) pas encore retirés.
@@ -342,6 +347,7 @@ impl Fps {
             swing: 0.0,
             heavy: false,
             toss: 0.0,
+            nade_hold: None,
             r8: 0.0,
             damage_acc: 0.0,
             online: None,
@@ -989,6 +995,10 @@ impl Fps {
         if !matches!(self.sel, Sel::Primary | Sel::Secondary) {
             self.cur_spread = 0.0;
         }
+        // (v360) Plus de grenade en main : celle qu'on tenait n'est plus tenue.
+        if !matches!(self.sel, Sel::Nade(_)) {
+            self.nade_hold = None;
+        }
         if self.sel == Sel::Bomb {
             return;
         }
@@ -1387,20 +1397,48 @@ impl Fps {
         }
     }
 
-    /// Grenade en main : clic gauche lancer fort, clic droit en cloche.
+    /// Grenade en main : (v360) on la dégoupille en appuyant, elle part quand on lâche, comme
+    /// dans Counter-Strike : tenue au clic gauche, fort ; au clic droit (lunette), 4 fois moins
+    /// loin ; aux deux en même temps, 2 fois moins loin (`equip::THROW_*`).
     fn nade(&mut self, dt: f32, c: &Controls, kind: Nade, eye: Vec3, yaw: f32, pitch: f32) {
         self.toss = (self.toss - dt / 0.45).max(0.0);
         if self.toss > 0.0 || self.hold_fire {
+            self.nade_hold = None;
             return;
         }
-        let lob = c.scope;
-        if !(c.trigger_pressed || lob) {
-            return;
+        let left = c.trigger_pressed || c.trigger_held;
+        let right = c.scope || c.scope_held;
+        match &mut self.nade_hold {
+            None => {
+                if c.trigger_pressed || c.scope {
+                    self.nade_hold = Some((left, right, left && right));
+                    self.sounds.push((Sfx::Pin, 0.0, 1.0));
+                }
+                return;
+            }
+            Some(h) => {
+                h.0 |= left;
+                h.1 |= right;
+                h.2 |= left && right;
+                if left || right {
+                    return;
+                }
+            }
         }
+        let Some((by_left, by_right, both)) = self.nade_hold.take() else {
+            return;
+        };
+        let power = if both || (by_left && by_right) {
+            equip::THROW_MID
+        } else if by_right {
+            equip::THROW_SHORT
+        } else {
+            equip::THROW_FULL
+        };
         let look = look_dir(yaw, pitch);
         let right = Vec3::new(yaw.cos(), 0.0, yaw.sin());
         let pos = eye + look * 0.3 + right * 0.15 - Vec3::Y * 0.1;
-        let vel = equip::throw_velocity(look, lob, c.vel);
+        let vel = equip::throw_velocity(look, power, c.vel);
         let mut t = Thrown::new(kind, pos, vel, 0);
         // Le leurre imite l'arme principale du lanceur.
         if kind == Nade::Decoy {
@@ -1408,8 +1446,7 @@ impl Fps {
         }
         self.throws.push((equip::nade_net(kind, t.voice), pos, vel));
         self.thrown.push(t);
-        self.sounds.push((Sfx::Pin, 0.0, 1.0));
-        self.sounds.push((Sfx::Throw, 0.05, 1.0));
+        self.sounds.push((Sfx::Throw, 0.0, 1.0));
         self.toss = 1.0;
         let i = kind.index();
         self.nades[i] -= 1;
@@ -1848,7 +1885,21 @@ impl Fps {
                 Effect::Smoke(_) => {}
                 // (v216) Feu du molotov : dessiné par la carte graphique (voir `flames`).
                 Effect::Fire(..) => {}
-                Effect::Decoy(..) => {}
+                // (v360) « Je ne vois pas un leurre quand il fait du bruit » : il reste là où il
+                // s'est posé, couché, tant qu'il joue.
+                Effect::Decoy(p, ..) => {
+                    let m = Mat4::from_translation(*p)
+                        * Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2);
+                    for tri in equip::nade_model(Nade::Decoy) {
+                        let c = tri.color.map(|v| v * 2.0 + 0.02);
+                        push_tri(
+                            &mut out,
+                            view_proj,
+                            tri.p.map(|q| m.transform_point3(q)),
+                            [c[0], c[1], c[2], 1.0],
+                        );
+                    }
+                }
             }
         }
         out
@@ -3055,6 +3106,9 @@ mod tests {
                 ..Default::default()
             },
         );
+        // (v360) Elle part quand on lâche le bouton.
+        assert_eq!(f.nades[Nade::He.index()], 1, "partie sans qu'on lâche le bouton");
+        tick(&mut f, Controls::default());
         assert_eq!(f.nades[Nade::He.index()], 0);
         assert_ne!(f.sel, Sel::Nade(Nade::He), "plus de HE en main");
         // Couteau : marque le bloc visé.

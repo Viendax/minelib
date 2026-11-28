@@ -24,9 +24,47 @@ use crate::weapons::Tri;
 
 /// Gravité des projectiles (celle de CS, 800 u/s², en blocs).
 const GRAVITY: f32 = 800.0 * crate::player::cs::UNIT;
-/// Vitesse au lancer fort et au lancer en cloche (blocs/s).
+/// Vitesse au lancer fort (blocs/s).
 const THROW_FAST: f32 = 24.0;
-const THROW_LOB: f32 = 7.0;
+/// (v360) La force d'un lancer : la part de la distance du lancer fort. « Lâchée par le clic de
+/// la lunette, elle doit partir 4 fois moins loin ; des deux clics presque en même temps, 2 fois
+/// moins loin. » La vitesse qui y mène dépend de l'angle du lancer (`throw_speed`). (Avant :
+/// 7 blocs/s au clic droit, une douzaine de fois moins loin.)
+pub const THROW_FULL: f32 = 1.0;
+pub const THROW_MID: f32 = 0.5;
+pub const THROW_SHORT: f32 = 0.25;
+/// (v360) Hauteur de la main au-dessus du sol où la grenade retombe (blocs), pour la portée.
+const HAND_HEIGHT: f32 = 1.5;
+
+/// (v360) Portée d'un lancer à `v` blocs/s, vers le haut de `sin`/`cos` de son angle, depuis
+/// `HAND_HEIGHT` au-dessus d'un sol plat.
+fn reach(v: f32, sin: f32, cos: f32) -> f32 {
+    let vy = v * sin;
+    let t = (vy + (vy * vy + 2.0 * GRAVITY * HAND_HEIGHT).max(0.0).sqrt()) / GRAVITY;
+    v * cos * t.max(0.0)
+}
+
+/// (v360) La vitesse d'un lancer qui va `part` fois aussi loin que le lancer fort, pour la
+/// direction `dir` (unitaire) : la même proportion de la distance à tout angle.
+pub fn throw_speed(dir: Vec3, part: f32) -> f32 {
+    let part = part.clamp(0.01, 1.0);
+    if part >= 1.0 {
+        return THROW_FAST;
+    }
+    let sin = dir.y.clamp(-1.0, 1.0);
+    let cos = (1.0 - sin * sin).max(0.0).sqrt();
+    let want = reach(THROW_FAST, sin, cos) * part;
+    let (mut lo, mut hi) = (0.0f32, THROW_FAST);
+    for _ in 0..24 {
+        let mid = 0.5 * (lo + hi);
+        if reach(mid, sin, cos) < want {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Nade {
@@ -1093,9 +1131,9 @@ fn boxy(tris: &mut Vec<Tri>, a: Vec3, b: Vec3, color: [f32; 3]) {
 }
 
 /// Lancer : vitesse de départ (fort ou en cloche), un peu vers le haut comme dans CS.
-pub fn throw_velocity(look: Vec3, lob: bool, player_vel: Vec3) -> Vec3 {
-    let speed = if lob { THROW_LOB } else { THROW_FAST };
+pub fn throw_velocity(look: Vec3, power: f32, player_vel: Vec3) -> Vec3 {
     let dir = (look + Vec3::Y * 0.12).normalize_or_zero();
+    let speed = throw_speed(dir, power);
     dir * speed + player_vel * 0.8
 }
 
@@ -1188,7 +1226,7 @@ mod tests {
         let mut t = Thrown {
             kind: Nade::Smoke,
             pos: Vec3::new(8.5, 12.6, 8.5),
-            vel: throw_velocity(Vec3::new(0.0, 0.0, -1.0), true, Vec3::ZERO),
+            vel: throw_velocity(Vec3::new(0.0, 0.0, -1.0), THROW_SHORT, Vec3::ZERO),
             age: 0.0,
             still: 0.0,
             owner: 0,
@@ -1210,6 +1248,67 @@ mod tests {
         assert!(sounds.iter().any(|s| s.0 == Sfx::Bounce));
     }
 
+    /// (v360) Deux leurres s'entendent en même temps, chacun de sa place.
+    #[test]
+    fn deux_leurres_s_entendent_ensemble() {
+        let (a, b) = (Vec3::new(0.0, 11.0, 0.0), Vec3::new(9.0, 11.0, 4.0));
+        let mut effects = vec![
+            Effect::Decoy(a, 0.0, 0.5, None),
+            Effect::Decoy(b, 0.0, 0.7, None),
+        ];
+        let mut sounds = Vec::new();
+        let mut hits = Hits::default();
+        let mut seed = 7u32;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed as f32 / u32::MAX as f32) * 2.0 - 1.0
+        };
+        for _ in 0..(6 * 60) {
+            tick_effects(&mut effects, 1.0 / 60.0, Vec3::ZERO, &mut sounds, &mut hits, &mut rnd);
+        }
+        let from = |p: Vec3| sounds.iter().filter(|s| s.2 == p).count();
+        assert!(from(a) >= 3 && from(b) >= 3, "{} et {}", from(a), from(b));
+    }
+
+    /// (v360) Au clic droit, 4 fois moins loin qu'au clic gauche ; aux deux, 2 fois moins
+    /// loin (sur un sol plat, lancée à l'horizontale depuis la hauteur des yeux).
+    #[test]
+    fn les_trois_lancers_vont_a_4_et_2_fois_moins_loin() {
+        let w = floor();
+        let land = |power: f32| {
+            let mut t = Thrown {
+                kind: Nade::He,
+                pos: Vec3::new(0.5, 12.6, 30.0),
+                vel: throw_velocity(Vec3::new(0.0, 0.0, -1.0), power, Vec3::ZERO),
+                age: 0.0,
+                still: 0.0,
+                owner: 0,
+                seed: 1,
+                voice: None,
+            };
+            let mut sounds = Vec::new();
+            for _ in 0..600 {
+                step_thrown(&mut t, &w, 1.0 / 240.0, &mut sounds);
+                if t.pos.y <= 11.3 {
+                    break;
+                }
+            }
+            30.0 - t.pos.z
+        };
+        let (full, mid, short) = (land(THROW_FULL), land(THROW_MID), land(THROW_SHORT));
+        let r_short = full / short;
+        let r_mid = full / mid;
+        assert!((3.4..4.6).contains(&r_short), "clic droit : {r_short:.2} fois moins loin ({full:.1} / {short:.1})");
+        assert!((1.7..2.3).contains(&r_mid), "deux clics : {r_mid:.2} fois moins loin ({full:.1} / {mid:.1})");
+        // Vers le haut aussi (à 30°) : les mêmes proportions de la portée.
+        let up = Vec3::new(0.0, 0.5, -0.866);
+        let r = |part: f32| reach(throw_speed(up, part), 0.5, 0.866);
+        assert!((r(1.0) / r(THROW_SHORT) - 4.0).abs() < 0.05);
+        assert!((r(1.0) / r(THROW_MID) - 2.0).abs() < 0.05);
+    }
+
     #[test]
     fn grenades_settle_even_at_low_fps() {
         let w = floor();
@@ -1217,7 +1316,7 @@ mod tests {
             let mut t = Thrown {
                 kind: Nade::Smoke,
                 pos: Vec3::new(8.5, 12.6, 8.5),
-                vel: throw_velocity(Vec3::new(0.0, -0.3, -1.0).normalize(), false, Vec3::ZERO),
+                vel: throw_velocity(Vec3::new(0.0, -0.3, -1.0).normalize(), THROW_FULL, Vec3::ZERO),
                 age: 0.0,
                 still: 0.0,
                 owner: 0,
