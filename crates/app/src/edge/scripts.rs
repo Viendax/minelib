@@ -20,7 +20,9 @@
 /// fin 6 s, puis le site passe tout seul à une autre vidéo). (v353) Le temps à la
 /// milliseconde, la durée de la vidéo (`d`) et l'heure où l'état a été pris (`n`,
 /// `Date.now()`) : le jeu sait exactement de quand il date (l'heure ne compte pas pour savoir
-/// s'il a changé).
+/// s'il a changé). (v354) En ligne, une vidéo de YouTube reste sur son site (plus de lecteur
+/// embarqué) : un clic sur une autre vidéo est un ordre (playlist), un lien vers la même (un
+/// moment dans les commentaires) passe ; l'état dit si la page est en plein écran (`fs`).
 pub const PAGE_JS: &str = r#"(()=>{if(window.top!==window||window.__minelib)return;window.__minelib=1;
 const dit=s=>{try{window.chrome.webview.postMessage(s);}catch(e){}};
 
@@ -32,16 +34,6 @@ document.addEventListener('focusout',()=>setTimeout(focus,0),true);
 document.addEventListener('mousedown',()=>setTimeout(()=>{f=null;focus();},0),true);
 const L='https://viendax.github.io/minelib/lecteur';
 const SS=k=>{try{return sessionStorage.getItem(k);}catch(e){return null;}};
-const vid=u=>{try{const x=new URL(u,location.href);const h=x.hostname.toLowerCase();let i='';
-if(h==='youtu.be')i=x.pathname.split('/')[1]||'';
-else if(h==='www.youtube.com'||h==='youtube.com'||h==='m.youtube.com'){
-if(x.pathname==='/watch')i=x.searchParams.get('v')||'';
-else{const m=x.pathname.match(/^\/live\/([^\/?#]+)/);if(m)i=m[1];}}
-if(!/^[A-Za-z0-9_-]{11}$/.test(i))return '';
-if(x.searchParams.get('mlb')==='site'){try{sessionStorage.setItem('mlb_site_'+i,'1');}catch(e){}return '';}
-if(SS('mlb_site_'+i))return '';
-const t=parseInt(x.searchParams.get('t')||x.searchParams.get('start')||'0',10)||0;
-return L+'?v='+i+(t>0?'&t='+t:'');}catch(e){return '';}};
 const yt=/(^|\.)youtube\.com$/.test(location.hostname);
 const SH=()=>location.pathname.startsWith('/shorts/');
 const gate=yt&&!window.__mlb_site;let ok=false;const SV=()=>document.querySelector('#shorts-player video');
@@ -82,12 +74,17 @@ if(i){e.preventDefault();e.stopImmediatePropagation();ordre({clic:i});}},true);
 setInterval(()=>{const i=num(location.href);if(!i){dit='';return;}if(i===dit)return;dit=i;ordre({clic:i});
 if(history.length>1)history.back();else location.replace(location.origin+'/');},250);}
 else if((yt||vm||dm)&&!window.__mlb_site){
-const lec=u=>yt?vid(u):autre(u);
-const go=(u,r)=>{const l=lec(u);if(l){if(r)location.replace(l);else location.href=l;return true;}return false;};
+const ytv=u=>{try{const x=new URL(u,location.href);const h=x.hostname.toLowerCase();let i='';
+if(h==='youtu.be')i=x.pathname.split('/')[1]||'';
+else if(/(^|\.)youtube\.com$/.test(h)){if(x.pathname==='/watch')i=x.searchParams.get('v')||'';
+else{const m=x.pathname.match(/^\/live\/([^\/?#]+)/);if(m)i=m[1];}}
+return /^[A-Za-z0-9_-]{11}$/.test(i)?i:'';}catch(e){return '';}};
+const clic=u=>{if(yt)return ytv(u);const l=autre(u);try{return l?new URL(l).searchParams.get('v')||'':'';}catch(e){return '';}};
 document.addEventListener('click',e=>{const a=e.composedPath().find(x=>x&&x.tagName==='A'&&x.href);
-if(a&&lec(a.href)){e.preventDefault();e.stopImmediatePropagation();
-dit('__minelib_ordre__'+JSON.stringify({clic:new URL(lec(a.href)).searchParams.get('v')}));}},true);
-setInterval(()=>go(location.href,true),250);go(location.href,true);}
+const i=a?clic(a.href):'';if(i&&!(yt&&ytv(location.href)===i)){e.preventDefault();e.stopImmediatePropagation();
+dit('__minelib_ordre__'+JSON.stringify({clic:i}));}},true);
+if(!yt){const go=u=>{const l=autre(u);if(l){location.replace(l);return true;}return false;};
+setInterval(()=>go(location.href),250);go(location.href);}}
 let s='',fin=0,der=-1,derU='',dmS=null,dmQ=0,dmFin=false,dmOn=false;window.addEventListener('pageshow',()=>{s='';});
 const dmh=/(^|\.)dailymotion\.com$/.test(location.hostname);
 setInterval(()=>{focus();if(window.__mlb_lecteur)return;const mp=document.getElementById(SH()?'shorts-player':'movie_player');
@@ -99,7 +96,7 @@ return x.getState();}).then(st=>{dmS=st;dmQ=Date.now();}).catch(()=>{});}
 if(SH()&&v&&!v.paused&&v.duration>3){const c=v.currentTime;if(der>v.duration-1.5&&c<1.5)fin=Date.now();der=c;}
 let i='';try{if(mp&&mp.getVideoData)i=mp.getVideoData().video_id||'';}catch(e){}
 let du=-1;try{du=mp&&mp.getDuration?+mp.getDuration():(v?+v.duration:-1);}catch(e){}
-let o={u:location.href,t:v?Math.round(v.currentTime*1000)/1000:-1,p:v?v.paused:true,a:!!document.querySelector('.ad-showing')||pubShort(),w:attend(),i:i,e:!!(v&&v.ended)||Date.now()-fin<1600,d:du>0&&isFinite(du)?Math.round(du*1000)/1000:-1};
+let o={u:location.href,t:v?Math.round(v.currentTime*1000)/1000:-1,p:v?v.paused:true,a:!!document.querySelector('.ad-showing')||pubShort(),w:attend(),i:i,e:!!(v&&v.ended)||Date.now()-fin<1600,d:du>0&&isFinite(du)?Math.round(du*1000)/1000:-1,fs:!!document.fullscreenElement};
 if(!v&&dmS&&Date.now()-dmQ<2000){o.t=Math.round((dmS.videoTime||0)*1000)/1000;o.p=!(dmS.playerIsPlaying||dmS.playerIsBuffering);
 o.a=!!dmS.adIsPlaying;o.e=dmFin||!!dmS.playerIsReplayScreen;o.i=dmS.videoId&&/^[A-Za-z0-9]{5,12}$/.test(dmS.videoId)?'dm:'+dmS.videoId:'';
 o.d=dmS.videoDuration>0?Math.round(dmS.videoDuration*1000)/1000:-1;o.t=Math.round((o.t+(o.p?0:(Date.now()-dmQ)/1000))*1000)/1000;}

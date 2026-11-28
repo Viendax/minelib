@@ -489,7 +489,21 @@ pub fn est_lecteur(url: &str) -> bool {
 /// (v210) Une vidéo du site YouTube (`/watch?v=…`, `/live/…`, `youtu.be/…`) : la page du
 /// lecteur qui la joue, au même temps. Le site complet ne sert qu'à chercher. (v246) Les
 /// Shorts restent sur le site (on y passe de l'un à l'autre en glissant).
+///
+/// (v354) Demande du propriétaire : **plus de lecteur embarqué pour YouTube**. Ses vidéos
+/// restent sur son site, comme en solo : qui a YouTube Premium (connecté dans le navigateur
+/// des écrans) n'y a pas de pub ; le lecteur embarqué (`youtube-nocookie.com`, sans le compte)
+/// en mettait. Seules les vidéos de Vimeo et de Dailymotion vont encore au lecteur.
 pub fn vers_lecteur(url: &str) -> Option<String> {
+    vers_lecteur_tout(url).filter(|l| {
+        l.split_once("?v=")
+            .is_some_and(|(_, v)| v.starts_with("vm:") || v.starts_with("dm:"))
+    })
+}
+
+/// Le lecteur d'une vidéo de YouTube, de Vimeo ou de Dailymotion (avant la v354, toutes y
+/// allaient).
+fn vers_lecteur_tout(url: &str) -> Option<String> {
     let reste = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))?;
@@ -705,15 +719,23 @@ mod tests {
     fn une_video_du_site_s_ouvre_dans_le_lecteur() {
         let l = |id: &str| format!("{LECTEUR}?v={id}");
         let x = "dQw4w9WgXcQ";
-        assert_eq!(vers_lecteur(&format!("https://www.youtube.com/watch?v={x}")), Some(l(x)));
+        assert_eq!(vers_lecteur_tout(&format!("https://www.youtube.com/watch?v={x}")), Some(l(x)));
         assert_eq!(
-            vers_lecteur(&format!("https://www.youtube.com/watch?list=PL1&v={x}&t=1m30s")),
+            vers_lecteur_tout(&format!("https://www.youtube.com/watch?list=PL1&v={x}&t=1m30s")),
             Some(format!("{}&t=90", l(x)))
         );
         // (v246) Les Shorts restent sur le site.
-        assert_eq!(vers_lecteur(&format!("https://m.youtube.com/shorts/{x}")), None);
-        assert_eq!(vers_lecteur(&format!("https://youtu.be/{x}?t=42")), Some(format!("{}&t=42", l(x))));
-        assert_eq!(vers_lecteur(&format!("https://www.youtube.com/live/{x}")), Some(l(x)));
+        assert_eq!(vers_lecteur_tout(&format!("https://m.youtube.com/shorts/{x}")), None);
+        assert_eq!(vers_lecteur_tout(&format!("https://youtu.be/{x}?t=42")), Some(format!("{}&t=42", l(x))));
+        assert_eq!(vers_lecteur_tout(&format!("https://www.youtube.com/live/{x}")), Some(l(x)));
+        // (v354) Plus de lecteur embarqué pour YouTube : ses vidéos restent sur le site.
+        for v in [
+            format!("https://www.youtube.com/watch?v={x}"),
+            format!("https://youtu.be/{x}?t=42"),
+            format!("https://www.youtube.com/live/{x}"),
+        ] {
+            assert_eq!(vers_lecteur(&v), None, "{v}");
+        }
         // La recherche, l'accueil, une chaîne et le lecteur embarqué restent où ils sont.
         for reste in [
             "https://www.youtube.com/",

@@ -188,6 +188,11 @@ pub fn key_event(name: &str) -> Option<Touche> {
     if let Some((vk, key, code, c)) = lettre {
         return Some(t(vk, key, code, None, Some(c), CTRL));
     }
+    // (v354) « F » seul, sans texte (rien ne s'écrit) : le raccourci de YouTube qui met la
+    // vidéo en plein écran, que le jeu appuie à la place du joueur.
+    if name == "f" {
+        return Some(t(0x46, "f", "KeyF", None, None, 0));
+    }
     // (v353) Les touches de déplacement et d'effacement, avec Ctrl et Maj : sélectionner au
     // clavier (Maj + flèche), aller d'un mot à l'autre (Ctrl + flèche), les deux (Ctrl + Maj),
     // jusqu'au début ou à la fin (Origine, Fin), effacer un mot (Ctrl + Retour arrière).
@@ -461,6 +466,10 @@ mod tests {
         assert_eq!(e["modifiers"], 8);
         assert!(e.get("commands").is_none());
         assert!(key_json("ctrl+tab").is_none() && key_json("shift+z").is_none());
+        // (v354) F seul : un appui sans texte (le raccourci de YouTube), rien ne s'écrit.
+        let e = j("f");
+        assert_eq!((e["type"].as_str(), e["key"].as_str(), e["modifiers"].as_i64()), (Some("rawKeyDown"), Some("f"), Some(0)));
+        assert!(e.get("text").is_none());
     }
 
     #[test]

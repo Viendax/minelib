@@ -321,6 +321,23 @@ fn page_playing(json: &str) -> bool {
     t >= 0.0 && !p
 }
 
+/// (v354) La page est-elle en plein écran (`fs` dans son état) ?
+fn page_plein_ecran(json: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(json)
+        .ok()
+        .and_then(|v| v.get("fs").and_then(|f| f.as_bool()))
+        .unwrap_or(false)
+}
+
+/// (v354) Une vidéo de YouTube sur son site (`/watch`, pas un Short ni le lecteur) : son
+/// numéro.
+fn video_youtube_du_site(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://")?;
+    let (host, path) = rest.split_once('/')?;
+    let ok = matches!(host.to_ascii_lowercase().as_str(), "www.youtube.com" | "youtube.com" | "m.youtube.com");
+    (ok && path.starts_with("watch?")).then(|| crate::watch::video_of(url)).flatten()
+}
+
 /// (v210) Part de l'écran visible à l'image (0 à 1), à travers `view_proj` : la part de ses
 /// points (une grille de 9 × 9) qui tombent dans l'image, devant la caméra. Ce qui le cache
 /// (un mur, un joueur) n'est pas compté.
@@ -1785,6 +1802,16 @@ impl Displays {
                                 tab.vol_pour.clone_from(&tab.addr);
                                 b.send(&format!("eval {id} {}", volume_js(tab.vol)));
                             }
+                            // (v354) Une vidéo de YouTube sur son site qui joue : « F » à la
+                            // place du joueur, pour la mettre en plein écran dans l'écran (une
+                            // fois par vidéo, et pas si elle l'est déjà : F la ferait sortir).
+                            if let Some(v) = video_youtube_du_site(&tab.addr) {
+                                if tab.playing && !page_plein_ecran(&s) && tab.plein_pour.as_ref() != Some(&v) {
+                                    log::info!("écrans vidéo : écran {id}, {v} mise en plein écran (touche F)");
+                                    tab.plein_pour = Some(v);
+                                    b.send(&format!("key {id} f"));
+                                }
+                            }
                             self.states.push((id, s))
                         }
                         Event::Scroll(f) => tab.scroll = f,
@@ -2099,6 +2126,8 @@ struct Tab {
     /// l'adresse à laquelle il l'a été.
     vol: f32,
     vol_pour: String,
+    /// (v354) La vidéo de YouTube mise en plein écran (touche F) sur cette page.
+    plein_pour: Option<String>,
     /// Image affichée (BGRA), de taille `size`.
     pixels: Vec<u8>,
     size: (u32, u32),
@@ -2193,6 +2222,7 @@ impl Tab {
             addr: url.to_string(),
             vol: 1.0,
             vol_pour: String::new(),
+            plein_pour: None,
             pixels: Vec::new(),
             size: (W, H),
             page: Vec::new(),
@@ -3230,10 +3260,15 @@ mod tests {
             g.panel_open = true;
             assert_eq!(g.largeur_voulue(), PAGE_W - VOLET_W);
         }
-        let mut l = Tab::new(&crate::watch::watch_url("dQw4w9WgXcQ", 0.0));
+        let mut l = Tab::new(&crate::watch::watch_url("vm:76979871", 0.0));
         l.addr = l.url.clone();
         l.panel_open = true;
         assert_eq!(l.largeur_voulue(), PAGE_W);
+        // (v354) Une vidéo de YouTube est sur son site : elle se range à côté, elle aussi.
+        let mut y = Tab::new(&crate::watch::watch_url("dQw4w9WgXcQ", 0.0));
+        y.addr = y.url.clone();
+        y.panel_open = true;
+        assert_eq!(y.largeur_voulue(), PAGE_W - VOLET_W);
         // Volet parti : toute la largeur.
         t.cote = None;
         t.pres = false;
@@ -3337,6 +3372,19 @@ mod tests {
         assert_eq!(page_panel(r#"{"o":true,"r":true}"#), Some((true, "yt")));
         assert_eq!(page_panel(r#"{"o":true,"r":"vm"}"#), Some((true, "vm")));
         assert_eq!(page_panel(r#"{"o":true}"#), Some((true, "")));
+    }
+
+    /// (v354) Une vidéo de YouTube sur son site se met en plein écran (touche F) : on
+    /// reconnaît la page et son état de plein écran.
+    #[test]
+    fn plein_ecran_des_videos_de_youtube() {
+        let x = "dQw4w9WgXcQ";
+        assert_eq!(video_youtube_du_site(&format!("https://www.youtube.com/watch?v={x}&t=5s")).as_deref(), Some(x));
+        assert_eq!(video_youtube_du_site(&format!("https://www.youtube.com/shorts/{x}")), None);
+        assert_eq!(video_youtube_du_site(&crate::watch::watch_url("vm:1", 0.0)), None);
+        assert_eq!(video_youtube_du_site("https://www.youtube.com/"), None);
+        assert!(page_plein_ecran(r#"{"u":"x","t":1,"p":false,"fs":true}"#));
+        assert!(!page_plein_ecran(r#"{"u":"x","t":1,"p":false}"#));
     }
 
     /// (v353) Les flèches et Entrée sur un écran visé : le volume de l'écran (pour soi, par

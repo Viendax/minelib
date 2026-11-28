@@ -27,6 +27,12 @@
 //!   suivant change la vidéo de l'écran, et les autres sont amenés au même Short
 //!   (`youtube.com/shorts/<numéro>`) dans leur propre navigateur. On partage le numéro du
 //!   Short, jamais les images de la page.
+//! - **(v354) YouTube sur son site** (plus de lecteur embarqué : qui a Premium n'a pas de
+//!   pub), et **toute pub fait attendre tout le monde** comme sur un Short (sauf la pub
+//!   d'arrivée d'un nouveau venu, qui redevient un joueur comme les autres après 10 s avec
+//!   eux). Quand une vidéo finit sans rien à suivre, la vidéo que le site lance tout seul
+//!   vient de la dernière personne qui a touché l'écran (celle qui a donné la vidéo
+//!   partagée) ; chez les autres, la leur est ignorée.
 //! - **(v293) Pub pendant un Short : tout le monde attend** (demande du propriétaire). Qui a
 //!   une pub sur le Short de l'écran le dit aux autres (`Msg::Pub`, redit chaque seconde) ;
 //!   chez eux, le Short se met en pause et son temps s'arrête, puis tout reprend ensemble
@@ -178,7 +184,8 @@ enum Msg {
     /// La vidéo de l'écran `screen`.
     Video { screen: u32, video: Video },
     /// (v293) Une pub passe (`on`), ou est finie, chez celui qui l'envoie, sur le Short
-    /// `video` de l'écran `screen` : tant qu'elle passe, les autres attendent.
+    /// `video` de l'écran `screen` : tant qu'elle passe, les autres attendent. (v354) Sur
+    /// toute vidéo qui a des pubs (YouTube, Dailymotion), plus seulement les Shorts.
     Pub { screen: u32, video: String, on: bool },
     /// (v353) À celui qui a posé l'écran `screen` : celui qui l'envoie (son ami, ou un OP du
     /// serveur) veut le retirer. Il vérifie lui-même qui c'est (ses amis, les OP), puis le
@@ -276,7 +283,17 @@ struct Track {
     recale_n: u32,
     recale_fenetre: f32,
     abandon: f32,
+    /// (v354) Nouveau venu sur une vidéo longue : le temps qu'il lit avec les autres (au bout
+    /// de `ARRIVANT_PHASE_S`, ses pubs font attendre comme celles de tous).
+    en_phase: f32,
+    /// (v354) La vidéo que la page a lancée toute seule après la fin (lecture automatique du
+    /// site) et qu'on ignore : c'est celle de qui a touché l'écran en dernier qui vient.
+    auto_ignoree: Option<String>,
 }
+
+/// (v354) Un nouveau venu redevient un joueur comme les autres après tant de secondes de
+/// lecture avec eux.
+const ARRIVANT_PHASE_S: f32 = 10.0;
 
 impl Track {
     /// (v353) Une vidéo partagée connue ici, rien encore d'amené dans la page.
@@ -301,6 +318,8 @@ impl Track {
             recale_n: 0,
             recale_fenetre: 0.0,
             abandon: 0.0,
+            en_phase: 0.0,
+            auto_ignoree: None,
         }
     }
 
@@ -400,6 +419,10 @@ pub struct Party {
     /// (v353) Écrans d'un autre dont on a demandé le retrait : cachés ici le temps qu'il
     /// réponde (il les retire de son annonce), et revenus s'il ne le fait pas.
     cachees: HashMap<u32, f32>,
+    /// (v354) Les joueurs près de chaque écran (pseudos en minuscules), à la dernière mise à
+    /// jour : la lecture automatique attend celle de qui a touché l'écran en dernier s'il y
+    /// est.
+    pres_de: HashMap<u32, HashSet<String>>,
 }
 
 /// (v353) Un écran dont on a demandé le retrait reste caché tant de secondes au plus.
@@ -451,6 +474,7 @@ impl Party {
             horloge_ms: None,
             casses: Vec::new(),
             cachees: HashMap::new(),
+            pres_de: HashMap::new(),
         }
     }
 
@@ -645,13 +669,39 @@ impl Party {
             return;
         };
         if Some(&v) != shared.as_ref() {
+            // (v354) La vidéo que la page a lancée toute seule après la fin, et qu'on ignore.
+            if self.tracks.get(&id).is_some_and(|t| t.auto_ignoree.as_ref() == Some(&v)) {
+                return;
+            }
             // (v302) Le site est passé tout seul à une autre vidéo juste après la fin de celle
             // de l'écran (lecture automatique de YouTube ou de Dailymotion) : c'est la suivante
             // de la playlist qui vient, s'il y en a une.
-            let finie = prev.as_ref().is_some_and(|s| s.page.ended && s.page.video == shared);
+            let fin_avant = prev.as_ref().filter(|s| s.page.ended).map(|s| s.page.video.clone());
+            let finie = fin_avant.as_ref().is_some_and(|f| *f == shared);
             if finie && self.tracks.get(&id).is_some_and(|t| !t.video.queue.is_empty()) {
                 self.advance(id, me);
                 return;
+            }
+            // (v354) Rien à suivre dans la playlist : la vidéo que le site a lancée toute
+            // seule n'y est pas ajoutée ; elle vient de la dernière personne qui a touché
+            // l'écran (celle qui a donné la vidéo partagée), si elle est là (demande du
+            // propriétaire). Chez les autres, la leur est ignorée : ils reçoivent la sienne.
+            // Et si la vidéo de l'écran a déjà changé depuis la fin (celle d'un autre est
+            // arrivée), la nôtre est ignorée aussi.
+            if fin_avant.is_some() {
+                let pres = self.pres_de.get(&id);
+                if let Some(t) = self.tracks.get_mut(&id) {
+                    let par = t.video.by.to_lowercase();
+                    let a_lui = par != me.to_lowercase() && pres.is_some_and(|p| p.contains(&par));
+                    if !finie || a_lui {
+                        log::info!(
+                            "regarder ensemble : écran {id}, lecture automatique du site ({v}) ignorée : {} vient",
+                            if finie { format!("celle de {}", t.video.by) } else { format!("{} (déjà là)", t.video.id) }
+                        );
+                        t.auto_ignoree = Some(v);
+                        return;
+                    }
+                }
             }
             // Une autre vidéo ouverte sur cette page (clic, vidéo suivante, `/yt`). (v300) Aussi
             // quand la page la montrait déjà mais en attendant (pub, regard, chargement) : la
@@ -671,6 +721,12 @@ impl Party {
         };
         let p = &prev.page;
         if before.as_ref() != Some(&v) || p.ad || p.t < 0.0 || page.t < 0.0 {
+            return;
+        }
+        // (v354) Arriver à la fin n'est pas un geste (la page se met en pause d'elle-même) :
+        // la vidéo partagée reste celle de qui l'a donnée (la lecture automatique qui suit
+        // vient de lui).
+        if page.ended {
             return;
         }
         // (v353) Le temps écoulé entre les deux rapports, à la milliseconde quand la page les
@@ -854,7 +910,13 @@ impl Party {
             let Some(t) = en_cours else {
                 return Some(Act::Open(id, watch_url(&vid, 0.0)));
             };
-            let retour = (!cote).then(|| Act::Open(id, watch_url(&t.video.id, t.now())));
+            // (v354) La page montre déjà celle en cours (un clic sur une vidéo à côté, sur le
+            // site de YouTube) : elle n'est pas rechargée (une pub de plus, une coupure).
+            let dessus = self
+                .pages
+                .get(&id)
+                .is_some_and(|s| s.page.video.as_deref() == Some(t.video.id.as_str()));
+            let retour = (!cote && !dessus).then(|| Act::Open(id, watch_url(&t.video.id, t.now())));
             if t.video.queue.len() >= MAX_FILE || t.video.id == vid {
                 return retour;
             }
@@ -1143,7 +1205,7 @@ impl Party {
                 let sur = self
                     .tracks
                     .get(&screen)
-                    .is_some_and(|t| t.video.short && t.video.id == video);
+                    .is_some_and(|t| avec_pubs(&t.video) && t.video.id == video);
                 if !sur || from.is_empty() || from.len() > 32 {
                     return true;
                 }
@@ -1180,7 +1242,8 @@ impl Party {
         if !v.valid() {
             return;
         }
-        let arrivant = v.short && v.t > ARRIVANT_S;
+        // (v354) Toute vidéo qui a des pubs, plus seulement les Shorts.
+        let arrivant = avec_pubs(&v) && v.t > ARRIVANT_S;
         // (v353) Le message a mis le temps de venir du relais jusqu'ici (celui qui l'envoie a
         // compté le sien jusqu'au relais) : la vidéo a déjà avancé d'autant.
         let latence = self.latence;
@@ -1201,6 +1264,8 @@ impl Party {
                 }
                 if v.id != t.video.id {
                     t.arrivant = arrivant;
+                    t.en_phase = 0.0;
+                    t.auto_ignoree = None;
                 }
                 t.video = v;
                 t.age = latence;
@@ -1236,12 +1301,14 @@ impl Party {
                 *age += dt;
                 *age < PUB_OUBLI_S
             });
-            !qui.is_empty() && tracks.get(id).is_some_and(|t| t.video.short && t.video.id == *v)
+            !qui.is_empty() && tracks.get(id).is_some_and(|t| avec_pubs(&t.video) && t.video.id == *v)
         });
         for (id, t) in self.tracks.iter_mut() {
-            let ma_pub = t.video.short
+            let ma_pub = avec_pubs(&t.video)
                 && !t.arrivant
-                && self.pages.get(id).is_some_and(|s| s.page.vraie_pub && s.page.short);
+                && self.pages.get(id).is_some_and(|s| {
+                    s.page.vraie_pub && s.page.video.as_deref() == Some(t.video.id.as_str())
+                });
             if !self.attentes.contains_key(id) && !ma_pub {
                 t.age += dt;
             }
@@ -1281,6 +1348,19 @@ impl Party {
         }
         self.tracks.retain(|id, _| shown.contains_key(id));
         self.pages.retain(|id, _| shown.contains_key(id));
+        // (v354) Qui est près de chaque écran.
+        self.pres_de = shown
+            .iter()
+            .map(|(id, (s, _))| {
+                let c = center(s);
+                let qui = players
+                    .iter()
+                    .filter(|(_, p)| (*p - c).length() <= RANGE)
+                    .map(|(n, _)| n.to_lowercase())
+                    .collect();
+                (*id, qui)
+            })
+            .collect();
 
         // Vidéos changées ici : aux joueurs près de l'écran, et à son propriétaire.
         for id in std::mem::take(&mut self.changed) {
@@ -1337,7 +1417,11 @@ impl Party {
             let on_it = page.filter(|p| p.video.as_deref() == Some(t.video.id.as_str()));
             // (v293) Notre pub sur le Short de l'écran : dite aux autres (redite chaque seconde),
             // puis sa fin. Pas si l'on est arrivé sur ce Short déjà commencé.
-            let ma_pub = t.video.short && !t.arrivant && page.is_some_and(|p| p.vraie_pub && p.short);
+            // (v354) Toute vidéo qui a des pubs (plus seulement les Shorts : demande du
+            // propriétaire, « que ça attende tout le monde comme pour les Shorts »).
+            let ma_pub = avec_pubs(&t.video)
+                && !t.arrivant
+                && page.is_some_and(|p| p.vraie_pub && p.video.as_deref() == Some(t.video.id.as_str()));
             if (ma_pub && t.pub_dans <= 0.0) || (!ma_pub && t.pub_dite) {
                 t.pub_dite = ma_pub;
                 t.pub_dans = PUB_REDIT_S;
@@ -1392,7 +1476,7 @@ impl Party {
             }
             // (v293) La pub d'un autre sur ce Short : notre page attend, en pause, au temps
             // (arrêté) du Short ; elle reprend avec tout le monde quand elle est finie.
-            let attente = t.video.short && self.attentes.contains_key(&id);
+            let attente = avec_pubs(&t.video) && self.attentes.contains_key(&id);
             if attente || t.en_attente {
                 if attente != t.en_attente {
                     t.en_attente = attente;
@@ -1421,6 +1505,16 @@ impl Party {
             };
             if t.settle > 0.0 || t.guess || p.ad || p.t < 0.0 {
                 continue;
+            }
+            // (v354) Un nouveau venu sur une vidéo longue redevient un joueur comme les autres
+            // (ses pubs font attendre tout le monde) après `ARRIVANT_PHASE_S` de lecture avec eux.
+            if t.arrivant && !t.video.short {
+                let ensemble = !p.paused && (page_now(p, page_age) - t.now()).abs() < 1.5;
+                t.en_phase = if ensemble { t.en_phase + dt } else { 0.0 };
+                if t.en_phase >= ARRIVANT_PHASE_S {
+                    t.arrivant = false;
+                    log::info!("regarder ensemble : écran {id}, plus nouveau venu sur {}", t.video.id);
+                }
             }
             // (v213) Personne d'autre près de l'écran : rien à garder ensemble. La vidéo
             // partagée suit alors la page (une page qui a bloqué un instant n'est jamais
@@ -1613,8 +1707,9 @@ pub fn valid_id(id: &str) -> bool {
 }
 
 /// (v210) La page du lecteur officiel de YouTube sur les écrans, servie par le navigateur
-/// du jeu (`crates/browser/src/lecteur.html`, même adresse que `filtre::LECTEUR`). Le site
-/// complet de YouTube ne sert plus qu'à chercher : ses vidéos s'ouvrent là.
+/// du jeu (`crates/browser/src/lecteur.html`, même adresse que `filtre::LECTEUR`). (v354)
+/// Plus pour YouTube : ses vidéos restent sur son site (Premium sans pub) ; le lecteur sert
+/// à Vimeo (et à Dailymotion, qui finit sur son site sans « Player ID »).
 pub const LECTEUR: &str = "https://viendax.github.io/minelib/lecteur";
 
 /// Vidéo YouTube d'une adresse (`youtube.com/watch?v=…`, `/shorts/…`, `/embed/…`,
@@ -1671,9 +1766,26 @@ pub fn video_of(url: &str) -> Option<String> {
     valid_id(id).then(|| id.to_string())
 }
 
-/// Adresse qui ouvre la vidéo `id` au temps `t` : (v210) la page du lecteur.
+/// Adresse qui ouvre la vidéo `id` au temps `t` : (v210) la page du lecteur. (v354) Pour
+/// YouTube, son site (plus de lecteur embarqué : qui a Premium n'y a pas de pub) ; Vimeo et
+/// Dailymotion passent toujours par le lecteur.
 pub fn watch_url(id: &str, t: f32) -> String {
-    format!("{LECTEUR}?v={id}&t={}", t.max(0.0) as u32)
+    let s = t.max(0.0) as u32;
+    if id.starts_with("vm:") || id.starts_with("dm:") {
+        return format!("{LECTEUR}?v={id}&t={s}");
+    }
+    if s > 0 {
+        format!("https://www.youtube.com/watch?v={id}&t={s}s")
+    } else {
+        format!("https://www.youtube.com/watch?v={id}")
+    }
+}
+
+/// (v354) La vidéo `v` a-t-elle des pubs que les autres attendent (sur le site de YouTube,
+/// Shorts compris, et celui de Dailymotion) ? Pas Vimeo (son lecteur n'en a pas, et une page
+/// figée y passe pour une pub).
+fn avec_pubs(v: &Video) -> bool {
+    !v.id.starts_with("vm:")
 }
 
 /// (v246) L'adresse d'un Short sur le site de YouTube (il recommence en boucle : le temps
@@ -1862,9 +1974,14 @@ mod tests {
         assert_eq!(ok("https://evil.example/watch?v=dQw4w9WgXcQ"), None);
         assert_eq!(ok("https://youtube.com.evil.example/watch?v=dQw4w9WgXcQ"), None);
         assert_eq!(ok("https://www.youtube.com/watch?v=dQw4w9WgXc<"), None);
-        assert_eq!(watch_url(X, 61.9), format!("{LECTEUR}?v={X}&t=61"));
+        // (v354) Une vidéo de YouTube s'ouvre sur son site ; celles de Vimeo et de Dailymotion
+        // dans le lecteur.
+        assert_eq!(watch_url(X, 61.9), format!("https://www.youtube.com/watch?v={X}&t=61s"));
+        assert_eq!(watch_url(X, 0.4), format!("https://www.youtube.com/watch?v={X}"));
         assert_eq!(ok(&watch_url(X, 61.9)), Some(X.into()));
-        assert!(is_player(&watch_url(X, 0.0)) && !is_player("https://viendax.github.io/"));
+        assert!(!is_player(&watch_url(X, 0.0)) && !is_player("https://viendax.github.io/"));
+        assert_eq!(watch_url("vm:123", 5.0), format!("{LECTEUR}?v=vm:123&t=5"));
+        assert!(is_player(&watch_url("dm:x8abcd", 0.0)));
         assert_eq!(ok("https://viendax.github.io/minelib/autre?v=dQw4w9WgXcQ"), None);
     }
 
@@ -2209,10 +2326,12 @@ mod tests {
         run(&mut ps, 6.0);
         assert_eq!(ps[1].page(id).url, short_url(Y));
         assert_eq!(ps[0].page(id).url, short_url(Y));
-        // Puis une vidéo ordinaire : le lecteur.
+        // Puis une vidéo ordinaire : (v354) sur le site aussi (plus de lecteur embarqué).
         ps[1].page(id).act(&Act::Open(id, watch_url(X, 0.0)));
         run(&mut ps, 7.0);
-        assert!(is_player(&ps[0].page(id).url), "{}", ps[0].page(id).url);
+        let u = &ps[0].page(id).url;
+        assert!(u.starts_with("https://www.youtube.com/watch?v=") && !is_short(u), "{u}");
+        assert_eq!(ps[0].page(id).video().as_deref(), Some(X));
     }
 
     /// (v293) Une pub chez Bob sur un Short : Alice l'attend (Short en pause, temps arrêté),
@@ -2286,14 +2405,21 @@ mod tests {
         );
         ps[0].page(id).act(&Act::Open(id, watch_url(X, 0.0)));
         run(&mut ps, 6.0);
-        // Bob clique Y : dans la file, et sa page revient à X.
+        // Bob clique Y à côté de X (sur le site de YouTube) : dans la file, et (v354) sa page,
+        // déjà sur X, n'est pas rechargée.
         let a = ps[1].party.order(id, &format!(r#"{{"clic":"{Y}"}}"#), B, false);
-        assert!(matches!(&a, Some(Act::Open(_, u)) if u.contains(X)), "{a:?}");
+        assert_eq!(a, None);
         let z = "aaaaaaaaaaa";
-        // Un deuxième clic sur le site : dans la file aussi. (v292 : depuis la recherche à côté,
-        // un clic lance la vidéo, voir `un_clic_dans_la_recherche_lance_la_video`.)
+        // Un deuxième clic, depuis les recherches du site : dans la file aussi, et sa page
+        // revient à X. (v292 : depuis la recherche à côté, un clic lance la vidéo, voir
+        // `un_clic_dans_la_recherche_lance_ou_ajoute`.)
+        ps[1].page(id).url = "https://www.youtube.com/results?search_query=chat".into();
+        run(&mut ps, 0.6);
         let a = ps[1].party.order(id, &format!(r#"{{"clic":"{z}"}}"#), B, false);
         assert!(matches!(&a, Some(Act::Open(_, u)) if u.contains(X)), "{a:?}");
+        if let Some(a) = &a {
+            ps[1].page(id).act(a);
+        }
         run(&mut ps, 2.0);
         for p in &ps {
             assert_eq!(p.party.tracks[&id].video.queue, vec![Y.to_string(), z.to_string()]);
@@ -2658,12 +2784,17 @@ mod tests {
         assert!(!ps[1].page(id).paused);
         assert!(a > 120.0 && close(a, b, 1.5), "Alice {a}, Bob {b}");
 
-        // Une pub chez Bob (temps de la pub) : rien ne part, personne ne saute.
+        // (v354) Une pub chez Bob : Alice l'attend (sa page en pause, le temps partagé
+        // arrêté), puis tous deux reprennent ensemble (avant la v354, seulement sur un Short :
+        // Alice continuait et Bob sautait ce qu'il avait raté).
+        let avant = ps[0].page(id).t;
         ps[1].page(id).ad = 4.0;
         run(&mut ps, 3.0);
-        assert!(ps[0].page(id).t > 124.0, "Alice a suivi la pub de Bob");
+        assert!(ps[0].page(id).paused, "Alice n'attend pas la pub de Bob");
+        assert!(ps[0].page(id).t < avant + 1.5, "Alice a continué : {avant} puis {}", ps[0].page(id).t);
         run(&mut ps, 8.0);
         let (a, b) = (ps[0].page(id).t, ps[1].page(id).t);
+        assert!(!ps[0].page(id).paused && !ps[1].page(id).paused);
         assert!(close(a, b, 1.5), "après la pub : Alice {a}, Bob {b}");
 
         // Bob change de vidéo : Alice aussi.
@@ -2715,6 +2846,66 @@ mod tests {
         run(&mut ps, 7.0);
         assert_eq!(ps[1].page(id).video().as_deref(), Some(X));
         (ps, id)
+    }
+
+    /// (v354) La vidéo d'Alice finit sans rien à suivre dans la playlist : le site lance tout
+    /// seul une autre vidéo, chez chacun la sienne. C'est celle d'Alice (la dernière à avoir
+    /// touché l'écran) qui vient pour tous ; celle de Bob est ignorée, et la playlist ne
+    /// s'allonge pas. Si Alice n'est plus là, celle de Bob vient.
+    #[test]
+    fn la_lecture_automatique_vient_de_qui_a_touche_l_ecran() {
+        let (mut ps, id) = deux_devant(12.0);
+        assert_eq!(ps[0].party.tracks[&id].video.by, A);
+        run(&mut ps, 8.0);
+        let z = "zzzzzzzzzzz";
+        for (k, v) in [(0, Y), (1, z)] {
+            let page = ps[k].page(id);
+            assert!(page.ended, "pas finie");
+            page.url = watch_url(v, 0.0);
+            (page.t, page.paused, page.ended) = (0.0, false, false);
+        }
+        run(&mut ps, 8.0);
+        for p in ps.iter_mut() {
+            let name = p.name;
+            assert_eq!(p.page(id).video().as_deref(), Some(Y), "{name}");
+            let t = &p.party.tracks[&id];
+            assert_eq!((t.video.id.as_str(), t.video.by.as_str()), (Y, A), "{name}");
+            assert!(t.video.queue.is_empty() && t.video.lus == vec![X.to_string()], "{name} : {:?}", t.video);
+        }
+        // Alice partie : la vidéo que le site de Bob lance après la fin vient de lui.
+        let (mut ps, id) = deux_devant(12.0);
+        run(&mut ps, 8.0);
+        ps[0].pos = Vec3::new(4000.0, 65.0, 6.0);
+        ps[0].gele = true;
+        run(&mut ps, 1.0);
+        let page = ps[1].page(id);
+        page.url = watch_url(z, 0.0);
+        (page.t, page.paused, page.ended) = (0.0, false, false);
+        run(&mut ps, 2.0);
+        assert_eq!(ps[1].party.tracks[&id].video.id, z);
+        assert_eq!(ps[1].party.tracks[&id].video.by, B);
+    }
+
+    /// (v354) Carol arrive sur une vidéo déjà commencée : sa pub d'arrivée ne fait attendre
+    /// personne ; une fois qu'elle a lu 10 s avec les autres, ses pubs font attendre tout le
+    /// monde, comme celles de chacun.
+    #[test]
+    fn un_nouveau_venu_redevient_un_joueur_comme_les_autres() {
+        let (mut ps, id) = deux_devant(0.0);
+        run(&mut ps, 10.0);
+        ps.push(Player::new("Carol", Vec3::new(-3.0, 65.0, 8.0)));
+        run(&mut ps, 1.5);
+        assert!(ps[2].party.tracks[&id].arrivant);
+        ps[2].page(id).ad = 5.0;
+        run(&mut ps, 2.0);
+        assert!(!ps[0].page(id).paused, "Alice attend la pub d'arrivée de Carol");
+        run(&mut ps, 18.0);
+        assert!(!ps[2].party.tracks[&id].arrivant, "toujours nouvelle venue");
+        ps[2].page(id).ad = 3.0;
+        run(&mut ps, 1.5);
+        assert!(ps[0].page(id).paused, "Alice n'attend pas la pub de Carol");
+        run(&mut ps, 6.0);
+        assert!(!ps[0].page(id).paused);
     }
 
     /// (v353) Le journal du 27/11, 06:35 : la vidéo partagée allait au-delà de la fin (471 s
