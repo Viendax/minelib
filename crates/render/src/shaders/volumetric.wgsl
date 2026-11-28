@@ -302,7 +302,11 @@ fn dyn_volumetric(o: vec3<f32>, d: vec3<f32>, cut_t: f32, max_t: f32, dither: f3
             var tn = -1.0;
             var tf = -1.0;
             if dot(col, col) > 1e-8 {
-                if spot {
+                // (v365) Le cône ne borne la marche que s'il est aigu (demi-angle de moins de
+                // 90°, cosinus positif) : `vl_ray_cone` ne connaît que celui-là. Un faisceau
+                // plus large marche dans toute la sphère de la portée, comme une lumière
+                // ponctuelle ; chaque pas compte toujours le bord du faisceau.
+                if spot && L.cone.x > 0.0 {
                     let tt = vl_ray_cone(o, d, lp, normalize(L.dir_type.xyz), L.cone.x, range);
                     tn = max(tt.x, 0.0);
                     tf = select(-1.0, min(tt.y, max_t), tt.x >= 0.0);
@@ -426,16 +430,27 @@ fn dyn_volumetric(o: vec3<f32>, d: vec3<f32>, cut_t: f32, max_t: f32, dither: f3
                                 let dist = length(to_l);
                                 let l = to_l / max(dist, 1e-6);
                                 let fall = max(1.0 - dist / range, 0.0);
-                                var att = 0.0;
+                                // (v365) La même baisse avec la distance pour les deux sortes,
+                                // réglée par lumière (`tint.z`) : 0, en ligne droite (ce que
+                                // faisait un projecteur : `fall`) ; 1, au carré (ce que faisait
+                                // une lumière ponctuelle : `fall * fall`) ; entre les deux, de
+                                // l'un à l'autre.
+                                var att = fall * mix(1.0, fall, L.tint.z);
                                 var phase = phase_spot;
                                 if spot {
                                     let cone = clamp((dot(-l, axis) - L.cone.x) / max(L.cone.y - L.cone.x, 1e-6), 0.0, 1.0);
-                                    att = fall * cone;
+                                    att *= cone;
                                     if att > 0.0 {
                                         att *= dl_cookie(p, L, fr);
                                     }
+                                    // (v365) Faisceau de plus de 180° (cosinus de son bord sous
+                                    // zéro) : sa directivité passe de son axe à la direction
+                                    // vraie de la lumière, celle d'une lumière ponctuelle une fois
+                                    // ouvert à 360° (cosinus −1).
+                                    if L.cone.x < 0.0 {
+                                        phase = vl_phase(mix(dot(d, -axis), dot(d, l), -L.cone.x), g_hg);
+                                    }
                                 } else {
-                                    att = fall * fall;
                                     // (v242) Angle entre la lumière qui va de la source au point
                                     // (−l) et celle qui en repart vers la caméra (−d) : vers
                                     // l'avant quand on regarde la lumière. C'était l'inverse

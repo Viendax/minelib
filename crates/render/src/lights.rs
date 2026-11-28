@@ -43,6 +43,9 @@ pub const GOBO_SIZE: u32 = 256;
 pub const MAX_GOBOS: usize = 64;
 /// Projecteur plus large que ça (angle total) : ombres en cube, comme une lumière ponctuelle.
 const SPOT_MAP_MAX_DEG: f32 = 120.0;
+/// (v365) Projecteur plus large que ça (angle total) : pas de gobo (un motif se projette devant
+/// la lumière : au-delà de 180° son image n'a plus de bord).
+const GOBO_MAX_DEG: f32 = 179.0;
 /// Qualité des ombres : (taille de l'atlas, taille d'une case), en pixels.
 pub const SHADOW_QUALITY: [(u32, u32); 4] = [(2048, 128), (4096, 256), (8192, 512), (8192, 1024)];
 /// Noms des qualités d'ombre.
@@ -237,6 +240,12 @@ pub struct DynLight {
     pub beam: f32,
     pub density: f32,
     pub anisotropy: f32,
+    /// (v365) Rayons : de combien ils se concentrent près de la source. 0 : ils baissent en
+    /// ligne droite avec la distance, visibles jusqu'au bout de la portée (1 − d/r : ce que
+    /// faisait un projecteur) ; 1 : au carré, serrés près de la source ((1 − d/r)² : ce que
+    /// faisait une lumière ponctuelle). `None` : selon sa sorte, comme avant. C'était la seule
+    /// différence de calcul entre les deux sortes, hors du faisceau lui-même.
+    pub beam_fade: Option<f32>,
     /// Gobo (projecteur) : couche (voir `Renderer::set_gobos`), rotation (rad), échelle,
     /// inversé.
     pub gobo: Option<u32>,
@@ -266,6 +275,7 @@ impl Default for DynLight {
             beam: 1.0,
             density: 0.05,
             anisotropy: 0.4,
+            beam_fade: None,
             gobo: None,
             gobo_rotation: 0.0,
             gobo_scale: 1.0,
@@ -707,7 +717,10 @@ fn pack_light(
     tinted: bool,
 ) -> GpuLight {
     let spot = l.kind == DynKind::Spot;
-    let outer = l.outer_deg.clamp(1.0, 179.0);
+    // (v365) Un faisceau jusqu'à 360° (179 avant) : au-delà de 180° le cône se referme derrière
+    // la lumière (cosinus négatif), jusqu'à tout éclairer comme une lumière ponctuelle. Le
+    // gobo, lui, ne se projette que devant elle (`GOBO_MAX_DEG`).
+    let outer = l.outer_deg.clamp(1.0, 360.0);
     let inner = l.inner_deg.clamp(0.0, outer);
     let d = unit_dir(l.dir);
     let col = l.color.map(|c| c.max(0.0) * l.intensity.max(0.0));
@@ -744,7 +757,7 @@ fn pack_light(
             slot,
         ],
         cookie: match l.gobo {
-            Some(layer) if spot => [
+            Some(layer) if spot && outer <= GOBO_MAX_DEG => [
                 layer as f32,
                 l.gobo_rotation,
                 l.gobo_scale.max(0.01),
@@ -783,10 +796,13 @@ fn pack_light(
         box_sphere: box_cone(Vec3::from(l.pos), box_sphere).0,
         // (v268) y = 1 : la lumière est dans un bloc lumineux (sa case ne la filtre pas, comme
         // pour sa carte d'ombre) : pour le suivi exact du verre (`dl_glass_exact`).
+        // (v365) z : la concentration des rayons près de la source (`DynLight::beam_fade`).
         tint: [
             if tinted && tile.is_some() { 1.0 } else { 0.0 },
             if l.inside_block { 1.0 } else { 0.0 },
-            0.0,
+            l.beam_fade
+                .unwrap_or(if spot { 0.0 } else { 1.0 })
+                .clamp(0.0, 1.0),
             0.0,
         ],
     }
@@ -4766,6 +4782,33 @@ mod tests {
         assert_eq!(p.shadow[2], 0.0);
         assert_eq!((p.shadow[0], p.vol[3]), (0.0, -1.0));
         assert_eq!(p.dir_type[3], 0.0);
+        // (v365) Les rayons : en ligne droite pour un projecteur, au carré pour une lumière
+        // ponctuelle, tant qu'on ne les règle pas ; réglés : la valeur, entre 0 et 1.
+        assert_eq!((g.tint[2], p.tint[2]), (0.0, 1.0));
+        let pack = |l: &DynLight| pack_light(l, None, 0, [0.0; 3], [0.0, 0.0, 0.0, -1.0], true, false, false);
+        l.beam_fade = Some(0.4);
+        assert_eq!(pack(&l).tint[2], 0.4);
+        l.beam_fade = Some(9.0);
+        assert_eq!(pack(&l).tint[2], 1.0);
+        // (v365) Un faisceau de plus de 180° : son bord passe derrière la lumière (cosinus
+        // négatif), sans gobo ; à 360°, tout est dans le faisceau, comme une lumière ponctuelle.
+        l.outer_deg = 300.0;
+        l.inner_deg = 280.0;
+        let w = pack(&l);
+        assert!((w.cone[0] - 150f32.to_radians().cos()).abs() < 1e-6 && w.cone[0] < 0.0);
+        assert!((w.cone[1] - 140f32.to_radians().cos()).abs() < 1e-6 && w.cone[1] > w.cone[0]);
+        assert_eq!((w.cookie[0], w.dir_type[3]), (-1.0, 1.0));
+        l.outer_deg = 179.0;
+        l.inner_deg = 170.0;
+        assert_eq!(pack(&l).cookie[0], 3.0, "un gobo jusqu'à 179°");
+        l.outer_deg = 400.0;
+        l.inner_deg = 400.0;
+        let all = pack(&l);
+        assert!((all.cone[0] + 1.0).abs() < 1e-6 && (all.cone[1] + 1.0).abs() < 1e-6);
+        // Large : ombres en cube et toute la sphère, comme une lumière ponctuelle.
+        l.outer_deg = 300.0;
+        assert_eq!(shadow_shape(&l).0, 2);
+        assert_eq!(bounding_sphere(&l), (Vec3::from(l.pos), l.range));
     }
 
     /// Les tris des ombres des joueurs (cône vu de la lumière, sphère de chaque boîte)

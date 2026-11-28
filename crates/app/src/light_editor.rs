@@ -29,6 +29,9 @@ const SELECT: [f32; 4] = [0.85, 0.62, 0.18, 0.28];
 const DIM: [f32; 4] = [0.48, 0.5, 0.56, 1.0];
 /// Part de la largeur du panneau prise par les libellés des curseurs.
 const LABEL: f32 = 0.56;
+/// (v365) Le plus large faisceau (degrés) dont les guides sont un cône (voir
+/// `Editor::cone_guides`).
+const CONE_GUIDES_MAX: f32 = 150.0;
 const AXIS: [[f32; 4]; 3] = [
     [0.95, 0.28, 0.25, 1.0],
     [0.35, 0.9, 0.32, 1.0],
@@ -1061,6 +1064,13 @@ impl Editor {
     }
 
     /// Rayon du cercle du cône (demi-angle en degrés) au bout de sa portée.
+    /// (v365) Faisceau assez étroit pour ses guides en cône (son bout plat, ses bords que l'on
+    /// tire) ; plus large, ou ponctuelle : les guides de la sphère de sa portée, et son angle
+    /// se règle au curseur.
+    fn cone_guides(l: &PlacedLight) -> bool {
+        l.kind == Kind::Spot && l.angle <= CONE_GUIDES_MAX
+    }
+
     fn cap_radius(range: f32, half_deg: f32) -> f32 {
         range * half_deg.clamp(0.5, 80.0).to_radians().tan()
     }
@@ -1079,12 +1089,23 @@ impl Editor {
         let w = if chosen { line * 1.3 } else { line };
         let p = l.pos();
         match l.kind {
-            Kind::Point => {
-                let r = l.radius;
+            // (v365) Un faisceau large a les guides d'une ponctuelle (sa sphère), et le cercle
+            // où le bord de son faisceau coupe cette sphère.
+            _ if !Self::cone_guides(l) => {
+                let r = l.reach();
                 for (u, v) in [(Vec3::X, Vec3::Y), (Vec3::X, Vec3::Z), (Vec3::Y, Vec3::Z)] {
                     Self::polyline(ui, &Self::ring(cam, p, u, v, r), w, tint(1.0));
                 }
+                if l.kind == Kind::Spot {
+                    let (d, s, u) = Self::spot_frame(l);
+                    for (deg, k) in [(l.angle, 1.0), (l.inner_angle(), 0.7)] {
+                        let half = (deg * 0.5).to_radians();
+                        let c = p + d * r * half.cos();
+                        Self::polyline(ui, &Self::ring(cam, c, s, u, r * half.sin()), w * k, tint(k));
+                    }
+                }
             }
+            Kind::Point => {}
             Kind::Spot => {
                 let (d, s, u) = Self::spot_frame(l);
                 let c = p + d * l.range;
@@ -1140,15 +1161,16 @@ impl Editor {
             return Some(Drag::Plane);
         }
         match l.kind {
-            Kind::Point => {
+            _ if !Self::cone_guides(l) => {
                 let rings: Vec<_> = [(Vec3::X, Vec3::Y), (Vec3::X, Vec3::Z), (Vec3::Y, Vec3::Z)]
                     .iter()
-                    .map(|(u, v)| Self::ring(cam, p, *u, *v, l.radius))
+                    .map(|(u, v)| Self::ring(cam, p, *u, *v, l.reach()))
                     .collect();
                 if rings.iter().any(|r| Self::dist_polyline(r, m) < tol * 0.8) {
                     return Some(Drag::Range);
                 }
             }
+            Kind::Point => {}
             Kind::Spot => {
                 let (d, s, u) = Self::spot_frame(l);
                 let c = p + d * l.range;
@@ -1267,7 +1289,7 @@ impl Editor {
                 let dir = (hit - start).normalize_or(Vec3::NEG_Y);
                 l.direction = dir.to_array();
             }
-            Drag::Outer | Drag::Inner if l.kind == Kind::Spot => {
+            Drag::Outer | Drag::Inner if Self::cone_guides(l) => {
                 let (dd, _, _) = Self::spot_frame(l);
                 let c = start + dd * l.range;
                 let denom = ray.dot(dd);
@@ -1280,7 +1302,9 @@ impl Editor {
                 }
                 let q = cam.pos + ray * t;
                 let half = ((q - c).length() / l.range.max(0.01)).atan().to_degrees();
-                let full = (half * 2.0).clamp(1.0, 179.0).round();
+                // (v365) Jusqu'à l'angle où le bout plat du cône se dessine encore ; plus
+                // large : au curseur.
+                let full = (half * 2.0).clamp(1.0, CONE_GUIDES_MAX).round();
                 if d == Drag::Outer {
                     let inner = l.inner_angle();
                     l.angle = full.max(1.0);
@@ -1290,7 +1314,7 @@ impl Editor {
                 }
             }
             Drag::Range => {
-                if l.kind == Kind::Spot {
+                if Self::cone_guides(l) {
                     // Point de l'axe le plus proche du rayon de la souris.
                     let (dd, _, _) = Self::spot_frame(l);
                     let w0 = start - cam.pos;
@@ -1308,7 +1332,7 @@ impl Editor {
                     let w0 = start - cam.pos;
                     let t = w0.dot(ray).max(0.0);
                     let r = (cam.pos + ray * t - start).length();
-                    l.radius = (r.clamp(0.1, 64.0) * 4.0).round() / 4.0;
+                    l.set_reach((r.clamp(0.1, lights::REACH_MAX) * 4.0).round() / 4.0);
                 }
             }
             _ => return false,
@@ -1775,27 +1799,32 @@ impl Editor {
             }
             p.y += row;
         }
-        // Onglets.
-        let spot = lights.scene[i].kind == Kind::Spot;
-        let tabs: &[(&str, Tab)] = if spot {
-            &[
-                ("Placement", Tab::Placement),
-                ("Base", Tab::Base),
-                ("Rayons", Tab::Volume),
-                ("Ombres", Tab::Shadows),
-                ("Gobo", Tab::Gobo),
-            ]
-        } else {
-            &[
-                ("Placement", Tab::Placement),
-                ("Base", Tab::Base),
-                ("Rayons", Tab::Volume),
-                ("Ombres", Tab::Shadows),
-            ]
-        };
-        if !spot && self.tab == Tab::Gobo {
-            self.tab = Tab::Base;
+        // (v365) « Que l'un puisse se transformer en l'autre » : la sorte de la lumière, que
+        // l'on change d'un clic. Tout le reste est gardé (place, couleur, portée, rayons,
+        // ombres, boule) ; un projecteur retrouve son faisceau (`PlacedLight::set_kind`).
+        {
+            let cur = match lights.scene[i].kind {
+                Kind::Point => 0,
+                Kind::Spot => 1,
+            };
+            if let Some(k) = p.buttons(&["Ponctuelle", "Projecteur"], Some(cur)) {
+                if k != cur {
+                    let l = &mut lights.scene[i];
+                    l.set_kind(if k == 0 { Kind::Point } else { Kind::Spot });
+                    l.sanitize();
+                    lights.touch_scene();
+                }
+            }
         }
+        // Onglets. (v365) Les mêmes pour les deux sortes : une seule lumière, réglée autrement.
+        let spot = lights.scene[i].kind == Kind::Spot;
+        let tabs: &[(&str, Tab)] = &[
+            ("Placement", Tab::Placement),
+            ("Base", Tab::Base),
+            ("Rayons", Tab::Volume),
+            ("Ombres", Tab::Shadows),
+            ("Gobo", Tab::Gobo),
+        ];
         let labels: Vec<&str> = tabs.iter().map(|t| t.0).collect();
         let cur = tabs.iter().position(|t| t.1 == self.tab);
         if let Some(k) = p.buttons(&labels, cur) {
@@ -1966,33 +1995,45 @@ impl Editor {
                     l.intensity = v;
                     changed = true;
                 }
-                if spot {
-                    if let Some(v) = self.slider(
-                        p,
-                        124,
-                        "Portée",
-                        l.range,
-                        0.1,
-                        128.0,
-                        2.0,
-                        &blocks(l.range, 1),
-                    ) {
-                        l.range = v;
-                        changed = true;
-                    }
-                    if let Some(v) = self.slider(
-                        p,
-                        125,
-                        "Angle du faisceau",
-                        l.angle,
-                        1.0,
-                        179.0,
-                        1.0,
-                        &fmt(l.angle, 0, "°"),
-                    ) {
-                        l.angle = v.round();
-                        changed = true;
-                    }
+                // (v365) Les mêmes réglages pour les deux sortes. La portée (jusqu'à 128 blocs
+                // pour une ponctuelle aussi : 64 avant, sous le nom de « Rayon »).
+                let reach = l.reach();
+                if let Some(v) = self.slider(
+                    p,
+                    124,
+                    "Portée",
+                    reach,
+                    0.1,
+                    lights::REACH_MAX,
+                    2.0,
+                    &blocks(reach, 1),
+                ) {
+                    l.set_reach(v);
+                    changed = true;
+                }
+                // L'angle du faisceau, de 1 à 360° : à 360° la lumière éclaire tout autour
+                // (une ponctuelle), en dessous c'est un projecteur.
+                let angle = l.beam_angle();
+                let label = if l.kind == Kind::Point {
+                    tr("tout autour")
+                } else {
+                    fmt(angle, 0, "°")
+                };
+                if let Some(v) = self.slider(
+                    p,
+                    125,
+                    "Angle du faisceau",
+                    angle,
+                    1.0,
+                    lights::ANGLE_ALL,
+                    1.0,
+                    &label,
+                ) {
+                    // Le bout du curseur (à partir de 356°) : tout autour.
+                    l.set_beam_angle(if v >= 356.0 { lights::ANGLE_ALL } else { v.round() });
+                    changed = true;
+                }
+                if l.kind == Kind::Spot {
                     if let Some(v) = self.slider(
                         p,
                         126,
@@ -2006,61 +2047,47 @@ impl Editor {
                         l.edge = v.round();
                         changed = true;
                     }
+                }
+                // (v251) Boule de lumière à son centre (0 : aucune) : l'éclat de la source, qui
+                // n'éclaire rien. (v365) Pour un projecteur aussi.
+                let label = if l.ball > 0.0 {
+                    blocks(l.ball, 2)
                 } else {
-                    if let Some(v) = self.slider(
-                        p,
-                        127,
-                        "Rayon",
-                        l.radius,
-                        0.1,
-                        64.0,
-                        2.0,
-                        &blocks(l.radius, 1),
-                    ) {
-                        l.radius = v;
-                        changed = true;
-                    }
-                    // (v251) Boule de lumière à son centre (0 : aucune) : l'éclat de la
-                    // source, qui n'éclaire rien.
-                    let label = if l.ball > 0.0 {
-                        blocks(l.ball, 2)
+                    "aucune".to_string()
+                };
+                if let Some(v) = self.slider(
+                    p,
+                    128,
+                    "Boule de lumière",
+                    l.ball,
+                    0.0,
+                    crate::lights::BALL_MAX,
+                    1.5,
+                    &label,
+                ) {
+                    l.ball = if v < 0.02 { 0.0 } else { (v * 100.0).round() / 100.0 };
+                    changed = true;
+                }
+                // (v258) Fondu de ses bords : plus haut, des bords plus transparents et une
+                // boule qui prend moins de place, en dégradé (0 : la boule telle quelle).
+                if l.ball > 0.0 {
+                    let label = if l.ball_edge > 0.0 {
+                        format!("{} %", (l.ball_edge * 100.0).round())
                     } else {
-                        "aucune".to_string()
+                        "aucun".to_string()
                     };
                     if let Some(v) = self.slider(
                         p,
-                        128,
-                        "Boule de lumière",
-                        l.ball,
+                        129,
+                        "Fondu des bords",
+                        l.ball_edge,
                         0.0,
-                        crate::lights::BALL_MAX,
-                        1.5,
+                        1.0,
+                        1.0,
                         &label,
                     ) {
-                        l.ball = if v < 0.02 { 0.0 } else { (v * 100.0).round() / 100.0 };
+                        l.ball_edge = if v < 0.01 { 0.0 } else { (v * 100.0).round() / 100.0 };
                         changed = true;
-                    }
-                    // (v258) Fondu de ses bords : plus haut, des bords plus transparents et une
-                    // boule qui prend moins de place, en dégradé (0 : la boule telle quelle).
-                    if l.ball > 0.0 {
-                        let label = if l.ball_edge > 0.0 {
-                            format!("{} %", (l.ball_edge * 100.0).round())
-                        } else {
-                            "aucun".to_string()
-                        };
-                        if let Some(v) = self.slider(
-                            p,
-                            129,
-                            "Fondu des bords",
-                            l.ball_edge,
-                            0.0,
-                            1.0,
-                            1.0,
-                            &label,
-                        ) {
-                            l.ball_edge = if v < 0.01 { 0.0 } else { (v * 100.0).round() / 100.0 };
-                            changed = true;
-                        }
                     }
                 }
             }
@@ -2111,6 +2138,27 @@ impl Editor {
                         "Directivité : positive, les rayons brillent face à la lumière ; négative, dos à elle.",
                         DIM,
                     );
+                    // (v365) La seule différence de calcul qu'il y avait entre les deux sortes,
+                    // devenue un réglage : les rayons d'un projecteur baissaient en ligne
+                    // droite avec la distance, ceux d'une ponctuelle au carré.
+                    let fade = l.beam_fade_shown();
+                    if let Some(v) = self.slider(
+                        p,
+                        133,
+                        "Près de la source",
+                        fade,
+                        0.0,
+                        1.0,
+                        1.0,
+                        &format!("{} %", (fade * 100.0).round()),
+                    ) {
+                        l.beam_fade = Some((v * 100.0).round() / 100.0);
+                        changed = true;
+                    }
+                    p.note(
+                        "Près de la source, 0 % : les rayons se voient jusqu'au bout de la portée (un projecteur) ; 100 % : ils se serrent près d'elle (une ponctuelle).",
+                        DIM,
+                    );
                 }
             }
             Tab::Shadows => {
@@ -2146,6 +2194,14 @@ impl Editor {
                 }
                 p.note(
                     "Les ombres des blocs sont calculées dans la grille autour de la caméra (64 blocs de haut).",
+                    DIM,
+                );
+            }
+            Tab::Gobo if !l.takes_gobo() => {
+                // (v365) L'onglet est là pour les deux sortes ; un motif ne se projette que
+                // devant la lumière.
+                p.note(
+                    "Un gobo se projette dans un faisceau de moins de 180° : réduis l'angle du faisceau (onglet Base).",
                     DIM,
                 );
             }
@@ -2747,6 +2803,93 @@ impl Editor {
                 ) {
                     s.auto_reach = v;
                 }
+                // (v365) Les réglages d'une lumière ponctuelle de l'éditeur, les mêmes pour
+                // toutes les lumières du jeu (`LightSettings::auto_model`).
+                p.note(
+                    "Chaque torche ou bloc lumineux est une lumière ponctuelle comme celles de l'éditeur : ses réglages, les mêmes pour tous.",
+                    DIM,
+                );
+                self.check(p, "Rayons volumétriques", &mut s.auto_volumetric);
+                if s.auto_volumetric {
+                    if let Some(v) = self.slider(
+                        p,
+                        244,
+                        "Force des rayons",
+                        s.auto_beam,
+                        0.0,
+                        5.0,
+                        1.0,
+                        &fmt(s.auto_beam, 2, ""),
+                    ) {
+                        s.auto_beam = v;
+                    }
+                    if let Some(v) = self.slider(
+                        p,
+                        245,
+                        "Près de la source",
+                        s.auto_beam_fade,
+                        0.0,
+                        1.0,
+                        1.0,
+                        &format!("{} %", (s.auto_beam_fade * 100.0).round()),
+                    ) {
+                        s.auto_beam_fade = (v * 100.0).round() / 100.0;
+                    }
+                }
+                {
+                    let label = if s.auto_ball > 0.0 {
+                        blocks(s.auto_ball, 2)
+                    } else {
+                        "aucune".to_string()
+                    };
+                    if let Some(v) = self.slider(
+                        p,
+                        246,
+                        "Boule de lumière",
+                        s.auto_ball,
+                        0.0,
+                        crate::lights::BALL_MAX,
+                        1.5,
+                        &label,
+                    ) {
+                        s.auto_ball = if v < 0.02 { 0.0 } else { (v * 100.0).round() / 100.0 };
+                    }
+                    if s.auto_ball > 0.0 {
+                        let label = if s.auto_ball_edge > 0.0 {
+                            format!("{} %", (s.auto_ball_edge * 100.0).round())
+                        } else {
+                            "aucun".to_string()
+                        };
+                        if let Some(v) = self.slider(
+                            p,
+                            247,
+                            "Fondu des bords",
+                            s.auto_ball_edge,
+                            0.0,
+                            1.0,
+                            1.0,
+                            &label,
+                        ) {
+                            s.auto_ball_edge = if v < 0.01 { 0.0 } else { (v * 100.0).round() / 100.0 };
+                        }
+                    }
+                }
+                if let Some(v) = self.slider(
+                    p,
+                    248,
+                    "Douceur des ombres",
+                    s.auto_bulb,
+                    0.0,
+                    2.0,
+                    1.5,
+                    &if s.auto_bulb <= 0.0 {
+                        tr("réglage général")
+                    } else {
+                        fmt(s.auto_bulb, 2, "")
+                    },
+                ) {
+                    s.auto_bulb = v;
+                }
                 if let Some(v) = self.slider(
                     p,
                     242,
@@ -2986,6 +3129,60 @@ mod tests {
         ed.start_drag(Drag::Direction, up, &l);
         assert!(ed.apply_drag(Drag::Direction, &mut l, &c, up, &Input::default()));
         assert!(Vec3::from(l.direction).y > 0.6, "{:?}", l.direction);
+    }
+
+    /// (v365) Un faisceau large (ou une ponctuelle) se règle par la sphère de sa portée : la
+    /// poignée de portée vaut pour les deux sortes, jusqu'à 128 blocs ; les bords d'un cône
+    /// ne se tirent que jusqu'à l'angle où il se dessine.
+    #[test]
+    fn wide_beams_are_handled_like_point_lights() {
+        let c = cam();
+        let mut ed = Editor::default();
+        let mut l = PlacedLight {
+            kind: Kind::Spot,
+            position: [-6.0, 70.0, -14.0],
+            direction: [1.0, 0.0, 0.0],
+            range: 10.0,
+            angle: 220.0,
+            ..Default::default()
+        };
+        assert!(!Editor::cone_guides(&l));
+        // Sa portée, comme celle d'une ponctuelle : la distance de la lumière au rayon de la
+        // souris (ici vers un point à 14 blocs au-dessus d'elle).
+        let reach_to = |q: Vec3, l: &PlacedLight| {
+            let ray = (q - c.pos).normalize();
+            let w0 = l.pos() - c.pos;
+            (c.pos + ray * w0.dot(ray).max(0.0) - l.pos()).length()
+        };
+        let above = Vec3::new(-6.0, 84.0, -14.0);
+        let side = c.project(above).unwrap();
+        let want = reach_to(above, &l);
+        ed.start_drag(Drag::Range, side, &l);
+        assert!(ed.apply_drag(Drag::Range, &mut l, &c, side, &Input::default()));
+        assert!(want > 9.0 && (l.range - want).abs() < 0.3, "{} {want}", l.range);
+        assert_eq!(l.radius, 6.0);
+        // Une ponctuelle : la même poignée, son rayon.
+        l.set_kind(Kind::Point);
+        assert_eq!(l.radius, l.range);
+        let higher = Vec3::new(-6.0, 90.0, -14.0);
+        let far = c.project(higher).unwrap();
+        let want = reach_to(higher, &l);
+        ed.start_drag(Drag::Range, far, &l);
+        assert!(ed.apply_drag(Drag::Range, &mut l, &c, far, &Input::default()));
+        assert!((l.radius - want).abs() < 0.3 && l.radius > 11.0, "{} {want}", l.radius);
+        // Les bords ne se tirent pas sur un faisceau large (au curseur).
+        l.set_beam_angle(220.0);
+        let before = l.clone();
+        ed.start_drag(Drag::Outer, side, &l);
+        assert!(!ed.apply_drag(Drag::Outer, &mut l, &c, side, &Input::default()));
+        assert_eq!(l, before);
+        // Un cône étroit tiré très large s'arrête à l'angle où il se dessine encore.
+        l.set_beam_angle(40.0);
+        l.direction = [1.0, 0.0, 0.0];
+        let wide = c.project(Vec3::new(-6.0 + l.range, 70.0 + 40.0 * l.range, -14.0)).unwrap();
+        ed.start_drag(Drag::Outer, wide, &l);
+        ed.apply_drag(Drag::Outer, &mut l, &c, wide, &Input::default());
+        assert!(l.angle <= CONE_GUIDES_MAX && Editor::cone_guides(&l), "{}", l.angle);
     }
 
     #[test]

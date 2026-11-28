@@ -64,6 +64,17 @@ pub const LOADED_DIST: f32 = 192.0;
 
 /// (v251) Rayon le plus grand de la boule de lumière (blocs).
 pub const BALL_MAX: f32 = 3.0;
+/// (v365) Portée la plus longue d'une lumière (blocs), quelle que soit sa sorte (une lumière
+/// ponctuelle s'arrêtait à 64).
+pub const REACH_MAX: f32 = 128.0;
+/// (v365) Faisceau d'une lumière qui éclaire tout autour (degrés) : une lumière ponctuelle.
+pub const ANGLE_ALL: f32 = 360.0;
+/// (v365) Le plus large faisceau d'un projecteur (degrés) ; au-delà, c'est une lumière
+/// ponctuelle.
+pub const ANGLE_MAX: f32 = 359.0;
+/// (v365) Le plus large faisceau qui porte un gobo (degrés) : un motif se projette devant la
+/// lumière, pas derrière elle.
+pub const GOBO_MAX_ANGLE: f32 = 179.0;
 
 /// (v251) Boule de lumière d'une lumière ponctuelle, à dessiner (`Lights::balls`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -81,6 +92,13 @@ pub struct Ball {
 }
 
 /// Sorte de lumière.
+///
+/// (v365) Une seule lumière, deux réglages de départ. Les deux sortes passent par le même
+/// calcul (même fenêtre de portée, même éclairage des surfaces, mêmes ombres, mêmes rayons) ;
+/// un projecteur a en plus un faisceau (un angle, un bord doux, un gobo s'il fait moins de
+/// 180°), une lumière ponctuelle est le même faisceau ouvert à 360°. L'une devient l'autre
+/// (`PlacedLight::set_kind`, `set_beam_angle`) en gardant tout le reste. Le fichier ne change
+/// pas (`sorte`, `rayon` pour l'une, `portee` pour l'autre).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
     #[default]
@@ -135,6 +153,12 @@ pub struct PlacedLight {
     pub density: f32,
     #[serde(rename = "directivite")]
     pub anisotropy: f32,
+    /// (v365) Rayons : de combien ils se concentrent près de la source (0 … 1). 0 : visibles
+    /// jusqu'au bout de la portée (ce que fait un projecteur) ; 1 : serrés près de la source
+    /// (ce que fait une lumière ponctuelle). `None` : selon sa sorte, comme avant (pas écrit :
+    /// les lumières d'avant gardent le même texte, et la carte la même signature).
+    #[serde(rename = "rayons_pres_source", skip_serializing_if = "Option::is_none")]
+    pub beam_fade: Option<f32>,
     #[serde(rename = "ombres")]
     pub shadows: bool,
     /// Douceur des ombres : taille de la source (blocs), 0 = réglage général.
@@ -190,6 +214,7 @@ impl Default for PlacedLight {
             beam: 1.0,
             density: 0.05,
             anisotropy: 0.4,
+            beam_fade: None,
             shadows: true,
             bulb: 0.0,
             entities_only: false,
@@ -223,13 +248,16 @@ impl PlacedLight {
             [0.0, -1.0, 0.0]
         };
         self.intensity = f(self.intensity, 0.0, 20.0, 1.0);
-        self.radius = f(self.radius, 0.1, 64.0, 6.0);
-        self.range = f(self.range, 0.1, 128.0, 12.0);
-        self.angle = f(self.angle, 1.0, 179.0, 35.0);
+        // (v365) La même portée au plus pour les deux sortes (64 avant pour une ponctuelle),
+        // et un faisceau jusqu'à 359° (179 avant).
+        self.radius = f(self.radius, 0.1, REACH_MAX, 6.0);
+        self.range = f(self.range, 0.1, REACH_MAX, 12.0);
+        self.angle = f(self.angle, 1.0, ANGLE_MAX, 35.0);
         self.edge = f(self.edge, 0.0, 60.0, 10.0);
         self.beam = f(self.beam, 0.0, 5.0, 1.0);
         self.density = f(self.density, 0.005, 0.5, 0.05);
         self.anisotropy = f(self.anisotropy, -0.95, 0.95, 0.4);
+        self.beam_fade = self.beam_fade.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0));
         self.bulb = f(self.bulb, 0.0, 2.0, 0.0);
         self.ball = f(self.ball, 0.0, BALL_MAX, 0.0);
         self.ball_edge = f(self.ball_edge, 0.0, 1.0, 0.0);
@@ -305,6 +333,60 @@ impl PlacedLight {
         }
     }
 
+    /// (v365) Change sa portée (blocs), quelle que soit sa sorte.
+    pub fn set_reach(&mut self, v: f32) {
+        match self.kind {
+            Kind::Point => self.radius = v,
+            Kind::Spot => self.range = v,
+        }
+    }
+
+    /// (v365) « Que l'un puisse se transformer en l'autre » : change de sorte en gardant tout
+    /// le reste (place, couleur, intensité, rayons, ombres, boule), et la même portée. Un
+    /// projecteur retrouve le faisceau qu'il avait (35° s'il n'en a jamais eu), vers où il
+    /// pointait (le bas par défaut).
+    pub fn set_kind(&mut self, kind: Kind) {
+        if kind != self.kind {
+            let reach = self.reach();
+            self.kind = kind;
+            self.set_reach(reach);
+        }
+    }
+
+    /// (v365) L'angle de son faisceau (degrés, angle total) : 360 pour une lumière ponctuelle.
+    pub fn beam_angle(&self) -> f32 {
+        match self.kind {
+            Kind::Point => ANGLE_ALL,
+            Kind::Spot => self.angle,
+        }
+    }
+
+    /// (v365) Règle l'angle de son faisceau : ouverte à 360°, elle devient une lumière
+    /// ponctuelle (son dernier faisceau est gardé pour le jour où elle redevient projecteur) ;
+    /// en dessous, un projecteur de cet angle.
+    pub fn set_beam_angle(&mut self, deg: f32) {
+        if deg > ANGLE_MAX + 0.5 {
+            self.set_kind(Kind::Point);
+        } else {
+            self.set_kind(Kind::Spot);
+            self.angle = deg.clamp(1.0, ANGLE_MAX);
+        }
+    }
+
+    /// (v365) La concentration de ses rayons près de la source (0 … 1) : celle qu'on lui a
+    /// réglée, sinon celle de sa sorte (0 pour un projecteur, 1 pour une lumière ponctuelle).
+    pub fn beam_fade_shown(&self) -> f32 {
+        self.beam_fade.unwrap_or(match self.kind {
+            Kind::Point => 1.0,
+            Kind::Spot => 0.0,
+        })
+    }
+
+    /// (v365) Porte-t-elle un gobo ? Un projecteur de moins de 180°.
+    pub fn takes_gobo(&self) -> bool {
+        self.kind == Kind::Spot && self.angle <= GOBO_MAX_ANGLE
+    }
+
     /// Angle intérieur du cône (pleine lumière) : l'angle moins la douceur du bord.
     pub fn inner_angle(&self) -> f32 {
         (self.angle - self.edge).max(1.0).min(self.angle)
@@ -335,7 +417,8 @@ impl PlacedLight {
             beam: if self.volumetric { self.beam } else { 0.0 },
             density: self.density,
             anisotropy: self.anisotropy,
-            gobo: if self.kind == Kind::Spot { gobo } else { None },
+            beam_fade: self.beam_fade,
+            gobo: if self.takes_gobo() { gobo } else { None },
             gobo_rotation: self.gobo_rotation.to_radians(),
             gobo_scale: self.gobo_echelle,
             gobo_invert: self.gobo_inverse,
@@ -439,6 +522,19 @@ pub struct LightSettings {
     /// Rayon de recherche autour de la caméra (blocs) et nombre maximal.
     pub auto_radius: u32,
     pub auto_max: u32,
+    /// (v365) « Tes changements doivent affecter aussi toutes les lumières du jeu quand
+    /// l'option torches ponctuelles est activée » : les lumières des torches, lanternes et
+    /// blocs lumineux sont la même lumière ponctuelle que celles de l'éditeur
+    /// (`Lights::auto_model`), avec ses réglages, les mêmes pour toutes : des rayons (éteints
+    /// par défaut, comme avant), leur force et leur concentration près de la source, une
+    /// boule de lumière (aucune par défaut) et le fondu de ses bords, la douceur de ses
+    /// ombres (0 : le réglage général).
+    pub auto_volumetric: bool,
+    pub auto_beam: f32,
+    pub auto_beam_fade: f32,
+    pub auto_ball: f32,
+    pub auto_ball_edge: f32,
+    pub auto_bulb: f32,
     /// L'avertissement « expérimental » a été lu.
     pub auto_warned: bool,
     /// (v217) Distance (blocs) jusqu'à laquelle les joueurs et les PNJ font leur ombre, au
@@ -501,6 +597,12 @@ impl Default for LightSettings {
             auto_reach: 1.0,
             auto_radius: 50,
             auto_max: 200,
+            auto_volumetric: false,
+            auto_beam: 1.0,
+            auto_beam_fade: 1.0,
+            auto_ball: 0.0,
+            auto_ball_edge: 0.0,
+            auto_bulb: 0.0,
             auto_warned: false,
             player_shadow_distance: 128.0,
         }
@@ -580,6 +682,12 @@ impl LightSettings {
         s.auto_reach = f("auto_portee", dd.auto_reach, 0.25, 3.0);
         s.auto_radius = u("auto_rayon", dd.auto_radius, 8, 128);
         s.auto_max = u("auto_max", dd.auto_max, 1, 240);
+        s.auto_volumetric = b("auto_rayons", dd.auto_volumetric);
+        s.auto_beam = f("auto_force_rayons", dd.auto_beam, 0.0, 5.0);
+        s.auto_beam_fade = f("auto_rayons_pres_source", dd.auto_beam_fade, 0.0, 1.0);
+        s.auto_ball = f("auto_boule", dd.auto_ball, 0.0, BALL_MAX);
+        s.auto_ball_edge = f("auto_bords_boule", dd.auto_ball_edge, 0.0, 1.0);
+        s.auto_bulb = f("auto_douceur_ombres", dd.auto_bulb, 0.0, 2.0);
         s.auto_warned = b("auto_lu", dd.auto_warned);
         s.player_shadow_distance = f(
             "ombres_joueurs_distance",
@@ -640,6 +748,12 @@ impl LightSettings {
         kv("auto_portee", self.auto_reach.to_string());
         kv("auto_rayon", self.auto_radius.to_string());
         kv("auto_max", self.auto_max.to_string());
+        kv("auto_rayons", self.auto_volumetric.to_string());
+        kv("auto_force_rayons", self.auto_beam.to_string());
+        kv("auto_rayons_pres_source", self.auto_beam_fade.to_string());
+        kv("auto_boule", self.auto_ball.to_string());
+        kv("auto_bords_boule", self.auto_ball_edge.to_string());
+        kv("auto_douceur_ombres", self.auto_bulb.to_string());
         kv("auto_lu", self.auto_warned.to_string());
         kv(
             "ombres_joueurs_distance",
@@ -1026,24 +1140,49 @@ pub fn scan_auto(world: &World, cam: Vec3, radius: f32, culling: bool) -> (Vec<A
     (out, found)
 }
 
+impl LightSettings {
+    /// (v365) Le modèle des lumières du jeu (torches, lanternes, blocs lumineux, torche
+    /// tenue) quand elles sont de vraies lumières : une lumière ponctuelle de l'éditeur, avec
+    /// les réglages de l'onglet Auto. Chacune y met sa place, sa couleur, sa force et sa
+    /// portée, puis passe par `PlacedLight::to_dyn` comme une lumière posée : une seule façon
+    /// de faire une lumière. Avec les réglages par défaut : la même lumière qu'avant, au bit
+    /// près (essai `the_lights_of_the_game_are_point_lights_of_the_editor`).
+    pub fn auto_model(&self) -> PlacedLight {
+        PlacedLight {
+            kind: Kind::Point,
+            volumetric: self.auto_volumetric,
+            beam: self.auto_beam,
+            beam_fade: Some(self.auto_beam_fade),
+            bulb: self.auto_bulb,
+            ball: self.auto_ball,
+            ball_edge: self.auto_ball_edge,
+            ..Default::default()
+        }
+    }
+}
+
 /// (v201) Torche tenue, avec les torches en lumières ponctuelles : la même lumière qu'une
 /// torche posée (réglages des lumières automatiques), à sa flamme (`rgb`, sRGB). (v202) Avec
-/// l'ombre de celui qui la tient, sauf sa main tout contre la flamme.
+/// l'ombre de celui qui la tient, sauf sa main tout contre la flamme. (v365) Faite du même
+/// modèle que les torches posées (`LightSettings::auto_model` : ses rayons, la douceur de ses
+/// ombres ; pas sa boule de lumière, qui serait devant les yeux de celui qui la tient).
 pub fn held_torch(pos: Vec3, rgb: [u8; 3], s: &LightSettings) -> DynLight {
     let m = rgb.iter().copied().max().unwrap_or(1).max(1) as u32;
-    DynLight {
+    let model = PlacedLight {
         id: HELD_TORCH_ID,
-        kind: DynKind::Point,
+        position: [pos.x as f64, pos.y as f64, pos.z as f64],
+        intensity: 1.2 * s.auto_intensity,
+        radius: 10.0 * s.auto_reach,
+        ..s.auto_model()
+    };
+    DynLight {
         pos: pos.to_array(),
         color: rgb.map(|v| ((v as u32 * 255 / m) as f32 / 255.0).powf(2.2)),
-        intensity: 1.2 * s.auto_intensity,
-        range: 10.0 * s.auto_reach,
         // (v202) L'ombre des joueurs, celui qui la tient compris (sauf sa main, tout contre
         // la flamme : `NEAR_FLAME`).
         shadows: true,
         owner: crate::flashlight::NEAR_FLAME,
-        beam: 0.0,
-        ..Default::default()
+        ..model.to_dyn(None)
     }
 }
 
@@ -1366,12 +1505,12 @@ impl Lights {
         }
     }
 
-    /// (v251) Boules de lumière des lumières ponctuelles chargées et allumées qui en ont une
-    /// (`ball`).
+    /// (v251) Boules de lumière des lumières chargées et allumées qui en ont une (`ball`).
+    /// (v365) Des projecteurs aussi (avant : des lumières ponctuelles seulement).
     pub fn balls(&self) -> Vec<Ball> {
         self.loaded()
             .map(|i| &self.scene[i])
-            .filter(|l| l.on && l.kind == Kind::Point && l.ball > 0.0)
+            .filter(|l| l.on && l.ball > 0.0)
             .map(|l| Ball {
                 at: l.pos().to_array(),
                 radius: l.ball,
@@ -1379,6 +1518,24 @@ impl Lights {
                 force: (0.6 + 0.2 * l.intensity).min(2.0),
                 edge: l.ball_edge,
             })
+            // (v365) Celles des lumières du jeu (torches, blocs lumineux) : la même boule pour
+            // toutes (onglet Auto), de la couleur de chacune.
+            .chain(
+                self.auto
+                    .iter()
+                    .take(if self.auto_on() && self.settings.auto_ball > 0.0 {
+                        self.auto_active()
+                    } else {
+                        0
+                    })
+                    .map(|a| Ball {
+                        at: a.pos.to_array(),
+                        radius: self.settings.auto_ball,
+                        color: a.rgb.map(|v| (v as f32 / 255.0).powf(2.2)),
+                        force: (0.6 + 0.2 * 1.2 * a.strength * self.settings.auto_intensity).min(2.0),
+                        edge: self.settings.auto_ball_edge,
+                    }),
+            )
             .collect()
     }
 
@@ -1393,22 +1550,26 @@ impl Lights {
             .collect();
         let s = &self.settings;
         if self.auto_on() {
+            // (v365) Chacune est une lumière ponctuelle de l'éditeur (`auto_model`), faite par
+            // le même chemin qu'une lumière posée.
+            let model = s.auto_model();
             // Ombres : les 8 plus proches au plus (les cartes coûtent cher).
             for (k, a) in self.auto.iter().take(self.auto_active()).enumerate() {
-                let lin = a.rgb.map(|v| (v as f32 / 255.0).powf(2.2));
-                out.push(DynLight {
+                let l = PlacedLight {
                     id: auto_id(a.pos),
-                    kind: DynKind::Point,
-                    pos: a.pos.to_array(),
-                    color: lin,
+                    color: a.rgb.map(|v| v as f32 / 255.0),
                     intensity: 1.2 * a.strength * s.auto_intensity,
-                    range: a.radius * s.auto_reach,
+                    radius: a.radius * s.auto_reach,
                     // (v202) Torches en lumières ponctuelles : les joueurs y font leur ombre,
                     // comme sous les torches du jeu de base.
                     shadows: (s.auto_shadows || self.point_torches) && k < 8,
+                    ..model.clone()
+                };
+                out.push(DynLight {
+                    // (Sa place telle quelle : celle du modèle passe par la double précision.)
+                    pos: a.pos.to_array(),
                     inside_block: a.inside,
-                    beam: 0.0,
-                    ..Default::default()
+                    ..l.to_dyn(None)
                 });
             }
         }
@@ -1575,6 +1736,72 @@ mod tests {
         assert_eq!((p.range, p.gobo), (3.0, None));
     }
 
+    /// (v365) « Que l'un puisse se transformer en l'autre » : une lumière change de sorte en
+    /// gardant sa portée et tout le reste ; l'angle du faisceau va de 1 à 360°, 360 : une
+    /// lumière ponctuelle ; au-delà de 179°, plus de gobo ; la boule de lumière vaut pour les
+    /// deux. Le texte du fichier ne change pas pour les lumières d'avant.
+    #[test]
+    fn a_light_turns_into_the_other_kind_and_keeps_the_rest() {
+        let before = PlacedLight::default().to_text();
+        let mut l = PlacedLight {
+            kind: Kind::Spot,
+            angle: 64.0,
+            edge: 12.0,
+            range: 23.0,
+            radius: 6.0,
+            intensity: 8.0,
+            color: [0.4, 0.0, 1.0],
+            gobo: "x".into(),
+            ball: 1.5,
+            ..Default::default()
+        };
+        assert_eq!((l.beam_angle(), l.reach(), l.takes_gobo()), (64.0, 23.0, true));
+        // Projecteur → ponctuelle : la même portée, tout autour, plus de gobo.
+        let was = l.clone();
+        l.set_kind(Kind::Point);
+        assert_eq!((l.kind, l.beam_angle(), l.reach()), (Kind::Point, ANGLE_ALL, 23.0));
+        assert!(!l.takes_gobo() && l.to_dyn(Some(4)).gobo.is_none());
+        assert_eq!((l.intensity, l.color, l.ball, l.edge), (was.intensity, was.color, was.ball, was.edge));
+        // … et retour : le même projecteur, son faisceau retrouvé (seul le rayon gardé de
+        // côté pour sa forme ponctuelle a suivi la portée).
+        l.set_kind(Kind::Spot);
+        assert_eq!(l.radius, 23.0);
+        l.radius = was.radius;
+        assert_eq!(l, was);
+        // Par l'angle : 360° fait une ponctuelle, moins un projecteur de cet angle.
+        l.set_beam_angle(360.0);
+        assert_eq!((l.kind, l.angle, l.reach()), (Kind::Point, 64.0, 23.0));
+        l.set_reach(40.0);
+        l.set_beam_angle(200.0);
+        assert_eq!((l.kind, l.angle, l.reach()), (Kind::Spot, 200.0, 40.0));
+        let d = l.to_dyn(Some(4));
+        assert_eq!((d.kind, d.outer_deg, d.inner_deg, d.range), (DynKind::Spot, 200.0, 188.0, 40.0));
+        assert!(d.gobo.is_none(), "pas de gobo au-delà de 179°");
+        l.set_beam_angle(179.0);
+        assert_eq!(l.to_dyn(Some(4)).gobo, Some(4));
+        // Les bornes : un faisceau de 1 à 359°, la même portée au plus pour les deux sortes.
+        l.angle = 500.0;
+        l.radius = 500.0;
+        l.range = 500.0;
+        l.sanitize();
+        assert_eq!((l.angle, l.radius, l.range), (ANGLE_MAX, REACH_MAX, REACH_MAX));
+        // Ses rayons : la loi de sa sorte tant qu'on n'y touche pas, puis celle qu'on règle,
+        // gardée d'une sorte à l'autre, bornée.
+        assert_eq!((l.beam_fade_shown(), l.to_dyn(None).beam_fade), (0.0, None));
+        l.set_kind(Kind::Point);
+        assert_eq!(l.beam_fade_shown(), 1.0);
+        l.beam_fade = Some(7.0);
+        l.sanitize();
+        l.set_kind(Kind::Spot);
+        assert_eq!((l.beam_fade_shown(), l.to_dyn(None).beam_fade), (1.0, Some(1.0)));
+        assert!(l.to_text().contains("\"rayons_pres_source\":1.0"), "{}", l.to_text());
+        let back = PlacedLight::from_text(l.to_text().as_bytes()).unwrap();
+        assert_eq!(back.beam_fade, Some(1.0));
+        // Le fichier d'une lumière d'avant : le même texte.
+        assert_eq!(PlacedLight::default().to_text(), before);
+        assert!(!before.contains("boule") && !before.contains("rayons_pres_source"));
+    }
+
     /// (v258) Le fondu des bords de la boule de lumière : gardé avec la lumière, ramené entre
     /// 0 et 1, pas écrit à 0 (les lumières d'avant gardent le même texte, et la carte la même
     /// signature).
@@ -1701,6 +1928,84 @@ mod tests {
         // Hors des lumières (partie FPS) : plus rien, la lumière des blocs partout.
         l.update(0.1, &w, cam, false);
         assert!(l.frame_lights().is_empty() && l.torch_swap().is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// (v365) « Tes changements doivent affecter aussi toutes les lumières du jeu quand
+    /// l'option torches ponctuelles est activée » : la lumière d'une torche ou d'un bloc
+    /// lumineux est une lumière ponctuelle de l'éditeur, faite par le même chemin
+    /// (`auto_model`, `PlacedLight::to_dyn`). Sans toucher aux réglages : la même qu'avant ;
+    /// réglée dans l'onglet Auto : ses rayons, sa boule de lumière, la douceur de ses ombres,
+    /// pour toutes ; la torche tenue suit (sans la boule).
+    #[test]
+    fn the_lights_of_the_game_are_point_lights_of_the_editor() {
+        use minelib_world::ChunkPos;
+        let root = std::env::temp_dir().join(format!("minelib-modele-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut w = World::new(0);
+        for cx in -2..=2 {
+            w.ensure_chunk(ChunkPos { x: cx, z: 0 });
+        }
+        let glow = minelib_world::registry::registry().by_key("glowstone").unwrap();
+        for x in [-8, 0, 8] {
+            w.set(x, 120, 0, glow);
+        }
+        let cam = Vec3::new(0.5, 120.5, 0.5);
+        let mut l = Lights::load(&root, &root);
+        l.settings.render.shadow_quality = 1;
+        l.point_torches = true;
+        l.update(0.1, &w, cam, true);
+        let before = l.frame_lights();
+        assert_eq!(before.len(), 3);
+        assert!(l.balls().is_empty());
+        for (d, a) in before.iter().zip(&l.auto) {
+            // Ce que la v364 construisait à la main.
+            assert_eq!(d.kind, DynKind::Point);
+            assert_eq!(d.id, auto_id(a.pos));
+            assert_eq!(d.pos, a.pos.to_array());
+            assert_eq!(d.color, a.rgb.map(|v| (v as f32 / 255.0).powf(2.2)));
+            assert_eq!(d.intensity, 1.2 * a.strength * l.settings.auto_intensity);
+            assert_eq!(d.range, a.radius * l.settings.auto_reach);
+            assert_eq!((d.shadows, d.inside_block, d.owner), (true, a.inside, 0));
+            assert_eq!((d.beam, d.bulb, d.gobo), (0.0, 0.0, None));
+            let base = DynLight::default();
+            assert_eq!((d.density, d.anisotropy, d.dir), (base.density, base.anisotropy, base.dir));
+            assert!(!d.entities_only && !d.blocks_only);
+            // La loi des rayons d'une lumière ponctuelle.
+            assert_eq!(d.beam_fade, Some(1.0));
+        }
+        let held = held_torch(cam, [255, 160, 60], &l.settings);
+        assert_eq!((held.kind, held.beam, held.bulb), (DynKind::Point, 0.0, 0.0));
+        assert_eq!((held.intensity, held.range, held.shadows), (1.2, 10.0, true));
+        assert_eq!((held.id, held.owner), (HELD_TORCH_ID, crate::flashlight::NEAR_FLAME));
+        assert_eq!(held.pos, cam.to_array());
+        // Réglées : pour toutes, comme une lumière ponctuelle de l'éditeur.
+        l.settings.auto_volumetric = true;
+        l.settings.auto_beam = 2.5;
+        l.settings.auto_beam_fade = 0.25;
+        l.settings.auto_ball = 0.6;
+        l.settings.auto_ball_edge = 0.4;
+        l.settings.auto_bulb = 0.3;
+        let model = l.settings.auto_model();
+        assert_eq!((model.kind, model.beam_fade_shown(), model.ball), (Kind::Point, 0.25, 0.6));
+        let after = l.frame_lights();
+        for (d, b) in after.iter().zip(&before) {
+            assert_eq!((d.beam, d.beam_fade, d.bulb), (2.5, Some(0.25), 0.3));
+            assert_eq!((d.pos, d.color, d.intensity, d.range), (b.pos, b.color, b.intensity, b.range));
+        }
+        let balls = l.balls();
+        assert_eq!(balls.len(), 3);
+        for (b, a) in balls.iter().zip(&l.auto) {
+            assert_eq!((b.at, b.radius, b.edge), (a.pos.to_array(), 0.6, 0.4));
+        }
+        let held = held_torch(cam, [255, 160, 60], &l.settings);
+        assert_eq!((held.beam, held.beam_fade, held.bulb), (2.5, Some(0.25), 0.3));
+        // Gardés avec les réglages.
+        let back = LightSettings::parse(&l.settings.to_text());
+        assert_eq!(back, l.settings);
+        // Hors des lumières : plus de boules non plus.
+        l.update(0.1, &w, cam, false);
+        assert!(l.balls().is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 }
