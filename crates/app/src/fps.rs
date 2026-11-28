@@ -109,6 +109,46 @@ pub enum BuyItem {
 /// Couleur d'une étincelle (elle brille : au-delà de 1).
 const SPARK: [f32; 3] = [4.0, 2.6, 0.8];
 
+/// (v372) Ce qu'une explosion projette : un éclat incandescent (il brille, refroidit en
+/// volant) ou un morceau du sol (à la lumière du lieu). Il vole (pesanteur, air), rebondit
+/// une fois sur les blocs.
+#[derive(Clone, Copy, Debug)]
+struct Ember {
+    pos: Vec3,
+    vel: Vec3,
+    age: f32,
+    life: f32,
+    color: [f32; 3],
+    glows: bool,
+    /// Demi-largeur (blocs).
+    size: f32,
+}
+
+/// (v372) Vitesse du son (blocs par seconde), et distance au-delà de laquelle une grenade
+/// qui explose ne s'entend plus que comme un grondement lointain.
+const SOUND_SPEED: f32 = 343.0;
+const HE_FAR: f32 = 26.0;
+
+/// (v264) Couleur des éclats d'une matière et leur élan ((v372) aussi pour ce qu'une
+/// explosion arrache au sol).
+fn chip(matter: crate::traces::Matter) -> ([f32; 3], f32) {
+    use crate::traces::Matter;
+    match matter {
+        Matter::Metal => (SPARK, 1.0),
+        Matter::Stone => ([0.50, 0.48, 0.45], 0.75),
+        Matter::Wood => ([0.46, 0.32, 0.17], 0.7),
+        Matter::Glass => ([0.85, 0.95, 1.0], 0.9),
+        Matter::Soft => ([0.26, 0.19, 0.12], 0.55),
+    }
+}
+
+/// (v372) Au plus autant d'éclats d'explosions en vol.
+const MAX_EMBERS: usize = 600;
+/// (v372) « Les effets disparaissent au bout de 5 minutes hors partie lancée » (s).
+pub const TRACES_LIFE_S: f32 = 300.0;
+/// (v372) Identifiant des lumières des explosions (cache du rendu).
+const BLAST_LIGHT_ID: u64 = 0x7f1a_5410_0002_0000;
+
 /// Équipement de la partie en ligne, tenu par l'hôte (repris de son HUD).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Online {
@@ -249,8 +289,10 @@ pub struct Fps {
     /// Éclats des impacts : place, vitesse, âge, couleur. (v264) Selon la matière touchée
     /// (`debris`) : étincelles sur le métal seulement.
     sparks: Vec<(Vec3, Vec3, f32, [f32; 3])>,
+    /// (v372) Ce qu'une explosion projette : éclats incandescents, morceaux du sol.
+    embers: Vec<Ember>,
     /// (v249) Sang, impacts de balles, marques des grenades : gardés jusqu'à la fin de la
-    /// manche.
+    /// manche ; (v372) hors d'une partie lancée, cinq minutes (`expire_traces`).
     traces: crate::traces::Traces,
     /// (v209) Flashs éclatées pas encore lues par la minimap (`take_flashes`).
     flashes: Vec<Vec3>,
@@ -330,6 +372,7 @@ impl Fps {
             last_bought: None,
             tracers: Vec::new(),
             sparks: Vec::new(),
+            embers: Vec::new(),
             traces: Default::default(),
             flashes: Vec::new(),
             flash: 0.0,
@@ -366,12 +409,9 @@ impl Fps {
     pub fn new_round(&mut self, reset: bool, team: u8, clear: bool) {
         // (v177) Les achats de la manche d'avant ne se revendent plus.
         self.bought.clear();
-        // Ce qui est dans le monde (grenades en vol, fumées, feu) ne dépend pas de soi :
-        // gardé quand on réapparaît seul (échauffement), effacé à une nouvelle manche.
-        let world = (
-            std::mem::take(&mut self.thrown),
-            std::mem::take(&mut self.effects),
-        );
+        // Ce qui est dans le monde (grenades en vol, fumées, feu, traces) ne dépend pas de
+        // soi : gardé quand on réapparaît seul (échauffement ; `respawn` n'y touche pas),
+        // effacé à une nouvelle manche.
         if reset {
             self.respawn();
             let name = if team == minelib_net::game::T {
@@ -397,13 +437,29 @@ impl Fps {
                 g.reserve = WEAPONS[g.def].reserve;
             }
         }
-        if !clear {
-            (self.thrown, self.effects) = world;
-        } else {
-            // (v249) « Fin du round : disparition » : le sang, les impacts de balles et les
-            // marques des grenades de la manche d'avant.
-            self.traces.clear();
+        if clear {
+            self.clear_world();
         }
+    }
+
+    /// (v249) « Fin du round : disparition » : le sang, les impacts de balles et les marques
+    /// des grenades de la manche d'avant ; les grenades en vol, les fumées, le feu. (v372)
+    /// RÈGLE DE VIENDAX : en partie lancée, c'est à la fin de la manche (quand on réapparaît)
+    /// que les effets des équipements disparaissent ; hors partie, au bout de cinq minutes
+    /// (`expire_traces`) ; jamais parce qu'un joueur meurt (`respawn`).
+    pub fn clear_world(&mut self) {
+        self.thrown.clear();
+        self.effects.clear();
+        self.embers.clear();
+        self.sparks.clear();
+        self.tracers.clear();
+        self.traces.clear();
+    }
+
+    /// (v372) Hors d'une partie lancée : les traces des équipements (impacts de balles,
+    /// entailles, suie, sol brûlé, sang) s'en vont `TRACES_LIFE_S` après leur naissance.
+    pub fn expire_traces(&mut self) {
+        self.traces.expire(TRACES_LIFE_S);
     }
 
     /// (v249) Traces sur les blocs, pour le rendu (`FrameParams::decals`).
@@ -441,18 +497,183 @@ impl Fps {
     /// poussière et éclats gris de la pierre, échardes du bois, éclats clairs du verre, mottes
     /// de terre. Ils partent de la surface (normale `n`), un peu en gerbe.
     fn debris(&mut self, at: Vec3, n: Vec3, matter: crate::traces::Matter, count: usize) {
-        use crate::traces::Matter;
-        let (color, speed) = match matter {
-            Matter::Metal => (SPARK, 1.0),
-            Matter::Stone => ([0.50, 0.48, 0.45], 0.75),
-            Matter::Wood => ([0.46, 0.32, 0.17], 0.7),
-            Matter::Glass => ([0.85, 0.95, 1.0], 0.9),
-            Matter::Soft => ([0.26, 0.19, 0.12], 0.55),
-        };
+        let (color, speed) = chip(matter);
         for _ in 0..count {
             let v = n * 2.0 + Vec3::new(self.random(), self.random(), self.random()) * 2.5;
             self.sparks.push((at + n * 0.02, v * speed, 0.0, color));
         }
+    }
+
+    /// (v372) Ce qu'une explosion en `at` projette : des éclats incandescents dans tous les
+    /// sens (quelques-uns très vite, la plupart retombent près), et des morceaux du sol
+    /// qu'elle a sous elle, de sa matière (terre, pierre, bois…).
+    fn blast_debris(&mut self, world: &World, at: Vec3, kind: equip::BlastKind) {
+        let scale = kind.scale();
+        let (hot, chips) = match kind {
+            equip::BlastKind::He => (46, 22),
+            equip::BlastKind::Flash => (14, 0),
+            equip::BlastKind::Bomb => (96, 50),
+        };
+        for _ in 0..hot {
+            let d = Vec3::new(self.random(), self.random() * 0.8 + 0.25, self.random())
+                .normalize_or(Vec3::Y);
+            let u = self.random().abs();
+            let speed = (5.0 + 19.0 * u * u) * scale.sqrt();
+            let life = 0.28 + 0.9 * self.random().abs();
+            let size = 0.02 + 0.02 * self.random().abs();
+            self.embers.push(Ember {
+                pos: at + d * (0.25 * scale),
+                vel: d * speed,
+                age: 0.0,
+                life,
+                color: SPARK,
+                glows: true,
+                size,
+            });
+        }
+        let from = at + Vec3::Y * 0.1;
+        let below = raycast(world, from.into(), Vec3::NEG_Y.into(), 1.5 * scale + 0.1);
+        if let (true, Some(h)) = (chips > 0, below) {
+            let ground = from - Vec3::Y * h.distance;
+            let cell = (ground - Vec3::Y * 0.02).floor();
+            let id = world.get(cell.x as i32, cell.y as i32, cell.z as i32);
+            let key = &minelib_world::registry::registry().get(id).key;
+            let (color, _) = chip(crate::traces::Matter::of_key(key));
+            for _ in 0..chips {
+                let d = Vec3::new(self.random(), 0.55 + 1.3 * self.random().abs(), self.random())
+                    .normalize_or(Vec3::Y);
+                let speed = (2.5 + 7.5 * self.random().abs()) * scale.sqrt();
+                let spot = Vec3::new(self.random(), 0.0, self.random()) * (0.7 * scale);
+                let life = 0.5 + 0.8 * self.random().abs();
+                let size = 0.028 + 0.03 * self.random().abs();
+                // Matière qui brille d'elle-même (le métal fait des étincelles) : un morceau
+                // quand même, à la lumière du lieu.
+                let dull = if color[0] > 1.5 { [0.45, 0.44, 0.42] } else { color };
+                self.embers.push(Ember {
+                    pos: ground + spot + Vec3::Y * 0.06,
+                    vel: d * speed,
+                    age: 0.0,
+                    life,
+                    color: dull,
+                    glows: false,
+                    size,
+                });
+            }
+        }
+        if self.embers.len() > MAX_EMBERS {
+            let extra = self.embers.len() - MAX_EMBERS;
+            self.embers.drain(..extra);
+        }
+    }
+
+    /// (v372) Souffle d'une explosion à moins de `reach` blocs : la vue sursaute (de `deg`
+    /// degrés au contact, bien moins de loin).
+    fn blast_kick(&mut self, at: Vec3, eye: Vec3, reach: f32, deg: f32) {
+        let d = (at - eye).length();
+        if d < reach {
+            let k = (1.0 - d / reach).powi(2);
+            let side = self.random();
+            self.punch.0 += deg * k;
+            self.punch.1 += deg * 0.6 * k * side;
+        }
+    }
+
+    /// (v372) Explosions en cours, pour le rendu (blast.wgsl) : avec la distance du sol sous
+    /// chacune (la poussière qu'elle soulève).
+    pub fn blasts(&self, world: &World) -> Vec<minelib_render::Blast> {
+        self.effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Blast(p, age, kind) if *age >= 0.0 => {
+                    let scale = kind.scale();
+                    let from = *p + Vec3::Y * 0.1;
+                    let ground = raycast(world, from.into(), Vec3::NEG_Y.into(), 1.2 * scale + 0.1)
+                        .map_or(-1.0, |h| (h.distance - 0.1).max(0.0));
+                    Some(minelib_render::Blast {
+                        pos: p.to_array(),
+                        scale,
+                        age: *age,
+                        seed: ((p.x * 12.9898 + p.y * 37.719 + p.z * 78.233).sin() * 43758.547)
+                            .fract()
+                            .abs(),
+                        kind: match kind {
+                            equip::BlastKind::He => minelib_render::BLAST_HE,
+                            equip::BlastKind::Flash => minelib_render::BLAST_FLASH,
+                            equip::BlastKind::Bomb => minelib_render::BLAST_BOMB,
+                        },
+                        ground,
+                    })
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// (v372) Lumière des explosions sur ce qui les entoure : un éclair d'un quart de
+    /// seconde (sans ombres : leur calcul ferait sauter une image, comme pour la foudre).
+    pub fn blast_lights(&self, out: &mut Vec<minelib_render::DynLight>) {
+        let mut n = 0u64;
+        for e in &self.effects {
+            let Effect::Blast(p, age, kind) = e else {
+                continue;
+            };
+            let (len, color, intensity, range) = match kind {
+                equip::BlastKind::He => (0.3, [1.0, 0.7, 0.36], 2.4, 13.0),
+                equip::BlastKind::Flash => (0.16, [0.9, 0.95, 1.0], 3.2, 18.0),
+                equip::BlastKind::Bomb => (0.55, [1.0, 0.68, 0.34], 3.4, 30.0),
+            };
+            if *age < 0.0 || *age >= len {
+                continue;
+            }
+            out.push(minelib_render::DynLight {
+                id: BLAST_LIGHT_ID + (n & 0xff),
+                kind: minelib_render::DynKind::Point,
+                pos: (*p + Vec3::Y * 0.5).to_array(),
+                color,
+                intensity: intensity * (1.0 - age / len).powi(2),
+                range,
+                shadows: false,
+                beam: 0.0,
+                ..Default::default()
+            });
+            n += 1;
+        }
+    }
+
+    /// (v372) Essais : une grenade explose en `p` (variable MINELIB_EXPLOSION).
+    pub fn spawn_test_blast(&mut self, p: Vec3, world: &World, eye: Vec3) {
+        self.effects
+            .push(Effect::Blast(p, 0.0, equip::BlastKind::He));
+        self.traces.scorch(world, p, 2.4, 1.0);
+        self.blast_debris(world, p, equip::BlastKind::He);
+        self.blast_kick(p, eye, 10.0, 2.4);
+        self.sound_at(Sfx::He, 0.0, p, eye);
+    }
+
+    /// (v372) Essais : les explosions restent à cet âge (captures d'essai de chaque moment :
+    /// variable MINELIB_EXPLOSION_AGE).
+    pub fn freeze_blasts(&mut self, age: f32) {
+        for e in &mut self.effects {
+            if let Effect::Blast(_, a, _) = e {
+                *a = age;
+            }
+        }
+    }
+
+    /// (v372) Hors du mode FPS (construction, survie…) : ce qui est dans le monde continue
+    /// (grenades en vol, fumigènes, feu, explosions, éclats, gouttes de sang), sans blesser
+    /// ni aveugler (la vie de ces modes n'est pas celle du mode FPS). Avant, tout se figeait
+    /// en quittant le mode FPS : une fumigène restait là pour toujours.
+    pub fn tick_world(&mut self, dt: f32, world: &World, eye: Vec3) {
+        if !(self.thrown.is_empty() && self.effects.is_empty()) {
+            let keep = (self.hp, self.blind, self.damage_acc);
+            self.tick_nades(dt, world, eye, 0.0, 0.0);
+            (self.hp, self.blind, self.damage_acc) = keep;
+            self.punch = (0.0, 0.0);
+            self.blasts.clear();
+            self.flashes.clear();
+        }
+        self.tick_effects(dt, world);
     }
 
     /// En ligne : ce que l'hôte dit que l'on porte. On s'y remet si on s'en est écarté
@@ -618,12 +839,15 @@ impl Fps {
         self.tick_nades(dt, world, Vec3::new(0.0, -1000.0, 0.0), 0.0, 0.0);
     }
 
-    /// Cases en feu : (position, lanceur).
+    /// Cases en feu : (position, lanceur). (v372) Celles qui brûlent : pas les cases
+    /// étouffées par une fumigène (l'hôte n'y blesse personne).
     pub fn fire_cells(&self) -> Vec<(Vec3, u64)> {
         self.effects
             .iter()
             .filter_map(|e| match e {
-                Effect::Fire(cells, _, owner) => Some(cells.iter().map(|c| (*c, *owner))),
+                Effect::Fire(cells, _, owner, heat) => {
+                    Some(equip::lit_cells(cells, heat).map(|c| (c, *owner)))
+                }
                 _ => None,
             })
             .flatten()
@@ -858,12 +1082,25 @@ impl Fps {
         self.last_bought = Some(i);
     }
 
-    /// Mort ou nouvelle partie : vie pleine, pistolet de départ.
+    /// Mort ou nouvelle partie : vie pleine, pistolet de départ. (v372) RÈGLE DE VIENDAX :
+    /// « si je meurs, les effets provoqués par les équipements d'un joueur doivent toujours
+    /// être visibles » : ce qui est dans le monde (grenades en vol, fumigènes, feu,
+    /// explosions, éclats, balles traçantes, traces sur les blocs) ne dépend pas de soi et
+    /// reste. Avant, tout repartait de zéro : on ne voyait plus sa fumigène après une mort.
     pub fn respawn(&mut self) {
-        let (money, last) = (self.money, self.last_bought);
-        *self = Self::new();
-        self.money = money;
-        self.last_bought = last;
+        let old = std::mem::take(self);
+        self.money = old.money;
+        self.last_bought = old.last_bought;
+        self.thrown = old.thrown;
+        self.effects = old.effects;
+        self.embers = old.embers;
+        self.sparks = old.sparks;
+        self.tracers = old.tracers;
+        self.traces = old.traces;
+        self.flashes = old.flashes;
+        self.rng = old.rng;
+        // Les sons déjà partis (son propre cri, l'explosion qui l'a tué) se jouent.
+        self.sounds = old.sounds;
     }
 
     /// Dégâts de chute façon FPS tactique : rien jusqu'à `safe` blocs, mortel vers 3 fois
@@ -1249,16 +1486,18 @@ impl Fps {
     pub fn bomb_blast(&mut self, pos: Vec3, eye: Vec3, world: &World) {
         // (v249) Sa suie, sur tout ce qui l'entoure.
         self.traces.scorch(world, pos, 5.0, 1.0);
-        for (dx, dy, dz, age) in [
-            (0.0, 0.2, 0.0, 0.0),
-            (1.1, 0.7, 0.3, -0.06),
-            (-0.9, 1.0, -0.6, -0.12),
-            (0.3, 1.7, 0.9, -0.18),
-            (-0.4, 0.4, 1.2, -0.09),
-        ] {
-            self.effects
-                .push(Effect::Blast(pos + Vec3::new(dx, dy, dz), age));
+        // (v372) Une grosse explosion (voir blast.wgsl), et deux plus petites qui la suivent.
+        self.effects
+            .push(Effect::Blast(pos + Vec3::Y * 0.3, 0.0, equip::BlastKind::Bomb));
+        for (dx, dy, dz, age) in [(2.4, 0.9, 0.8, -0.09), (-2.0, 1.4, -1.6, -0.17)] {
+            self.effects.push(Effect::Blast(
+                pos + Vec3::new(dx, dy, dz),
+                age,
+                equip::BlastKind::He,
+            ));
         }
+        self.blast_debris(world, pos, equip::BlastKind::Bomb);
+        self.blast_kick(pos, eye, 26.0, 3.0);
         let d = (pos - eye).length();
         self.sounds
             .push((Sfx::BombBlast, 0.0, 1.0 / (1.0 + d / 40.0)));
@@ -1267,7 +1506,15 @@ impl Fps {
     /// Son venant de `pos` : plus faible avec la distance.
     fn sound_at(&mut self, sfx: Sfx, delay: f32, pos: Vec3, eye: Vec3) {
         let d = (pos - eye).length();
-        self.sounds.push((sfx, delay, 1.0 / (1.0 + d / 10.0)));
+        // (v372) Une explosion se voit avant de s'entendre : son bruit met le temps du son à
+        // venir (343 blocs par seconde) ; de loin, il n'en reste que le grondement sourd, qui
+        // porte plus loin.
+        let (sfx, delay, reach) = match sfx {
+            Sfx::He if d > HE_FAR => (Sfx::HeFar, delay + d / SOUND_SPEED, 18.0),
+            Sfx::He | Sfx::Flash | Sfx::BombBlast => (sfx, delay + d / SOUND_SPEED, 10.0),
+            _ => (sfx, delay, 10.0),
+        };
+        self.sounds.push((sfx, delay, 1.0 / (1.0 + d / reach)));
     }
 
     /// Grenades lancées et effets : vol, déclenchement, dégâts et aveuglement du joueur.
@@ -1319,15 +1566,25 @@ impl Fps {
         });
         for (kind, at) in marks {
             match kind {
-                // L'explosion : sa suie, large ; la flash : une petite marque.
-                Nade::He => self.traces.scorch(world, at, 2.4, 1.0),
-                Nade::Flash => self.traces.scorch(world, at, 0.6, 0.7),
-                // Le molotov : le sol noircit sous le feu qui vient de prendre.
+                // L'explosion : sa suie, large ; (v372) ses éclats, la secousse de la vue.
+                Nade::He => {
+                    self.traces.scorch(world, at, 2.4, 1.0);
+                    self.blast_debris(world, at, equip::BlastKind::He);
+                    self.blast_kick(at, eye, 10.0, 2.4);
+                }
+                // La flash : une petite marque.
+                Nade::Flash => {
+                    self.traces.scorch(world, at, 0.6, 0.7);
+                    self.blast_debris(world, at, equip::BlastKind::Flash);
+                }
+                // Le molotov : le sol noircit sous le feu qui vient de prendre ((v372) pas
+                // sous les cases étouffées par une fumigène : rien n'y brûle).
                 Nade::Molotov => {
                     for e in &effects {
-                        if let Effect::Fire(cells, age, _) = e {
+                        if let Effect::Fire(cells, age, _, heat) = e {
                             if *age == 0.0 {
-                                self.traces.burn(cells);
+                                let lit: Vec<Vec3> = equip::lit_cells(cells, heat).collect();
+                                self.traces.burn(&lit);
                             }
                         }
                     }
@@ -1479,6 +1736,38 @@ impl Fps {
             s.0 += s.1 * dt;
         }
         self.sparks.retain(|s| s.2 < 0.35);
+        // (v372) Éclats des explosions : pesanteur, air, un rebond amorti sur les blocs.
+        let solid = |q: Vec3| {
+            world
+                .get(q.x.floor() as i32, q.y.floor() as i32, q.z.floor() as i32)
+                .is_solid()
+        };
+        for e in &mut self.embers {
+            e.age += dt;
+            e.vel.y -= 14.0 * dt;
+            e.vel *= (-1.5 * dt).exp();
+            let next = e.pos + e.vel * dt;
+            if !solid(next) {
+                e.pos = next;
+                continue;
+            }
+            // L'axe par lequel il entre dans le bloc renvoie l'éclat.
+            let mut hit = false;
+            for axis in 0..3 {
+                let mut q = e.pos;
+                q[axis] = next[axis];
+                if solid(q) {
+                    e.vel[axis] = -e.vel[axis] * 0.35;
+                    hit = true;
+                }
+            }
+            if !hit {
+                e.vel = -e.vel * 0.3;
+            }
+            e.vel *= 0.6;
+            e.life = e.life.min(e.age + 0.45);
+        }
+        self.embers.retain(|e| e.age < e.life);
     }
 
     /// En ligne : un autre joueur tire depuis `pos` (on l'entend, plus faible de loin).
@@ -1534,13 +1823,6 @@ impl Fps {
         spurt: bool,
     ) {
         self.traces.ooze(liquid, at, vel, count, spurt);
-    }
-
-    /// (v272) Hors partie FPS (où `tick_effects` ne tourne pas) : les gouttes de sang
-    /// tombent et tachent le sol, et le sang n'y reste que `max_age` secondes.
-    pub fn tick_blood(&mut self, dt: f32, world: &World, max_age: f32) {
-        self.traces.tick(world, dt);
-        self.traces.expire_blood(max_age);
     }
 
     /// (v272) Des gouttes de sang sont en vol (à dessiner : `world_fx`).
@@ -1828,6 +2110,45 @@ impl Fps {
                 [c[0] * k, c[1] * k, c[2] * k, 1.0],
             );
         }
+        // (v372) Éclats des explosions : les incandescents brillent et s'étirent dans le sens
+        // de leur vol, en refroidissant (blanc-jaune, orange, rouge sombre) ; les morceaux du
+        // sol sont à la lumière du lieu. Cachés derrière un bloc.
+        for e in &self.embers {
+            let to = e.pos - eye;
+            let dist = to.length();
+            if dist > 90.0
+                || (dist > 0.4
+                    && raycast_view(world, eye.into(), (to / dist).into(), dist - 0.1).is_some())
+            {
+                continue;
+            }
+            let k = (1.0 - e.age / e.life).clamp(0.0, 1.0);
+            let d = e.vel.normalize_or(Vec3::NEG_Y);
+            let (s, tail, color) = if e.glows {
+                // Refroidit : le vert et le bleu tombent avant le rouge.
+                let c = [e.color[0] * k.sqrt(), e.color[1] * k, e.color[2] * k * k];
+                (
+                    e.size * (0.4 + 0.6 * k),
+                    e.size * 2.0 + (e.vel.length() * 0.018).min(0.5),
+                    c,
+                )
+            } else {
+                (e.size * k.sqrt(), e.size * 1.6, e.color.map(|v| v * lit))
+            };
+            let w = cam_right(e.pos, d) * s;
+            push_tri(
+                &mut out,
+                view_proj,
+                [e.pos - d * tail, e.pos - w, e.pos + w],
+                [color[0], color[1], color[2], 1.0],
+            );
+            push_tri(
+                &mut out,
+                view_proj,
+                [e.pos - w, e.pos + d * s, e.pos + w],
+                [color[0], color[1], color[2], 1.0],
+            );
+        }
         // Grenades en vol.
         for t in &self.thrown {
             let spin = Mat4::from_rotation_x(t.age * 9.0) * Mat4::from_rotation_y(t.age * 5.0);
@@ -1842,45 +2163,11 @@ impl Fps {
                 );
             }
         }
-        let seen = |p: Vec3| {
-            let to = p - eye;
-            let d = to.length();
-            d < 0.5 || raycast_view(world, eye.into(), (to / d).into(), d - 0.3).is_none()
-        };
-        let cam = |p: Vec3| {
-            let f = (p - eye).normalize_or_zero();
-            let r = f.cross(Vec3::Y).normalize_or_zero();
-            (r, r.cross(f))
-        };
         for e in &self.effects {
             match e {
-                Effect::Blast(p, a) => {
-                    // Boule de feu ronde qui grossit puis s'éteint (éventail de triangles,
-                    // cœur blanc-jaune, bord orange).
-                    let c0 = *p + Vec3::Y * 0.4;
-                    if !seen(c0) {
-                        continue;
-                    }
-                    let k = (a / 0.6).clamp(0.0, 1.0);
-                    let r = 0.5 + k * 2.2;
-                    let (u, v) = cam(c0);
-                    let fade = 1.0 - k;
-                    let core = [3.0 * fade, 2.4 * fade, 1.2 * fade, 1.0];
-                    let rim = [2.2 * fade, 0.7 * fade, 0.1 * fade, 1.0];
-                    let n = 14;
-                    for i in 0..n {
-                        let a0 = i as f32 / n as f32 * std::f32::consts::TAU;
-                        let a1 = (i + 1) as f32 / n as f32 * std::f32::consts::TAU;
-                        let wob = |t: f32| 1.0 + 0.18 * (t * 3.0 + a * 20.0).sin();
-                        let e0 = c0 + (u * a0.cos() + v * a0.sin()) * r * wob(a0);
-                        let e1 = c0 + (u * a1.cos() + v * a1.sin()) * r * wob(a1);
-                        let m0 = c0 + (u * a0.cos() + v * a0.sin()) * r * 0.45;
-                        let m1 = c0 + (u * a1.cos() + v * a1.sin()) * r * 0.45;
-                        push_tri(&mut out, view_proj, [c0, m0, m1], core);
-                        push_tri(&mut out, view_proj, [m0, e0, e1], rim);
-                        push_tri(&mut out, view_proj, [e1, m1, m0], rim);
-                    }
-                }
+                // (v372) Explosion : dessinée en volume par la carte graphique (voir
+                // `blasts`, blast.wgsl) ; ses éclats sont dessinés plus haut (`embers`).
+                Effect::Blast(..) => {}
                 // Fumigène : dessinée en volume par la carte graphique (voir `smokes`).
                 Effect::Smoke(_) => {}
                 // (v216) Feu du molotov : dessiné par la carte graphique (voir `flames`).
@@ -2231,13 +2518,21 @@ impl Fps {
     pub fn flames(&self) -> Vec<minelib_render::Flame> {
         let mut out = Vec::new();
         for e in &self.effects {
-            let Effect::Fire(cells, age, _) = e else {
+            let Effect::Fire(cells, age, _, heat) = e else {
                 continue;
             };
-            let force = (age / 0.35).clamp(0.0, 1.0) * (7.0 - age).clamp(0.0, 1.0);
+            let force =
+                (age / 0.35).clamp(0.0, 1.0) * (equip::FIRE_LIFE - age).clamp(0.0, 1.0);
             let key = |c: &Vec3| (c.x.floor() as i32, c.z.floor() as i32);
-            let burning: std::collections::HashSet<(i32, i32)> = cells.iter().map(key).collect();
+            // (v372) Les cases étouffées par une fumigène ne brûlent pas : le feu s'amincit
+            // au bord de la fumée comme au bord de la surface qui brûle.
+            let burning: std::collections::HashSet<(i32, i32)> = equip::lit_cells(cells, heat)
+                .map(|c| key(&c))
+                .collect();
             for (i, c) in cells.iter().enumerate() {
+                if heat[i] <= 0.02 {
+                    continue;
+                }
                 // Tirage fixe par case : elle garde sa hauteur.
                 let h = ((c.x * 12.9898 + c.z * 78.233).sin() * 43758.547)
                     .fract()
@@ -2252,7 +2547,7 @@ impl Fps {
                     pos: c.to_array(),
                     height: 2.0 + 0.25 * h,
                     seed: i as f32 * 7.31 + h * 50.0,
-                    force,
+                    force: force * heat[i],
                     sides: sides as f32,
                     _pad: 0.0,
                 });
@@ -2281,9 +2576,21 @@ impl Fps {
                 }
             }
         }
-        // (v249) Le sol noircit dessous, comme sous un vrai molotov.
-        self.traces.burn(&cells);
-        self.effects.push(Effect::Fire(cells, 0.0, 0));
+        // (v249) Le sol noircit dessous, comme sous un vrai molotov ; (v372) pas dans une
+        // fumigène, où il ne prend pas.
+        let heat: Vec<f32> = cells
+            .iter()
+            .map(|c| {
+                if equip::fire_in_smoke(&self.effects, *c) {
+                    0.0
+                } else {
+                    1.0
+                }
+            })
+            .collect();
+        let lit: Vec<Vec3> = equip::lit_cells(&cells, &heat).collect();
+        self.traces.burn(&lit);
+        self.effects.push(Effect::Fire(cells, 0.0, 0, heat));
     }
 
     /// (v249) Essais (variable MINELIB_SANG) : devant soi, à `d` blocs le long de `dir`, un
@@ -3423,5 +3730,258 @@ mod tests {
             f.update(1.0 / 60.0, &idle, &w, eye, 0.0, 0.0);
         }
         assert_eq!(f.active().unwrap().mag, 30);
+    }
+
+    /// (v372) Un grand sol de pierre (dessus à y = 11), sur quatre chunks.
+    fn stone_floor() -> World {
+        let mut w = World::new(0);
+        for cz in -1..=0 {
+            for cx in -1..=0 {
+                w.insert_empty(minelib_world::ChunkPos { x: cx, z: cz });
+            }
+        }
+        for z in -16..16 {
+            for x in -16..16 {
+                w.set(x, 10, z, BlockId::STONE);
+            }
+        }
+        w
+    }
+
+    /// (v372) RÈGLE DE VIENDAX : « le molotov ne doit pas brûler ni faire de dégâts dans la
+    /// fumigène ». Lancé dans une fumigène gonflée, rien n'y prend : ni case en feu pour
+    /// l'hôte (dégâts des autres), ni flamme dessinée, ni sol brûlé, ni dégât pour qui s'y
+    /// tient. Hors de la fumée, il brûle ; à cheval, seules les cases dehors.
+    #[test]
+    fn a_molotov_does_not_burn_inside_a_smoke() {
+        let w = stone_floor();
+        let step = 1.0 / 60.0;
+        let mut f = Fps::new();
+        f.spawn_test_smoke(Vec3::new(0.5, 11.5, 0.5), &w);
+        let aside = Vec3::new(0.5, 40.0, 0.5);
+        for _ in 0..180 {
+            f.tick_world(step, &w, aside);
+        }
+        // Un molotov tombe au milieu de la fumée.
+        let feet = Vec3::new(0.5, 11.0, 0.5);
+        f.thrown.push(Thrown::new(Nade::Molotov, feet + Vec3::Y * 0.3, Vec3::ZERO, 7));
+        let eye = feet + Vec3::Y * crate::player::EYE;
+        for _ in 0..120 {
+            f.update(step, &Controls::default(), &w, eye, 0.0, 0.0);
+        }
+        let fire = f
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::Fire(cells, _, _, heat) => Some((cells.len(), heat.clone())),
+                _ => None,
+            })
+            .expect("le molotov s'est cassé");
+        assert!(fire.0 >= 15, "{} cases", fire.0);
+        assert!(fire.1.iter().all(|h| *h == 0.0), "étouffé partout : {:?}", fire.1);
+        assert!(f.fire_cells().is_empty(), "aucune case qui blesse");
+        assert!(f.flames().is_empty(), "aucune flamme dessinée");
+        assert_eq!(f.traces.count(minelib_render::KIND_BURN), 0, "sol pas brûlé");
+        assert_eq!(f.hp, MAX_HP, "debout au milieu sans rien sentir");
+        // Le même hors de la fumée (20 blocs plus loin) : il brûle et blesse.
+        let feet = Vec3::new(-12.5, 11.0, -12.5);
+        f.thrown.push(Thrown::new(Nade::Molotov, feet + Vec3::Y * 0.3, Vec3::ZERO, 7));
+        let eye = feet + Vec3::Y * crate::player::EYE;
+        for _ in 0..60 {
+            f.update(step, &Controls::default(), &w, eye, 0.0, 0.0);
+        }
+        assert!(f.fire_cells().len() >= 15);
+        assert!(f.flames().len() >= 15);
+        assert!(f.traces.count(minelib_render::KIND_BURN) > 0);
+        assert!(f.hp < MAX_HP - 20, "vie {}", f.hp);
+        // Au bord de la fumée (son rayon : 4,65 blocs) : les cases dedans sont éteintes,
+        // celles dehors brûlent.
+        let mut g = Fps::new();
+        g.spawn_test_smoke(Vec3::new(0.5, 11.5, 0.5), &w);
+        for _ in 0..180 {
+            g.tick_world(step, &w, aside);
+        }
+        g.thrown.push(Thrown::new(
+            Nade::Molotov,
+            Vec3::new(5.5, 11.3, 0.5),
+            Vec3::ZERO,
+            7,
+        ));
+        for _ in 0..60 {
+            g.tick_world(step, &w, aside);
+        }
+        let lit = g.fire_cells();
+        let all = g
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::Fire(cells, ..) => Some(cells.len()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(!lit.is_empty() && lit.len() < all, "{} sur {all}", lit.len());
+        assert!(lit.iter().all(|(c, _)| c.x > 3.0), "{lit:?}");
+        assert_eq!(g.flames().len(), lit.len());
+        // La fumée partie (18 s), le feu d'un molotov lancé juste avant reprend là où elle
+        // était.
+        let mut h = Fps::new();
+        h.spawn_test_smoke(Vec3::new(0.5, 11.5, 0.5), &w);
+        for _ in 0..(13 * 60) {
+            h.tick_world(step, &w, aside);
+        }
+        h.thrown.push(Thrown::new(
+            Nade::Molotov,
+            Vec3::new(0.5, 11.3, 0.5),
+            Vec3::ZERO,
+            7,
+        ));
+        for _ in 0..60 {
+            h.tick_world(step, &w, aside);
+        }
+        assert!(h.fire_cells().is_empty(), "encore dans la fumée");
+        for _ in 0..(5 * 60) {
+            h.tick_world(step, &w, aside);
+        }
+        assert!(h.fire_cells().len() >= 15, "la fumée partie, il reprend");
+    }
+
+    /// (v372) RÈGLE DE VIENDAX : « si je meurs, les effets provoqués par les équipements d'un
+    /// joueur doivent toujours être visibles » (avant : plus de fumigène après une mort) ;
+    /// « ils disparaissent au bout de 5 minutes hors partie lancée, et en partie à la fin du
+    /// round quand on réapparaît ».
+    #[test]
+    fn equipment_effects_outlive_a_death_and_last_five_minutes_or_a_round() {
+        let w = stone_floor();
+        let step = 1.0 / 60.0;
+        let eye = Vec3::new(8.5, 12.62, 8.5);
+        let mut f = Fps::new();
+        f.spawn_test_smoke(Vec3::new(0.5, 11.5, 0.5), &w);
+        f.spawn_test_fire(Vec3::new(-10.5, 11.5, -10.5), &w);
+        f.spawn_test_blast(Vec3::new(4.5, 11.1, 4.5), &w, eye);
+        f.spawn_test_traces(&w, eye, Vec3::new(0.0, -0.6, -0.8).normalize(), 2.0);
+        f.thrown
+            .push(Thrown::new(Nade::He, Vec3::new(2.5, 14.0, 2.5), Vec3::Y * 3.0, 7));
+        for _ in 0..6 {
+            f.update(step, &Controls::default(), &w, eye, 0.0, 0.0);
+            f.tick_effects(step, &w);
+        }
+        let seen = |f: &Fps| {
+            (
+                f.smoke_volumes().len(),
+                f.flames().len(),
+                f.blasts(&w).len(),
+                f.embers.len(),
+                f.thrown.len(),
+                f.decals().0.len(),
+            )
+        };
+        let before = seen(&f);
+        assert!(before.0 == 1 && before.1 > 10 && before.2 == 1 && before.3 > 30);
+        assert!(before.4 == 1 && before.5 > 5, "{before:?}");
+        // Mort (hors partie : `Session::die`) : vie et armes de départ, le monde intact.
+        f.hp = 0;
+        f.buy_nade(Nade::Flash);
+        f.respawn();
+        assert_eq!(f.hp, MAX_HP);
+        assert_eq!(f.nades, [0; 5]);
+        assert_eq!(seen(&f), before, "rien n'a disparu avec le joueur");
+        // Réapparition seul pendant l'échauffement d'une partie : pareil.
+        f.new_round(true, minelib_net::game::T, false);
+        assert_eq!(seen(&f), before);
+        // Hors partie lancée : les traces restent quatre minutes et demie, plus à cinq
+        // minutes passées (le jeu appelle `expire_traces` tant qu'aucune manche ne se joue).
+        let traces = before.5;
+        for _ in 0..270 {
+            f.tick_world(1.0, &w, eye);
+            f.expire_traces();
+        }
+        assert!(f.decals().0.len() >= traces, "encore là à 4 min 30");
+        for _ in 0..40 {
+            f.tick_world(1.0, &w, eye);
+            f.expire_traces();
+        }
+        assert_eq!(f.decals().0.len(), 0, "parties à 5 minutes");
+        // En partie lancée : rien ne s'en va avec le temps (pas d'`expire_traces`), tout à la
+        // nouvelle manche.
+        f.spawn_test_smoke(Vec3::new(0.5, 11.5, 0.5), &w);
+        f.spawn_test_traces(&w, eye, Vec3::new(0.0, -0.6, -0.8).normalize(), 2.0);
+        for _ in 0..10 {
+            f.tick_world(step, &w, eye);
+        }
+        assert!(seen(&f).0 == 1 && seen(&f).5 > 5);
+        f.new_round(false, minelib_net::game::T, true);
+        assert_eq!(seen(&f), (0, 0, 0, 0, 0, 0), "nouvelle manche : plus rien");
+    }
+
+    /// (v372) Hors du mode FPS, ce qui est dans le monde continue : une fumigène s'en va au
+    /// bout de ses 18 secondes, une grenade en vol explose, sans blesser ni aveugler.
+    #[test]
+    fn world_effects_go_on_outside_fps_mode() {
+        let w = stone_floor();
+        let eye = Vec3::new(0.5, 12.62, 0.5);
+        let mut f = Fps::new();
+        f.spawn_test_smoke(Vec3::new(0.5, 11.5, 0.5), &w);
+        f.thrown
+            .push(Thrown::new(Nade::He, Vec3::new(1.5, 11.2, 0.5), Vec3::ZERO, 7));
+        f.thrown
+            .push(Thrown::new(Nade::Flash, Vec3::new(0.5, 12.6, -1.5), Vec3::ZERO, 7));
+        for _ in 0..(3 * 60) {
+            f.tick_world(1.0 / 60.0, &w, eye);
+        }
+        assert!(f.thrown.is_empty(), "elles ont éclaté");
+        assert_eq!((f.hp, f.blind), (MAX_HP, 0.0), "sans blesser ni aveugler");
+        assert_eq!(f.blasts(&w).len(), 1, "l'explosion de la grenade (sa fumée) encore là");
+        assert_eq!(f.smoke_volumes().len(), 1);
+        assert!(f.sounds.iter().any(|s| s.0 == Sfx::He));
+        for _ in 0..(16 * 60) {
+            f.tick_world(1.0 / 60.0, &w, eye);
+        }
+        assert!(f.smoke_volumes().is_empty() && f.blasts(&w).is_empty());
+    }
+
+    /// (v372) Une explosion : sa boule visible tout de suite, sa lumière un quart de seconde,
+    /// ses éclats (incandescents, morceaux du sol) qui retombent et s'éteignent, son bruit
+    /// qui arrive après elle (le temps du son), le grondement seul de loin.
+    #[test]
+    fn a_grenade_blast_has_embers_a_flash_of_light_and_a_delayed_sound() {
+        let w = stone_floor();
+        let at = Vec3::new(0.5, 11.1, 0.5);
+        let mut f = Fps::new();
+        f.spawn_test_blast(at, &w, at + Vec3::new(8.0, 1.5, 0.0));
+        let b = f.blasts(&w);
+        assert_eq!(b.len(), 1);
+        assert!(b[0].kind == minelib_render::BLAST_HE && b[0].scale == 1.0);
+        assert!((0.0..0.2).contains(&b[0].ground), "posée au sol : {}", b[0].ground);
+        let mut lights = Vec::new();
+        f.blast_lights(&mut lights);
+        assert_eq!(lights.len(), 1);
+        assert!(lights[0].intensity > 2.0 && !lights[0].shadows);
+        let glow = f.embers.iter().filter(|e| e.glows).count();
+        let chips = f.embers.len() - glow;
+        assert!(glow >= 40 && chips >= 20, "{glow} éclats, {chips} morceaux");
+        // À 8 blocs : un peu plus de deux centièmes de seconde de retard, le son de près.
+        let s = *f.sounds.last().unwrap();
+        assert_eq!(s.0, Sfx::He);
+        assert!((s.1 - 8.14 / 343.0).abs() < 0.002, "retard {}", s.1);
+        // La vue sursaute (à 8 blocs : à peine).
+        assert!(f.punch.0 > 0.0 && f.punch.0 < 0.5);
+        for _ in 0..30 {
+            f.tick_world(1.0 / 60.0, &w, at + Vec3::Y * 30.0);
+        }
+        let mut lights = Vec::new();
+        f.blast_lights(&mut lights);
+        assert!(lights.is_empty(), "la lumière : un quart de seconde");
+        assert!(f.embers.iter().all(|e| e.pos.y > 10.9), "aucun éclat sous le sol");
+        for _ in 0..(2 * 60) {
+            f.tick_world(1.0 / 60.0, &w, at + Vec3::Y * 30.0);
+        }
+        assert!(f.embers.is_empty());
+        // De loin (60 blocs) : le grondement, près de deux dixièmes de seconde après.
+        let mut g = Fps::new();
+        g.spawn_test_blast(at, &w, at + Vec3::X * 60.0);
+        let s = *g.sounds.last().unwrap();
+        assert_eq!(s.0, Sfx::HeFar);
+        assert!((s.1 - 60.0 / 343.0).abs() < 0.002);
+        assert_eq!(g.punch, (0.0, 0.0));
     }
 }

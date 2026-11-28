@@ -238,6 +238,9 @@ pub fn mode_screen(c: &mut Ctx) -> Action {
 pub struct ListSearch {
     pub text: String,
     pub focus: bool,
+    /// (v372) Dernier clic sur un monde de la liste (indice, horloge) : un double clic y
+    /// entre, ou le réveille s'il est endormi.
+    pub click: Option<(usize, f32)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -346,6 +349,10 @@ pub fn list_screen(
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
+    // (v372) « Un double clic sur un monde, comme normalement ; endormi, il doit aussi lancer
+    // la partie » : comme le bouton (« Rejoindre », ou « Jouer » pour un monde endormi que
+    // l'on peut réveiller).
+    let mut double = None;
     for (row, &i) in shown.iter().take(visible).enumerate() {
         let sv = &servers[i];
         let y = top + row as f32 * row_h;
@@ -359,6 +366,13 @@ pub fn list_screen(
             &detail,
             *selected == Some(i),
         ) {
+            if *selected == Some(i) && search.click.is_some_and(|(j, t)| j == i && time - t < 0.4)
+            {
+                double = (!sv.asleep || sv.can_wake).then_some(i);
+                search.click = None;
+            } else {
+                search.click = Some((i, time));
+            }
             *selected = Some(i);
         }
         let info = if sv.asleep {
@@ -406,6 +420,8 @@ pub fn list_screen(
     if back {
         Action::Back
     } else if let (true, Some(i)) = (join, *selected) {
+        Action::Join(i)
+    } else if let Some(i) = double {
         Action::Join(i)
     } else if create {
         Action::Create

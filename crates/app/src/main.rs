@@ -72,6 +72,8 @@
 //!   MINELIB_SMOKE=<x>,<y>,<z>   mode FPS : fumigène posée là toutes les 18 s (essais)
 //!   MINELIB_SMOKE_Q=<n>,<pas>   qualité des fumigènes : pas max et longueur (essais)
 //!   MINELIB_FEU=<distance>      mode FPS : feu de molotov devant soi toutes les 9 s (essais)
+//!   MINELIB_EXPLOSION=<distance> mode FPS : (v372) grenade qui explose devant soi toutes les 6 s
+//!                               (MINELIB_EXPLOSION_AGE=<s> : une seule, figée à cet âge)
 
 // Windows : pas de fenêtre de console à côté du jeu (le journal va dans .minelib/logs).
 #![cfg_attr(windows, windows_subsystem = "windows")]

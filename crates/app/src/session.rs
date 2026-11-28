@@ -62,8 +62,6 @@ const BLEED_SPURT: usize = 14;
 const BLEED_RATE: f32 = 9.0;
 const BLEED_FADE_S: f32 = 3.5;
 const BLEED_S: f32 = 12.0;
-/// (v272) « En build le sang reste 5 minutes au sol » (hors partie FPS).
-const BLOOD_ON_GROUND_S: f32 = 300.0;
 
 /// (v272) Où sont l'endroit visé par L'Évidé et les morsures qui saignent, dans la pose
 /// dessinée : (l'endroit visé, (pavé, cube, position) de chaque morsure).
@@ -700,6 +698,8 @@ pub struct Session {
     /// Essais : temps avant la prochaine fumigène de MINELIB_SMOKE.
     test_smoke_timer: f32,
     test_fire_timer: f32,
+    /// (v372) Essais : explosion de grenade toutes les 6 s (variable MINELIB_EXPLOSION).
+    test_blast_timer: f32,
     test_traces_timer: f32,
     /// Objets au sol encore en vol (lancés en cloche) : temps depuis leur apparition.
     ground_fly: std::collections::HashMap<u32, f32>,
@@ -1423,6 +1423,7 @@ impl Session {
         Ok(Self {
             test_smoke_timer: 0.0,
             test_fire_timer: 0.0,
+            test_blast_timer: 0.0,
             test_traces_timer: 0.0,
             stride: 0.0,
             fall_top: None,
@@ -2476,8 +2477,17 @@ impl Session {
                 }
                 self.bleeding.retain(|b| b.2 < BLEED_S);
             }
+            // (v372) RÈGLE DE VIENDAX : « les effets disparaissent au bout de 5 minutes hors
+            // partie lancée, et en partie à la fin du round quand on réapparaît » (impacts de
+            // balles, suie, sol brûlé, sang ; (v272) le sang seul avant, hors du mode FPS).
+            if !self.round_running() {
+                self.fps.expire_traces();
+            }
             if self.game.mode != GameMode::Fps {
-                self.fps.tick_blood(dt, &self.world, BLOOD_ON_GROUND_S);
+                // (v372) Hors du mode FPS, ce qui est dans le monde continue (fumigènes, feu,
+                // grenades en vol, gouttes de sang) : avant, tout s'y figeait.
+                let eye = self.player.eye();
+                self.fps.tick_world(dt, &self.world, eye);
                 // (v299) Les morts : ils tombent, fondent en sang (des gouttes qui tachent le
                 // sol dessous), leurs os restent.
                 let dead: Vec<_> = self
@@ -3685,6 +3695,8 @@ impl Session {
             }
             if allowed {
                 self.storm.lights(cam, self.daylight * self.storm.light(), &mut list);
+                // (v372) L'éclair des explosions sur ce qui les entoure.
+                self.fps.blast_lights(&mut list);
             }
             list.truncate(minelib_render::MAX_DYN_LIGHTS);
             // (v247) « Augmente la distance à laquelle on voit les rayons de lumière, à distance
@@ -6033,6 +6045,15 @@ impl Session {
     /// construction en ligne, il est réservé aux OP du serveur : on demande d'abord la liste
     /// des OP au relais, qui ne la donne qu'à eux, et l'éditeur s'ouvre à sa réponse (voir
     /// `light_op_answer`). La caméra libre de l'éditeur ne sert donc pas à espionner.
+    /// (v372) Une partie FPS est-elle lancée, hors échauffement (on y joue des manches) ? Les
+    /// effets des équipements y restent jusqu'à la manche suivante ; sinon (mode FPS sans
+    /// partie, échauffement, construction…) ils s'en vont au bout de cinq minutes.
+    fn round_running(&self) -> bool {
+        self.net
+            .as_ref()
+            .is_some_and(|n| n.hud().phase != minelib_net::game::phase::WARMUP)
+    }
+
     /// Lumières de l'éditeur (projecteurs…) : partout sauf en partie FPS en ligne (elles ne
     /// sont pas envoyées aux autres joueurs : un coin sombre éclairé pour un seul). En FPS
     /// solo, si.
@@ -10273,6 +10294,33 @@ impl Session {
                 self.fps.spawn_test_fire(p, &self.world);
             }
         }
+        // (v372) De même MINELIB_EXPLOSION=<distance> : une grenade explose devant soi, au
+        // sol, 4 s après le départ, puis toutes les 6 s.
+        if let Some(d) = std::env::var("MINELIB_EXPLOSION")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+        {
+            // MINELIB_EXPLOSION_AGE=<s> : une seule, figée à cet âge (captures d'essai).
+            let frozen = std::env::var("MINELIB_EXPLOSION_AGE")
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok());
+            self.test_blast_timer += dt;
+            if self.test_blast_timer > 4.0 {
+                self.test_blast_timer = if frozen.is_some() { -1e9 } else { 4.0 - 6.0 };
+                let (sy, cy) = self.player.yaw.sin_cos();
+                let mut p = eye + Vec3::new(sy, 0.0, -cy) * d;
+                // Posée sur le sol sous ce point, comme une grenade qui a fini de rouler.
+                if let Some(h) = minelib_world::raycast::raycast(
+                    &self.world,
+                    p.into(),
+                    Vec3::NEG_Y.into(),
+                    12.0,
+                ) {
+                    p.y -= h.distance - 0.1;
+                }
+                self.fps.spawn_test_blast(p, &self.world, eye);
+            }
+        }
         // (v249) De même MINELIB_SANG=<distance> : du sang, des impacts et de la suie devant
         // soi (voir `Fps::spawn_test_traces`), 3 s après le départ, une fois.
         if let Some(d) = std::env::var("MINELIB_SANG")
@@ -10290,6 +10338,13 @@ impl Session {
         self.fps
             .update(dt, &c, &self.world, eye, self.player.yaw, self.player.pitch);
         self.fps.tick_effects(dt, &self.world);
+        // (v372) Essais : explosions figées à l'âge demandé (après leur pas de cette image).
+        if let Some(age) = std::env::var("MINELIB_EXPLOSION_AGE")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+        {
+            self.fps.freeze_blasts(age);
+        }
         // Ses propres pas : en courant (les autres les entendent aussi, voir l'hôte), plus
         // doux en marchant ou accroupi (eux ne les entendent pas).
         let speed = Vec3::new(self.player.vel.x, 0.0, self.player.vel.z).length();
@@ -14612,6 +14667,7 @@ impl Session {
         }
         let smokes = self.fps.smoke_volumes();
         let flames = self.fps.flames();
+        let blasts = self.fps.blasts(&self.world);
         // Têtes (par zone) et cadres des cartes importées.
         let mut statics = self
             .heads
@@ -14761,6 +14817,7 @@ impl Session {
             hand_bolts: &self.storm.hand_bolts,
             rain: self.storm.rain(self.daylight_shown.min(1.0)),
             flames: &flames,
+            blasts: &blasts,
             decals: self.fps.decals(),
             ui: Some(ui),
             overlay: show_debug.then_some(&self.overlay),

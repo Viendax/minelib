@@ -14,6 +14,7 @@ mod bolts;
 mod capture;
 mod decals;
 mod entity;
+mod blasts;
 mod flames;
 mod gpu_timer;
 pub mod igpu;
@@ -52,6 +53,7 @@ pub use decals::{
     Decal, KIND_BURN, KIND_DRIP, KIND_HOLE, KIND_SCORCH, KIND_SLASH, KIND_SPLAT, KIND_SPRAY,
     MAX_DECALS,
 };
+pub use blasts::{Blast, BLAST_BOMB, BLAST_FLASH, BLAST_HE};
 pub use flames::Flame;
 pub use latency::{LowLatencyKind, Marker};
 pub use lights::{
@@ -757,6 +759,8 @@ pub struct FrameParams<'a> {
     pub rain: Rain<'a>,
     /// (v216) Flammes du molotov.
     pub flames: &'a [Flame],
+    /// (v372) Explosions en cours (grenade, flash, bombe).
+    pub blasts: &'a [Blast],
     /// (v249) Traces sur les blocs en mode FPS (sang, impacts, suie), gardées jusqu'à la fin
     /// de la manche : la liste, son numéro de révision (elle n'est renvoyée à la carte que
     /// s'il a changé) et l'horloge de leurs heures de naissance.
@@ -1015,6 +1019,7 @@ pub struct Renderer {
     /// l'anticrénelage.
     scene_depth: bolts::SceneDepth,
     flames: flames::Flames,
+    blasts: blasts::Blasts,
     decals: decals::Decals,
     voxels: rt::Voxels,
     /// Lumières dynamiques (éditeur de lumières) : ombres, volumétrique, gobos.
@@ -1552,6 +1557,13 @@ impl Renderer {
             (&sky.noise_view, &sky.noise_sampler),
             config.format,
         );
+        let blasts = blasts::Blasts::new(
+            &device,
+            &bgl,
+            &scene_depth.layout,
+            (&sky.noise_view, &sky.noise_sampler),
+            config.format,
+        );
         let indirect = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("dessins indirects"),
             size: 20 * 4096,
@@ -1614,6 +1626,7 @@ impl Renderer {
             rain,
             scene_depth,
             flames,
+            blasts,
             decals,
             voxels,
             dyn_gpu,
@@ -3576,6 +3589,7 @@ impl Renderer {
         self.rain
             .prepare(&self.queue, &p.rain, [fog[0], fog[1], fog[2]]);
         self.flames.prepare(&self.queue, p.flames, p.eye);
+        self.blasts.prepare(&self.queue, p.blasts, p.eye);
         self.decals
             .prepare(&self.queue, p.decals.0, p.decals.1, p.decals.2);
         let mut stats = self.cull(view_proj, p.eye, p.fog_end);
@@ -3638,6 +3652,7 @@ impl Renderer {
             self.decals.draw(&mut pass, self.world_group(), None);
             self.smokes.draw(&mut pass, self.world_group(), false);
             self.flames.draw(&mut pass, self.world_group(), None);
+            self.blasts.draw(&mut pass, self.world_group(), None);
             self.rain.draw(&mut pass, self.world_group(), None);
             self.bolts.draw(&mut pass, self.world_group());
         }
@@ -3841,6 +3856,7 @@ impl Renderer {
         self.rain
             .prepare(&self.queue, &p.rain, [fog[0], fog[1], fog[2]]);
         self.flames.prepare(&self.queue, p.flames, p.eye);
+        self.blasts.prepare(&self.queue, p.blasts, p.eye);
         self.decals
             .prepare(&self.queue, p.decals.0, p.decals.1, p.decals.2);
         let mut stats = {
@@ -4226,7 +4242,11 @@ impl Renderer {
         // (v216) Pluie et éclairs : après l'anticrénelage, sur l'image finale (nets dès la
         // première image, sans traînée) ; la profondeur du monde dit ce qui les cache.
         let after =
-            self.rain.any() || self.bolts.any() || self.flames.any() || self.decals.any();
+            self.rain.any()
+                || self.bolts.any()
+                || self.flames.any()
+                || self.blasts.any()
+                || self.decals.any();
         self.scene_depth.prepare(
             &self.device,
             taa.targets
@@ -4267,6 +4287,7 @@ impl Renderer {
                 // passent devant.
                 self.decals.draw(&mut pass, self.world_group(), Some(depth));
                 self.flames.draw(&mut pass, self.world_group(), Some(depth));
+                self.blasts.draw(&mut pass, self.world_group(), Some(depth));
                 self.rain.draw(&mut pass, self.world_group(), Some(depth));
                 self.bolts.draw_post(&mut pass, self.world_group(), depth);
             }
@@ -5193,7 +5214,7 @@ mod tests {
         use wgpu::naga;
         // Nom, source, constantes fixées.
         type Variant = (&'static str, String, &'static [(&'static str, f64)]);
-        let cases: [Variant; 15] = [
+        let cases: [Variant; 16] = [
             (
                 "éclairage différé",
                 lights::with_dynlights_glass(include_str!("shaders/dyn_deferred.wgsl")),
@@ -5245,6 +5266,11 @@ mod tests {
             (
                 "flammes",
                 include_str!("shaders/flame.wgsl").to_string(),
+                &[],
+            ),
+            (
+                "explosions",
+                include_str!("shaders/blast.wgsl").to_string(),
                 &[],
             ),
             (
@@ -5363,6 +5389,7 @@ mod tests {
             ("éclairs", bolts::source()),
             ("pluie", rain::source()),
             ("flammes", include_str!("shaders/flame.wgsl").to_string()),
+            ("explosions", include_str!("shaders/blast.wgsl").to_string()),
             ("traces", include_str!("shaders/decal.wgsl").to_string()),
         ] {
             let src = src.as_str();

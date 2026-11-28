@@ -39,6 +39,8 @@ pub enum Sfx {
     Throw,
     Bounce,
     He,
+    /// (v372) L'explosion d'une grenade entendue de loin : son grondement sourd seulement.
+    HeFar,
     Flash,
     Smoke,
     Molotov,
@@ -180,7 +182,12 @@ static FILES: &[(&str, &[u8])] = sounds!(
     "pin",
     "throw",
     "bounce",
-    "he",
+    "he_1",
+    "he_2",
+    "he_3",
+    "he_4",
+    "he_far_1",
+    "he_far_2",
     "flash",
     "smoke",
     "molotov",
@@ -272,7 +279,18 @@ fn file_of(sfx: Sfx) -> (&'static str, f32) {
         Sfx::Pin => ("pin", 0.6),
         Sfx::Throw => ("throw", 0.5),
         Sfx::Bounce => ("bounce", 0.5),
-        Sfx::He => ("he", 1.0),
+        // (v372) Quatre explosions différentes, jamais deux fois la même de suite (et chacune
+        // à une hauteur un peu différente : `pitch_spread`) ; de loin, deux grondements.
+        Sfx::He => {
+            const NEAR: [&str; 4] = ["he_1", "he_2", "he_3", "he_4"];
+            static LAST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            (NEAR[next_variant(&LAST, NEAR.len())], 1.0)
+        }
+        Sfx::HeFar => {
+            const FAR: [&str; 2] = ["he_far_1", "he_far_2"];
+            static LAST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            (FAR[next_variant(&LAST, FAR.len())], 1.0)
+        }
         Sfx::Flash => ("flash", 0.9),
         Sfx::Smoke => ("smoke", 0.5),
         Sfx::Molotov => ("molotov", 0.8),
@@ -308,6 +326,23 @@ fn file_of(sfx: Sfx) -> (&'static str, f32) {
     }
 }
 
+/// (v372) Une variante d'un son parmi `n`, tirée au hasard, jamais celle d'avant (`last` : la
+/// dernière jouée, propre à ce son).
+fn next_variant(last: &std::sync::atomic::AtomicUsize, n: usize) -> usize {
+    use std::sync::atomic::Ordering;
+    static SEED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x9e37_79b9);
+    let mut s = SEED.load(Ordering::Relaxed);
+    s ^= s << 13;
+    s ^= s >> 17;
+    s ^= s << 5;
+    SEED.store(s, Ordering::Relaxed);
+    let prev = last.load(Ordering::Relaxed) % n;
+    // Un pas de 1 à n − 1 depuis la précédente : une autre, toujours.
+    let k = (prev + 1 + (s as usize) % (n - 1).max(1)) % n;
+    last.store(k, Ordering::Relaxed);
+    k
+}
+
 /// (v217) Variation de hauteur d'un son à chaque fois qu'il est joué, au plus (demi-tons, de
 /// part et d'autre) : le même son répété (pas, tirs en rafale, rebonds) ne sonne plus comme
 /// un disque rayé. Rien sur le bip de la bombe (un signal que l'on compte) ni sur la lunette.
@@ -326,7 +361,8 @@ fn pitch_spread(sfx: Sfx) -> f32 {
         | Sfx::Fire
         | Sfx::BombBlast => 0.5,
         Sfx::Pin | Sfx::Throw | Sfx::Pain => 0.7,
-        Sfx::He | Sfx::Flash | Sfx::Smoke | Sfx::Molotov | Sfx::Door(_) => 0.8,
+        Sfx::He | Sfx::HeFar => 1.4,
+        Sfx::Flash | Sfx::Smoke | Sfx::Molotov | Sfx::Door(_) => 0.8,
         Sfx::KnifeSwing | Sfx::KnifeHit | Sfx::KnifeFlesh | Sfx::Land | Sfx::Splash => 1.0,
         Sfx::Bounce | Sfx::Ladder => 1.2,
         Sfx::Step => 1.5,
@@ -2680,6 +2716,8 @@ mod tests {
             Sfx::Throw,
             Sfx::Bounce,
             Sfx::He,
+            Sfx::He,
+            Sfx::HeFar,
             Sfx::Flash,
             Sfx::Smoke,
             Sfx::Molotov,

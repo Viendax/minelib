@@ -458,6 +458,21 @@ impl SmokeCloud {
 
     /// Fumée (0..1) au point `q`, comme le shader la calcule (sans les volutes).
     pub fn density(&self, q: Vec3) -> f32 {
+        let mut d = self.fill(q);
+        if d > 0.0 {
+            for t in &self.tunnels {
+                let r = tunnel_radius(t.age);
+                if r > 0.0 {
+                    d *= ((dist_to_segment(q, t.a, t.b) - r) / 0.08).clamp(0.0, 1.0);
+                }
+            }
+        }
+        d
+    }
+
+    /// (v372) Fumée (0..1) au point `q` sans les tunnels des balles : ce qui étouffe le feu
+    /// d'un molotov (un trou de balle dans la fumée ne le rallume pas).
+    pub fn fill(&self, q: Vec3) -> f32 {
         let c = ((q - self.origin) / SMOKE_CELL).floor();
         if c.min_element() < 0.0
             || c.x >= self.dims[0] as f32
@@ -472,14 +487,7 @@ impl SmokeCloud {
             return 0.0;
         }
         let reach = cell[0] as f32 / 255.0 / SMOKE_REACH_SCALE;
-        let mut d = ((smoke_grow(self.age) - reach) * 8.0).clamp(0.0, 1.0);
-        for t in &self.tunnels {
-            let r = tunnel_radius(t.age);
-            if r > 0.0 {
-                d *= ((dist_to_segment(q, t.a, t.b) - r) / 0.08).clamp(0.0, 1.0);
-            }
-        }
-        d
+        ((smoke_grow(self.age) - reach) * 8.0).clamp(0.0, 1.0)
     }
 }
 
@@ -567,14 +575,52 @@ impl Thrown {
     }
 }
 
+/// (v372) Sorte d'explosion : celle de la grenade explosive, l'éclat de la flash, la bombe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlastKind {
+    He,
+    Flash,
+    Bomb,
+}
+
+impl BlastKind {
+    /// Durée de l'effet (s) : la boule de feu ne dure qu'un quart de seconde, sa fumée
+    /// monte et se défait ensuite.
+    pub fn life(self) -> f32 {
+        match self {
+            BlastKind::He => 3.4,
+            BlastKind::Flash => 0.45,
+            BlastKind::Bomb => 5.0,
+        }
+    }
+
+    /// Taille par rapport à l'explosion d'une grenade.
+    pub fn scale(self) -> f32 {
+        match self {
+            BlastKind::He => 1.0,
+            BlastKind::Flash => 0.45,
+            BlastKind::Bomb => 2.3,
+        }
+    }
+}
+
+/// (v372) Feu d'un molotov : chaque case prend en `FIRE_CATCH` s et s'étouffe en
+/// `FIRE_CHOKE` s dans une fumigène ; elle brûle (dégâts, flammes) au-dessus de `FIRE_LIT`.
+pub const FIRE_CATCH: f32 = 0.5;
+pub const FIRE_CHOKE: f32 = 0.35;
+pub const FIRE_LIT: f32 = 0.5;
+/// Durée du feu d'un molotov (s).
+pub const FIRE_LIFE: f32 = 7.0;
+
 /// Effet en cours dans le monde.
 pub enum Effect {
-    /// Boule de l'explosion (centre, âge).
-    Blast(Vec3, f32),
+    /// Explosion (centre, âge, sorte) : voir `BlastKind`.
+    Blast(Vec3, f32, BlastKind),
     /// Nuage de fumée (voir `SmokeCloud`).
     Smoke(SmokeCloud),
-    /// Feu au sol : cases en flammes (dessus des blocs), âge, lanceur.
-    Fire(Vec<Vec3>, f32, u64),
+    /// Feu au sol : cases en flammes (dessus des blocs), âge, lanceur, (v372) et par case
+    /// ce qu'il y brûle (0 : étouffée par une fumigène … 1 : en plein feu).
+    Fire(Vec<Vec3>, f32, u64, Vec<f32>),
     /// Leurre : position, âge, prochain faux tir.
     /// Leurre : position, âge, prochain tir, arme imitée.
     Decoy(Vec3, f32, f32, Option<usize>),
@@ -583,12 +629,33 @@ pub enum Effect {
 impl Effect {
     fn alive(&self) -> bool {
         match self {
-            Effect::Blast(_, a) => *a < 0.6,
+            Effect::Blast(_, a, kind) => *a < kind.life(),
             Effect::Smoke(c) => c.age < SMOKE_LIFE,
-            Effect::Fire(_, a, _) => *a < 7.0,
+            Effect::Fire(_, a, ..) => *a < FIRE_LIFE,
             Effect::Decoy(_, a, _, _) => *a < 15.0,
         }
     }
+}
+
+/// (v372) « Le molotov ne doit pas brûler ni faire de dégâts dans la fumigène » : la case de
+/// feu `cell` (milieu du dessus du bloc) est-elle dans la fumée d'une fumigène encore là ?
+/// Au pied des flammes ou à hauteur de joueur.
+pub fn fire_in_smoke(effects: &[Effect], cell: Vec3) -> bool {
+    effects.iter().any(|e| match e {
+        Effect::Smoke(c) => [0.3, 1.0]
+            .iter()
+            .any(|&up| c.fill(cell + Vec3::Y * up) >= 0.5),
+        _ => false,
+    })
+}
+
+/// (v372) Les cases de feu qui brûlent (pas étouffées par une fumigène).
+pub fn lit_cells<'a>(cells: &'a [Vec3], heat: &'a [f32]) -> impl Iterator<Item = Vec3> + 'a {
+    cells
+        .iter()
+        .zip(heat)
+        .filter(|(_, h)| **h >= FIRE_LIT)
+        .map(|(c, _)| *c)
 }
 
 /// Ce que subit le joueur à cette image.
@@ -723,7 +790,7 @@ pub fn detonate(
     let p = t.pos;
     match t.kind {
         Nade::He => {
-            effects.push(Effect::Blast(p, 0.0));
+            effects.push(Effect::Blast(p, 0.0, BlastKind::He));
             sounds.push((Sfx::He, 0.0, p));
             let d = (eye - p).length();
             // Dégâts de CS : jusqu'à ~98 au contact, nuls à 9 blocs ; à couvert, rien.
@@ -733,7 +800,7 @@ pub fn detonate(
             }
         }
         Nade::Flash => {
-            effects.push(Effect::Blast(p, 0.25));
+            effects.push(Effect::Blast(p, 0.0, BlastKind::Flash));
             sounds.push((Sfx::Flash, 0.0, p));
             hits.flash = hits.flash.max(flash_strength(world, p, eye, look));
             hits.flashes.push(p);
@@ -745,7 +812,6 @@ pub fn detonate(
         Nade::Decoy => effects.push(Effect::Decoy(p, 0.0, 0.5, t.voice)),
         Nade::Molotov => {
             sounds.push((Sfx::Molotov, 0.0, p));
-            sounds.push((Sfx::Fire, 0.1, p));
             // Feu sur le dessus des blocs pleins autour du point d'impact (rayon ~2).
             let mut cells = Vec::new();
             let (cx, cz) = (p.x.floor() as i32, p.z.floor() as i32);
@@ -770,7 +836,16 @@ pub fn detonate(
                     }
                 }
             }
-            effects.push(Effect::Fire(cells, 0.0, t.owner));
+            // (v372) Dans une fumigène, le liquide ne prend pas : ces cases restent éteintes
+            // tant que la fumée y est.
+            let heat: Vec<f32> = cells
+                .iter()
+                .map(|c| if fire_in_smoke(effects, *c) { 0.0 } else { 1.0 })
+                .collect();
+            if heat.iter().any(|h| *h > 0.0) {
+                sounds.push((Sfx::Fire, 0.1, p));
+            }
+            effects.push(Effect::Fire(cells, 0.0, t.owner, heat));
         }
     }
 }
@@ -784,24 +859,40 @@ pub fn tick_effects(
     hits: &mut Hits,
     rnd: &mut dyn FnMut() -> f32,
 ) {
-    for e in effects.iter_mut() {
+    // (v372) Cases de feu dans une fumigène à cette image (avant de toucher aux effets).
+    let choked: Vec<Vec<bool>> = effects
+        .iter()
+        .map(|e| match e {
+            Effect::Fire(cells, ..) => cells.iter().map(|c| fire_in_smoke(effects, *c)).collect(),
+            _ => Vec::new(),
+        })
+        .collect();
+    for (e, choked) in effects.iter_mut().zip(&choked) {
         match e {
-            Effect::Blast(_, a) => *a += dt,
+            Effect::Blast(_, a, _) => *a += dt,
             Effect::Smoke(c) => c.tick(dt),
-            Effect::Fire(cells, a, _) => {
+            Effect::Fire(cells, a, _, heat) => {
                 *a += dt;
+                // (v372) Chaque case s'étouffe dans la fumée, et reprend quand elle s'en va.
+                for (h, in_smoke) in heat.iter_mut().zip(choked) {
+                    *h = if *in_smoke {
+                        (*h - dt / FIRE_CHOKE).max(0.0)
+                    } else {
+                        (*h + dt / FIRE_CATCH).min(1.0)
+                    };
+                }
                 // Dans les flammes : environ 40 points de vie par seconde (comme CS).
-                if cells.iter().any(|c| {
+                if lit_cells(cells, heat).any(|c| {
                     (c.x - feet.x).abs() < 0.8
                         && (c.z - feet.z).abs() < 0.8
                         && (feet.y - c.y).abs() < 1.2
                 }) {
                     hits.damage += 40.0 * dt;
                 }
-                // Crépitement relancé régulièrement.
+                // Crépitement relancé régulièrement (là où ça brûle).
                 if (*a % 1.8) < dt && *a > 1.0 {
-                    if let Some(c) = cells.first() {
-                        sounds.push((Sfx::Fire, 0.0, *c));
+                    if let Some(c) = lit_cells(cells, heat).next() {
+                        sounds.push((Sfx::Fire, 0.0, c));
                     }
                 }
             }

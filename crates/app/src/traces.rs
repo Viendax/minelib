@@ -569,9 +569,31 @@ impl Traces {
         }
     }
 
-    /// (v272) « En build le sang reste 5 minutes au sol » : hors partie FPS, les taches de
-    /// sang (taches, giclées, coulures) plus vieilles que `max_age` secondes s'en vont ; les
-    /// autres traces restent. (En partie FPS, tout reste jusqu'à la fin de la manche.)
+    /// (v372) RÈGLE DE VIENDAX : « les effets disparaissent au bout de 5 minutes hors partie
+    /// lancée, et en partie à la fin du round quand on réapparaît ». Hors d'une partie lancée,
+    /// toute trace d'un équipement (impact de balle, entaille, suie d'une grenade, sol brûlé
+    /// par un molotov, sang) plus vieille que `max_age` secondes s'en va. (En partie : `clear`
+    /// à la nouvelle manche.) Avant (v272), seul le sang s'en allait, et seulement hors du
+    /// mode FPS : `expire_blood`.
+    pub fn expire(&mut self, max_age: f32) {
+        // Une fois par seconde suffit.
+        if self.clock < self.next_expire {
+            return;
+        }
+        self.next_expire = self.clock + 1.0;
+        let clock = self.clock;
+        let before = self.decals.len();
+        self.decals.retain(|d| clock - d.born <= max_age);
+        if self.decals.len() != before {
+            self.epoch = self.epoch.wrapping_add(1);
+            self.pushed = 0;
+        }
+    }
+
+    /// (v272) « En build le sang reste 5 minutes au sol » : les taches de sang (taches,
+    /// giclées, coulures) plus vieilles que `max_age` secondes s'en vont ; les autres traces
+    /// restent. ((v372) Le jeu prend `expire`, qui les retire toutes.)
+    #[cfg(test)]
     pub fn expire_blood(&mut self, max_age: f32) {
         // Une fois par seconde suffit.
         if self.clock < self.next_expire {
