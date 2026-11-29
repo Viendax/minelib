@@ -25,7 +25,8 @@
 //! par conception : `LyreLight::projector`, rendu par le code des projecteurs de l'éditeur),
 //! ses rayons et sa lumière là où ils tombent, son trait (`BOLT_BEAM`) quand ses rayons ne sont
 //! pas dessinés ; le laser tire un éventail de rayons fins, visibles de loin (un trait garde
-//! quelques pixels de large à toute distance) ; le stroboscope éclaire par éclats.
+//! quelques pixels de large à toute distance ; v412, léger, comme de la lumière dans la fumée,
+//! d'égale force jusqu'au point touché) ; le stroboscope éclaire par éclats.
 //!
 //! **Le son** (`Ear`) : la page de l'écran dit 25 fois par seconde le niveau des graves, des
 //! médiums et des aigus de sa vidéo (`edge::scripts::PAGE_JS`). Les machines à 32 blocs au
@@ -68,6 +69,12 @@ pub const LYRE_REACH: f32 = 40.0;
 /// le rendu lui garde quelques pixels).
 const LYRE_HALF: f32 = 0.2;
 const LASER_HALF: f32 = 0.014;
+/// (v412) Force du trait d'un rayon de laser, en part de sa force (de 0,6 à 1 selon la
+/// musique), la même de sa fenêtre au point touché. « Garder le trait, en plus léger : moins
+/// opaque, comme de la lumière dans la fumée, de la même force du laser jusqu'au point
+/// touché » (Viendax, 29 novembre, 23 h 06). Avant : sa force à la fenêtre, les trois quarts
+/// au bout, un trait vif (son cœur blanchi, au-dessus de 1 : plein, comme un tube).
+const LASER_LIGHT: f32 = 0.3;
 /// Lumières au plus que les machines ajoutent à une image (les plus proches).
 const MAX_LIGHTS: usize = 24;
 /// (v387) « L'arrivée d'un laser sur le sol doit donner un point au sol rendu comme la lumière
@@ -1494,7 +1501,10 @@ impl Rig {
                         let len = ray_len(world, from, dir, LASER_REACH);
                         let c = lin(pal.colors[k % pal.count.max(1)]);
                         let hit = from + dir * len;
-                        self.show.beams.push(beam(from, hit, c, force, 0.75 * force, LASER_HALF));
+                        // (v412) Léger, comme de la lumière dans la fumée, d'égale force jusqu'au
+                        // point touché.
+                        let light = LASER_LIGHT * force;
+                        self.show.beams.push(beam(from, hit, c, light, light, LASER_HALF));
                         // (v387) La tache qu'il fait sur ce qu'il touche : une petite lumière de
                         // projecteur, comme celle d'une lyre (avant : une boule de lumière).
                         if len < LASER_REACH - 0.01 && dots < MAX_DOTS && hit.distance(cam) <= LIGHT_FAR {
@@ -2765,7 +2775,9 @@ mod tests {
                         assert!((a - f.center()).abs().max_element() < 0.5);
                         let d = (b - a).normalize();
                         assert!(d.dot(front) > 0.5, "programme {preset}, sens {yaw} : {d}");
-                        assert!(r.width_a <= 0.02 && r.force_a > 0.3);
+                        // (v412) Léger, de la même force jusqu'au point touché.
+                        assert!(r.width_a <= 0.02 && r.force_a == r.force_b);
+                        assert!(r.force_a >= 0.6 * LASER_LIGHT - 1e-6 && r.force_a <= LASER_LIGHT + 1e-6);
                         // Jamais sous le sol (plein, à y = 11), ni plus long que sa portée.
                         assert!(b.y > 10.95 && a.distance(b) <= LASER_REACH + 0.01, "{b}");
                         // Rouge ou cyan (linéaire).
