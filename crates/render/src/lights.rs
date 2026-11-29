@@ -989,13 +989,16 @@ fn pack_light(
         // (v268) y = 1 : la lumière est dans un bloc lumineux (sa case ne la filtre pas, comme
         // pour sa carte d'ombre) : pour le suivi exact du verre (`dl_glass_exact`).
         // (v365) z : la concentration des rayons près de la source (`DynLight::beam_fade`).
+        // (v380) w = 1 : une lumière du jeu (torche, bloc lumineux : `wait_for_map`) ; là où
+        // elle n'apporte qu'une petite part de la lumière, son ombre et sa teinte au plus simple
+        // (`DL_MINOR`, dynlights.wgsl).
         tint: [
             if tinted && tile.is_some() { 1.0 } else { 0.0 },
             if l.inside_block { 1.0 } else { 0.0 },
             l.beam_fade
                 .unwrap_or(if spot { 0.0 } else { 1.0 })
                 .clamp(0.0, 1.0),
-            0.0,
+            if l.wait_for_map { 1.0 } else { 0.0 },
         ],
     }
 }
@@ -4477,6 +4480,25 @@ mod tests {
     }
 
     /// Carte faite (pour la lumière telle qu'elle est) avec une grille qui en voyait `cover`.
+    /// (v380) Une lumière du jeu (`wait_for_map`) le dit au shader (`tint.w`) : là où elle
+    /// n'apporte qu'une petite part de la lumière, son ombre et sa teinte au plus simple ; une
+    /// lumière posée dans l'éditeur, jamais.
+    #[test]
+    fn the_shader_knows_the_lights_of_the_game() {
+        let placed = DynLight::default();
+        let game = DynLight {
+            wait_for_map: true,
+            ..Default::default()
+        };
+        let pk = |l: &DynLight| pack_light(l, Some(0), 0, [0.0; 3], [0.0, 0.0, 0.0, -1.0], true, false, false);
+        assert_eq!(pk(&placed).tint[3], 0.0);
+        assert_eq!(pk(&game).tint[3], 1.0);
+        let src = include_str!("shaders/dynlights.wgsl");
+        assert!(src.contains("const DL_MINOR: f32 = 0.1;"));
+        assert!(src.contains("L.tint.w > 0.5 && att * ndl"));
+        assert!(src.contains("let minor = DL_MINOR * total;"));
+    }
+
     /// (v378) « Les lumières ponctuelles, je veux qu'elles chargent de plus loin » : quand il
     /// faut plus de cartes d'ombre que la qualité n'a de cases, l'atlas en a 1024 (plus grand
     /// en qualité Basse, découpé plus fin au-dessus) ; on y passe dès qu'il en manque une, on en

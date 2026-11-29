@@ -40,6 +40,7 @@ struct DynLight {
     rect: vec4<f32>,
     box_sphere: vec4<f32>,
     // (v251) x = 1 : la lumière a sa carte de teinte (du verre à sa portée, `tint_atlas`).
+    // (v380) w = 1 : une lumière du jeu (torche, bloc lumineux), voir `DL_MINOR`.
     tint: vec4<f32>,
 };
 
@@ -668,8 +669,47 @@ fn dyn_active() -> bool {
     return dh.counts.x > 0u;
 }
 
+/// (v380) « Pour mes FPS sur Nuke, je ne suis pas encore à 150 au minimum » : là où une
+/// lumière du jeu (`tint.w`) apporte moins que cette part de toute la lumière qui arrive au
+/// point (sans les ombres, `dl_rough`), son ombre est lue en une seule fois (filtre de la
+/// carte) et sa teinte par le verre sans suivre le chemin bloc par bloc. Sur Nuke, chaque point
+/// est à portée d'une quinzaine à une trentaine de torches : chacune n'y fait que quelques
+/// pour cent de la lumière, le bord exact de son ombre ne se voit pas, et c'était lui (le
+/// chemin suivi dans la grille de blocs, `dl_block_edge`) qui coûtait le plus. Près d'une
+/// torche qui éclaire seule, rien ne change. Les lumières posées dans l'éditeur, jamais.
+const DL_MINOR: f32 = 0.1;
+
+/// (v380) Ce qu'apporte à peu près la lumière `idx` en `p` (normale `n`) : sans ombres, ni
+/// motif projeté, ni teinte (voir `DL_MINOR`).
+fn dl_rough(idx: u32, p: vec3<f32>, n: vec3<f32>) -> f32 {
+    let pr = dlights[idx].pos_range;
+    let tl = pr.xyz - p;
+    let d2 = dot(tl, tl);
+    let r2 = pr.w * pr.w;
+    if d2 >= r2 || d2 <= 1e-8 {
+        return 0.0;
+    }
+    let d = sqrt(d2);
+    let ndl = dot(n, tl) / d;
+    if ndl <= 0.0 {
+        return 0.0;
+    }
+    let dr2 = d2 / r2;
+    let fall = max(1.0 - dr2 * dr2, 0.0);
+    var att = fall * fall;
+    let dt = dlights[idx].dir_type;
+    if dt.w > 0.5 {
+        let cone = dlights[idx].cone;
+        att *= clamp((dot(-tl / d, dt.xyz) - cone.x) / max(cone.y - cone.x, 1e-6), 0.0, 1.0);
+    }
+    let c = dlights[idx].color.rgb;
+    return att * ndl * (c.r + c.g + c.b);
+}
+
 /// Une lumière `L` en `p` (normale `n`, `v` : vers la caméra) : diffus et reflets, sans
-/// l'intensité générale. `boxes` : avec les ombres des joueurs.
+/// l'intensité générale. `boxes` : avec les ombres des joueurs. (v380) `minor` : en deçà de
+/// ce qu'elle apporte, une lumière du jeu prend son ombre et sa teinte au plus simple (voir
+/// `DL_MINOR` ; négatif : jamais).
 fn dl_one(
     L: DynLight,
     p: vec3<f32>,
@@ -679,6 +719,7 @@ fn dl_one(
     entity: bool,
     noise: f32,
     boxes: bool,
+    minor: f32,
 ) -> DynOut {
     var o = DynOut(vec3<f32>(0.0), vec3<f32>(0.0));
     let flags = dh.vl_c.w;
@@ -709,8 +750,10 @@ fn dl_one(
             }
         }
         if att > 0.0 && ndl > 0.0 {
+            // (v380) Une lumière du jeu qui n'apporte ici qu'une petite part (`DL_MINOR`).
+            let small = L.tint.w > 0.5 && att * ndl * (L.color.r + L.color.g + L.color.b) < minor;
             if shadows_on && L.shadow.x > 0.5 {
-                att *= dl_shadow(L, fr, p, n, noise, att * L.color.w > 0.003, d);
+                att *= dl_shadow(L, fr, p, n, noise, att * L.color.w > 0.003 && !small, d);
             }
             if boxes_on && att > 0.0 && (L.boxes.x | L.boxes.y) != 0u {
                 att *= 1.0 - dl_box_shadow(L, p + n * 0.02, entity, l, d);
@@ -731,7 +774,11 @@ fn dl_one(
             // la moitié du temps de cette passe.
             var col = L.color.rgb;
             if att > 0.0 {
-                col *= dl_surface_tint(L, fr, -l, d, r, p + n * 0.02);
+                if small {
+                    col *= dl_tint(L, fr, -l, d, r, true);
+                } else {
+                    col *= dl_surface_tint(L, fr, -l, d, r, p + n * 0.02);
+                }
             }
             o.diffuse = col * diff;
             if spec_k > 0.0 {
@@ -770,6 +817,20 @@ fn dyn_light(
     let words = dl_tile_words(count);
     let v = normalize(cam - p);
     let noise = dl_ign(frag);
+    // (v380) Toute la lumière qui arrive ici, à peu près (voir `DL_MINOR`).
+    var total = 0.0;
+    for (var w = 0u; w < words; w++) {
+        var bits = dtiles[base + w] & dtiles[zbin + w];
+        loop {
+            if bits == 0u {
+                break;
+            }
+            let b = firstTrailingBit(bits);
+            bits = bits & (bits - 1u);
+            total += dl_rough(min(w * 32u + b, count - 1u), p, n);
+        }
+    }
+    let minor = DL_MINOR * total;
     for (var w = 0u; w < words; w++) {
         var bits = dtiles[base + w] & dtiles[zbin + w];
         loop {
@@ -787,7 +848,7 @@ fn dyn_light(
             if dot(tl, tl) >= pr.w * pr.w || dot(n, tl) <= 0.0 {
                 continue;
             }
-            let c = dl_one(dlights[idx], p, n, v, gloss, entity, noise, true);
+            let c = dl_one(dlights[idx], p, n, v, gloss, entity, noise, true, minor);
             o.diffuse += c.diffuse;
             o.specular += c.specular;
         }
@@ -851,7 +912,7 @@ fn dyn_light_all(p: vec3<f32>, n: vec3<f32>, cam: vec3<f32>, gloss: f32, entity:
     let v = normalize(cam - p);
     let noise = dl_ign(frag);
     for (var i = 0u; i < count; i++) {
-        let c = dl_one(dlights[i], p, n, v, gloss, entity, noise, false);
+        let c = dl_one(dlights[i], p, n, v, gloss, entity, noise, false, -1.0);
         o.diffuse += c.diffuse;
         o.specular += c.specular;
     }

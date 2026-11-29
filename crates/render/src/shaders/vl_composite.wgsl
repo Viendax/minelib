@@ -296,25 +296,6 @@ fn vl_epipolar(bi: i32, p: vec2<f32>) -> vec3<f32> {
     return vec3<f32>(dir / dl, min(vf.epi.y, 0.5 * dist));
 }
 
-/// (v371) Là où est, le long du regard `ray`, la lumière de la lumière posée `bi` (profondeur,
-/// Z inversé ; 0 : aucune lumière posée ici) : le point du regard le plus proche d'elle (elle
-/// tombe en carré de la distance : c'est là qu'on en reçoit le plus), pas plus loin que la
-/// surface (profondeur `z`) ; derrière la caméra ou tout près : à la moitié de sa distance au
-/// moins. Sert à la reprise d'une image à l'autre là où la marche n'a rien reçu à cette image
-/// (voir `fs_temporal`).
-fn vl_light_depth(bi: i32, ray: vec3<f32>, z: f32) -> f32 {
-    if bi < 0 {
-        return 0.0;
-    }
-    let len = length(ray);
-    let d = ray / max(len, 1e-6);
-    let unit = len * vf.cur_rel[3][2];
-    let t_surf = select(1e9, unit / z, z > 0.0);
-    let a = vf.lights[2u * u32(bi)].xyz;
-    let t = clamp(max(dot(a, d), 0.5 * length(a)), 1e-2, t_surf);
-    return unit / t;
-}
-
 /// (v251) Moyenne et variance (pondérées) d'une couche le long de la droite épipolaire.
 struct VlLine {
     n: vec3<f32>,
@@ -418,12 +399,9 @@ fn fs_temporal(@builtin(position) frag: vec4<f32>) -> TemporalOut {
     var n_hi = vec3<f32>(0.0);
     var f_lo = vec3<f32>(1e9);
     var f_hi = vec3<f32>(0.0);
-    // (v371) Les neuf voisins à parts égales (voir `fresh_n`, plus bas), et la distance de la
-    // lumière reçue chez ceux qui en ont reçu (voir `zn`).
+    // (v371) Les neuf voisins à parts égales (voir `fresh_n`, plus bas).
     var box_n = vec4<f32>(0.0);
     var box_f = vec4<f32>(0.0);
-    var zl_n = vec2<f32>(0.0);
-    var zl_f = vec2<f32>(0.0);
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
             let qi = clamp(c + vec2<i32>(x, y), vec2<i32>(0), hd - 1);
@@ -440,12 +418,6 @@ fn fs_temporal(@builtin(position) frag: vec4<f32>) -> TemporalOut {
             far += vec4<f32>(q.f * b * af, b * af);
             box_n += vec4<f32>(q.n * an, an);
             box_f += vec4<f32>(q.f * af, af);
-            if qd.dn > 0.0 {
-                zl_n += vec2<f32>(qd.dn, 1.0) * (b * an);
-            }
-            if qd.df > 0.0 {
-                zl_f += vec2<f32>(qd.df, 1.0) * (b * af);
-            }
             near_d += vec4<f32>(qd.n * b * an, b * an);
             far_d += vec4<f32>(qd.f * b * af, b * af);
             if an > 0.5 {
@@ -467,26 +439,14 @@ fn fs_temporal(@builtin(position) frag: vec4<f32>) -> TemporalOut {
     var hf = vec4<f32>(0.0);
     let main_n = vl_main_light(ray, s.dn);
     if vf.delta.w > 0.5 {
-        // (v371) « Les lumières, quand je me déplace, ont une légère rémanence (on y fait plus
-        // attention quand c'est la pointe d'un projecteur) » : l'image d'avant est lue là où
-        // était la lumière reçue (v242), à sa distance mesurée par la marche de ce pixel ; un
-        // pixel qui n'a rien reçu à cette image (juste à côté d'un faisceau, ou dans l'ombre
-        // d'un feuillage où un pas sur dix seulement tombe dans un rai de lumière) la lisait à
-        // la distance de la surface : devant le ciel, au même endroit de l'écran. En se
-        // déplaçant, il y reprenait le faisceau tel qu'il était à l'image d'avant, d'où la
-        // pointe d'un projecteur qui traîne derrière elle, et dans les ombres un semis de
-        // points (les pixels qui avaient reçu de la lumière lisaient au bon endroit, leurs
-        // voisins non). La distance vient maintenant des voisins qui ont reçu de la lumière
-        // (les neuf, pondérés comme le lissage) ; s'il n'y en a aucun, de la lumière posée qui
-        // compte le plus le long du regard (`vl_light_depth`) ; sinon de la surface.
-        let zn = select(vl_light_depth(main_n, ray, s.dn), zl_n.x / max(zl_n.y, 1e-9), zl_n.y > 0.0);
-        let zf = select(
-            vl_light_depth(vl_main_light(ray, s.df), ray, s.df),
-            zl_f.x / max(zl_f.y, 1e-9),
-            zl_f.y > 0.0,
-        );
-        hn = vl_history(ray, s.dn, zn, false);
-        hf = vl_history(ray, s.df, zf, true);
+        // L'image d'avant est lue là où était la lumière reçue (v242), à sa distance mesurée
+        // par la marche de ce pixel ; sans lumière reçue, à la distance de la surface.
+        // (v380) « Les pointes des projecteurs ne sont plus bien placées depuis ta dernière
+        // mise à jour, reviens en arrière sur ça » : la v371 prenait cette distance chez les
+        // voisins, ou à la lumière qui compte le plus le long du regard, pour les pixels qui
+        // n'en avaient pas reçu : retiré, comme avant la v371.
+        hn = vl_history(ray, s.dn, cd.dn, false);
+        hf = vl_history(ray, s.df, cd.df, true);
     }
     let a = clamp(vf.jitter.z, 0.02, 1.0);
     let kn = clamp(hn.w * 1.25 - 0.25, 0.0, 1.0);

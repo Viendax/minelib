@@ -79,6 +79,14 @@ pub struct Chunk {
     /// des machines de soirée (`registry::is_machine`) : le jeu les retrouve sans parcourir
     /// le chunk ; elles n'émettent rien par elles-mêmes (`BlockDef::light` vide).
     emitters: Vec<u32>,
+    /// (v380) Numéro de son état (voir `rev`).
+    rev: u64,
+}
+
+/// (v380) Le prochain numéro d'état d'un chunk (voir `Chunk::rev`).
+fn next_rev() -> u64 {
+    static REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// (v377) Un bloc tenu dans la liste `Chunk::emitters` : lumineux, ou machine de soirée.
@@ -95,7 +103,15 @@ impl Chunk {
             top: 0,
             bottom: CHUNK_HEIGHT,
             emitters: Vec::new(),
+            rev: next_rev(),
         }
+    }
+
+    /// (v380) Numéro de l'état de ses blocs : un autre dès qu'un bloc y change, et pour tout
+    /// chunk fait ou relu (jamais deux chunks au même numéro). Ce qu'on a tiré de ses blocs
+    /// vaut tant qu'il ne change pas (les lumières du jeu réunies, `lights::AutoScanner`).
+    pub fn rev(&self) -> u64 {
+        self.rev
     }
 
     #[inline]
@@ -116,6 +132,9 @@ impl Chunk {
         }
         if listed(id) {
             self.emitters.push(i as u32);
+        }
+        if old != id {
+            self.rev = next_rev();
         }
         self.blocks[i] = id;
         if id != BlockId::AIR {
@@ -196,6 +215,24 @@ impl Chunk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (v380) Le numéro d'état d'un chunk change quand un de ses blocs change, pas autrement ;
+    /// deux chunks n'ont jamais le même.
+    #[test]
+    fn a_chunk_changes_its_number_when_a_block_changes() {
+        let mut a = Chunk::new(ChunkPos { x: 0, z: 0 });
+        let b = Chunk::new(ChunkPos { x: 1, z: 0 });
+        assert_ne!(a.rev(), b.rev());
+        let r0 = a.rev();
+        a.set(1, 2, 3, BlockId::AIR);
+        assert_eq!(a.rev(), r0, "rien n'a changé");
+        a.set(1, 2, 3, BlockId::STONE);
+        let r1 = a.rev();
+        assert_ne!(r1, r0);
+        let c = Chunk::from_rle(a.pos, &a.to_rle()).unwrap();
+        assert_ne!(c.rev(), r1, "relu : un autre");
+        assert_eq!(c.get(1, 2, 3), BlockId::STONE);
+    }
 
     #[test]
     fn the_world_is_512_high_and_old_256_chunks_still_load() {
