@@ -22,4 +22,4 @@ Fichiers :
 - minelib_logo_simplifie.png : la version simplifiée, fond transparent, 1024 × 1024.
 - minelib.ico : tiré de la version simplifiée (16 à 256 px) ; l'icône de minelib.exe et de
   minelib-launcher.exe, aussi celle de leurs fenêtres et de la barre des tâches de Windows.
-- minelib_lanceur.png : la version simplifiée affichée dans la fenêtre du lanceur, 512 × 512.
+- minelib_lanceur.png : le logo entier affiché dans la fenêtre du lanceur, 512 × 512.
