@@ -5005,19 +5005,20 @@ mod lying_wall_tests {
         }
     }
 
-    /// (v377) Les machines de soirée (« une machine tient dans un bloc ») : tout à la fin du
-    /// registre (les numéros d'avant ne changent pas), un bloc par réglage (programme,
-    /// couleur, face où elle est fixée, sens) ; le réglage se lit dans le numéro du bloc et s'y écrit. Le maillage du
-    /// monde ne les dessine pas (le jeu les dessine en volume) ; chaque chunk tient la liste
-    /// des siennes.
+    /// (v377) Les machines de soirée (« une machine tient dans un bloc ») : à la fin du
+    /// registre (les numéros d'avant ne changent pas ; depuis la v381, les trappes ouvertes
+    /// depuis le plafond viennent après elles), un bloc par réglage (programme, couleur, face
+    /// où elle est fixée, sens) ; le réglage se lit dans le numéro du bloc et s'y écrit. Le
+    /// maillage du monde ne les dessine pas (le jeu les dessine en volume) ; chaque chunk tient
+    /// la liste des siennes.
     #[test]
     fn party_machines_keep_their_settings_in_their_block() {
         let reg = registry();
         let lyre = reg.by_key("lyre").unwrap();
         assert_eq!(
             usize::from(lyre.0) + 3 * usize::from(MACHINE_STATES),
-            reg.defs.len(),
-            "à la fin du registre"
+            usize::from(reg.by_key("trapdoor:0:top").unwrap().0),
+            "à la fin du registre, juste avant les trappes du plafond"
         );
         assert_eq!(reg.by_key("truss:z").unwrap().0 + 1, lyre.0, "juste après la poutre");
         let mut seen = std::collections::HashSet::new();
