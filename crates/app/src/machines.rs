@@ -310,9 +310,19 @@ pub fn rgb_of(h: f32, s: f32, v: f32) -> [f32; 3] {
     [f(5.0), f(3.0), f(1.0)]
 }
 
-/// (v398) Les couleurs automatiques sont relevées cinq fois par seconde (deux avant) : « peut-
-/// être que ça ne regarde pas assez régulièrement si ces couleurs ont changé ».
-pub const LOOK_EVERY: f32 = 0.2;
+/// (v404) « Actualise les couleurs automatiques en direct » : chaque nouvelle image de la page
+/// d'un écran est regardée (cinq fois par seconde en v398, deux avant), au plus tant d'écrans
+/// par image du jeu (chacun à son tour).
+pub const LOOKS_PER_FRAME: usize = 2;
+
+/// (v404) « Quand l'écran est complètement noir, coupe les lumières des lyres » : une image
+/// toute noire depuis tant de secondes (pas le noir d'une seule image entre deux plans).
+const DARK_AFTER: f32 = 0.1;
+/// (v404) Un point est noir sous cette clarté (Oklab ; un gris sRGB de 20 sur 255) ; une image
+/// est toute noire quand au moins cette part de ses points l'est (un petit logo blanc, des
+/// bandes noires autour d'une image, ne la font pas noire).
+const BLACK_L: f32 = 0.2;
+const BLACK_SHARE: f32 = 0.98;
 
 /// Le blanc des machines quand on ne connaît pas (encore) les couleurs de la vidéo, ou quand
 /// elle est en noir et blanc.
@@ -434,6 +444,8 @@ struct Picture {
     /// Sans couleur, du gris clair ou du blanc en quantité : une image en noir et blanc (pas
     /// un fondu au noir).
     grey: bool,
+    /// (v404) Toute noire (`BLACK_SHARE` de ses points sous `BLACK_L`).
+    black: bool,
 }
 
 /// (v398) Ce que montre la vidéo de l'image `pixels` (BGRA, `w` × `h`) : dans son rectangle
@@ -458,7 +470,7 @@ fn picture(pixels: &[u8], w: u32, h: u32, video: Option<[f32; 4]>, seeds: &[[f32
     let ny = (SAMPLES / nx).clamp(8, 128);
     let lut = linear_lut();
     let mut points: Vec<([f32; 3], f32)> = Vec::with_capacity(nx * ny);
-    let (mut colored, mut grey) = (0.0f32, 0usize);
+    let (mut colored, mut grey, mut black) = (0.0f32, 0usize, 0usize);
     for j in 0..ny {
         for i in 0..nx {
             let x = ((x0 + (i as f32 + 0.5) * cw / nx as f32) as usize).min(w - 1);
@@ -469,6 +481,9 @@ fn picture(pixels: &[u8], w: u32, h: u32, video: Option<[f32; 4]>, seeds: &[[f32
             if chroma < 0.035 && lab[0] > 0.45 {
                 grey += 1;
             }
+            if lab[0] < BLACK_L {
+                black += 1;
+            }
             let weight = smoothstep(0.035, 0.09, chroma) * smoothstep(0.12, 0.28, lab[0]);
             if weight > 0.0 {
                 colored += weight;
@@ -477,16 +492,19 @@ fn picture(pixels: &[u8], w: u32, h: u32, video: Option<[f32; 4]>, seeds: &[[f32
         }
     }
     let n = (nx * ny) as f32;
+    let black = black as f32 >= BLACK_SHARE * n;
     // Presque rien de coloré (moins de 2 % de la vidéo en couleur franche).
     if colored < 0.02 * n {
         return Some(Picture {
             patches: Vec::new(),
             grey: grey as f32 > 0.15 * n,
+            black,
         });
     }
     Some(Picture {
         patches: cluster(&points, seeds),
         grey: false,
+        black,
     })
 }
 
@@ -644,16 +662,22 @@ fn follow(old: Palette, new: Palette) -> Palette {
     }
 }
 
-/// (v398) Les couleurs automatiques d'un écran, au fil de sa vidéo (`look` à chaque nouvelle
-/// image de sa page, `LOOK_EVERY`).
+/// (v398) Les couleurs automatiques d'un écran, au fil de sa vidéo : (v404) chaque nouvelle
+/// image de sa page (`look`), le temps qui passe (`tick`, chaque image du jeu).
 #[derive(Clone, Debug, Default)]
 pub struct VideoColors {
     /// La dernière image regardée (son numéro).
     seen: Option<u64>,
     /// Les couleurs trouvées dans l'image d'avant (le départ de la suivante).
     seeds: Vec<[f32; 3]>,
+    /// (v404) Le temps depuis le dernier regard (secondes).
+    since: f32,
     /// Depuis combien de temps l'image est en noir et blanc (secondes).
     grey_for: f32,
+    /// (v404) La dernière image regardée est toute noire, depuis tant de secondes (elle le
+    /// reste tant qu'aucune autre n'arrive : une image noire fixe).
+    black: bool,
+    black_for: f32,
     palette: Option<Palette>,
 }
 
@@ -663,18 +687,43 @@ impl VideoColors {
         self.palette
     }
 
+    /// (v404) L'écran est tout noir (depuis `DARK_AFTER` au moins) : les lyres coupent leur
+    /// lumière.
+    pub fn dark(&self) -> bool {
+        self.black && self.black_for >= DARK_AFTER - 1e-4
+    }
+
+    /// (v404) Le temps passe (`dt`, chaque image du jeu).
+    pub fn tick(&mut self, dt: f32) {
+        self.since += dt;
+        if self.black {
+            self.black_for += dt;
+        }
+    }
+
+    /// (v404) L'image numéro `version` n'a pas encore été regardée.
+    pub fn fresh(&self, version: u64) -> bool {
+        self.seen != Some(version)
+    }
+
     /// Regarde la nouvelle image `pixels` (BGRA, `w` × `h`, numéro `version`) de la page,
-    /// sa vidéo dans le rectangle `video` (de 0 à 1 ; `None` : toute la page) ; `dt` : le temps
-    /// depuis le dernier regard. Une image noire (un fondu) garde les couleurs d'avant ; une
-    /// image en noir et blanc donne du blanc après `GREY_AFTER`.
-    pub fn look(&mut self, version: u64, pixels: &[u8], (w, h): (u32, u32), video: Option<[f32; 4]>, dt: f32) {
-        if self.seen == Some(version) {
+    /// sa vidéo dans le rectangle `video` (de 0 à 1 ; `None` : toute la page). Une image noire
+    /// (un fondu) garde les couleurs d'avant ; une image en noir et blanc donne du blanc après
+    /// `GREY_AFTER`.
+    pub fn look(&mut self, version: u64, pixels: &[u8], (w, h): (u32, u32), video: Option<[f32; 4]>) {
+        if !self.fresh(version) {
             return;
         }
         self.seen = Some(version);
+        let dt = std::mem::take(&mut self.since);
         let Some(seen) = picture(pixels, w, h, video, &self.seeds) else {
             return;
         };
+        // (v404) Toute noire : depuis quand (une image noire de plus ne remet rien à zéro).
+        if seen.black != self.black {
+            self.black = seen.black;
+            self.black_for = 0.0;
+        }
         if seen.patches.is_empty() {
             self.grey_for = if seen.grey { self.grey_for + dt } else { 0.0 };
             if self.grey_for >= GREY_AFTER - 1e-4 {
@@ -1123,6 +1172,9 @@ pub struct Heard {
     pub sound: Option<Sound>,
     /// Les couleurs de son image.
     pub palette: Option<Palette>,
+    /// (v404) Son image est toute noire (`VideoColors::dark`) : les lyres coupent leur lumière
+    /// (leur tête continue sa figure).
+    pub dark: bool,
     /// (v387) Une vidéo joue sur un écran à `HEAR` blocs au plus (hors publicité). « Quand la
     /// vidéo s'arrête (pendant les pubs aussi), les machines rotatives reprennent leur position
     /// initiale (normalement par animation) et toutes les machines s'arrêtent ; et aussi, elles
@@ -1340,7 +1392,8 @@ impl Rig {
                     let k = (seed as usize + sound.beats as usize) % pal.count.max(1);
                     // (v401) Nuancée par sa saturation et sa valeur (sa page).
                     let color = ll.tint(pal.colors[k]);
-                    let dim = if lights { dim } else { 0.0 };
+                    // (v404) Écran tout noir : sa lumière coupée, sa tête continue.
+                    let dim = if lights && !h.dark { dim } else { 0.0 };
                     if model {
                         emit(&mut self.show.model, base, &lyre_base(), light);
                         emit(&mut self.show.model, yoke, &LYRE_YOKE, light);
@@ -2066,7 +2119,8 @@ mod tests {
         });
         let video = Some([0.0, 0.0, 100.0 / 160.0, 57.0 / 90.0]);
         let mut seen = VideoColors::default();
-        seen.look(1, &page, (160, 90), video, LOOK_EVERY);
+        seen.tick(0.2);
+        seen.look(1, &page, (160, 90), video);
         let p = seen.palette().unwrap();
         assert!(
             p.colors[..p.count].iter().all(|c| near_hue(hue(*c), hue_of([30, 160, 90]), 0.03)),
@@ -2077,7 +2131,8 @@ mod tests {
         assert!(p.colors[..p.count].iter().any(|c| near_hue(hue(*c), 0.0, 0.05)), "{p:?}");
         // La vidéo hors de la page (défilée) : rien de nouveau.
         let mut seen = VideoColors::default();
-        seen.look(1, &page, (160, 90), Some([0.0, 0.0, 1.0, 0.0]), LOOK_EVERY);
+        seen.tick(0.2);
+        seen.look(1, &page, (160, 90), Some([0.0, 0.0, 1.0, 0.0]));
         assert_eq!(seen.palette(), None);
         // L'état de la page dit où est sa vidéo.
         let s = r#"{"u":"x","t":1,"p":false,"vr":[0.1,0.05,0.7,0.6]}"#;
@@ -2102,20 +2157,24 @@ mod tests {
             })
         };
         let mut seen = VideoColors::default();
-        seen.look(1, &still(false), (128, 72), None, LOOK_EVERY);
+        seen.tick(0.2);
+        seen.look(1, &still(false), (128, 72), None);
         let first = seen.palette().unwrap();
         for v in 2..40 {
-            seen.look(v, &still(v % 3 == 0), (128, 72), None, LOOK_EVERY);
+            seen.tick(0.2);
+            seen.look(v, &still(v % 3 == 0), (128, 72), None);
             assert_eq!(seen.palette(), Some(first), "image {v}");
         }
         // Deux couleurs à égalité qui changent un peu de place à chaque image : la première
         // garde la sienne (pas de va-et-vient), à peine nuancée.
         let duel = |left: u32| image(100, 50, |x, _| if x < left { [200, 30, 160] } else { [40, 90, 230] });
         let mut seen = VideoColors::default();
-        seen.look(1, &duel(50), (100, 50), None, LOOK_EVERY);
+        seen.tick(0.2);
+        seen.look(1, &duel(50), (100, 50), None);
         let start = seen.palette().unwrap();
         for v in 2..30 {
-            seen.look(v, &duel(if v % 2 == 0 { 46 } else { 54 }), (100, 50), None, LOOK_EVERY);
+            seen.tick(0.2);
+            seen.look(v, &duel(if v % 2 == 0 { 46 } else { 54 }), (100, 50), None);
             let now = seen.palette().unwrap();
             for i in 0..2 {
                 assert!(gap(now.colors[i], start.colors[i]) < 0.03, "image {v} : {now:?} / {start:?}");
@@ -2131,17 +2190,20 @@ mod tests {
     fn a_new_scene_changes_the_colours_at_once() {
         let two = |a: [u8; 3], b: [u8; 3], left: u32| image(96, 54, move |x, _| if x < left { a } else { b });
         let mut seen = VideoColors::default();
-        seen.look(1, &two([20, 40, 200], [30, 200, 230], 64), (96, 54), None, LOOK_EVERY);
+        seen.tick(0.2);
+        seen.look(1, &two([20, 40, 200], [30, 200, 230], 64), (96, 54), None);
         let p = seen.palette().unwrap();
         assert!(near_hue(hue(p.colors[0]), hue_of([20, 40, 200]), 0.03), "{p:?}");
         // Le cyan devient le plus présent : chacun garde sa place (la lyre ne change pas de
         // couleur pour rien).
-        seen.look(2, &two([20, 40, 200], [30, 200, 230], 30), (96, 54), None, LOOK_EVERY);
+        seen.tick(0.2);
+        seen.look(2, &two([20, 40, 200], [30, 200, 230], 30), (96, 54), None);
         let q = seen.palette().unwrap();
         assert!(near_hue(hue(q.colors[0]), hue_of([20, 40, 200]), 0.03), "{q:?}");
         assert!(near_hue(hue(q.colors[1]), hue_of([30, 200, 230]), 0.03), "{q:?}");
         // Un autre plan, rouge et vert : d'un coup.
-        seen.look(3, &two([220, 30, 30], [40, 200, 60], 50), (96, 54), None, LOOK_EVERY);
+        seen.tick(0.2);
+        seen.look(3, &two([220, 30, 30], [40, 200, 60], 50), (96, 54), None);
         let r = seen.palette().unwrap();
         let hues = [hue_of([220, 30, 30]), hue_of([40, 200, 60])];
         for c in &r.colors[..2] {
@@ -2149,24 +2211,111 @@ mod tests {
         }
         // Un fondu au noir : les mêmes.
         for v in 4..20 {
-            seen.look(v, &image(96, 54, |_, _| [3, 3, 3]), (96, 54), None, LOOK_EVERY);
+            seen.tick(0.2);
+            seen.look(v, &image(96, 54, |_, _| [3, 3, 3]), (96, 54), None);
         }
         assert_eq!(seen.palette(), Some(r));
         // Du noir et blanc : encore les mêmes un moment, puis du blanc.
         let grey = image(96, 54, |x, _| [(60 + x * 2) as u8; 3]);
         for v in 20..24 {
-            seen.look(v, &grey, (96, 54), None, LOOK_EVERY);
+            seen.tick(0.2);
+            seen.look(v, &grey, (96, 54), None);
         }
         assert_eq!(seen.palette(), Some(r));
-        seen.look(24, &grey, (96, 54), None, LOOK_EVERY);
+        seen.tick(0.2);
+        seen.look(24, &grey, (96, 54), None);
         assert_eq!(seen.palette(), Some(DEFAULT_PALETTE));
         assert!(DEFAULT_PALETTE.colors.iter().all(|c| *c == WHITE));
         // La même image n'est regardée qu'une fois.
         let mut seen = VideoColors::default();
-        seen.look(7, &two([220, 30, 30], [40, 200, 60], 50), (96, 54), None, LOOK_EVERY);
+        seen.tick(0.2);
+        seen.look(7, &two([220, 30, 30], [40, 200, 60], 50), (96, 54), None);
         let a = seen.palette();
-        seen.look(7, &two([20, 40, 200], [30, 200, 230], 64), (96, 54), None, LOOK_EVERY);
+        seen.tick(0.2);
+        seen.look(7, &two([20, 40, 200], [30, 200, 230], 64), (96, 54), None);
         assert_eq!(seen.palette(), a);
+    }
+
+    /// (v404) « Quand l'écran est complètement noir, coupe les lumières des lyres » : une image
+    /// toute noire depuis un dixième de seconde (pas une seule image noire entre deux plans),
+    /// même fixe (plus aucune image n'arrive) ; la lumière revient avec la première image qui
+    /// ne l'est plus. Pas noire : un petit logo blanc, une image entre deux bandes noires.
+    #[test]
+    fn a_black_screen_is_dark_after_a_tenth_of_a_second() {
+        let lit = image(96, 54, |x, _| if x < 50 { [200, 40, 40] } else { [40, 60, 200] });
+        let black = image(96, 54, |_, _| [4, 4, 6]);
+        let mut seen = VideoColors::default();
+        seen.tick(1.0 / 60.0);
+        seen.look(1, &lit, (96, 54), None);
+        assert!(!seen.dark());
+        // Une image noire entre deux plans : rien.
+        seen.tick(1.0 / 30.0);
+        seen.look(2, &black, (96, 54), None);
+        assert!(!seen.dark());
+        seen.tick(1.0 / 30.0);
+        seen.look(3, &lit, (96, 54), None);
+        assert!(!seen.dark());
+        // Noire un dixième de seconde : coupée, les couleurs gardées pour après.
+        let colours = seen.palette();
+        for v in 4..8 {
+            seen.tick(1.0 / 30.0);
+            seen.look(v, &black, (96, 54), None);
+        }
+        assert!(seen.dark());
+        assert_eq!(seen.palette(), colours);
+        // Fixe : la même image noire, plus rien n'arrive ; noire d'abord une image, puis le temps
+        // passe.
+        let mut still = VideoColors::default();
+        still.tick(0.02);
+        still.look(1, &lit, (96, 54), None);
+        still.tick(0.02);
+        still.look(2, &black, (96, 54), None);
+        assert!(!still.dark());
+        for _ in 0..10 {
+            still.tick(0.02);
+        }
+        assert!(still.dark());
+        // La première image qui ne l'est plus : la lumière revient.
+        still.tick(0.02);
+        still.look(3, &lit, (96, 54), None);
+        assert!(!still.dark());
+        // Pas noire : un logo blanc (4 % de l'image), une image entre deux bandes noires.
+        let logo = image(96, 54, |x, y| if (40..52).contains(&x) && (20..36).contains(&y) { [250; 3] } else { [3; 3] });
+        let bars = image(96, 54, |x, _| if (24..72).contains(&x) { [180, 150, 60] } else { [0; 3] });
+        for img in [logo, bars] {
+            let mut s = VideoColors::default();
+            for v in 1..10 {
+                s.tick(0.05);
+                s.look(v, &img, (96, 54), None);
+            }
+            assert!(!s.dark());
+        }
+    }
+
+    /// (v404) Écran tout noir : les lyres coupent leur lumière (ni rayon, ni trait, ni éclat,
+    /// ni lumière ; leur tête continue sa figure) ; les lasers et les stroboscopes continuent.
+    #[test]
+    fn a_black_screen_cuts_the_lyres_only() {
+        let w = world();
+        let cam = Vec3::new(4.5, 12.0, 0.0);
+        let day = |_: Vec3| [1.0; 3];
+        let dark = |_: &Found| Heard { playing: true, dark: true, ..Default::default() };
+        for (kind, preset, lit_when_dark) in [(MachineKind::Lyre, 1, false), (MachineKind::Laser, 1, true), (MachineKind::Strobe, 3, true)] {
+            let f = found(kind, preset, 1, 0);
+            let mut rig = Rig { found: vec![f], rays: true, ..Default::default() };
+            let mut shone = false;
+            let mut heads = Vec::new();
+            for i in 0..90 {
+                rig.update(&w, cam, 1.0 / 60.0, 5.0 + i as f64 / 60.0, &dark, &day, true);
+                shone |= !rig.show.lights.is_empty() || !rig.show.beams.is_empty();
+                heads.push(rig.heads.get(&f.pos).copied());
+            }
+            assert_eq!(shone, lit_when_dark, "{kind:?}");
+            if kind == MachineKind::Lyre {
+                assert!(!rig.show.model.is_empty());
+                assert!(heads.windows(2).any(|h| h[0] != h[1]), "sa tête continue sa figure");
+            }
+        }
     }
 
     /// Les couleurs d'une machine : sa couleur fixe ; en automatique, celles de la vidéo, ou
@@ -2398,7 +2547,7 @@ mod tests {
     fn the_laser_fans_thin_rays_from_its_window_towards_its_front() {
         let w = world();
         let video = Palette { colors: [[1.0, 0.0, 0.0], [0.0, 1.0, 1.0], [1.0, 0.0, 0.0]], count: 2 };
-        let seen = move |_: &Found| Heard { sound: None, palette: Some(video), playing: true };
+        let seen = move |_: &Found| Heard { sound: None, palette: Some(video), playing: true, dark: false };
         let day = |_: Vec3| [1.0; 3];
         let mut all_spots = 0;
         for (yaw, front) in [(0u8, Vec3::Z), (1, Vec3::X), (2, Vec3::NEG_Z), (3, Vec3::NEG_X)] {
@@ -2477,6 +2626,7 @@ mod tests {
                 sound: Some(Sound { bass: 0.5, mid: 0.5, treble: 0.5, beat: 0.0, beats: 3, bpm }),
                 palette: None,
                 playing: true,
+                dark: false,
             };
             let mut rig = Rig { found: vec![f], ..Default::default() };
             rig.update(&w, cam, 0.0, 50.0, &music, &day, true);
@@ -2499,6 +2649,7 @@ mod tests {
                 sound: Some(Sound { bass: 0.5, mid: 0.5, treble: 0.5, beat: 0.0, beats: 3, bpm }),
                 palette: None,
                 playing: true,
+                dark: false,
             };
             rig.update(&w, cam, 1.0 / 60.0, 50.0 + i as f64 / 60.0, &music, &day, true);
             let p = rig.spin[&f.pos];
@@ -2522,6 +2673,7 @@ mod tests {
                 sound: Some(Sound { bass: 0.5, mid: 0.5, treble: 0.5, beat, beats: 9, bpm: 120.0 }),
                 palette: None,
                 playing: true,
+                dark: false,
             }
         };
         rig.update(&w, cam, 1.0 / 60.0, 7.3, &heard(1.0), &day, true);
@@ -2545,6 +2697,7 @@ mod tests {
             sound: Some(Sound { bass: 0.5, mid: 0.5, treble: 0.5, beat: 0.5, beats: 3, bpm: 120.0 }),
             palette: None,
             playing: true,
+            dark: false,
         };
         let stopped = |_: &Found| Heard::default();
         // La lyre « Fixe », posée sans vidéo : arrêtée, la tête à sa place de départ.

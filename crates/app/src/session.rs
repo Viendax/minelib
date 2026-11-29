@@ -1135,11 +1135,10 @@ pub struct Session {
     /// version de l'image d'où elles viennent).
     ears: HashMap<u32, (crate::machines::Ear, std::time::Instant)>,
     palettes: HashMap<u32, crate::machines::VideoColors>,
-    /// (v377) Temps avant de redire aux pages d'écouter leur vidéo, et de relire leurs
-    /// couleurs.
+    /// (v377) Temps avant de redire aux pages d'écouter leur vidéo.
     machine_listen: f32,
-    machine_look: f32,
-    /// (v398) L'écran dont on regarde les couleurs à ce tour (un par image du jeu).
+    /// (v398) L'écran dont on regarde les couleurs en premier à cette image du jeu (chacun son
+    /// tour).
     machine_turn: usize,
     /// (v401) Le panneau des réglages de la lumière d'une lyre, sur sa page
     /// (`machine_page_ui`) : son onglet, le curseur qu'on tient.
@@ -1742,7 +1741,6 @@ impl Session {
             ears: HashMap::new(),
             palettes: HashMap::new(),
             machine_listen: 0.0,
-            machine_look: 0.0,
             machine_turn: 0,
             lyre_panel: Default::default(),
             lyre_send: None,
@@ -14449,27 +14447,33 @@ impl Session {
                 self.displays.listen(*id);
             }
         }
-        // (v398) Les couleurs de leur vidéo, cinq fois par seconde (deux avant), prises dans
-        // l'image de la page (pas celle de l'écran, où peuvent sortir le volet et la
-        // recherche) et seulement là où est la vidéo (`machines::VideoColors`) : un écran à
-        // la fois, chacun à son tour (pas plusieurs calculs dans la même image du jeu). Ces
-        // écrans gardent assez d'images par seconde même hors de la vue du joueur (`follow`).
+        // (v398) Les couleurs de leur vidéo, prises dans l'image de la page (pas celle de
+        // l'écran, où peuvent sortir le volet et la recherche) et seulement là où est la
+        // vidéo (`machines::VideoColors`). (v404) « Actualise les couleurs automatiques en
+        // direct » : chaque nouvelle image de la page (cinq fois par seconde avant), au plus
+        // `LOOKS_PER_FRAME` écrans par image du jeu, chacun son tour. Ces écrans gardent
+        // `FPS_FOLLOWED` images par seconde même hors de la vue du joueur (`follow`).
         self.displays.follow(near.iter().map(|n| n.0).collect());
-        self.machine_look -= dt;
-        if self.machine_look <= 0.0 && !near.is_empty() {
-            self.machine_look = (self.machine_look + crate::machines::LOOK_EVERY / near.len() as f32).max(0.0);
-            self.machine_turn = (self.machine_turn + 1) % near.len();
-            let id = near[self.machine_turn].0;
-            if let Some(f) = self.displays.video_frame(id) {
-                self.palettes.entry(id).or_default().look(
-                    f.version,
-                    f.pixels,
-                    f.size,
-                    f.video,
-                    crate::machines::LOOK_EVERY,
-                );
+        for (id, _) in &near {
+            self.palettes.entry(*id).or_default().tick(dt);
+        }
+        let n = near.len();
+        let mut looked = 0;
+        for k in 0..n {
+            if looked >= crate::machines::LOOKS_PER_FRAME {
+                break;
+            }
+            let id = near[(self.machine_turn + k) % n].0;
+            let Some(f) = self.displays.video_frame(id) else {
+                continue;
+            };
+            let colors = self.palettes.entry(id).or_default();
+            if colors.fresh(f.version) {
+                colors.look(f.version, f.pixels, f.size, f.video);
+                looked += 1;
             }
         }
+        self.machine_turn = (self.machine_turn + 1) % n.max(1);
         // L'heure commune : la même chez tous les joueurs (leurs machines font les mêmes
         // gestes au même moment, à l'écart de leurs horloges près).
         let clock = std::time::SystemTime::now()
@@ -14484,6 +14488,8 @@ impl Session {
                 Some(id) => crate::machines::Heard {
                     sound: ears.get(&id).and_then(|e| e.0.sound()),
                     palette: palettes.get(&id).and_then(|p| p.palette()),
+                    // (v404) Écran tout noir : les lyres coupent leur lumière.
+                    dark: palettes.get(&id).is_some_and(|p| p.dark()),
                     playing: true,
                 },
                 None => Default::default(),

@@ -908,8 +908,9 @@ pub const FPS_NEAR: i32 = 30;
 pub const FPS_SEEN: i32 = 10;
 pub const FPS_HIDDEN: i32 = 2;
 /// (v398) Un écran que suivent des machines de soirée, même hors de la vue du joueur : leurs
-/// couleurs sont relevées cinq fois par seconde (`machines::LOOK_EVERY`).
-pub const FPS_FOLLOWED: i32 = 10;
+/// couleurs suivent sa vidéo. (v404) « En direct » : 30 images par seconde (10 avant), chacune
+/// regardée (`machines::VideoColors`).
+pub const FPS_FOLLOWED: i32 = 30;
 const NEAR_60: f32 = 16.0;
 /// (v243) Écrans qui jouent une vidéo et qu'on voit, gardés à 60 images/s sans être visés.
 const MAX_PLAYING_60: usize = 2;
