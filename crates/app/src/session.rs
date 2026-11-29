@@ -14403,6 +14403,25 @@ impl Session {
         let Some(area) = page.light else {
             return;
         };
+        // (v416) Un laser : son intensité, gardée et envoyée comme les réglages d'une lyre.
+        if m.kind == minelib_world::registry::MachineKind::Laser {
+            use crate::machines::LaserSettings;
+            let before = self
+                .world
+                .machine_data(at)
+                .and_then(LaserSettings::from_data)
+                .unwrap_or_default();
+            let mut after = before;
+            let default = LaserSettings::default().intensity;
+            if self.lyre_panel.laser_panel(ui, input, area, page.s, &mut after.intensity, default) {
+                after.sanitize();
+                if after != before {
+                    self.world.set_machine_data(at, &after.to_data());
+                    self.lyre_send = Some(at);
+                }
+            }
+            return;
+        }
         let before = self
             .world
             .machine_data(at)

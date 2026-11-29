@@ -75,6 +75,17 @@ const LASER_HALF: f32 = 0.014;
 /// touché » (Viendax, 29 novembre, 23 h 06). Avant : sa force à la fenêtre, les trois quarts
 /// au bout, un trait vif (son cœur blanchi, au-dessus de 1 : plein, comme un tube).
 const LASER_LIGHT: f32 = 0.3;
+/// (v416) Intensité d'un laser réglée sur sa page (`LaserSettings`) : de 0 à 3 (300 %), 1 par
+/// défaut (ses traits et ses taches de la v412).
+pub const LASER_INTENSITY_MAX: f32 = 3.0;
+/// (v416) Un son « faible » : ses trois bandes sous ce niveau (de 0 à 1, sur l'échelle de
+/// l'oreille qui suit le plus fort récent : un passage calme, une vingtaine de décibels sous
+/// lui en bas, 0,35 vers douze décibels sous lui), ou plus rien d'entendu.
+const LASER_QUIET: f32 = 0.35;
+/// (v416) Image toute noire et son faible depuis tant de secondes : les lasers s'éteignent (un
+/// creux bref entre deux coups ne les éteint pas ; ils se rallument dès que le son revient ou
+/// que l'image s'éclaire).
+const LASER_QUIET_S: f32 = 0.3;
 /// Lumières au plus que les machines ajoutent à une image (les plus proches).
 const MAX_LIGHTS: usize = 24;
 /// (v387) « L'arrivée d'un laser sur le sol doit donner un point au sol rendu comme la lumière
@@ -989,6 +1000,75 @@ impl LyreLight {
     }
 }
 
+/// (v416) Les réglages d'un laser, sur sa page : son intensité. « Un réglage pour l'intensité
+/// du laser dans l'interface de la machine » (Viendax, 29 novembre, 23 h 23). Gardés comme
+/// ceux d'une lyre (`World::machine_data`, en texte court : enregistrés avec le monde, avec la
+/// carte, partagés en ligne) ; rien pour ceux par défaut.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct LaserSettings {
+    /// Intensité de ses traits et de leurs taches : 1 (100 %), celle de la v412 ; de 0 à
+    /// `LASER_INTENSITY_MAX`.
+    #[serde(rename = "i")]
+    pub intensity: f32,
+}
+
+impl Default for LaserSettings {
+    fn default() -> Self {
+        Self { intensity: 1.0 }
+    }
+}
+
+impl LaserSettings {
+    /// Ramenés dans leurs bornes.
+    pub fn sanitize(&mut self) {
+        self.intensity = if self.intensity.is_finite() {
+            self.intensity.clamp(0.0, LASER_INTENSITY_MAX)
+        } else {
+            1.0
+        };
+    }
+
+    /// Lus du texte d'une machine (`World::machine_data`) ; illisibles : `None`.
+    pub fn from_data(data: &[u8]) -> Option<Self> {
+        let mut l: Self = serde_json::from_slice(data).ok()?;
+        l.sanitize();
+        Some(l)
+    }
+
+    /// Son texte (court, sur une ligne) ; vide pour les réglages par défaut.
+    pub fn to_data(self) -> Vec<u8> {
+        if self == Self::default() {
+            return Vec::new();
+        }
+        serde_json::to_vec(&self).unwrap_or_default()
+    }
+}
+
+/// (v416) Les réglages du laser en `pos` : ceux de son texte, relu seulement quand il change ;
+/// sans texte (ou illisible), ceux par défaut.
+fn laser_settings_of(
+    cache: &mut HashMap<[i32; 3], (Vec<u8>, LaserSettings)>,
+    world: &World,
+    pos: [i32; 3],
+) -> LaserSettings {
+    let data = world.machine_data(pos).unwrap_or(&[]);
+    match cache.get(&pos) {
+        Some((d, l)) if d.as_slice() == data => *l,
+        _ => {
+            let l = LaserSettings::from_data(data).unwrap_or_default();
+            cache.insert(pos, (data.to_vec(), l));
+            l
+        }
+    }
+}
+
+/// (v416) Le son de la vidéo est-il faible ? Plus rien d'entendu, ou ses trois bandes sous
+/// `LASER_QUIET`.
+fn quiet(sound: Option<Sound>) -> bool {
+    sound.is_none_or(|s| s.bass.max(s.mid).max(s.treble) < LASER_QUIET)
+}
+
 /// Les couleurs d'une machine à cet instant (sRGB) et combien elle en a : sa couleur fixe ;
 /// en automatique, celles de la vidéo (`palette`, sinon `DEFAULT_PALETTE`) ; l'arc-en-ciel
 /// avance d'un cran à chaque temps fort.
@@ -1250,6 +1330,11 @@ pub struct Rig {
     /// (v401) Les réglages de la lumière de chaque lyre, lus de leur texte quand il change
     /// (`World::machine_data`).
     lyre_lights: HashMap<[i32; 3], (Vec<u8>, LyreLight)>,
+    /// (v416) Les réglages de chaque laser (son intensité), lus de leur texte quand il change.
+    laser_settings: HashMap<[i32; 3], (Vec<u8>, LaserSettings)>,
+    /// (v416) Depuis combien de secondes l'image de chaque laser est toute noire et son son
+    /// faible (`LASER_QUIET_S` : il s'éteint).
+    laser_quiet: HashMap<[i32; 3], f32>,
     /// (v401) Les rayons volumétriques sont-ils dessinés (le réglage général) ? Sans eux, le
     /// faisceau d'une lyre est son trait d'avant.
     pub rays: bool,
@@ -1365,6 +1450,8 @@ impl Rig {
         self.heads.retain(|p, _| self.found.iter().any(|f| f.pos == *p));
         self.spin.retain(|p, _| self.found.iter().any(|f| f.pos == *p));
         self.lyre_lights.retain(|p, _| self.found.iter().any(|f| f.pos == *p));
+        self.laser_settings.retain(|p, _| self.found.iter().any(|f| f.pos == *p));
+        self.laser_quiet.retain(|p, _| self.found.iter().any(|f| f.pos == *p));
     }
 
     /// Une image : le modèle, les faisceaux et les lumières de chaque machine, dans `show`.
@@ -1486,7 +1573,14 @@ impl Rig {
                 }
                 MachineKind::Laser => {
                     let body = laser_body(base);
-                    let on = running;
+                    // (v416) « Si le son de la vidéo est faible et que la lumière est éteinte,
+                    // éteins les lasers » (Viendax, 29 novembre, 23 h 23) : image toute noire
+                    // (comme pour les lyres) et son faible depuis `LASER_QUIET_S`.
+                    let hush = self.laser_quiet.entry(f.pos).or_insert(0.0);
+                    *hush = if running && h.dark && quiet(h.sound) { *hush + dt } else { 0.0 };
+                    let on = running && *hush < LASER_QUIET_S;
+                    // (v416) Son intensité, réglée sur sa page.
+                    let power = laser_settings_of(&mut self.laser_settings, world, f.pos).intensity;
                     let first = pal.colors[sound.beats as usize % pal.count.max(1)];
                     if model {
                         emit(&mut self.show.model, base, &LASER_BASE, light);
@@ -1503,13 +1597,13 @@ impl Rig {
                         let hit = from + dir * len;
                         // (v412) Léger, comme de la lumière dans la fumée, d'égale force jusqu'au
                         // point touché.
-                        let light = LASER_LIGHT * force;
+                        let light = LASER_LIGHT * force * power;
                         self.show.beams.push(beam(from, hit, c, light, light, LASER_HALF));
                         // (v387) La tache qu'il fait sur ce qu'il touche : une petite lumière de
                         // projecteur, comme celle d'une lyre (avant : une boule de lumière).
                         if len < LASER_REACH - 0.01 && dots < MAX_DOTS && hit.distance(cam) <= LIGHT_FAR {
                             dots += 1;
-                            self.show.lights.push(laser_dot(id | (r as u64 + 1), hit, dir, len, c, force));
+                            self.show.lights.push(laser_dot(id | (r as u64 + 1), hit, dir, len, c, force * power));
                         }
                     }
                 }
@@ -1765,19 +1859,27 @@ pub struct Page {
     /// (v405) Le bouton « Tester », à gauche de « Fermer ».
     pub test: (f32, f32, f32, f32),
     /// (v401) Une lyre : la place des réglages de sa lumière, sous ce qu'elle entend
-    /// (`light_editor::Editor::lyre_panel`).
+    /// (`light_editor::Editor::lyre_panel`). (v416) Un laser : celle de son intensité
+    /// (`light_editor::Editor::laser_panel`).
     pub light: Option<(f32, f32, f32, f32)>,
 }
 
 /// (v401) Hauteur ajoutée à la page d'une lyre pour les réglages de sa lumière (pixels à
 /// l'échelle 1) : quinze lignes, la page tient toujours dans la fenêtre ((v405) 346 sur 360).
 const LYRE_PANEL_H: f32 = 196.0;
+/// (v416) Hauteur ajoutée à la page d'un laser pour son intensité (pixels à l'échelle 1) :
+/// deux lignes (le curseur, « Réinitialiser »).
+const LASER_PANEL_H: f32 = 40.0;
 
 impl Page {
     /// La page d'une machine de cette sorte dans une fenêtre de taille `size`.
     pub fn new(size: (f32, f32), kind: MachineKind) -> Self {
         let s = (size.1 / 360.0).floor().max(1.0);
-        let extra = if kind == MachineKind::Lyre { LYRE_PANEL_H * s } else { 0.0 };
+        let extra = match kind {
+            MachineKind::Lyre => LYRE_PANEL_H * s,
+            MachineKind::Laser => LASER_PANEL_H * s,
+            MachineKind::Strobe => 0.0,
+        };
         // (Un nom de programme fait neuf lettres au plus, de 8 pixels : 72 par bouton.)
         // (v405) 150 de haut (136 avant) : ce qu'elle entend tient sur deux lignes, au-dessus des
         // boutons « Tester » et « Fermer ».
@@ -2747,6 +2849,55 @@ mod tests {
         assert_eq!(LyreLight::from_data(b"pas du json"), None);
     }
 
+    /// (v416) « Un réglage pour l'intensité du laser dans l'interface de la machine, et si le
+    /// son de la vidéo est faible et que la lumière est éteinte, éteins les lasers » : ses
+    /// réglages sont un texte court (rien par défaut, bornés) ; deux fois plus intense, des
+    /// traits deux fois plus forts ; image toute noire et son faible (ou plus rien d'entendu)
+    /// depuis `LASER_QUIET_S` : éteint ; noire mais forte, faible mais claire, ou un creux bref :
+    /// allumé.
+    #[test]
+    fn a_laser_has_its_intensity_and_goes_out_with_a_quiet_black_screen() {
+        assert!(LaserSettings::default().to_data().is_empty());
+        let l = LaserSettings { intensity: 2.0 };
+        assert_eq!(LaserSettings::from_data(&l.to_data()), Some(l));
+        assert_eq!(LaserSettings::from_data(br#"{"i":9}"#).unwrap().intensity, LASER_INTENSITY_MAX);
+        assert_eq!(LaserSettings::from_data(br#"{"i":-1}"#).unwrap().intensity, 0.0);
+        assert_eq!(LaserSettings::from_data(b"x"), None);
+        let mut w = world();
+        let f = found(MachineKind::Laser, 1, 2, 0);
+        w.set(f.pos[0], f.pos[1], f.pos[2], registry::machine_block(f.machine));
+        let cam = Vec3::new(4.5, 12.0, 0.0);
+        let day = |_: Vec3| [1.0; 3];
+        let run = |w: &World, s: Option<Sound>, dark: bool, frames: usize| {
+            let heard = move |_: &Found| Heard { playing: true, sound: s, dark, ..Default::default() };
+            let mut rig = Rig { found: vec![f], ..Default::default() };
+            for i in 0..frames {
+                rig.update(w, cam, 1.0 / 60.0, 3.0 + i as f64 / 60.0, &heard, &day, true);
+            }
+            rig.show
+                .beams
+                .iter()
+                .filter(|b| b.a[3] == minelib_render::BOLT_BEAM)
+                .map(|b| b.force_a)
+                .fold(0.0f32, f32::max)
+        };
+        let loud = Sound { bass: 0.9, mid: 0.8, treble: 0.7, beat: 0.0, beats: 0, bpm: 120.0 };
+        let calm = Sound { bass: 0.2, mid: 0.15, treble: 0.1, ..loud };
+        let base = run(&w, Some(loud), false, 30);
+        assert!((base - 0.6 * LASER_LIGHT).abs() < 1e-5, "{base}");
+        w.set_machine_data(f.pos, &LaserSettings { intensity: 2.0 }.to_data());
+        let twice = run(&w, Some(loud), false, 30);
+        assert!((twice - 2.0 * base).abs() < 1e-5, "{twice} / {base}");
+        w.set_machine_data(f.pos, &LaserSettings { intensity: 0.0 }.to_data());
+        assert_eq!(run(&w, Some(loud), false, 30), 0.0);
+        w.set_machine_data(f.pos, &[]);
+        assert_eq!(run(&w, Some(calm), true, 60), 0.0, "noir et calme : éteint");
+        assert_eq!(run(&w, None, true, 60), 0.0, "noir et plus rien d'entendu : éteint");
+        assert!(run(&w, Some(loud), true, 60) > 0.0, "noir mais fort : allumé");
+        assert!(run(&w, Some(calm), false, 60) > 0.0, "calme mais clair : allumé");
+        assert!(run(&w, Some(calm), true, 12) > 0.0, "un creux bref : allumé");
+    }
+
     /// Le laser : un éventail de rayons fins partis de sa fenêtre, vers son devant (tourné
     /// comme on l'a posé), de ses couleurs (les deux de la vidéo en alternance), chacun arrêté
     /// par le premier bloc plein ; ils se voient de loin (toujours envoyés au rendu).
@@ -3129,11 +3280,13 @@ mod tests {
             rects.extend(p.colors);
             rects.push(p.close);
             rects.push(p.test);
-            // (v401) Une lyre, et elle seule : la place des réglages de sa lumière, sur sa
-            // page, sous ce qu'elle entend, au-dessus de « Fermer », d'au moins douze lignes.
-            assert_eq!(p.light.is_some(), kind == MachineKind::Lyre);
+            // (v401) Une lyre : la place des réglages de sa lumière, sur sa page, sous ce
+            // qu'elle entend, au-dessus de « Fermer », d'au moins douze lignes. (v416) Un laser :
+            // celle de son intensité, deux lignes. Pas le stroboscope.
+            assert_eq!(p.light.is_some(), kind != MachineKind::Strobe);
             if let Some(r) = p.light {
-                assert!(r.1 >= p.panel.1 + 116.0 * p.s && r.3 >= 12.0 * 12.0 * p.s, "{size:?} : {r:?}");
+                let rows = if kind == MachineKind::Lyre { 12.0 } else { 2.0 };
+                assert!(r.1 >= p.panel.1 + 116.0 * p.s && r.3 >= rows * 12.0 * p.s, "{size:?} : {r:?}");
                 assert_eq!(p.pick((r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)), None);
                 rects.push(r);
             }

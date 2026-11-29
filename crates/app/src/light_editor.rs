@@ -565,6 +565,33 @@ impl P<'_> {
     }
 }
 
+/// (v401) Le panneau des réglages d'une machine de soirée dans `area` de sa page, à l'échelle
+/// `s` : ses lignes, ses clics, la molette sur lui (une lyre : `Editor::lyre_panel` ; (v416) un
+/// laser : `Editor::laser_panel`).
+fn page_panel<'a>(ui: &'a mut Ui, input: &Input, area: (f32, f32, f32, f32), s: f32) -> P<'a> {
+    let (x, y, w, h) = area;
+    let cursor = input.cursor;
+    P {
+        ui,
+        cursor,
+        click: input.mouse_pressed(Mouse::Left) && !input.grabbed,
+        held: input.mouse_held(Mouse::Left),
+        wheel: if cursor.is_some_and(|(cx, cy)| cx >= x && cx < x + w && cy >= y && cy < y + h) {
+            input.scroll
+        } else {
+            0.0
+        },
+        ctrl: input.held(KeyCode::ControlLeft) || input.held(KeyCode::ControlRight),
+        ts: s,
+        row: 12.0 * s,
+        pad: 3.0 * s,
+        x,
+        w,
+        y,
+        clip: (y, y + h),
+    }
+}
+
 /// Valeur affichée : `dec` décimales, puis l'unité.
 fn fmt(v: f32, dec: usize, unit: &str) -> String {
     format!("{v:.dec$}{unit}")
@@ -2230,27 +2257,7 @@ impl Editor {
         if !input.mouse_held(Mouse::Left) {
             self.drag = None;
         }
-        let (x, y, w, h) = area;
-        let cursor = input.cursor;
-        let mut p = P {
-            ui,
-            cursor,
-            click: input.mouse_pressed(Mouse::Left) && !input.grabbed,
-            held: input.mouse_held(Mouse::Left),
-            wheel: if cursor.is_some_and(|(cx, cy)| cx >= x && cx < x + w && cy >= y && cy < y + h) {
-                input.scroll
-            } else {
-                0.0
-            },
-            ctrl: input.held(KeyCode::ControlLeft) || input.held(KeyCode::ControlRight),
-            ts: s,
-            row: 12.0 * s,
-            pad: 3.0 * s,
-            x,
-            w,
-            y,
-            clip: (y, y + h),
-        };
+        let mut p = page_panel(ui, input, area, s);
         const TABS: [(&str, Tab); 3] = [("Base", Tab::Base), ("Rayons", Tab::Volume), ("Ombres", Tab::Shadows)];
         if !TABS.iter().any(|t| t.1 == self.tab) {
             self.tab = Tab::Base;
@@ -2269,6 +2276,38 @@ impl Editor {
         changed |= self.light_tab(&mut p, l, true);
         if changed {
             l.sanitize();
+        }
+        changed
+    }
+
+    /// (v416) La page d'un laser : son intensité (`machines::LaserSettings`, de 0 à 300 %), au
+    /// curseur des lumières de l'éditeur, et « Réinitialiser » (`default`). « Un réglage pour
+    /// l'intensité du laser dans l'interface de la machine » (Viendax, 29 novembre, 23 h 23).
+    /// Vrai si elle a changé.
+    pub fn laser_panel(
+        &mut self,
+        ui: &mut Ui,
+        input: &Input,
+        area: (f32, f32, f32, f32),
+        s: f32,
+        intensity: &mut f32,
+        default: f32,
+    ) -> bool {
+        if !input.mouse_held(Mouse::Left) {
+            self.drag = None;
+        }
+        let mut p = page_panel(ui, input, area, s);
+        let mut changed = false;
+        let text = format!("{:.0} %", *intensity * 100.0);
+        let max = crate::machines::LASER_INTENSITY_MAX;
+        if let Some(v) = self.slider(&mut p, 901, "Intensité", *intensity, 0.0, max, 1.0, &text) {
+            *intensity = v;
+            changed = true;
+        }
+        p.y += p.pad;
+        if p.buttons(&["Réinitialiser"], None) == Some(0) {
+            *intensity = default;
+            changed = true;
         }
         changed
     }
