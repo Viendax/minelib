@@ -413,7 +413,10 @@ fn vs_player(v: PlayerIn) -> PlayerOut {
     // d'un miroir a une normale unitaire, voir water_mirror.rs) : seulement les joueurs à
     // portée, les autres hors de l'image. (v202) Et dans toute passe, ceux qui sont hors de
     // son image.
+    // (v387) Dans l'image d'un métal, seulement ceux qui en sont à portée (`METAL_REACH`,
+    // plus la taille d'un joueur).
     if (g.clip.y > 500.0 && distance(v.feet.xz, g.cam_pos.xz) > WATER_MIRROR_RANGE)
+        || (metal_image() && distance(v.feet, g.cam_pos.xyz) > METAL_REACH + 2.5)
         || player_off_view(v.feet) {
         var out: PlayerOut;
         out.clip = vec4<f32>(0.0, 0.0, -1.0, 1.0);
@@ -462,11 +465,14 @@ fn player_albedo(i: PlayerOut) -> vec3<f32> {
 fn fs_player(i: PlayerOut) -> @location(0) vec4<f32> {
     // (v190) Dans un miroir : rien de ce qui est derrière lui.
     // (v198) Moins d'un bloc derrière : un joueur collé au miroir, gardé entier.
-    if dot(g.clip.xyz, i.world) + g.clip.w < -MIRROR_SLACK {
+    // (v387) Dans l'image d'un métal, la part qui s'y voit (a, couleur multipliée par a).
+    let keep = metal_keep(i.world, i.rel);
+    if dot(g.clip.xyz, i.world) + g.clip.w < -MIRROR_SLACK || keep <= 0.0 {
         discard;
     }
     // (v215) Dans le brouillard comme les blocs (`entity_fog`).
-    return vec4<f32>(fogged(player_albedo(i) * i.light, i.world, entity_fog(i.world)), 1.0);
+    let c = fogged(player_albedo(i) * i.light, i.world, entity_fog(i.world));
+    return vec4<f32>(c * keep, keep);
 }
 
 // Avec l'anticrénelage : comme les entités fixes dans le monde (`fs_taa_world`).

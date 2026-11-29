@@ -20,3 +20,7 @@ sha1 = "0.10"
 # (v240) Clés d'accès : vérification des signatures ES256 et RS256 (déjà dans le projet).
 ring = "0.17"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
+# (dépôt) Objets signés à la façon de Nostr : BIP-340 sur secp256k1, JSON, base64.
+k256 = { version = "0.13", default-features = false, features = ["schnorr", "std"] }
+serde_json = "1"
+base64 = "0.22"

@@ -152,20 +152,19 @@ pub(crate) fn to_keep(st: &State, id: u64, room: u64) -> Vec<MapSource> {
 
 /// Sert ces cartes du dossier `maps` du relais par son nœud (dans un fil à part : chacune
 /// est lue en entier une fois pour son empreinte). Celles qui n'y sont plus ne sont plus
-/// servies.
+/// servies. `new` : (signature, fichier à servir : son écriture compacte si elle est là,
+/// `maps::Store::served_file`).
 pub(crate) fn serve_files(
     cartes: Arc<minelib_p2p::cartes::Cartes>,
-    dir: std::path::PathBuf,
     all: HashSet<[u8; 32]>,
-    new: Vec<[u8; 32]>,
+    new: Vec<([u8; 32], std::path::PathBuf)>,
 ) {
     let _ = std::thread::Builder::new()
         .name("cartes du relais".into())
         .spawn(move || {
             cartes.retain_external(&all);
             let mut n = 0;
-            for sig in new {
-                let path = dir.join(super::maps::file(&sig));
+            for (sig, path) in new {
                 match cartes.keep_file(sig, &path) {
                     Ok(_) => n += 1,
                     Err(e) => log::warn!(
@@ -186,5 +185,45 @@ pub(crate) fn maps_changed(st: &State, new: Vec<[u8; 32]>) {
         return;
     };
     let all: HashSet<[u8; 32]> = st.maps.index.keys().copied().collect();
-    serve_files(c, st.maps.dir().to_path_buf(), all, new);
+    let new = new.into_iter().map(|s| (s, st.maps.served_file(&s))).collect();
+    serve_files(c, all, new);
+}
+
+/// Écrit en compact les cartes du relais qui ne le sont pas encore : celles d'avant, et
+/// celles reçues d'un jeu d'avant. Chacune est ensuite donnée ainsi
+/// (`Request::MapGetPacked`) et servie ainsi par le nœud du relais. Appelé de temps en temps
+/// par un fil à part (`crate::start`) : l'état du relais n'est tenu qu'un instant par carte.
+/// `failed` : celles qu'on n'a pas pu écrire (fichier abîmé), à ne pas reprendre.
+pub(crate) fn pack_pending(state: &std::sync::Mutex<State>, failed: &mut HashSet<[u8; 32]>) {
+    let (dir, sigs) = {
+        let st = state.lock().unwrap();
+        let sigs: Vec<[u8; 32]> = st
+            .maps
+            .unpacked()
+            .into_iter()
+            .filter(|s| !failed.contains(s))
+            .collect();
+        (st.maps.dir().to_path_buf(), sigs)
+    };
+    if sigs.is_empty() {
+        return;
+    }
+    let (mut n, mut before, mut after) = (0u32, 0u64, 0u64);
+    let mut done: HashSet<[u8; 32]> = HashSet::new();
+    super::maps::pack_stored(&dir, &sigs, |sig, size| {
+        done.insert(sig);
+        let mut st = state.lock().unwrap();
+        if st.maps.note_packed(sig, size) {
+            n += 1;
+            before += st.maps.size_of(&sig) - size;
+            after += size;
+            maps_changed(&st, vec![sig]);
+        }
+    });
+    failed.extend(sigs.iter().filter(|s| !done.contains(*s)));
+    if n > 0 {
+        log::info!(
+            "cartes : {n} écrites en compact ({before} octets à donner avant, {after} maintenant)"
+        );
+    }
 }

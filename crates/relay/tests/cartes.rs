@@ -74,6 +74,13 @@ fn a_game_takes_a_map_from_the_machines_that_have_it_and_keeps_it() {
     let sig = minelib_net::game::signature(&bytes);
     minelib_net::cartes::set(None);
     let author = log_in(&addr, h.public, "Auteur");
+    // (Cartes compactes) Le relais dit son niveau : le jeu envoie alors la carte en écriture
+    // compacte, et c'est ainsi qu'elle est gardée, servie et prise par les autres.
+    wait_for(
+        &author,
+        "niveau du relais (auteur)",
+        |e| matches!(e, Event::RelayLevel(l) if *l >= minelib_net::proto::MAP_PACKED_LEVEL),
+    );
     author.send(Cmd::UploadMap {
         sig,
         name: "Arène".into(),
@@ -105,6 +112,13 @@ fn a_game_takes_a_map_from_the_machines_that_have_it_and_keeps_it() {
         "niveau du relais",
         |e| matches!(e, Event::RelayLevel(l) if *l == minelib_net::proto::RELAY_LEVEL),
     );
+    let held = relay_maps.held_map(&sig).expect("servie par le nœud du relais");
+    assert!(
+        held.size * 4 < bytes.len() as u64,
+        "le relais la sert en écriture compacte : {} octets pour {}",
+        held.size,
+        bytes.len()
+    );
     let served_before = relay_maps.served();
     player.send(Cmd::DownloadMap(sig));
     let got = match wait_for(&player, "carte", |e| {
@@ -115,12 +129,13 @@ fn a_game_takes_a_map_from_the_machines_that_have_it_and_keeps_it() {
     };
     assert!(got == bytes, "pas la même carte");
     assert!(
-        relay_maps.served() >= served_before + bytes.len() as u64 / 2,
+        relay_maps.served() >= served_before + held.size / 2,
         "elle n'est pas venue du nœud du relais"
     );
-    assert!(
-        game_maps.held_map(&sig).is_some(),
-        "le jeu la garde pour la servir"
+    assert_eq!(
+        game_maps.held_map(&sig),
+        Some(held),
+        "le jeu la garde pour la servir, telle qu'il l'a reçue (même empreinte)"
     );
 
     // Un relais dont le nœud ne répond pas aux cartes (ici, introuvable) : la carte vient
@@ -150,6 +165,9 @@ fn a_game_takes_a_map_from_the_machines_that_have_it_and_keeps_it() {
     let sig2 = minelib_net::game::signature(&bytes2);
     minelib_net::cartes::set(None);
     let author2 = log_in(&h2.addr.to_string(), h2.public, "Auteur");
+    wait_for(&author2, "niveau du relais 2 (auteur)", |e| {
+        matches!(e, Event::RelayLevel(_))
+    });
     author2.send(Cmd::UploadMap {
         sig: sig2,
         name: "Ailleurs".into(),
@@ -228,7 +246,7 @@ fn a_game_takes_a_map_from_the_machines_that_have_it_and_keeps_it() {
     };
     assert!(got3 == bytes);
     assert!(
-        game_maps.served() >= served + bytes.len() as u64 / 2,
+        game_maps.served() >= served + held.size / 2,
         "elle n'est pas venue du jeu qui l'avait"
     );
     drop(holder);

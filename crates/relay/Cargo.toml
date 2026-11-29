@@ -25,5 +25,12 @@ serde = { version = "1", features = ["derive"] }
 snow = "0.9"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "signal"] }
 
+# (dépôt) Parler aux relais Nostr : WebSocket sur TLS, JSON.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
+sha1 = "0.10"
+serde_json = "1"
+base64 = "0.22"
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

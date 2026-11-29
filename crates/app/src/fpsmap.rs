@@ -296,22 +296,10 @@ pub fn package(dir: &Path) -> Result<MapPackage> {
     records.sort_unstable();
     records.dedup();
     let edits: Vec<u8> = records.concat();
-    let mut chunks = Vec::new();
-    if let Ok(bin) = fs::read(dir.join("chunks.bin")) {
-        if bin.get(..4) == Some(b"MLCH") {
-            let mut o = 8;
-            while let Some(h) = bin.get(o..o + 12) {
-                let x = i32::from_le_bytes(h[0..4].try_into().unwrap());
-                let z = i32::from_le_bytes(h[4..8].try_into().unwrap());
-                let n = u32::from_le_bytes(h[8..12].try_into().unwrap()) as usize;
-                let Some(data) = bin.get(o + 12..o + 12 + n) else {
-                    break;
-                };
-                chunks.push((x, z, data.to_vec()));
-                o += 12 + n;
-            }
-        }
-    }
+    // (Écriture compacte ou ancien format : les mêmes chunks, la même signature.)
+    let mut chunks = fs::read(dir.join("chunks.bin"))
+        .map(|bin| crate::save::read_chunks_file(&bin))
+        .unwrap_or_default();
     chunks.sort_by_key(|c| (c.0, c.1));
     // Torches : allumées à neuf (l'heure d'allumage dépend de la partie jouée).
     let mut torches: Vec<String> = fs::read_to_string(dir.join("torches.txt"))
@@ -449,6 +437,30 @@ pub(crate) fn stamp(dir: &Path) -> u64 {
     .fold(0u64, |a, b| a.rotate_left(7) ^ b)
 }
 
+/// Fichier d'un monde où sa signature est gardée d'un lancement à l'autre : la version du
+/// jeu qui l'a calculée, la date de ses fichiers (`stamp`) et la signature. La calculer
+/// demande de relire tous ses chunks (0,05 à 0,3 seconde pour une carte importée) : sans ce
+/// fichier, l'écran des cartes le referait pour chaque monde à chaque lancement.
+const SIG_FILE: &str = "carte_signature.txt";
+
+/// La signature gardée dans `SIG_FILE`, si elle vaut encore : même version du jeu (une
+/// nouvelle version peut mettre autre chose dans une carte), mêmes fichiers.
+fn kept_signature(dir: &Path, st: u64) -> Option<[u8; 32]> {
+    let text = fs::read_to_string(dir.join(SIG_FILE)).ok()?;
+    let mut f = text.split_whitespace();
+    let version: u32 = f.next()?.parse().ok()?;
+    let stamp = u64::from_str_radix(f.next()?, 16).ok()?;
+    let hex = f.next()?;
+    if version != crate::update::VERSION || stamp != st || hex.len() != 64 {
+        return None;
+    }
+    let mut sig = [0u8; 32];
+    for (i, b) in sig.iter_mut().enumerate() {
+        *b = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(sig)
+}
+
 impl SigCache {
     pub fn signature(&mut self, dir: &Path) -> Option<[u8; 32]> {
         let st = stamp(dir);
@@ -457,7 +469,21 @@ impl SigCache {
                 return Some(*sig);
             }
         }
-        let sig = package(dir).ok()?.signature();
+        let sig = match kept_signature(dir, st) {
+            Some(sig) => sig,
+            None => {
+                let sig = package(dir).ok()?.signature();
+                let _ = fs::write(
+                    dir.join(SIG_FILE),
+                    format!(
+                        "{} {st:016x} {}\n",
+                        crate::update::VERSION,
+                        minelib_net::crypto::hex(&sig)
+                    ),
+                );
+                sig
+            }
+        };
         // Carte signée : son relevé (où un joueur peut aller depuis les départs, et les
         // murs qui le bornent) est refait en tâche de fond pour la minimap.
         crate::radar::survey_in_background(dir);
@@ -506,15 +532,7 @@ pub fn unpack(maps: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf> {
     edits.extend_from_slice(&p.edits);
     fs::write(dir.join("edits.bin"), edits)?;
     if !p.chunks.is_empty() {
-        let mut bin = b"MLCH".to_vec();
-        bin.extend_from_slice(&(p.chunks.len() as u32).to_le_bytes());
-        for (x, z, data) in &p.chunks {
-            bin.extend_from_slice(&x.to_le_bytes());
-            bin.extend_from_slice(&z.to_le_bytes());
-            bin.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            bin.extend_from_slice(data);
-        }
-        fs::write(dir.join("chunks.bin"), bin)?;
+        fs::write(dir.join("chunks.bin"), crate::save::chunks_file(&p.chunks))?;
     }
     let time = p
         .torches
@@ -732,6 +750,203 @@ mod tests {
         let (_, mut guest) = crate::save::load_world(&copy).unwrap();
         crate::session::give_terrain(&mut guest, terrain);
         assert_eq!(guest.terrain, minelib_world::gen::Terrain::v1(3_141_592_653));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// « Optimiser encore la taille des maps, en local et sur le réseau » : quand le joueur
+    /// l'a choisi, les chunks importés d'un monde sont gardés en écriture compacte (un
+    /// fichier d'avant est réécrit à la première ouverture ; le choix se défait de même), la
+    /// carte garde sa signature, celui qui la reçoit l'installe en compact aussi, et sur le
+    /// réseau elle part bien plus petite pour revenir à l'octet près.
+    #[test]
+    fn imported_chunks_are_kept_compact_and_the_map_keeps_its_signature() {
+        use minelib_world::{BlockId, Chunk};
+        let root = std::env::temp_dir().join(format!("minelib-compact-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        // (Le choix du joueur, pour tous les essais du programme : les deux formats se lisent.)
+        crate::save::COMPACT_FILES_IN_TESTS.store(true, std::sync::atomic::Ordering::Relaxed);
+        let dir = crate::save::create_world(&root.join("src"), "Importée", 5).unwrap();
+        // Une petite carte importée : un sol, des murs, une tour, du vide autour.
+        let mut chunks: Vec<(i32, i32, Vec<u8>)> = Vec::new();
+        for cx in -3..4 {
+            for cz in -3..4 {
+                let mut c = Chunk::new(ChunkPos { x: cx, z: cz });
+                if cx.abs() < 3 && cz.abs() < 3 {
+                    for x in 0..16 {
+                        for z in 0..16 {
+                            for y in 60..64 {
+                                c.set(x, y, z, BlockId::STONE);
+                            }
+                            c.set(x, 64, z, BlockId::GRASS);
+                            if x == 5 || (z == 9 && (x + cx as usize % 2) % 3 != 0) {
+                                for y in 65..72 {
+                                    c.set(x, y, z, BlockId::BRICK);
+                                }
+                            }
+                        }
+                    }
+                    for y in 72..120 {
+                        c.set(8, y, 8, BlockId::WOOD);
+                    }
+                }
+                chunks.push((cx, cz, c.to_rle()));
+            }
+        }
+        // Fichier d'avant (`MLCH`), dans le désordre.
+        chunks.reverse();
+        let mut old = b"MLCH".to_vec();
+        old.extend_from_slice(&(chunks.len() as u32).to_le_bytes());
+        for (x, z, data) in &chunks {
+            old.extend_from_slice(&x.to_le_bytes());
+            old.extend_from_slice(&z.to_le_bytes());
+            old.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            old.extend_from_slice(data);
+        }
+        fs::write(dir.join("chunks.bin"), &old).unwrap();
+        let before = package(&dir).unwrap();
+        assert_eq!(before.chunks.len(), 49);
+        // Ouvrir le monde le réécrit en compact : mêmes blocs, même carte.
+        let (_, mut world) = crate::save::load_world(&dir).unwrap();
+        let file = fs::read(dir.join("chunks.bin")).unwrap();
+        assert!(file.starts_with(minelib_net::compact::CHUNKS_PACKED));
+        assert!(file.len() * 10 < old.len(), "{} octets pour {}", file.len(), old.len());
+        assert_eq!(package(&dir).unwrap(), before);
+        assert_eq!(package(&dir).unwrap().signature(), before.signature());
+        world.ensure_chunk(ChunkPos { x: 1, z: -2 });
+        assert_eq!(world.get(16 + 5, 70, -32 + 3), BlockId::BRICK);
+        assert_eq!(world.get(16 + 8, 100, -32 + 8), BlockId::WOOD);
+        assert_eq!(world.get(16 + 2, 64, -32 + 2), BlockId::GRASS);
+        // Rouvert : lu tel quel (pas réécrit).
+        let stamp_before = fs::metadata(dir.join("chunks.bin")).unwrap().modified().unwrap();
+        let (_, again) = crate::save::load_world(&dir).unwrap();
+        assert_eq!(again.base_count(), 49);
+        assert_eq!(
+            fs::metadata(dir.join("chunks.bin")).unwrap().modified().unwrap(),
+            stamp_before
+        );
+        // Sur le réseau : bien plus petite, et la même à l'arrivée.
+        let bytes = before.to_bytes();
+        let packed = minelib_net::compact::pack_map(&bytes);
+        assert!(packed.len() * 10 < bytes.len(), "{} pour {}", packed.len(), bytes.len());
+        assert_eq!(
+            minelib_net::compact::unpack_map(&packed, minelib_net::proto::MAP_MAX),
+            Some(bytes.clone())
+        );
+        // Celui qui la reçoit l'installe en compact, et c'est la même carte.
+        let copy = unpack(&root.join("maps"), "Copie", &bytes).unwrap();
+        assert!(fs::read(copy.join("chunks.bin"))
+            .unwrap()
+            .starts_with(minelib_net::compact::CHUNKS_PACKED));
+        assert_eq!(package(&copy).unwrap().signature(), before.signature());
+        let (_, mut guest) = crate::save::load_world(&copy).unwrap();
+        guest.ensure_chunk(ChunkPos { x: 1, z: -2 });
+        assert_eq!(guest.get(16 + 5, 70, -32 + 3), BlockId::BRICK);
+        // La signature est gardée d'un lancement à l'autre (la recalculer relit tous les
+        // chunks) : reprise telle quelle tant que rien n'a changé, recalculée sinon (fichier
+        // changé, ou gardée par une autre version du jeu).
+        let sig = SigCache::default().signature(&dir).unwrap();
+        assert_eq!(sig, before.signature());
+        let kept = fs::read_to_string(dir.join(SIG_FILE)).unwrap();
+        assert!(kept.contains(&minelib_net::crypto::hex(&sig)), "{kept}");
+        assert_eq!(kept_signature(&dir, stamp(&dir)), Some(sig));
+        assert_eq!(SigCache::default().signature(&dir), Some(sig));
+        let other = kept.replace(&format!("{} ", crate::update::VERSION), "1 ");
+        fs::write(dir.join(SIG_FILE), other.replace(&minelib_net::crypto::hex(&sig[..4]), "00000000")).unwrap();
+        assert_eq!(kept_signature(&dir, stamp(&dir)), None, "autre version du jeu");
+        assert_eq!(SigCache::default().signature(&dir), Some(sig));
+        fs::write(dir.join("torches.txt"), "1,70,1,-1,0\n").unwrap();
+        let changed = SigCache::default().signature(&dir).unwrap();
+        assert_ne!(changed, sig);
+        assert_eq!(changed, package(&dir).unwrap().signature());
+        fs::write(dir.join("torches.txt"), "").unwrap();
+        // Le joueur n'en veut plus : réécrit à l'ancien format (un jeu d'avant le relit), les
+        // mêmes chunks, la même carte ; puis en compact s'il change encore d'avis.
+        let chunks = crate::save::read_chunks_file(&file);
+        assert!(crate::save::settle_chunks_file(&dir, &file, &chunks, false));
+        let plain = fs::read(dir.join("chunks.bin")).unwrap();
+        assert!(plain.starts_with(b"MLCH") && plain.len() == old.len());
+        assert_eq!(package(&dir).unwrap(), before);
+        assert!(!crate::save::settle_chunks_file(&dir, &plain, &chunks, false), "déjà bon");
+        assert!(crate::save::settle_chunks_file(&dir, &plain, &chunks, true));
+        assert_eq!(fs::read(dir.join("chunks.bin")).unwrap(), file);
+        assert_eq!(crate::save::chunks_file_as(&before.chunks, false).len(), old.len());
+        // Un fichier abîmé : pas de chunks importés (le monde s'ouvre quand même).
+        let mut bad = file.clone();
+        let mid = bad.len() / 2;
+        bad[mid] ^= 0xff;
+        fs::write(dir.join("chunks.bin"), &bad).unwrap();
+        assert!(crate::save::read_chunks_file(&bad).is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Mesure sur de vraies cartes (copiées : rien n'est changé dans le dossier d'origine) :
+    /// `MINELIB_CARTES=<dossier de mondes> cargo test -p minelib --release vraies_cartes --
+    /// --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn vraies_cartes() {
+        let Ok(src) = std::env::var("MINELIB_CARTES") else {
+            return;
+        };
+        let root = std::env::temp_dir().join(format!("minelib-vraies-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        crate::save::COMPACT_FILES_IN_TESTS.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut dirs: Vec<_> = fs::read_dir(src).unwrap().flatten().map(|e| e.path()).collect();
+        dirs.sort();
+        let (mut raw_sum, mut packed_sum, mut old_sum, mut new_sum) = (0, 0, 0u64, 0u64);
+        for from in dirs {
+            if !from.join("level.txt").exists() {
+                continue;
+            }
+            let dir = root.join(from.file_name().unwrap());
+            fs::create_dir_all(&dir).unwrap();
+            for f in fs::read_dir(&from).unwrap().flatten() {
+                if f.path().is_file() {
+                    fs::copy(f.path(), dir.join(f.file_name())).unwrap();
+                }
+            }
+            let before = package(&dir).unwrap();
+            let bytes = before.to_bytes();
+            let t = std::time::Instant::now();
+            let packed = minelib_net::compact::pack_map(&bytes);
+            let wrote = t.elapsed();
+            let t = std::time::Instant::now();
+            assert_eq!(
+                minelib_net::compact::unpack_map(&packed, minelib_net::proto::MAP_MAX).as_deref(),
+                Some(&bytes[..])
+            );
+            let read = t.elapsed();
+            let old = fs::metadata(dir.join("chunks.bin")).map_or(0, |m| m.len());
+            let t = std::time::Instant::now();
+            let (_, world) = crate::save::load_world(&dir).unwrap();
+            let first = t.elapsed();
+            let new = fs::metadata(dir.join("chunks.bin")).map_or(0, |m| m.len());
+            let t = std::time::Instant::now();
+            let (_, again) = crate::save::load_world(&dir).unwrap();
+            let second = t.elapsed();
+            assert_eq!(world.base_count(), again.base_count());
+            assert_eq!(package(&dir).unwrap().signature(), before.signature());
+            raw_sum += bytes.len();
+            packed_sum += packed.len();
+            old_sum += old;
+            new_sum += new;
+            println!(
+                "{:30} réseau {:>8} → {:>7} octets ({:4.1} fois, écrite en {} ms, relue en {} ms) ; chunks.bin {:>8} → {:>7} ; ouverture {} ms la première fois, {} ms ensuite",
+                from.file_name().unwrap().to_string_lossy(),
+                bytes.len(),
+                packed.len(),
+                bytes.len() as f64 / packed.len() as f64,
+                wrote.as_millis(),
+                read.as_millis(),
+                old,
+                new,
+                first.as_millis(),
+                second.as_millis(),
+            );
+        }
+        println!(
+            "en tout : réseau {raw_sum} → {packed_sum} octets ; chunks.bin {old_sum} → {new_sum}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

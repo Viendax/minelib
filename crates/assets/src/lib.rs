@@ -168,6 +168,10 @@ pub struct Options {
     /// (v307) Quand ce PC est le relais : recevoir les journaux réseau des joueurs qui les
     /// partagent, dans `journaux_reseau.txt` (paramètres avancés). `recevoir_journaux=true`.
     pub receive_netlogs: bool,
+    /// (Dépôt) Quand ce PC est le relais : va-t-il poser les objets scellés des comptes chez
+    /// les gardiens du dehors (des relais Nostr publics), et y chercher ceux qu'il n'a pas ?
+    /// `depot_dehors=true` (par défaut) ou `false`.
+    pub depot_outside: bool,
     /// (v349) Quand ce PC est le relais : la place de ses mondes, en Mo (registre, réglages,
     /// sacs, et (v350) copies des mondes endormis). Au-delà, des mondes endormis depuis au moins
     /// 30 jours sont oubliés. `place_mondes_mo=1000` (v350 ; 256 en v349).
@@ -237,6 +241,7 @@ impl Default for Options {
             invitation: String::new(),
             share_netlog: None,
             receive_netlogs: false,
+            depot_outside: true,
             world_space_mb: 1000,
             map_share_mb: 1000,
             map_share_kbps: 64,
@@ -313,6 +318,9 @@ impl Options {
             }
             if let Some(v) = kv.get("recevoir_journaux") {
                 o.receive_netlogs = v == "true";
+            }
+            if let Some(v) = kv.get("depot_dehors") {
+                o.depot_outside = v != "false";
             }
             if let Some(v) = kv
                 .get("place_mondes_mo")
@@ -413,7 +421,7 @@ impl Options {
         fs::write(
             path,
             format!(
-                "resource_pack={}\nrender_distance={}\nreflex={}\nsensitivity={}\nreflets_raytracing={}\nrender_scale={}\ncpu_sharing={}\nfullscreen={}\nvolume={}\naudio_out={}\naudio_in={}\nvolume_mic={}\nvolume_tele={}\nvolume_voice={}\nfps_max={}\nrelay={}\nrelay_key={}\npseudo={}\ngarant={}\nsensitivity_fps={}\nfps_color={}\nlanguage={}\nmute_screens_menu={}\ntorches_ponctuelles={}\ncarte_integree={}\ninvisible={}\nvolume_meteo={}\nhote_direct={}\ninvitation={}\njournal_reseau={}\nrecevoir_journaux={}\npasseur={}\nequipe_fps={}\nplace_mondes_mo={}\npartage_cartes_mo={}\npartage_cartes_ko={}\ncouper_arriere_plan={}\npalier={}\n",
+                "resource_pack={}\nrender_distance={}\nreflex={}\nsensitivity={}\nreflets_raytracing={}\nrender_scale={}\ncpu_sharing={}\nfullscreen={}\nvolume={}\naudio_out={}\naudio_in={}\nvolume_mic={}\nvolume_tele={}\nvolume_voice={}\nfps_max={}\nrelay={}\nrelay_key={}\npseudo={}\ngarant={}\nsensitivity_fps={}\nfps_color={}\nlanguage={}\nmute_screens_menu={}\ntorches_ponctuelles={}\ncarte_integree={}\ninvisible={}\nvolume_meteo={}\nhote_direct={}\ninvitation={}\njournal_reseau={}\nrecevoir_journaux={}\npasseur={}\nequipe_fps={}\nplace_mondes_mo={}\npartage_cartes_mo={}\npartage_cartes_ko={}\ncouper_arriere_plan={}\npalier={}\ndepot_dehors={}\n",
                 self.resource_pack, self.render_distance, self.low_latency, self.sensitivity, self.raytracing, self.render_scale, if self.cpu_uniform { "uniform" } else { "reserved" }, self.fullscreen,
                 self.volume,
                 self.audio_out.replace('\n', " "),
@@ -457,6 +465,7 @@ impl Options {
                 self.map_share_kbps,
                 self.mute_background,
                 self.palier,
+                self.depot_outside,
             ),
         )?;
         Ok(())

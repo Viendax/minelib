@@ -43,14 +43,38 @@ pub const OUT_MAX: usize = 32 * 1024;
 const CELL_LINGER: Duration = Duration::from_millis(20);
 /// (v275) Vers un joueur qui a peu de voisins (`FEW` au plus, comptés sur `FEW_WINDOW`) et
 /// dont les voisins envoient leur position bien plus de 50 fois par seconde (plus de
-/// `FAST_FROM` chacun par `FEW_WINDOW` : le jeu en envoie jusqu'à 256 à 3 voisins au
-/// plus), un paquet n'attend que ce temps : elles arrivent une par une au lieu d'être
+/// `FAST_FROM` chacun par `FEW_WINDOW` : le jeu en envoie 256 à `POS_CLOSE_256` voisins
+/// au plus, 128 jusqu'à `POS_NEAR_128`), un paquet n'attend que ce temps : elles arrivent une par une au lieu d'être
 /// retenues 20 ms (et remplacées en route par la suivante). Sinon rien ne change : une
 /// foule, ou des voisins à 60 positions par seconde (c'est le cas par le relais d'une
 /// région ou d'une province, voir `pos_every` dans crates/app/src/buildnet.rs), restent
 /// regroupés en une cinquantaine de paquets par seconde.
 const FAST_LINGER: Duration = Duration::from_millis(3);
-const FEW: usize = 4;
+/// En-têtes d'un paquet sur le fil (QUIC, chiffrement, IP et UDP), estimés comme dans
+/// `minelib_p2p::debit`.
+#[cfg(test)]
+const NEAR_HEADER: usize = 60;
+/// Voisins rapides en construction. Règle voulue : 128 positions par seconde au minimum,
+/// 256 quand on peut. Jusqu'à `POS_CLOSE_256` voisins, chacun envoie sa position 256 fois
+/// par seconde ; jusqu'à `POS_NEAR_128`, 128 fois (jusqu'à la v352 : 256 à 3 voisins au
+/// plus, 60 dès le quatrième). Au-delà c'est une foule, où rien ne change.
+///
+/// D'où viennent ces nombres : un joueur reçoit alors au plus 2048 positions par seconde
+/// (8 × 256 = 16 × 128), soit environ 45 Ko/s sur le fil, regroupées en un paquet tous les
+/// `FAST_LINGER` (essai `near_rates_fit_what_was_measured`, avec le vrai codec). C'est
+/// `POS_SHARE` (70 %) de `POS_MEASURED`, le débit que les relais ont porté sans une perte
+/// à l'essai du 28 novembre 2026 : 256 paquets de 256 octets par seconde pendant 30 s, par
+/// le TURN du jeu puis par un serveur relais d'iroh (`claude/essais-liens-resultats.md`).
+/// Le reste est laissé aux blocs et à la voix. Pour relever ces nombres : refaire la
+/// mesure, changer `POS_MEASURED`, et l'essai dit jusqu'où aller.
+///
+/// Ce que l'essai ne couvre pas : la charge du relais qui diffuse (son processeur, et le
+/// débit d'envoi de son hôte). Elle grandit avec ces nombres et n'a pas été mesurée.
+pub const POS_MEASURED: usize = 65_536;
+pub const POS_SHARE: f32 = 0.7;
+pub const POS_CLOSE_256: usize = 8;
+pub const POS_NEAR_128: usize = 16;
+const FEW: usize = POS_NEAR_128 + 1;
 const FEW_WINDOW: Duration = Duration::from_millis(500);
 const FAST_FROM: u32 = 40;
 /// Le pseudo d'un joueur est redit avec sa position au plus tôt ce temps après la dernière
@@ -635,6 +659,72 @@ impl Drop for Channel {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    /// Octets par seconde, sur le fil, que reçoit un joueur dont `n` voisins envoient chacun
+    /// `hz` positions par seconde : un paquet au plus tous les `FAST_LINGER`, avec ses
+    /// en-têtes (`NEAR_HEADER`), d'après le vrai codec des positions groupées.
+    fn near_bytes(n: usize, hz: usize) -> usize {
+        let per_s = n * hz;
+        let packets = per_s.min(1000 / FAST_LINGER.as_millis() as usize).max(1);
+        let k = per_s.div_ceil(packets).clamp(1, n.max(1));
+        let mut seed = 77u64 + k as u64;
+        let mut r = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut entries: Vec<(u64, Option<&str>, crate::poses::Pose)> = (0..k)
+            .map(|i| {
+                let pose = crate::poses::Pose {
+                    pos: [
+                        1000.37 + (r() % 24) as f64,
+                        64.0 + (r() % 4) as f64,
+                        -350.19 + (r() % 24) as f64,
+                    ],
+                    yaw: (r() % 628) as f32 / 100.0,
+                    pitch: 0.1,
+                    crouch: 0.0,
+                    speed: 4.3,
+                    ping: None,
+                    held: 0,
+                };
+                (1000 + i as u64 * 7, None, pose)
+            })
+            .collect();
+        let data = crate::poses::pack_poses(&mut entries);
+        let msg = postcard::to_allocvec(&crate::proto::Response::FromZone {
+            peer: 0,
+            chunk: [0, 0],
+            data: crate::game::encode(&crate::game::BuildMsg::Poses(data)),
+        })
+        .unwrap()
+        .len();
+        packets * (msg + NEAR_HEADER)
+    }
+
+    /// Les nombres de voisins rapides tiennent dans ce qui a été mesuré : ce que reçoit un
+    /// joueur à `POS_CLOSE_256` voisins à 256 positions par seconde, ou à `POS_NEAR_128`
+    /// voisins à 128, reste sous `POS_SHARE` du débit porté sans perte à l'essai réel
+    /// (`POS_MEASURED`). Les deux paliers demandent le même nombre de positions par seconde.
+    #[test]
+    fn near_rates_fit_what_was_measured() {
+        let room = (POS_MEASURED as f32 * POS_SHARE) as usize;
+        for n in [1, 3, POS_CLOSE_256, POS_NEAR_128, 24] {
+            eprintln!(
+                "VOISINS {n:>2} : {:>6} o/s à 256 par seconde, {:>6} o/s à 128 (place : {room})",
+                near_bytes(n, 256),
+                near_bytes(n, 128)
+            );
+        }
+        assert_eq!(POS_CLOSE_256 * 256, POS_NEAR_128 * 128);
+        assert!(near_bytes(POS_CLOSE_256, 256) <= room);
+        assert!(near_bytes(POS_NEAR_128, 128) <= room);
+        // Le regroupement compte les voisins rapides jusqu'au palier de 128 compris.
+        assert!(FEW > POS_NEAR_128);
+        // À 128 par seconde chacun, ils passent bien le seuil du regroupement court.
+        assert!(128 / (1000 / FEW_WINDOW.as_millis() as u32) > FAST_FROM);
+    }
 
     /// (v275) Trois voisins seulement, 250 positions par seconde chacun : passé le temps de
     /// s'en apercevoir (une demi-seconde), rien n'est plus retenu 20 ms et presque toutes

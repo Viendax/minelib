@@ -49,6 +49,30 @@ const SILENCE_MAX: Duration = Duration::from_secs(10);
 /// le temps de répondre avant de le croire perdu.
 const SILENCE_PING: Duration = Duration::from_secs(3);
 
+/// (Secours) Un texte à ne jamais écrire dans un journal (une clé de secours) : `Debug` ne le
+/// montre pas.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(pub String);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret(…)")
+    }
+}
+
+/// (Propriétaire) Ce que le propriétaire du jeu fait faire au relais (`Cmd::Owner`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum OwnerCmd {
+    /// `/fps certif` : certifier une carte FPS, ou lui retirer sa certification.
+    Certify { sig: [u8; 32], on: bool },
+    /// `/fps certifplayer` : donner (ou retirer) à ce joueur le droit de certifier.
+    Delegate { pseudo: String, on: bool },
+    /// `/forwarder invite|list|remove`.
+    PasseurInvite { uses: u8 },
+    PasseurList,
+    PasseurRemove { pseudo: String },
+}
+
 #[derive(Debug, Clone)]
 pub enum Cmd {
     Register {
@@ -324,6 +348,36 @@ pub enum Cmd {
     MapCertify {
         sig: [u8; 32],
         on: bool,
+    },
+    /// (Dépôt) Le compte `proto::CERTIFIER` donne à un joueur (ou lui retire) le droit de
+    /// certifier les cartes à sa place (`/fps certifplayer`) : la liste, signée par lui, est
+    /// rangée au dépôt. Réponse : `Event::CertifPlayer`, ou `Event::Error`.
+    CertifPlayer {
+        pseudo: String,
+        on: bool,
+    },
+    /// (Dépôt) Ce compte a-t-il reçu ce droit ? Réponse : `Event::CertifRight`.
+    CertifRight,
+    /// (Propriétaire) Un acte du propriétaire du jeu, signé par sa clé `key`
+    /// (`proto::OWNER_KEYS`) et envoyé par une connexion à part, où aucun compte ne se
+    /// connecte : le relais ne sait pas quel compte l'envoie. Réponse : l'événement de ce
+    /// qu'il fait (`MapCertified`, `CertifPlayer`, `ServerAdmin`), ou `Error`.
+    Owner {
+        key: ed25519_dalek::SigningKey,
+        act: OwnerCmd,
+    },
+    /// (Secours) Nouvelle clé de secours du compte connecté : la sauvegarde de secours est
+    /// rangée au dépôt, l'ancienne effacée, et l'ancienne clé ne vaut plus. `code` : un code
+    /// de la double authentification ; sans, seulement juste après l'avoir activée.
+    /// Réponse : `Event::RecoveryKey`.
+    RecoveryNew {
+        code: Option<u32>,
+    },
+    /// (Secours) Retrouver son compte avec sa clé de secours, et lui donner un nouveau mot de
+    /// passe. Réponse : `Event::Recovered`, puis la connexion (`Event::LoggedIn`).
+    Recover {
+        key: Secret,
+        password: Secret,
     },
     Caps(crate::proto::GarantCaps),
     /// (v244) Foudre de Zeus légendaire du serveur de construction (`Request::Zeus`) : ce
@@ -605,6 +659,23 @@ pub enum Event {
     MapCertified {
         sig: [u8; 32],
         on: bool,
+    },
+    /// (Dépôt) Le droit de certifier a été donné (ou retiré) à ce joueur ; `total` : combien
+    /// l'ont maintenant.
+    CertifPlayer {
+        pseudo: String,
+        on: bool,
+        total: usize,
+    },
+    /// (Dépôt) Ce compte a (ou non) reçu le droit de certifier les cartes.
+    CertifRight(bool),
+    /// (Secours) La nouvelle clé de secours du compte : à montrer une fois, jamais gardée.
+    RecoveryKey(Secret),
+    /// (Secours) Compte retrouvé par sa clé de secours sur ce relais. `reset` : il y était
+    /// (nouveau mot de passe, double authentification retirée) ; sinon il y a été inscrit.
+    Recovered {
+        pseudo: String,
+        reset: bool,
     },
     MapDownloaded {
         sig: [u8; 32],
@@ -888,6 +959,90 @@ impl std::fmt::Display for Offline {
     }
 }
 
+/// (Propriétaire) Envoie un acte du propriétaire au relais `addr` (de clé `relay`) par une
+/// connexion à part, où aucun compte ne se connecte (le bonjour est celui d'un relais) : le
+/// relais voit d'où vient la connexion, pas quel compte l'envoie. Rend l'événement de ce
+/// qu'il a fait.
+fn owner_act(addr: &str, relay: [u8; 32], key: &ed25519_dalek::SigningKey, act: OwnerCmd) -> Result<Event> {
+    use crate::depot as d;
+    use ed25519_dalek::Signer;
+    let (mut chan, got) = Channel::connect(addr, Duration::from_secs(6))?;
+    if got != relay {
+        return Err(anyhow!("clé du relais inattendue"));
+    }
+    let mut ask = |req: &Request| -> Result<Response> {
+        chan.send(req)?;
+        chan.recv::<Response>()
+    };
+    match ask(&Request::Hello {
+        protocol: proto::PROTOCOL,
+        client: format!("relais minelib {}", env!("CARGO_PKG_VERSION")),
+    })? {
+        Response::Hello { .. } => {}
+        r => return Err(anyhow!("réponse inattendue : {r:?}")),
+    }
+    let me = key.verifying_key().to_bytes();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let mut total = 0;
+    let what = match &act {
+        OwnerCmd::Certify { sig, on } => proto::OwnerWhat::Certify { sig: *sig, on: *on },
+        OwnerCmd::PasseurInvite { uses } => proto::OwnerWhat::PasseurInvite { uses: *uses },
+        OwnerCmd::PasseurList => proto::OwnerWhat::PasseurList,
+        OwnerCmd::PasseurRemove { pseudo } => proto::OwnerWhat::PasseurRemove { pseudo: pseudo.clone() },
+        OwnerCmd::Delegate { pseudo, on } => {
+            let pk = match ask(&Request::Whois { pseudo: pseudo.clone() })? {
+                Response::Whois { pubkey: Some(k) } => k,
+                Response::Whois { pubkey: None } => return Err(anyhow!("Joueur « {pseudo} » inconnu de ce relais.")),
+                r => return Err(anyhow!("réponse inattendue : {r:?}")),
+            };
+            // La liste d'avant, telle que signée par cette clé (la plus récente).
+            let (adresse, cle) = (d::adresse(d::DROITS, &me), d::cle(d::DROITS, &me));
+            let mut liste: Vec<([u8; 32], String)> = Vec::new();
+            let mut serie = 0;
+            if let Response::Depot { evenements } = ask(&Request::DepotGet { adresse })? {
+                for e in &evenements {
+                    let Ok(ev) = serde_json::from_str::<crate::nostr::Event>(e) else { continue };
+                    let Some(f) = d::colis(&ev).and_then(|c| d::ouvrir(&cle, &c.scelle).ok()) else { continue };
+                    if f.auteur == me && f.genre == d::DROITS && f.serie > serie {
+                        if let Ok(l) = postcard::from_bytes(&f.corps) {
+                            liste = l;
+                            serie = f.serie;
+                        }
+                    }
+                }
+            }
+            liste.retain(|(k, _)| *k != pk);
+            if *on {
+                if liste.len() >= 64 {
+                    return Err(anyhow!("Déjà 64 joueurs ont ce droit : retires-en un d'abord."));
+                }
+                liste.push((pk, pseudo.clone()));
+            }
+            total = liste.len();
+            let serie = now.max(serie + 1);
+            let expire = serie + d::VIE_MAX_S;
+            let scelle = d::sceller(&cle, key, d::DROITS, serie, expire, postcard::to_allocvec(&liste)?)
+                .ok_or_else(|| anyhow!("liste trop grande pour le dépôt"))?;
+            let ev = d::evenement(&d::cle_nostr(d::DROITS, &key.to_bytes()), &adresse, &scelle, serie, expire);
+            proto::OwnerWhat::Depot { evenement: serde_json::to_string(&ev)? }
+        }
+    };
+    use rand::RngCore;
+    let mut nonce = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    let acte = postcard::to_allocvec(&proto::OwnerAct { relay, when: now, nonce, what })?;
+    let sig = key.sign(&proto::owner_signed(&acte)).to_bytes().to_vec();
+    match (act, ask(&Request::Owner { key: me, acte, sig })?) {
+        (OwnerCmd::Certify { sig, on }, Response::Done) => Ok(Event::MapCertified { sig, on }),
+        (OwnerCmd::Delegate { pseudo, on }, Response::Done) => Ok(Event::CertifPlayer { pseudo, on, total }),
+        (_, Response::ServerAdmin { text }) => Ok(Event::ServerAdmin(text)),
+        (_, Response::Error { code, message }) => Err(anyhow!(error_text(code, &message))),
+        (_, r) => Err(anyhow!("réponse inattendue : {r:?}")),
+    }
+}
+
 /// Demande au relais `addr` (clé `key`) si `pseudo` y a un compte : sa clé publique.
 pub fn whois(addr: &str, key: [u8; 32], pseudo: &str) -> Result<Option<[u8; 32]>> {
     let (mut chan, got) = Channel::connect(addr, Duration::from_secs(4))?;
@@ -1050,6 +1205,12 @@ struct Worker {
     logs_at: Instant,
     /// (v352) Ce que sait faire le relais connecté (`Response::RelayLevel`, 0 : rien dit).
     relay_level: u32,
+    /// (Dépôt) Clé du compte connecté : elle signe ce qu'il range au dépôt. Et la dernière
+    /// série donnée, par genre (toujours plus grande que la précédente).
+    identity: Option<ed25519_dalek::SigningKey>,
+    depot_serie: [u64; 8],
+    /// (Dépôt) Un compte est connecté sur cette connexion.
+    logged: bool,
     /// (v352) Retour des cartes prises en tâche de fond (`Cmd::MapFetched`), et les cartes
     /// en cours. (Un canal à part : ce fil s'arrête quand le jeu lâche le sien.)
     maps_back: (Sender<Cmd>, Receiver<Cmd>),
@@ -1126,6 +1287,9 @@ impl Worker {
             relay_passeurs: false,
             relay_logs: false,
             relay_level: 0,
+            identity: None,
+            depot_serie: [0; 8],
+            logged: false,
             maps_back: channel(),
             map_jobs: std::collections::HashSet::new(),
             // (Le premier envoi n'attend pas.)
@@ -1669,7 +1833,11 @@ impl Worker {
             Response::RelayLevel { level } => {
                 self.relay_level = level;
                 // (v352) Les cartes que ce jeu sert, pour que les autres les prennent ici.
-                self.announce_maps();
+                // (Dépôt) Une fois connecté seulement : le niveau est dit aussi dès le bonjour,
+                // puis redit à l'entrée du compte.
+                if self.logged {
+                    self.announce_maps();
+                }
                 self.emit(Event::RelayLevel(level));
                 return;
             }
@@ -1995,12 +2163,16 @@ impl Worker {
         } else {
             "minelib"
         };
+        // (Dépôt) « niveau » : ce jeu sait lire le niveau du relais dès le bonjour, avant de
+        // se connecter (`proto::HELLO_WANTS_LEVEL`). Rien n'est annoncé au relais avant.
+        self.logged = false;
         chan.send(&Request::Hello {
             protocol: proto::PROTOCOL,
             client: format!(
-                "{name} {} v{}",
+                "{name} {} v{} {}",
                 env!("CARGO_PKG_VERSION"),
-                GAME_VERSION.load(std::sync::atomic::Ordering::Relaxed)
+                GAME_VERSION.load(std::sync::atomic::Ordering::Relaxed),
+                proto::HELLO_WANTS_LEVEL
             ),
         })?;
         self.emit(Event::Relay {
@@ -2390,14 +2562,16 @@ impl Worker {
                     return Ok(());
                 }
                 let wrong = error_text(ErrorCode::WrongCredentials, "");
-                match self.login(&pseudo, &keys, totp, device) {
+                let first = self.login(&pseudo, &keys, totp, device);
+                match first {
                     // (v344) Sans copie du compte sur ce PC : peut-être un compte qu'un autre
                     // relais garde (celui où il a été créé). Avant, seulement « Pseudo ou mot
                     // de passe incorrect » (26 novembre, l'autre PC de Viendax).
                     Err(e) if e.to_string() == wrong && backup.is_none() => Err(anyhow!(
                         "{wrong} Ou ce relais (« {} ») ne connaît pas ton compte : il est gardé \
                          par le relais où tu l'as créé. Connecte-toi une fois ici depuis un PC \
-                         où le compte est déjà ouvert : il y sera copié.",
+                         où le compte est déjà ouvert : il y sera copié. Ou retrouve-le avec ta \
+                         clé de secours.",
                         self.relay_name
                     )),
                     Err(e) if e.to_string() == wrong && backup.is_some() => {
@@ -2541,6 +2715,12 @@ impl Worker {
             Cmd::TotpConfirm(code) => match self.request(&Request::TotpConfirm { code })? {
                 Response::TotpOn => {
                     self.emit(Event::TotpOn);
+                    // (Secours) La clé de secours vient avec la double authentification.
+                    if self.relay_level >= proto::DEPOT_LEVEL {
+                        if let Err(e) = self.recovery_new(None) {
+                            self.emit(Event::Error(format!("Clé de secours pas créée : {e:#}")));
+                        }
+                    }
                     Ok(())
                 }
                 r => self.unexpected(r),
@@ -2548,10 +2728,34 @@ impl Worker {
             Cmd::TotpDisable(code) => match self.request(&Request::TotpDisable { code })? {
                 Response::TotpOff => {
                     self.emit(Event::TotpOff);
+                    // (Secours) Et elle part avec elle : sa sauvegarde est effacée.
+                    if self.relay_level >= proto::DEPOT_LEVEL {
+                        if let Ok(Response::Recovery { before: Some(b) }) = self.request(&Request::RecoveryClear) {
+                            self.depot_oublie(crate::depot::SECOURS, b);
+                        }
+                    }
                     Ok(())
                 }
                 r => self.unexpected(r),
             },
+            Cmd::RecoveryNew { code } => self.recovery_new(code),
+            Cmd::Recover { key, password } => self.recover(&key.0, &password.0),
+            Cmd::Owner { key, act } => {
+                if self.relay_level < proto::DEPOT_LEVEL {
+                    return Err(anyhow!(
+                        "Ce relais (« {} ») ne connaît pas encore la clé du propriétaire.",
+                        self.relay_name
+                    ));
+                }
+                let (addr, relay, out) = (self.addr.clone(), self.relay_pub, self.out.clone());
+                std::thread::Builder::new()
+                    .name("propriétaire".into())
+                    .spawn(move || {
+                        let e = owner_act(&addr, relay, &key, act).unwrap_or_else(|e| Event::Error(format!("{e:#}")));
+                        let _ = out.send(e);
+                    })?;
+                Ok(())
+            }
             Cmd::Servers(kind) => match self.request(&Request::Servers { kind })? {
                 Response::Servers { list } => {
                     self.emit(Event::Servers(list));
@@ -3048,8 +3252,14 @@ impl Worker {
                 Response::Done => Ok(()),
                 r => self.unexpected(r),
             },
-            Cmd::SkinPut(png) => match self.request(&Request::SkinPut { png })? {
-                Response::Done => Ok(()),
+            Cmd::SkinPut(png) => match self.request(&Request::SkinPut { png: png.clone() })? {
+                Response::Done => {
+                    // (Dépôt) Le dernier skin du compte, gardé aussi hors de ce relais.
+                    if let Err(e) = self.depot_skin(&png) {
+                        log::warn!("dépôt : skin pas rangé ({e:#})");
+                    }
+                    Ok(())
+                }
                 r => self.unexpected(r),
             },
             Cmd::SkinGet(pseudo) => match self.request(&Request::SkinGet { pseudo })? {
@@ -3072,6 +3282,64 @@ impl Worker {
                 }
                 r => self.unexpected(r),
             },
+            Cmd::CertifPlayer { pseudo, on } => {
+                let Some(id) = self.identity.clone().filter(|_| self.logged) else {
+                    return Err(anyhow!("Connecte-toi d'abord."));
+                };
+                if self.relay_level < proto::DEPOT_LEVEL {
+                    return Err(anyhow!(
+                        "Ce relais ne tient pas de dépôt : le droit ne peut pas y être enregistré."
+                    ));
+                }
+                let pubkey = match self.request(&Request::Whois { pseudo: pseudo.clone() })? {
+                    Response::Whois { pubkey: Some(k) } => k,
+                    Response::Whois { pubkey: None } => {
+                        return Err(anyhow!("Joueur « {pseudo} » inconnu de ce relais."));
+                    }
+                    r => return self.unexpected(r),
+                };
+                let me = id.verifying_key().to_bytes();
+                let mut liste = self.depot_droits(&me);
+                liste.retain(|(k, _)| *k != pubkey);
+                if on {
+                    if liste.len() >= 64 {
+                        return Err(anyhow!("Déjà 64 joueurs ont ce droit : retires-en un d'abord."));
+                    }
+                    liste.push((pubkey, pseudo.clone()));
+                }
+                let total = liste.len();
+                self.depot_range(
+                    crate::depot::DROITS,
+                    crate::depot::adresse(crate::depot::DROITS, &me),
+                    crate::depot::cle(crate::depot::DROITS, &me),
+                    &id.to_bytes(),
+                    postcard::to_allocvec(&liste)?,
+                )?;
+                self.emit(Event::CertifPlayer { pseudo, on, total });
+                Ok(())
+            }
+            Cmd::CertifRight => {
+                let mut ok = false;
+                if let Some(id) = self.identity.clone().filter(|_| self.logged) {
+                    if self.relay_level >= proto::DEPOT_LEVEL {
+                        let me = id.verifying_key().to_bytes();
+                        // (Propriétaire) La liste signée par une de ses clés.
+                        for owner in proto::owner_keys() {
+                            ok = ok || self.depot_droits(&owner).iter().any(|(k, _)| *k == me);
+                        }
+                        // (Avant ses clés) Celle du compte `CERTIFIER`.
+                        if !ok && proto::owner_by_pseudo() {
+                            if let Ok(Response::Whois { pubkey: Some(owner) }) = self.request(&Request::Whois {
+                                pseudo: proto::CERTIFIER.to_string(),
+                            }) {
+                                ok = owner != me && self.depot_droits(&owner).iter().any(|(k, _)| *k == me);
+                            }
+                        }
+                    }
+                }
+                self.emit(Event::CertifRight(ok));
+                Ok(())
+            }
             Cmd::MapCertify { sig, on } => match self.request(&Request::MapCertify { sig, on })? {
                 Response::Done => {
                     self.emit(Event::MapCertified { sig, on });
@@ -3085,6 +3353,15 @@ impl Worker {
                 bytes,
                 fps,
             } => {
+                // À un relais qui sait la lire : en écriture compacte (13 à 20 fois moins
+                // d'octets pour une carte importée ; la signature reste celle de la carte).
+                let bytes = if self.relay_level >= proto::MAP_PACKED_LEVEL
+                    && !crate::compact::is_packed(&bytes)
+                {
+                    crate::compact::pack_map(&bytes)
+                } else {
+                    bytes
+                };
                 let total = bytes.len() as u64;
                 let mut offset = 0u64;
                 loop {
@@ -3207,14 +3484,21 @@ impl Worker {
         }
     }
 
-    /// Une carte prise au relais seul, morceau par morceau (`Request::MapGet`).
+    /// Une carte prise au relais seul, morceau par morceau (`Request::MapGet`). D'un relais
+    /// qui la garde en écriture compacte : telle qu'il la garde (`Request::MapGetPacked`).
     fn download_from_relay(&mut self, sig: [u8; 32]) -> Result<()> {
+        let packed = self.relay_level >= proto::MAP_PACKED_LEVEL;
         let mut bytes = Vec::new();
+        let mut size: Option<u64> = None;
+        let mut restarts = 0;
         loop {
-            match self.request(&Request::MapGet {
-                sig,
-                offset: bytes.len() as u64,
-            })? {
+            let offset = bytes.len() as u64;
+            let req = if packed {
+                Request::MapGetPacked { sig, offset }
+            } else {
+                Request::MapGet { sig, offset }
+            };
+            match self.request(&req)? {
                 Response::MapPart {
                     total,
                     data,
@@ -3225,6 +3509,19 @@ impl Worker {
                         self.emit(Event::MapFailed(sig, "carte incomplète".into()));
                         return Ok(());
                     }
+                    // Le relais vient de réécrire sa copie (en compact) : on reprend du
+                    // début, une fois.
+                    if size.is_some_and(|s| s != total) {
+                        restarts += 1;
+                        if restarts > 2 {
+                            self.emit(Event::MapFailed(sig, "carte incomplète".into()));
+                            return Ok(());
+                        }
+                        bytes.clear();
+                        size = None;
+                        continue;
+                    }
+                    size = Some(total);
                     bytes.extend_from_slice(&data);
                     self.emit(Event::MapProgress(
                         sig,
@@ -3232,15 +3529,20 @@ impl Worker {
                         false,
                     ));
                     if bytes.len() as u64 >= total {
-                        if crate::game::signature(&bytes) != sig {
-                            self.emit(Event::MapFailed(sig, "carte altérée".into()));
-                        } else {
-                            // (v352) Ce jeu la sert ensuite aux autres.
-                            if let Some(p) = crate::cartes::get() {
-                                p.keep(sig, &bytes);
-                                self.announce_maps();
+                        // La carte d'origine (celle que le jeu installe) et sa signature.
+                        let map = crate::compact::canonical(bytes.clone(), proto::MAP_MAX)
+                            .filter(|m| crate::game::signature(m) == sig);
+                        match map {
+                            None => self.emit(Event::MapFailed(sig, "carte altérée".into())),
+                            Some(map) => {
+                                // (v352) Ce jeu la sert ensuite aux autres, telle qu'il
+                                // l'a reçue (la même empreinte que le relais).
+                                if let Some(p) = crate::cartes::get() {
+                                    p.keep(sig, &bytes);
+                                    self.announce_maps();
+                                }
+                                self.emit(Event::MapDownloaded { sig, bytes: map });
                             }
-                            self.emit(Event::MapDownloaded { sig, bytes });
                         }
                         return Ok(());
                     }
@@ -3418,6 +3720,267 @@ impl Worker {
         }
     }
 
+    /// (Dépôt) Signe, scelle et range un objet chez le relais, qui le posera aussi dehors.
+    /// Rien si le relais ne tient pas de dépôt, ou si aucun compte n'est connecté.
+    #[allow(clippy::too_many_arguments)]
+    fn depot_range(
+        &mut self,
+        genre: u8,
+        adresse: [u8; 32],
+        cle: [u8; 32],
+        secret_nostr: &[u8],
+        corps: Vec<u8>,
+    ) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        if self.relay_level < proto::DEPOT_LEVEL {
+            return Ok(());
+        }
+        let Some(id) = self.identity.clone() else {
+            return Ok(());
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let g = genre as usize % self.depot_serie.len();
+        let serie = now.max(self.depot_serie[g] + 1);
+        self.depot_serie[g] = serie;
+        let expire = serie + crate::depot::VIE_MAX_S;
+        // Marque du contenu : la même tant que le contenu ne change pas, illisible sans la clé.
+        let mut h = Sha256::new();
+        h.update(cle);
+        h.update(&corps);
+        let marque: [u8; 8] = h.finalize()[..8].try_into().expect("8 octets");
+        let scelle = crate::depot::sceller(&cle, &id, genre, serie, expire, corps)
+            .ok_or_else(|| anyhow!("objet trop gros pour le dépôt"))?;
+        let ev = crate::depot::evenement(
+            &crate::depot::cle_nostr(genre, secret_nostr),
+            &adresse,
+            &scelle,
+            serie,
+            expire,
+        );
+        let evenement = serde_json::to_string(&ev)?;
+        match self.request(&Request::DepotPut { evenement, marque })? {
+            Response::Done => Ok(()),
+            r => self.unexpected(r),
+        }
+    }
+
+    /// (Dépôt) La liste des comptes à qui `owner` a donné le droit de certifier (clé publique
+    /// et pseudo), telle qu'il l'a signée ; vide s'il n'en a rangé aucune.
+    fn depot_droits(&mut self, owner: &[u8; 32]) -> Vec<([u8; 32], String)> {
+        use crate::depot as d;
+        let adresse = d::adresse(d::DROITS, owner);
+        let cle = d::cle(d::DROITS, owner);
+        let Ok(Response::Depot { evenements }) = self.request(&Request::DepotGet { adresse }) else {
+            return Vec::new();
+        };
+        evenements
+            .iter()
+            .find_map(|e| {
+                let ev: crate::nostr::Event = serde_json::from_str(e).ok()?;
+                let f = d::ouvrir(&cle, &d::colis(&ev)?.scelle).ok()?;
+                (f.auteur == *owner && f.genre == d::DROITS)
+                    .then(|| postcard::from_bytes::<Vec<([u8; 32], String)>>(&f.corps).ok())
+                    .flatten()
+            })
+            .unwrap_or_default()
+    }
+
+    /// (Dépôt) Le skin du compte (vide : il n'en a plus), lisible par qui connaît sa clé
+    /// publique, signé par lui.
+    fn depot_skin(&mut self, png: &[u8]) -> Result<()> {
+        let Some(id) = self.identity.clone() else {
+            return Ok(());
+        };
+        let pk = id.verifying_key().to_bytes();
+        self.depot_range(
+            crate::depot::SKIN,
+            crate::depot::adresse(crate::depot::SKIN, &pk),
+            crate::depot::cle(crate::depot::SKIN, &pk),
+            &id.to_bytes(),
+            png.to_vec(),
+        )
+    }
+
+    /// (Dépôt) Efface du dépôt (ici et dehors) l'objet de ce genre que ce compte a rangé à
+    /// cette adresse : la demande d'effacement est signée par la même clé que l'objet.
+    fn depot_oublie(&mut self, genre: u8, adresse: [u8; 32]) {
+        let Some(id) = self.identity.clone() else {
+            return;
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let del = crate::nostr::deletion(&crate::depot::cle_nostr(genre, &id.to_bytes()), now, &[crypto::hex(&adresse)]);
+        let effacement = serde_json::to_string(&del).unwrap_or_default();
+        if let Err(e) = self.request(&Request::DepotForget { adresse, effacement }) {
+            log::warn!("dépôt : objet pas effacé ({e:#})");
+        }
+    }
+
+    /// (Secours) Nouvelle clé de secours : la sauvegarde de secours (pseudo et clé du compte)
+    /// est rangée au dépôt sous l'adresse et la clé qu'on tire de la clé de secours, puis le
+    /// relais apprend la clé publique qu'on en tire ; la sauvegarde d'avant est effacée.
+    fn recovery_new(&mut self, code: Option<u32>) -> Result<()> {
+        let Some(id) = self.identity.clone().filter(|_| self.logged) else {
+            return Err(anyhow!("Connecte-toi d'abord."));
+        };
+        if self.relay_level < proto::DEPOT_LEVEL {
+            return Err(anyhow!(
+                "Ce relais (« {} ») ne connaît pas encore les clés de secours.",
+                self.relay_name
+            ));
+        }
+        let k = crate::secours::Secours::nouvelle();
+        let corps = postcard::to_allocvec(&crate::secours::Sauvegarde {
+            pseudo: self.pseudo.clone(),
+            graine: id.to_bytes(),
+        })?;
+        let adresse = k.adresse();
+        self.depot_range(crate::depot::SECOURS, adresse, k.cle(), &id.to_bytes(), corps)?;
+        let key = k.signature().verifying_key().to_bytes();
+        let before = match self.request(&Request::RecoverySet { key, adresse, code }) {
+            Ok(Response::Recovery { before }) => before,
+            Ok(r) => {
+                self.depot_oublie(crate::depot::SECOURS, adresse);
+                return self.unexpected(r);
+            }
+            Err(e) => {
+                self.depot_oublie(crate::depot::SECOURS, adresse);
+                return Err(e);
+            }
+        };
+        if let Some(b) = before.filter(|b| *b != adresse) {
+            self.depot_oublie(crate::depot::SECOURS, b);
+        }
+        log::info!("nouvelle clé de secours pour le compte « {} »", self.pseudo);
+        self.emit(Event::RecoveryKey(Secret(k.texte())));
+        Ok(())
+    }
+
+    /// (Secours) La sauvegarde de secours que cette clé ouvre, par ce relais (qui va la
+    /// chercher dehors s'il ne l'a pas : on redemande pendant une dizaine de secondes). La
+    /// plus récente, si elle est bien signée par la clé qu'elle contient.
+    fn secours_cherche(&mut self, k: &crate::secours::Secours) -> Option<crate::secours::Sauvegarde> {
+        let (adresse, cle) = (k.adresse(), k.cle());
+        for essai in 0..6 {
+            let Ok(Response::Depot { evenements }) = self.request(&Request::DepotGet { adresse }) else {
+                return None;
+            };
+            let mut best: Option<(u64, crate::secours::Sauvegarde)> = None;
+            for e in &evenements {
+                let Ok(ev) = serde_json::from_str::<crate::nostr::Event>(e) else {
+                    continue;
+                };
+                let Some(f) = crate::depot::colis(&ev).and_then(|c| crate::depot::ouvrir(&cle, &c.scelle).ok()) else {
+                    continue;
+                };
+                let Ok(s) = postcard::from_bytes::<crate::secours::Sauvegarde>(&f.corps) else {
+                    continue;
+                };
+                let pk = ed25519_dalek::SigningKey::from_bytes(&s.graine).verifying_key().to_bytes();
+                if f.genre == crate::depot::SECOURS && pk == f.auteur && best.as_ref().is_none_or(|b| f.serie > b.0) {
+                    best = Some((f.serie, s));
+                }
+            }
+            if let Some((_, s)) = best {
+                return Some(s);
+            }
+            if essai == 0 {
+                self.emit(Event::Progress("Recherche de la sauvegarde de secours…"));
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        None
+    }
+
+    /// (Secours) Retrouver son compte avec sa clé de secours : sa sauvegarde donne son pseudo
+    /// et sa clé. Sur un relais qui ne le connaît pas, il y est inscrit avec cette clé et ce
+    /// mot de passe ; sur un relais qui le connaît et sait sa clé de secours, il y prend ce
+    /// mot de passe (`Request::AccountRecover`). Puis connexion.
+    fn recover(&mut self, key: &str, password: &str) -> Result<()> {
+        let Some(k) = crate::secours::Secours::lire(key) else {
+            return Err(anyhow!("Clé de secours illisible : il faut ses 24 signes (six groupes de quatre)."));
+        };
+        if !proto::valid_password(password) {
+            return Err(anyhow!(error_text(ErrorCode::BadPassword, "")));
+        }
+        self.chan = None;
+        self.connect()?;
+        // (Le niveau du relais arrive avec son bonjour : un aller-retour pour le lire.)
+        let _ = self.request(&Request::Ping);
+        if self.relay_level < proto::DEPOT_LEVEL {
+            return Err(anyhow!(
+                "Ce relais (« {} ») ne connaît pas encore les clés de secours.",
+                self.relay_name
+            ));
+        }
+        let Some(s) = self.secours_cherche(&k) else {
+            return Err(anyhow!(
+                "Aucune sauvegarde trouvée pour cette clé de secours. Une clé remplacée par une \
+                 nouvelle ne sert plus."
+            ));
+        };
+        let id = ed25519_dalek::SigningKey::from_bytes(&s.graine);
+        let pubkey = id.verifying_key().to_bytes();
+        self.emit(Event::Progress("Création des clés du compte…"));
+        let keys = crypto::derive(&s.pseudo, password)?;
+        let vault = crypto::seal_identity(&keys, &id);
+        let reset = match self.request(&Request::Whois { pseudo: s.pseudo.clone() })? {
+            Response::Whois { pubkey: None } => {
+                self.emit(Event::Progress("Preuve de travail…"));
+                let pow = crypto::pow_solve(&s.pseudo, &pubkey, self.pow_bits);
+                match self.request(&Request::Register {
+                    pseudo: s.pseudo.clone(),
+                    pubkey,
+                    auth: keys.auth,
+                    vault,
+                    pow,
+                })? {
+                    Response::Registered { .. } => false,
+                    r => return self.unexpected(r),
+                }
+            }
+            Response::Whois { pubkey: Some(pk) } if pk == pubkey => {
+                use ed25519_dalek::Signer;
+                let when = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                let signed = proto::recovery_signed(&self.relay_pub, &s.pseudo, &keys.auth, &vault, when);
+                let proof = k.signature().sign(&signed).to_bytes().to_vec();
+                match self.request(&Request::AccountRecover {
+                    pseudo: s.pseudo.clone(),
+                    auth: keys.auth,
+                    vault,
+                    when,
+                    proof,
+                })? {
+                    Response::Recovered => true,
+                    r => return self.unexpected(r),
+                }
+            }
+            Response::Whois { .. } => {
+                return Err(anyhow!(
+                    "Sur ce relais, le pseudo « {} » est à un autre compte : ta clé de secours ne \
+                     peut pas t'y connecter.",
+                    s.pseudo
+                ))
+            }
+            r => return self.unexpected(r),
+        };
+        log::info!(
+            "compte « {} » retrouvé par sa clé de secours sur le relais « {} »",
+            s.pseudo,
+            self.relay_name
+        );
+        self.emit(Event::Recovered {
+            pseudo: s.pseudo.clone(),
+            reset,
+        });
+        self.login(&s.pseudo, &keys, None, None)
+    }
+
     fn unexpected(&self, r: Response) -> Result<()> {
         match r {
             Response::Error { code, message } => Err(anyhow!(error_text(code, &message))),
@@ -3471,6 +4034,8 @@ impl Worker {
             Response::Welcome { pseudo, totp } => {
                 self.pseudo = pseudo.clone();
                 self.welcome_totp = Some(totp);
+                self.identity = Some(id.clone());
+                self.logged = true;
                 self.emit(Event::Identity(id.clone()));
                 if let Some(c) = &self.chan {
                     self.emit(Event::Link(c.pusher()));

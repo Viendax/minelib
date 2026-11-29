@@ -125,7 +125,7 @@ pub struct NetPlayer {
     pub pseudo: String,
     pub pos: [f32; 3],
     /// (v333) Sur le fil comme dans `Pose` : les angles en 65536e de tour, l'accroupi et la
-    /// vitesse sur un octet (16 octets de moins par joueur, 64 fois par seconde).
+    /// vitesse sur un octet (16 octets de moins par joueur, 128 fois par seconde).
     /// (v334) Le cap sur 2 octets fixes.
     #[serde(with = "turn16fixed")]
     pub yaw: f32,
@@ -627,6 +627,16 @@ pub enum ToHost {
         moves: u32,
         snap: u32,
     },
+    /// Réserve du quota TURN : mesure de l'aller-retour par le relais, deux fois par
+    /// seconde. L'hôte renvoie `n` tel quel, par le relais (`ToPeer::RelayPong`). `ms` : la
+    /// dernière valeur du joueur (0 : aucune encore), que l'hôte donne à sa voie rapide ;
+    /// `turn` : le lien du joueur avec le relais passe lui-même par TURN. Hors des règles :
+    /// le vérificateur n'a rien à rejouer. Un hôte d'avant ne répond pas : rien ne change.
+    RelayPing {
+        n: u16,
+        ms: u16,
+        turn: bool,
+    },
 }
 
 /// Messages d'un monde de construction en ligne (passent par les zones du relais).
@@ -1036,8 +1046,8 @@ pub enum ToPeer {
         players: Vec<NetPlayer>,
         hud: MatchHud,
     },
-    /// Entre deux `Snapshot` (envoyés 64 fois par seconde) : seulement ce qui bouge, à
-    /// chaque pas (256 fois par seconde).
+    /// Entre deux `Snapshot` (envoyés 128 fois par seconde) : seulement ce qui bouge, aux
+    /// pas qui restent (128 fois par seconde).
     Moves {
         tick: u32,
         ack: u32,
@@ -1170,6 +1180,16 @@ pub enum ToPeer {
     FastSnapDelta {
         base: u32,
         data: Vec<u8>,
+    },
+    /// Réponse à `ToHost::RelayPing`, par le relais. `turn` : le lien de l'hôte avec le
+    /// relais passe par TURN. `host_ms` : l'aller-retour de l'hôte jusqu'au relais, mesuré par
+    /// le fil réseau de son jeu (0 : pas encore). Le joueur y ajoute le sien : c'est
+    /// l'aller-retour par le relais sans le temps de traitement des deux jeux (jusqu'à une
+    /// image de chaque côté, qui faisait voir à 120 ms un lien de 90).
+    RelayPong {
+        n: u16,
+        turn: bool,
+        host_ms: u16,
     },
 }
 
@@ -1962,7 +1982,7 @@ mod tests {
 
     /// (v337) Différences sur le chemin du relais : sur une partie simulée à 10 où tout le
     /// monde court et tourne sans arrêt (le pire cas), au palier de 64 mises à jour par
-    /// seconde (un état complet tous les 16 pas, des positions tous les 4), chaque message
+    /// seconde (un état complet tous les 8 pas, des positions entre eux), chaque message
     /// refait à partir de la différence est exactement celui qui serait parti entier, même
     /// quand des joueurs disparaissent de la vue et reviennent, changent de pseudo, d'arme ou
     /// meurent. Et ce que ça pèse, par joueur et par seconde, en-têtes du relais compris.
@@ -1972,13 +1992,15 @@ mod tests {
         let (mut full, mut sent) = (0usize, 0usize);
         let (mut msgs, mut moves_n, mut snaps_n) = (0usize, 0usize, 0usize);
         let mut bases: [Option<(u32, ToPeer)>; 2] = [None, None];
+        // Par genre (positions, états) : octets entiers, octets par différence.
+        let mut by = [(0usize, 0usize); 2];
         let wire = |m: &ToPeer| decode::<ToPeer>(&encode(m)).unwrap();
         for tick in 0u32..256 * 8 {
             run.step(tick);
             if tick % 4 != 0 {
                 continue;
             }
-            let msg = run.msg(tick, tick % 16 == 0);
+            let msg = run.msg(tick, tick % 8 == 0);
             let k = usize::from(matches!(msg, ToPeer::Snapshot { .. }));
             let whole = encode(&msg).len();
             let back = match &bases[k] {
@@ -1989,6 +2011,8 @@ mod tests {
                     assert_eq!(encode(&got), encode(&msg), "pas {tick}");
                     full += whole;
                     sent += wire_d.len();
+                    by[k].0 += whole;
+                    by[k].1 += wire_d.len();
                     msgs += 1;
                     if k == 0 {
                         moves_n += 1;
@@ -2016,7 +2040,7 @@ mod tests {
             data.push(7);
             assert!(undelta(&b, &ToPeer::MovesDelta { base, data }).is_none());
         }
-        // Par seconde, au palier de 64 : 48 positions et 16 états complets, chacun avec
+        // Par seconde, au palier de 64 : 32 positions et 32 états complets, chacun avec
         // l'en-tête du relais (trame, chiffrement, demande : 25 octets).
         let per = |n: usize, total: usize| total as f32 / n as f32;
         let avg_sent = per(msgs, sent);
@@ -2025,9 +2049,14 @@ mod tests {
         eprintln!(
             "DIFFÉRENCES : {moves_n} positions et {snaps_n} états, {avg_sent:.0} octets en \
              moyenne au lieu de {avg_full:.0} ; à 64 par seconde, {rate:.1} Ko/s par joueur \
-             ({:.1} avant), {:.0} Ko/s pour 9",
+             ({:.1} avant), {:.0} Ko/s pour 9 ; positions {:.0} octets ({:.0} entières), \
+             états {:.0} ({:.0} entiers)",
             64.0 * (avg_full + 25.0) / 1024.0,
-            rate * 9.0
+            rate * 9.0,
+            per(moves_n, by[0].1),
+            per(moves_n, by[0].0),
+            per(snaps_n, by[1].1),
+            per(snaps_n, by[1].0)
         );
         assert!(avg_sent < avg_full * 0.55, "{avg_sent} pour {avg_full}");
     }

@@ -283,10 +283,24 @@ pub const FORWARDER: &str = "forwarder";
 
 /// (v340) Formes de /fps montrées seulement au compte qui certifie les cartes
 /// (`proto::CERTIFIER`) : pour les autres, elles n'existent pas.
-pub const CERTIFIER_FORMS: &[(&str, &str)] = &[(
-    "/fps certif true|false",
-    "certifie la carte de ce monde : en tête de la liste FPS de tous (ou plus)",
-)];
+pub const CERTIFIER_FORMS: &[(&str, &str)] = &[
+    (
+        "/fps certif true|false",
+        "certifie la carte de ce monde : en tête de la liste FPS de tous (ou plus)",
+    ),
+    (
+        "/fps certifplayer <pseudo> [off]",
+        "donne à ce joueur (ou lui retire) le droit de certifier les cartes à ta place",
+    ),
+];
+
+/// (Dépôt) Ce compte a reçu du compte `proto::CERTIFIER` le droit de certifier les cartes
+/// (`/fps certifplayer`) : il voit `/fps certif`, et rien d'autre de ce qui est réservé.
+pub static DELEGATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn delegate() -> bool {
+    DELEGATE.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Lignes de l'aide pour la saisie `input` (qui commence par « / »), au plus `max` ;
 /// `state` : ce qui est enregistré pour une commande (par son premier nom) ; (v340)
@@ -323,6 +337,8 @@ pub fn lines(
         out.push((format!("/{} : {}", h.names[0], h.what), TITLE));
         let extra: &[(&str, &str)] = if certifier && h.names[0] == "fps" {
             CERTIFIER_FORMS
+        } else if delegate() && h.names[0] == "fps" {
+            &CERTIFIER_FORMS[..1]
         } else {
             &[]
         };

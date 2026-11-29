@@ -37,9 +37,11 @@ pub(crate) static TURN_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(test)]
 static FAST_PACKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
-/// Un état envoyé aux invités tous les 4 pas (64 fois par seconde).
-const SNAPSHOT_EVERY: u32 = 4;
-/// Entre deux états complets, les positions partent à chaque pas (256 par seconde).
+/// Un état envoyé aux invités tous les 2 pas (128 fois par seconde ; 64 jusqu'à la v352).
+/// Par TURN, où l'hôte n'envoie qu'un pas sur deux (`TURN_EVERY`), cela fait 64 (32 avant).
+const SNAPSHOT_EVERY: u32 = 2;
+/// Entre deux états complets, les positions partent à chaque pas (un pas sur deux : 128
+/// par seconde).
 const MOVES_EVERY: u32 = 1;
 /// Tableau des scores : toutes les demi-secondes.
 const SCOREBOARD_EVERY: u32 = 128;
@@ -50,10 +52,10 @@ const FAST_INPUTS: usize = 8;
 /// quota du mois, et un serveur TURN perd bien moins de paquets qu'un passeur chez un
 /// particulier (ce qui manque arrive de toute façon par le relais).
 const FAST_INPUTS_TURN: usize = 4;
-/// (v331) Voie rapide en bon état vers un joueur : les états complets (64 par seconde) lui
-/// arrivent par elle ; par le relais, plus qu'un sur quatre (`RELAY_SNAPSHOT_EVERY` pas),
+/// (v331) Voie rapide en bon état vers un joueur : les états complets (128 par seconde) lui
+/// arrivent par elle ; par le relais, plus qu'un sur huit (`RELAY_SNAPSHOT_EVERY` pas),
 /// de quoi garder une référence sûre et comparer les deux chemins (`Guest::fast_vote`).
-/// Le relais en porte quatre fois moins, et le serveur TURN aussi quand ses liens passent
+/// Le relais en porte huit fois moins, et le serveur TURN aussi quand ses liens passent
 /// par lui.
 const RELAY_SNAPSHOT_EVERY: u32 = 16;
 /// (v333) Les mêmes quand la voie rapide passe par TURN : un sur seize (4 par seconde). Ses
@@ -78,7 +80,7 @@ const LOW_RATE_FOR: f32 = 60.0;
 const STARVED_PERCENT: u32 = 55;
 const LOW_RATE_HOLD_MAX: f32 = 600.0;
 /// (v336) Paliers sous 64 : 32 puis 16 mises à jour par seconde (une tous les 8 ou 16 pas,
-/// états complets à 8 puis 4 par seconde). Pour le pire chemin : sans TURN ni passeur, tout
+/// états complets à 16 puis 8 par seconde). Pour le pire chemin : sans TURN ni passeur, tout
 /// ce que l'hôte envoie passe par sa seule connexion aux serveurs relais d'iroh (environ
 /// 120 Ko/s mesurés ; 3 joueurs à 128 par seconde la saturent) ; 9 joueurs à 64 par seconde
 /// en demandent environ 150. Sans ces
@@ -105,9 +107,45 @@ const DELTA_BASE_AGE: u32 = 32;
 const TURN_EVERY: u8 = 2;
 /// (v334) Pas de jeu au moins entre deux paquets d'entrées par TURN (2 : 128 par seconde).
 const TURN_INPUTS_GAP: f32 = 2.0;
+/// Réserve du quota TURN : l'invité mesure l'aller-retour avec l'hôte par le relais tous
+/// les… (`ToHost::RelayPing`). La voie rapide ne prend le chemin par TURN que si cette
+/// valeur (et celle des passeurs) dépasse 120 ms, et ne le rend que sous 100 ms
+/// (`minelib_net::fast`).
+const RELAY_PING_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
+/// Ce qu'une mesure par le relais peut attendre dans les deux jeux sans que ce soit du réseau :
+/// le message est lu à l'image suivante de l'hôte, sa réponse à l'image suivante du joueur
+/// (une trentaine de millisecondes à 60 images par seconde, 50 à 40). Une mesure qui tarde ne
+/// compte comme un relais qui cale qu'au-delà.
+const RELAY_WAIT_SLACK_MS: f32 = 50.0;
+
+/// L'aller-retour avec l'hôte par le relais, réseau seul : l'aller-retour du joueur jusqu'au
+/// relais plus celui de l'hôte (`host_ms`), chacun mesuré par le fil réseau de son jeu, hors
+/// des images. `elapsed_ms` : ce qu'a mis le message de mesure lui-même, traitement des deux
+/// jeux compris. Avant, c'était la valeur retenue : un lien de 90 ms pouvait être vu à 120 et
+/// partir sur TURN.
+///
+/// Le message de mesure borne la somme des deux côtés : elle ne peut pas dépasser ce qu'il a
+/// mis, ni être plus de `RELAY_WAIT_SLACK_MS` en dessous (le temps que les deux jeux peuvent
+/// y avoir ajouté). Les allers-retours des fils réseau ne sont refaits que toutes les deux
+/// secondes : un relais qui cale d'un coup se voit ainsi tout de suite, comme avant, sans
+/// attendre qu'ils le disent. Tant que l'un des deux manque (hôte d'avant, première
+/// seconde), la valeur est celle du message, comme avant.
+fn relay_path_ms(mine: Option<f32>, host_ms: u16, elapsed_ms: f32) -> f32 {
+    match mine {
+        Some(a) if host_ms != 0 => {
+            let low = (elapsed_ms - RELAY_WAIT_SLACK_MS).max(0.0);
+            (a + f32::from(host_ms)).clamp(low, elapsed_ms.max(low))
+        }
+        _ => elapsed_ms,
+    }
+}
 /// Voie rapide : messages venus des passeurs que l'invité regarde avant de dire s'il
 /// reçoit plus vite par eux ou par le relais (`Guest::fast_vote`).
 const FAST_VOTES: u8 = 32;
+/// Voie rapide : pas, juste avant un état complet venu par le relais, dont les positions
+/// votent. Fixe : la fenêtre ne suit plus `SNAPSHOT_EVERY` (passé à 2, il n'en laisserait
+/// qu'un, impair, donc aucun par TURN où seuls les pas pairs partent).
+const VOTE_STEPS: u32 = 3;
 /// Voie rapide : à un joueur qui reçoit plus vite par le relais, une sonde par les
 /// passeurs tous les tant de pas (16 par seconde), pour savoir quand ce n'est plus vrai.
 const FAST_PING_EVERY: u32 = 16;
@@ -317,12 +355,41 @@ pub struct NadeOut {
     pub fires: Vec<(Vec3, u64)>,
 }
 
+/// Entrées en avance gardées pour un joueur, et écart au plus avec le dernier pas qu'on a
+/// (2 secondes de jeu).
+const AHEAD_MAX: usize = 512;
+
+impl Remote {
+    /// Les entrées gardées en avance qui suivent maintenant le dernier pas qu'on a passent
+    /// dans la file, dans l'ordre ; celles qu'il a dépassées sont jetées.
+    fn take_ahead(&mut self) {
+        loop {
+            let top = self.queue.back().map_or(self.ack, |q| q.0);
+            while self.ahead.first_key_value().is_some_and(|(s, _)| *s <= top) {
+                self.ahead.pop_first();
+            }
+            if self.queue.len() >= 512 {
+                return;
+            }
+            let Some((n, weapon)) = self.ahead.remove(&top.wrapping_add(1)) else {
+                return;
+            };
+            self.queue.push_back((top.wrapping_add(1), n));
+            self.weapon = weapon;
+        }
+    }
+}
+
 struct Remote {
     pseudo: String,
     /// Lobby (0 : seul).
     party: u64,
     player: Player,
     queue: VecDeque<(u32, NetInput)>,
+    /// Entrées venues par la voie rapide en avance sur un trou (les pas d'avant arrivent
+    /// encore par le relais) : gardées, et prises dès qu'elles suivent le dernier pas qu'on
+    /// a (`take_ahead`). `AHEAD_MAX` au plus.
+    ahead: BTreeMap<u32, (NetInput, u8)>,
     ack: u32,
     weapon: u8,
     ready: bool,
@@ -1560,6 +1627,9 @@ pub struct Host {
     /// (v165) Ping de chaque joueur (ms), qu'il mesure et envoie : montré dans le tableau
     /// des scores, hors des règles (le vérificateur n'a pas à le rejouer).
     pings: HashMap<u64, u16>,
+    /// Réserve du quota TURN : l'aller-retour par le relais dit par chaque joueur
+    /// (`ToHost::RelayPing` ; `None` : ce chemin passe lui-même par TURN).
+    relay_ms: HashMap<u64, Option<f32>>,
     /// Bruits de pas et de réception, par joueur.
     strides: HashMap<u64, Stride>,
     /// Blessés par une chute à cette image (cri de douleur, entendu de tous).
@@ -1710,6 +1780,14 @@ pub struct Guest {
     sent: VecDeque<(u32, std::time::Instant)>,
     ping: Option<f32>,
     ping_timer: f32,
+    /// Réserve du quota TURN : mesures par le relais parties et pas encore revenues
+    /// (numéro, quand), la valeur lissée (ms), la dernière fois qu'une mesure est partie,
+    /// et si notre lien ou celui de l'hôte avec le relais passe lui-même par TURN.
+    relay_probes: VecDeque<(u16, std::time::Instant)>,
+    relay_ms: Option<f32>,
+    relay_at: Option<std::time::Instant>,
+    relay_n: u16,
+    relay_turn: (bool, bool),
     /// (v333) Pseudos des joueurs : l'hôte ne les redit plus une fois qu'on les a.
     pseudos: HashMap<u64, String>,
     /// (v334) Dernier état complet connu de chaque joueur (même caché depuis) : des
@@ -2036,6 +2114,7 @@ impl NetGame {
             local_blind: false,
             local_carry: 250,
             pings: HashMap::new(),
+            relay_ms: HashMap::new(),
             strides: HashMap::new(),
             pains: Vec::new(),
             kill_flags: 0,
@@ -2519,6 +2598,11 @@ impl NetGame {
             sent: VecDeque::new(),
             ping: None,
             ping_timer: 1.0,
+            relay_probes: VecDeque::new(),
+            relay_ms: None,
+            relay_at: None,
+            relay_n: 0,
+            relay_turn: (false, false),
             pseudos: HashMap::new(),
             known: HashMap::new(),
             ping_best: None,
@@ -2691,6 +2775,12 @@ impl NetGame {
             NetGame::Host(h) => {
                 h.fast = end;
                 h.fast_marks.clear();
+                // Réserve du quota TURN : ce que les joueurs ont déjà dit du relais.
+                if let Some(f) = &h.fast {
+                    for (peer, other) in &h.relay_ms {
+                        f.set_other_ms(*peer, *other);
+                    }
+                }
             }
             NetGame::Guest(g) => {
                 // Nouvelles routes, nouveaux passeurs : l'avis repart de zéro.
@@ -2698,6 +2788,7 @@ impl NetGame {
                 g.fast_votes = 0;
                 g.fast_late = 0;
                 g.fast_slow = false;
+                g.tell_reserve();
             }
         }
     }
@@ -2732,6 +2823,19 @@ impl NetGame {
         }
     }
 
+    /// Un chemin de la voie rapide répond, même tenu en réserve (le chemin par TURN quand
+    /// le relais est rapide).
+    #[cfg(test)]
+    pub fn fast_ready(&self) -> bool {
+        match self {
+            NetGame::Host(h) => h
+                .fast
+                .as_ref()
+                .is_some_and(|f| h.peers.keys().any(|p| f.ready(*p))),
+            NetGame::Guest(g) => g.fast.as_ref().is_some_and(|f| f.ready(0)),
+        }
+    }
+
     /// Lobby de l'hôte lui-même (ses amis le rejoindront dans son équipe).
     pub fn set_own_party(&mut self, party: u64) {
         if let NetGame::Host(h) = self {
@@ -2759,6 +2863,7 @@ impl NetGame {
                     pseudo: pseudo.clone(),
                     player,
                     queue: VecDeque::new(),
+                    ahead: BTreeMap::new(),
                     ack: 0,
                     weapon: 255,
                     ready: false,
@@ -3024,6 +3129,8 @@ impl NetGame {
                     g.fast_inputs(weapon);
                 }
                 g.count_stall(dt);
+                // Réserve du quota TURN : ce que vaut le chemin du relais.
+                g.relay_probe();
                 // (v165) Son ping, dit à l'hôte chaque seconde (tableau des scores).
                 g.ping_timer -= dt;
                 g.rate.1 += dt;
@@ -3251,6 +3358,7 @@ impl NetGame {
                     pseudo: p.clone(),
                     player,
                     queue: VecDeque::new(),
+                    ahead: BTreeMap::new(),
                     ack: 0,
                     weapon: state.map_or(255, |q| q.3),
                     ready: false,
@@ -3285,6 +3393,7 @@ impl NetGame {
             local_blind: false,
             local_carry: 250,
             pings: HashMap::new(),
+            relay_ms: HashMap::new(),
             strides: HashMap::new(),
             pains: Vec::new(),
             kill_flags: 0,
@@ -3559,6 +3668,7 @@ impl Host {
                 pseudo: pseudo.clone(),
                 player: Player::new(self.spawn),
                 queue: VecDeque::new(),
+                ahead: BTreeMap::new(),
                 ack: 0,
                 weapon: 255,
                 ready: true,
@@ -4513,11 +4623,17 @@ impl Host {
                             r.queue.push_back((seq, n));
                         }
                     }
+                    // Le relais vient de combler un trou : la suite attendait peut-être.
+                    r.take_ahead();
                 }
             }
             // Par la voie rapide : seulement le pas qui suit exactement le dernier qu'on a.
             // Jamais de trou (ce qui manque arrive par le relais, dans l'ordre), jamais de
             // doublon : l'hôte joue exactement les mêmes entrées qu'avant, plus tôt.
+            // Un pas en avance sur un trou est gardé (`Remote::ahead`) : quand la voie
+            // rapide s'ouvre alors que le relais traîne déjà (réserve du quota TURN), la
+            // suite est là dès que le relais a comblé le trou, au lieu de rester à jamais
+            // en retard du retard du relais.
             ToHost::InputsFast {
                 first_seq,
                 inputs,
@@ -4530,8 +4646,14 @@ impl Host {
                         if seq == top.wrapping_add(1) && r.queue.len() < 512 {
                             r.queue.push_back((seq, n));
                             r.weapon = weapon;
+                        } else if seq > top
+                            && seq - top <= AHEAD_MAX as u32
+                            && r.ahead.len() < AHEAD_MAX
+                        {
+                            r.ahead.entry(seq).or_insert((n, weapon));
                         }
                     }
+                    r.take_ahead();
                 }
             }
             msg @ ToHost::Fire { .. } => out.extend(self.request(peer, msg, world)),
@@ -4618,6 +4740,27 @@ impl Host {
             // (Hors des règles : rien que le vérificateur ait à rejouer.)
             ToHost::Ping(ms) => {
                 self.pings.insert(peer, ms);
+            }
+            // Réserve du quota TURN : la mesure revient telle quelle, par le relais ; ce que
+            // vaut ce chemin pour ce joueur est dit à la voie rapide (rien s'il passe
+            // lui-même par TURN, d'un côté ou de l'autre). Hors des règles.
+            ToHost::RelayPing { n, ms, turn } => {
+                let mine = crate::account::world_link_turn();
+                let host_ms = crate::account::world_rtt()
+                    .map_or(0, |ms| ms.round().clamp(1.0, 9999.0) as u16);
+                self.send_to(
+                    peer,
+                    &ToPeer::RelayPong {
+                        n,
+                        turn: mine,
+                        host_ms,
+                    },
+                );
+                let other = (ms != 0 && !turn && !mine).then_some(f32::from(ms));
+                self.relay_ms.insert(peer, other);
+                if let Some(f) = &self.fast {
+                    f.set_other_ms(peer, other);
+                }
             }
             // (v333) Son lien ne suit pas (ou de nouveau) : une mise à jour de positions
             // tous les `every` pas (1, 2 ou 4 : les états complets seuls).
@@ -4944,7 +5087,7 @@ impl Host {
             }
             // (v333) Lien qui ne suit pas : une mise à jour tous les `every` pas (128 par
             // seconde, ou 64). (v334) Par la voie rapide aussi, et 128 au plus quand elle
-            // passe par TURN. Les états complets suivent : un sur `every` (64, 32 ou 16 par
+            // passe par TURN. Les états complets suivent : un sur `every` (128, 64 ou 32 par
             // seconde), des positions entre eux.
             let turn = self.fast.as_ref().is_some_and(|f| f.on_turn(id));
             let every =
@@ -5044,7 +5187,7 @@ impl Host {
                 .as_ref()
                 .is_some_and(|f| f.send_one(id, &self.fast_bytes(id, self.tick, &state)));
             // (v331) Parti par la voie rapide (elle est ouverte, et pas plus lente que le
-            // relais) : par le relais, seulement un sur quatre. (v333) Un sur seize quand
+            // relais) : par le relais, seulement un sur huit. (v333) Un sur seize quand
             // elle passe par TURN.
             let every = if self.fast.as_ref().is_some_and(|f| f.on_turn(id)) {
                 RELAY_SNAPSHOT_EVERY_TURN
@@ -5176,6 +5319,80 @@ impl Host {
 }
 
 impl Guest {
+    /// Réserve du quota TURN : ce que vaut en ce moment l'aller-retour avec l'hôte par le
+    /// relais (ms). La valeur lissée ; ou plus, quand une mesure tarde : un relais qui cale
+    /// se voit avant que sa réponse n'arrive. `None` tant que rien n'est revenu.
+    fn relay_now(&self) -> Option<f32> {
+        let ms = self.relay_ms?;
+        let waiting = self
+            .relay_probes
+            .front()
+            .map_or(0.0, |(_, t)| t.elapsed().as_secs_f32() * 1000.0);
+        // (Une réponse peut attendre une image dans chacun des deux jeux avant d'être lue : ce
+        // temps-là n'est pas du réseau.)
+        Some(ms.max(waiting - RELAY_WAIT_SLACK_MS))
+    }
+
+    /// Réserve du quota TURN : une mesure par le relais tous les `RELAY_PING_EVERY`, et à
+    /// chaque image la voie rapide apprend ce que vaut ce chemin.
+    fn relay_probe(&mut self) {
+        let now = std::time::Instant::now();
+        if self
+            .relay_at
+            .is_none_or(|t| now.duration_since(t) >= RELAY_PING_EVERY)
+        {
+            self.relay_at = Some(now);
+            self.relay_turn.0 = crate::account::world_link_turn();
+            self.relay_n = self.relay_n.wrapping_add(1);
+            self.relay_probes.push_back((self.relay_n, now));
+            if self.relay_probes.len() > 8 {
+                self.relay_probes.pop_front();
+            }
+            let ms = self
+                .relay_now()
+                .map_or(0, |ms| ms.round().clamp(1.0, 9999.0) as u16);
+            self.to_host(&ToHost::RelayPing {
+                n: self.relay_n,
+                ms,
+                turn: self.relay_turn.0,
+            });
+        }
+        self.tell_reserve();
+    }
+
+    /// La réponse de l'hôte à la mesure `n`.
+    fn relay_pong(&mut self, n: u16, turn: bool, host_ms: u16) {
+        self.relay_turn.1 = turn;
+        let Some(i) = self.relay_probes.iter().position(|(k, _)| *k == n) else {
+            return;
+        };
+        let elapsed = self.relay_probes[i].1.elapsed().as_secs_f32() * 1000.0;
+        self.relay_probes.drain(..=i);
+        let ms = relay_path_ms(crate::account::world_rtt(), host_ms, elapsed);
+        // Une mesure plus longue compte tout de suite (un relais qui cale ne se discute
+        // pas) ; plus courte, elle ne fait baisser la valeur que peu à peu : TURN n'est
+        // rendu qu'après plusieurs bonnes mesures de suite, pas sur une seule.
+        self.relay_ms = Some(match self.relay_ms {
+            Some(r) if ms < r => r * 0.75 + ms * 0.25,
+            _ => ms,
+        });
+        self.tell_reserve();
+    }
+
+    /// Dit à la voie rapide ce que vaut le chemin du relais. Rien quand ce chemin passe
+    /// lui-même par TURN (le nôtre, ou celui de l'hôte) : le chemin direct par TURN coûte
+    /// alors moins au quota (deux passages au lieu de quatre).
+    fn tell_reserve(&self) {
+        if let Some(f) = &self.fast {
+            let other = if self.relay_turn.0 || self.relay_turn.1 {
+                None
+            } else {
+                self.relay_now()
+            };
+            f.set_other_ms(0, other);
+        }
+    }
+
     /// Voie rapide : les derniers pas d'entrées (jusqu'à `FAST_INPUTS`, tous déjà partis par
     /// le relais) par chaque passeur. L'hôte n'en garde que ce qui lui manque.
     fn fast_inputs(&self, weapon: u8) {
@@ -5321,7 +5538,7 @@ impl Guest {
         } else {
             RELAY_SNAPSHOT_EVERY
         };
-        if !ping && tick % every < every - SNAPSHOT_EVERY + 1 {
+        if !ping && tick % every < every - VOTE_STEPS {
             return;
         }
         self.fast_votes += 1;
@@ -5665,6 +5882,7 @@ impl Guest {
                 self.acked(ack);
             }
             ToPeer::FastPing { tick } => self.fast_vote(tick, true),
+            ToPeer::RelayPong { n, turn, host_ms } => self.relay_pong(n, turn, host_ms),
             // (v337) Déjà refaites plus haut.
             ToPeer::MovesDelta { .. }
             | ToPeer::SnapDelta { .. }
@@ -5841,6 +6059,25 @@ fn fixed_fps_start() -> Option<(Vec3, f32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Réserve du quota TURN : l'aller-retour par le relais ne compte plus le temps de
+    /// traitement des deux jeux. Un lien de 90 ms (45 de chaque côté), dont la mesure a mis
+    /// 121 ms à revenir (une image de plus de chaque côté), vaut 90 : il reste sous le seuil
+    /// de 100 ms, TURN n'est pas pris.
+    #[test]
+    fn the_relay_round_trip_leaves_out_the_time_spent_in_both_games() {
+        assert_eq!(relay_path_ms(Some(45.0), 45, 121.0), 90.0);
+        // Des mesures périmées ne font jamais dire plus que ce que le message a mis.
+        assert_eq!(relay_path_ms(Some(80.0), 80, 60.0), 60.0);
+        // Ni beaucoup moins : le relais vient de caler (1,26 s pour le message), les fils
+        // réseau disent encore 60 ms. C'est vu tout de suite, à ce que les jeux ont pu y
+        // ajouter près.
+        assert_eq!(relay_path_ms(Some(30.0), 30, 1260.0), 1210.0);
+        // Tant qu'un des deux allers-retours manque (hôte d'avant, première seconde) : la
+        // mesure du message, comme avant.
+        assert_eq!(relay_path_ms(None, 45, 121.0), 121.0);
+        assert_eq!(relay_path_ms(Some(45.0), 0, 121.0), 121.0);
+    }
     use minelib_net::client::{Client, Cmd, Event};
     use minelib_net::game::FpsMap;
     use minelib_world::{BlockId, ChunkPos};
@@ -6181,6 +6418,15 @@ mod tests {
         /// chaque paquet), et combien de secondes de jeu.
         turn_bytes: u64,
         turn_secs: f32,
+        /// Réserve du quota TURN : octets passés par le serveur TURN avant le retard, du
+        /// moment où le chemin par TURN répondait des deux côtés à celui où le relais s'est
+        /// mis à traîner, combien de secondes (réelles) cela a duré, et le plus long
+        /// aller-retour par le relais que l'invité a mesuré pendant ce temps (ms).
+        turn_idle: (u64, f32, f32),
+        /// Pendant ce même temps : images où la voie rapide de l'hôte ou de l'invité passait
+        /// par TURN, sur combien d'images. (Les octets du serveur TURN, eux, comptent aussi
+        /// ce que d'autres essais du même programme y font passer en même temps.)
+        idle_frames: (u32, u32),
         /// (v338) Différences venues par la voie rapide et refaites par l'invité, et celles
         /// dont il n'avait plus la base.
         fast_deltas: (u32, u32),
@@ -6323,6 +6569,9 @@ mod tests {
         let (mut snaps_got, mut snaps_sent) = (0u32, 0u32);
         let mut ticks_seen: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
         let (mut turn_from, mut tick_from) = (0u64, 0u32);
+        let mut idle_from: Option<(u64, std::time::Instant)> = None;
+        let mut turn_idle = (0u64, 0.0f32, 0.0f32);
+        let mut idle_frames = (0u32, 0u32);
         let host_tick = |h: &NetGame| match h {
             NetGame::Host(h) => h.tick,
             _ => 0,
@@ -6458,12 +6707,33 @@ mod tests {
                 .as_ref()
                 .is_some_and(|g| g.phase() == game::phase::LIVE && !g.frozen());
             // La manche est lancée et la voie ouverte des deux côtés : le retard commence.
-            if slow_from.is_none()
-                && live
-                && host.fast_open()
-                && guest.as_ref().is_some_and(|g| g.fast_open())
-            {
+            // (Par TURN, la voie attend en réserve tant que le relais est rapide : il suffit
+            // qu'elle réponde.)
+            let ready = |n: &NetGame| {
+                if turn {
+                    n.fast_ready()
+                } else {
+                    n.fast_open()
+                }
+            };
+            if idle_from.is_none() && ready(&host) && guest.as_ref().is_some_and(&ready) {
+                idle_from = Some((
+                    server.bytes.load(std::sync::atomic::Ordering::Relaxed),
+                    std::time::Instant::now(),
+                ));
+            }
+            if slow_from.is_none() && live && ready(&host) && guest.as_ref().is_some_and(&ready) {
                 slow_from = Some(frame);
+                if let Some((bytes, at)) = idle_from {
+                    turn_idle = (
+                        server
+                            .bytes
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                            .saturating_sub(bytes),
+                        at.elapsed().as_secs_f32(),
+                        turn_idle.2,
+                    );
+                }
                 inputs_before = guest.as_ref().map_or(0, |g| g.relay_inputs());
                 turn_from = server.bytes.load(std::sync::atomic::Ordering::Relaxed);
                 tick_from = host_tick(&host);
@@ -6512,6 +6782,13 @@ mod tests {
             let Some((&peer, remote)) = hs.peers.iter().next() else {
                 continue;
             };
+            // (Avant le retard : le relais est-il resté rapide, vu de l'invité ?)
+            if since.is_none() && slow_from.is_none() && idle_from.is_some() {
+                turn_idle.2 = turn_idle.2.max(gs.relay_now().unwrap_or(0.0));
+                let on = hs.fast.as_ref().is_some_and(|f| f.on_turn(peer))
+                    || gs.fast.as_ref().is_some_and(|f| f.on_turn(0));
+                idle_frames = (idle_frames.0 + u32::from(on), idle_frames.1 + 1);
+            }
             // En pleine course, 150 images après le départ : où l'hôte voit-il l'invité ?
             if since == Some(2 * LAG + 150) {
                 mid_gap = (remote.player.pos - guest_p.pos).length();
@@ -6561,6 +6838,8 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Relaxed)
                 .saturating_sub(turn_from),
             turn_secs: host_tick(&host).wrapping_sub(tick_from) as f32 / 256.0,
+            turn_idle,
+            idle_frames,
             fast_deltas: gs.fast_deltas,
             ticks_got: ticks_seen.len() as u32,
             ticks_span: match (ticks_seen.first(), ticks_seen.last()) {
@@ -6658,17 +6937,55 @@ mod tests {
     /// (v331) Aucun passeur : la voie rapide passe par TURN, de l'hôte à l'invité, sans le
     /// relais. Le relais cale : l'hôte suit quand même l'invité de près, l'invité se corrige
     /// sur l'hôte, et ses états complets lui viennent par TURN (par le relais, un sur quatre).
+    ///
+    /// Réserve du quota TURN : tant que le relais est rapide, le chemin par TURN attend (il
+    /// ne porte que ses mesures) ; il ne prend la suite que quand l'aller-retour par le
+    /// relais passe 120 ms, une demi-seconde au plus après que celui-ci s'est mis à traîner.
     #[test]
     fn without_passeurs_the_fast_way_goes_through_turn_when_the_relay_lags() {
         let r = fast_match_with(false, 1, true);
         eprintln!(
-            "VOIE RAPIDE PAR TURN : {} images bloquées sur {}, {} états reçus pour {} envoyés, {} pas reçus sur {}",
-            r.stalled, r.frames, r.snaps_got, r.snaps_sent, r.ticks_got, r.ticks_span
+            "VOIE RAPIDE PAR TURN : {} images bloquées sur {}, {} états reçus pour {} envoyés, {} pas reçus sur {} ; avant le retard, par TURN {} images sur {} ({:.2} Ko/s au serveur pendant {:.1} s)",
+            r.stalled,
+            r.frames,
+            r.snaps_got,
+            r.snaps_sent,
+            r.ticks_got,
+            r.ticks_span,
+            r.idle_frames.0,
+            r.idle_frames.1,
+            r.turn_idle.0 as f32 / 1024.0 / r.turn_idle.1.max(0.1),
+            r.turn_idle.1
         );
         assert_eq!(r.stats.heard, 1, "le seul chemin : TURN");
-        // (v334) Par TURN, une mise à jour tous les deux pas : 128 par seconde, toutes là.
+        // Relais rapide : la voie rapide ne passe pas par TURN (seules ses mesures y
+        // passent : environ 0,4 Ko/s, loin des 14 à 20 Ko/s d'une partie qu'il porte). Jugé
+        // seulement si le relais est bien resté sous le seuil de la réserve (120 ms) : sur
+        // une machine chargée, les images traînent, l'aller-retour mesuré le dépasse, et
+        // TURN a raison de servir.
         assert!(
-            r.ticks_got * 100 >= r.ticks_span * 45 && r.ticks_got * 100 <= r.ticks_span * 55,
+            r.idle_frames.1 > 30,
+            "du temps en réserve : {} images",
+            r.idle_frames.1
+        );
+        if r.turn_idle.2 < 120.0 {
+            assert!(
+                r.idle_frames.0 * 20 <= r.idle_frames.1,
+                "par TURN pendant {} images sur {} de réserve",
+                r.idle_frames.0,
+                r.idle_frames.1
+            );
+        } else {
+            eprintln!(
+                "relais mesuré jusqu'à {:.0} ms avant le retard (machine chargée) : réserve non jugée",
+                r.turn_idle.2
+            );
+        }
+        // (v334) Par TURN, une mise à jour tous les deux pas : 128 par seconde, toutes là.
+        // (Un peu plus : au début du retard, le temps que la réserve s'ouvre, tout vient
+        // encore du relais, à chaque pas.)
+        assert!(
+            r.ticks_got * 100 >= r.ticks_span * 45 && r.ticks_got * 100 <= r.ticks_span * 60,
             "{} pas sur {}",
             r.ticks_got,
             r.ticks_span
@@ -7013,9 +7330,20 @@ mod tests {
     #[test]
     #[ignore = "mesure (partie entière, longue)"]
     fn ten_players_at_64_a_second_through_the_relay() {
+        ten_players_through_the_relay(4);
+    }
+
+    /// La même mesure au palier de 128 mises à jour par seconde (un pas sur deux).
+    #[test]
+    #[ignore = "mesure (partie entière, longue)"]
+    fn ten_players_at_128_a_second_through_the_relay() {
+        ten_players_through_the_relay(2);
+    }
+
+    fn ten_players_through_the_relay(every: u8) {
         // Tout le monde se déplace sans arrêt (de côté, en changeant de sens toutes les
         // deux secondes) et vise l'adversaire le plus proche.
-        let run = ten_players_match_with(Some(4), true);
+        let run = ten_players_match_with(Some(every), true);
         let t = run.traffic.lock().unwrap();
         let mut kinds: Vec<_> = t.iter().collect();
         kinds.sort_by_key(|(_, v)| std::cmp::Reverse(v.2));
@@ -7042,10 +7370,11 @@ mod tests {
         }
         let k = |b: u64| b as f32 / 1024.0 / run.seconds;
         eprintln!(
-            "DIX À 64 : {:.0} s de jeu ; l'hôte envoie {:.1} Ko/s, les 9 joueurs {:.1} Ko/s ; \
+            "DIX À {} : {:.0} s de jeu ; l'hôte envoie {:.1} Ko/s, les 9 joueurs {:.1} Ko/s ; \
              relais d'un autre jeu : il reçoit {:.1} Ko/s et envoie {:.1} Ko/s ; relais tenu par \
              le jeu de l'hôte : sa connexion envoie {:.1} Ko/s et reçoit {:.1} Ko/s ; \
              différences refaites {:?}",
+            256 / u32::from(every),
             run.seconds,
             k(host_out),
             k(guests_out),

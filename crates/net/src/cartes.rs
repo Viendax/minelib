@@ -17,9 +17,11 @@ pub trait Peers: Send + Sync {
     fn gone(&self) -> Vec<[u8; 32]>;
     /// Place encore libre (octets).
     fn room(&self) -> u64;
-    /// Garde une carte qu'on a entière (reçue du relais, ou faite et envoyée par ce jeu).
+    /// Garde une carte qu'on a entière (reçue du relais, ou faite et envoyée par ce jeu),
+    /// telle qu'on la donne aux autres : en écriture compacte (`crate::compact`) ou non.
     fn keep(&self, sig: [u8; 32], bytes: &[u8]);
     /// Prend une carte aux machines qui l'ont, et la garde ici si sa signature est bonne.
+    /// Rend ses octets d'origine (ceux de sa signature), même reçue en écriture compacte.
     fn fetch(&self, source: &MapSource, progress: &mut dyn FnMut(f32)) -> anyhow::Result<Vec<u8>>;
 }
 

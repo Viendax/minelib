@@ -2188,6 +2188,7 @@ mod tests {
             let mut st = stats::Store::open(dir.join("stats")).unwrap();
             for g in ["PasT1", "PasT2"] {
                 st.get_mut(g).games = 5;
+                st.get_mut(g).certified_ms = 100 * 60_000;
                 st.save(g);
             }
         }
@@ -3022,6 +3023,7 @@ mod tests {
             let mut st = stats::Store::open(dir.join("stats")).unwrap();
             for g in ["Pas1", "Pas2", "Pas3", "Pas4", "Pas5", "Pas6"] {
                 st.get_mut(g).games = 5;
+                st.get_mut(g).certified_ms = 100 * 60_000;
                 st.save(g);
             }
         }
@@ -3131,6 +3133,7 @@ mod tests {
             let mut st = stats::Store::open(dir.join("stats")).unwrap();
             for g in ["Pas1", "Pas2", "Pas3", "Pas4", "Pas5"] {
                 st.get_mut(g).games = 5;
+                st.get_mut(g).certified_ms = 100 * 60_000;
                 st.save(g);
             }
         }
@@ -3228,6 +3231,7 @@ mod tests {
             let mut st = stats::Store::open(dir.join("stats")).unwrap();
             for g in ["Pas1", "Pas2", "Pas3", "Pas4", "Pas5", "Pas6", "Pas7", "Pas8", "Novice"] {
                 st.get_mut(g).games = if g == "Novice" { 0 } else { 5 };
+                st.get_mut(g).certified_ms = if g == "Novice" { 0 } else { 100 * 60_000 };
                 st.save(g);
             }
         }
@@ -3377,6 +3381,7 @@ mod tests {
             let mut st = stats::Store::open(dir.join("stats")).unwrap();
             for g in ["Vol1", "Vol2"] {
                 st.get_mut(g).games = 5;
+                st.get_mut(g).certified_ms = 100 * 60_000;
                 st.save(g);
             }
         }

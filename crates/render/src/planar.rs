@@ -19,6 +19,10 @@
 //! arrière. Le raytracing ne sert plus aux miroirs redessinés (il reste pour les métaux,
 //! la glace, l'eau, les miroirs en trop vus de la caméra, et la lumière des torches
 //! renvoyée par les miroirs).
+//!
+//! (v223) Les métaux (fer, or, diamant) sont des miroirs de près ([`METAL_RANGE`]). (v387)
+//! On n'y voit que ce qui est tout près d'eux ([`METAL_DEPTH`], effacé peu à peu) : leur
+//! image ne dessine que les chunks et les tranches à portée, sans ciel ni miroir dedans.
 
 use glam::{Mat4, Vec3, Vec4};
 use minelib_world::mesh::MirrorRect;
@@ -35,9 +39,31 @@ pub const MIN_AREA: f32 = 256.0;
 /// s'est effacé).
 pub const RANGE: f32 = 64.0;
 /// (v223) Les faces de métal (fer, or, diamant) ne sont des miroirs que de près : à moins de
-/// tant de blocs de la caméra (`METAL_GONE` de world.wgsl ; leur reflet s'efface à partir
-/// de `METAL_FADE`, 1,75 bloc).
+/// tant de blocs de la caméra (`METAL_GONE` de world.wgsl ; (v387) leur reflet s'efface peu
+/// à peu à partir de `METAL_FADE`, 1 bloc, comme ce qu'on voit dedans, `METAL_DEPTH`).
 pub const METAL_RANGE: f32 = 2.0;
+
+/// (v387) Ce qu'on voit dans un métal : seulement ce qui est à moins de tant de blocs de lui,
+/// le long du reflet (du point du métal où on le voit jusqu'à la chose vue), qui s'efface peu
+/// à peu à partir de `METAL_DEPTH_FADE` (« 2 blocs de distance dans le miroir, pas plus,
+/// disparition progressive »). Au-delà, rien (ni ciel ni paysage) : le métal garde sa
+/// couleur. Mêmes valeurs dans world.wgsl et entity.wgsl.
+pub const METAL_DEPTH: f32 = 2.0;
+/// Seuls les shaders s'en servent (même valeur, vérifiée par les tests).
+#[allow(dead_code)]
+pub const METAL_DEPTH_FADE: f32 = 1.0;
+
+/// (v387) Rien de plus loin que ça (blocs) du reflet de l'œil ne paraît dans l'image d'un
+/// métal : le métal vu est à moins de `METAL_RANGE` de l'œil (son reflet, à la même distance
+/// de lui), et on n'y voit que `METAL_DEPTH` plus loin. Seuls les chunks et les tranches à
+/// cette portée y sont dessinés.
+pub const METAL_REACH: f32 = METAL_RANGE + METAL_DEPTH;
+
+/// (v387) Coupe de l'image d'un métal (`Plane::clip`) : le plan du métal, multiplié par ça,
+/// pour que les shaders la reconnaissent (celle d'un miroir a une normale unitaire, celle de
+/// l'eau est multipliée par 1 000 : `water_mirror::clip`). Une puissance de deux : les mêmes
+/// signes qu'avec la coupe unitaire, au bit près.
+pub const METAL_CLIP: f32 = 1.0 / 1024.0;
 
 /// La boîte `min`..`max` touche-t-elle l'intérieur de tous les `planes` (normales vers
 /// l'intérieur) ?
@@ -76,6 +102,9 @@ pub struct Plane {
     pub coord: f32,
     pub lo: [f32; 2],
     pub hi: [f32; 2],
+    /// (v387) Plan fait seulement de faces de métal (voir [`merge`]) : son image ne montre que
+    /// ce qui est tout près ([`METAL_DEPTH`]), sans ciel ni miroir dedans.
+    pub metal: bool,
 }
 
 impl Plane {
@@ -86,6 +115,7 @@ impl Plane {
             coord: r.coord as f32,
             lo: [r.lo[0] as f32, r.lo[1] as f32],
             hi: [r.hi[0] as f32, r.hi[1] as f32],
+            metal: false,
         }
     }
 
@@ -122,10 +152,12 @@ impl Plane {
         FLIP_X * vp * self.matrix()
     }
 
-    /// Plan qui coupe la scène du miroir : dot(xyz, p) + w >= 0 devant lui.
+    /// Plan qui coupe la scène du miroir : dot(xyz, p) + w >= 0 devant lui. (v387) Celui d'un
+    /// métal multiplié par [`METAL_CLIP`] (les shaders y reconnaissent son image).
     pub fn clip(&self) -> [f32; 4] {
-        let n = self.normal();
-        [n.x, n.y, n.z, -self.side * self.coord]
+        let s = if self.metal { METAL_CLIP } else { 1.0 };
+        let n = self.normal() * s;
+        [n.x, n.y, n.z, -self.side * self.coord * s]
     }
 
     /// Quatre coins du rectangle des faces (monde), dans l'ordre du tour.
@@ -284,7 +316,8 @@ pub fn candidates<'a>(
 }
 
 /// (v223) Ajoute à `planes` (miroirs vus) les plans de `more` (métaux proches) : un plan déjà
-/// là grandit (une image par plan), sinon il s'ajoute.
+/// là grandit (une image par plan), sinon il s'ajoute. (v387) Un plan qui n'a que du métal
+/// le dit ([`Plane::metal`]) ; un métal sur le plan d'un vrai miroir prend son image entière.
 pub fn merge(planes: &mut Vec<Plane>, more: Vec<Plane>) {
     for p in more {
         match planes
@@ -295,7 +328,7 @@ pub fn merge(planes: &mut Vec<Plane>, more: Vec<Plane>) {
                 q.lo = [q.lo[0].min(p.lo[0]), q.lo[1].min(p.lo[1])];
                 q.hi = [q.hi[0].max(p.hi[0]), q.hi[1].max(p.hi[1])];
             }
-            None => planes.push(p),
+            None => planes.push(Plane { metal: true, ..p }),
         }
     }
 }
@@ -351,6 +384,26 @@ impl Node {
     pub fn area(&self) -> f32 {
         self.scissor[2] as f32 * self.scissor[3] as f32
     }
+
+    /// (v387) Les blocs de `min`..`max` peuvent-ils paraître dans l'image ? Dans son cône ; et
+    /// pour un métal, à moins de [`METAL_REACH`] du reflet de l'œil.
+    pub fn sees(&self, min: Vec3, max: Vec3) -> bool {
+        aabb_inside(&self.portal, min, max)
+            && (!self.plane.metal
+                || (min - self.eye).max(self.eye - max).max(Vec3::ZERO).length() <= METAL_REACH)
+    }
+
+    /// (v387) Tranches de 16 blocs de haut (bits comme `occlusion`) qui peuvent paraître dans
+    /// l'image : toutes, sauf pour un métal (celles à moins de [`METAL_REACH`] du reflet de
+    /// l'œil en hauteur).
+    pub fn sections(&self) -> u32 {
+        if !self.plane.metal {
+            return u32::MAX;
+        }
+        let at = |y: f32| ((y.max(0.0) / 16.0) as u32).min(31);
+        let (lo, hi) = (at(self.eye.y - METAL_REACH), at(self.eye.y + METAL_REACH));
+        (lo..=hi).fold(0, |m, s| m | 1 << s)
+    }
 }
 
 /// Images de miroir à redessiner à cette image : les miroirs vus de la caméra (`roots`,
@@ -389,7 +442,10 @@ pub fn plan(
         if let Some(p) = n.parent {
             nodes[p].children.push(at);
         }
-        for plane in inside(&n) {
+        // (v387) Pas de miroir dans l'image d'un métal : on n'y voit que ce qui est tout près
+        // de lui (un miroir y est sombre).
+        let seen = if n.plane.metal { Vec::new() } else { inside(&n) };
+        for plane in seen {
             if let Some(c) = Node::new(plane, Some(at), n.level + 1, (n.vp, n.eye, n.scissor), size)
             {
                 if c.area() >= MIN_AREA {
@@ -418,6 +474,9 @@ pub(crate) struct MirrorDraw {
     /// Chunks (de l'avant vers l'arrière vu du reflet de l'œil) qui ont des faces qui
     /// reflètent ou translucides.
     pub chunks: Vec<crate::MeshKey>,
+    /// (v387) Image d'un métal ([`Plane::metal`]) : vide au départ (a = 0, rien ne s'y voit),
+    /// sans ciel ; ce qui s'y voit y laisse la part qui reste (a, couleur multipliée par a).
+    pub metal: bool,
 }
 
 /// Une des deux images des miroirs : toutes ses couches (lues), et chaque couche (dessinée).
@@ -943,5 +1002,142 @@ mod tests {
         let vp = Mat4::perspective_infinite_reverse_rh(1.2, 1.0, 0.05) * view;
         let s = plane.scissor(vp, (1000, 1000), [0, 0, 1000, 1000]).unwrap();
         assert!(s[0] > 0 && s[0] + s[2] < 1000 && s[2] > 100, "{s:?}");
+    }
+
+    /// (v387) « Les blocs de fer, d'or et de diamant : l'effet miroir charge 2 blocs de
+    /// distance dans le miroir, pas plus ; disparition progressive. » Un plan de métal seul le
+    /// dit, sa coupe se reconnaît (même côté de chaque point, normale de longueur
+    /// `METAL_CLIP`), il n'a pas de miroir dedans, et son image ne prend que les chunks et
+    /// les tranches à portée.
+    #[test]
+    fn a_metal_image_holds_only_what_is_close_to_the_metal() {
+        // Un mur de fer en x = 10 (faces vers −x), un miroir en z = 0, et un métal sur le plan
+        // du miroir : celui-là prend l'image entière du miroir.
+        let mut planes = vec![Plane::from_rect(&rect(2, 1, 0, [0, 60], [4, 64]))];
+        merge(
+            &mut planes,
+            vec![
+                Plane::from_rect(&rect(0, -1, 10, [60, 0], [62, 2])),
+                Plane::from_rect(&rect(2, 1, 0, [5, 60], [6, 61])),
+            ],
+        );
+        assert_eq!(planes.len(), 2);
+        assert!(!planes[0].metal && planes[0].hi[0] == 6.0, "{:?}", planes[0]);
+        assert!(planes[1].metal);
+        // Coupes : même signe de chaque côté, au bit près ; longueur de la normale.
+        let iron = planes[1];
+        let unit = Plane { metal: false, ..iron };
+        let (c, u) = (Vec4::from(iron.clip()), Vec4::from(unit.clip()));
+        for q in [
+            Vec3::new(9.0, 61.0, 1.0),
+            Vec3::new(10.0, 61.0, 1.0),
+            Vec3::new(11.5, 61.0, 1.0),
+        ] {
+            let (a, b) = (c.dot(q.extend(1.0)), u.dot(q.extend(1.0)));
+            assert_eq!(a, b * METAL_CLIP, "{q}");
+        }
+        let l1 = |v: Vec4| v.x.abs() + v.y.abs() + v.z.abs();
+        assert_eq!(l1(c), METAL_CLIP);
+        assert_eq!(l1(u), 1.0);
+        const { assert!(METAL_CLIP <= 0.01 && METAL_CLIP > 0.0) };
+        // Pas de miroir dans l'image du métal (dans celle du miroir, si).
+        let eye = Vec3::new(8.5, 61.6, 1.0);
+        let view = Mat4::look_at_rh(eye, Vec3::new(10.0, 61.0, 1.0), Vec3::Y);
+        let vp = Mat4::perspective_infinite_reverse_rh(1.2, 16.0 / 9.0, 0.05) * view;
+        let mut asked = Vec::new();
+        let nodes = plan(vec![iron], (vp, eye), (1600, 900), |n| {
+            asked.push(n.plane.metal);
+            vec![Plane::from_rect(&rect(2, 1, 0, [8, 60], [10, 63]))]
+        });
+        assert_eq!(nodes.len(), 1);
+        assert!(nodes[0].children.is_empty() && asked.is_empty());
+        // Les chunks : celui où l'on est, oui ; un chunk dans le cône mais loin, non (pour un
+        // miroir, si) ; les tranches à portée seulement.
+        let n = &nodes[0];
+        assert!(n.sees(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 256.0, 16.0)));
+        let far = (Vec3::new(-16.0, 0.0, 16.0), Vec3::new(0.0, 256.0, 32.0));
+        assert!(aabb_inside(&n.portal, far.0, far.1));
+        assert!(!n.sees(far.0, far.1));
+        let mirror = Node::new(unit, None, 1, (vp, eye, [0, 0, 1600, 900]), (1600, 900)).unwrap();
+        assert!(mirror.sees(far.0, far.1));
+        assert_eq!(mirror.sections(), u32::MAX);
+        // Œil à 61,6 de haut : 57,6 à 65,6 → tranches 3 (48 à 64) et 4 (64 à 80).
+        assert_eq!(n.sections(), 1 << 3 | 1 << 4);
+    }
+
+    /// (v387) Ce que garde l'image d'un métal (calcul de `metal_keep` dans world.wgsl et
+    /// entity.wgsl, refait ici) : la distance le long du reflet, du point du métal où on voit
+    /// une chose jusqu'à elle. Devant soi, c'est la distance au mur ; en rasant le mur, une
+    /// chose tout contre lui mais loin le long du mur n'est pas près du point où on la voit.
+    #[test]
+    fn what_a_metal_shows_is_measured_along_the_reflection() {
+        let along = |plane: &Plane, eye: Vec3, p: Vec3| {
+            let c = Vec4::from(plane.clip());
+            let s = c.x.abs() + c.y.abs() + c.z.abs();
+            let cam = plane.reflect(eye);
+            let rel = p - cam;
+            let h = (c.dot(p.extend(1.0)) / s).max(0.0);
+            let across = (c.truncate().dot(rel) / s).max(1e-4);
+            rel.length() * h / across
+        };
+        let keep = |d: f32| {
+            let t = ((d - METAL_DEPTH_FADE) / (METAL_DEPTH - METAL_DEPTH_FADE)).clamp(0.0, 1.0);
+            1.0 - t * t * (3.0 - 2.0 * t)
+        };
+        // Mur de fer en z = 0 (faces vers +z), l'œil à 1 bloc devant.
+        let wall = Plane {
+            metal: true,
+            ..Plane::from_rect(&rect(2, 1, 0, [0, 60], [16, 64]))
+        };
+        let eye = Vec3::new(4.0, 61.6, 1.0);
+        // Droit devant : la distance au mur.
+        for z in [0.5, 1.5, 2.5] {
+            let d = along(&wall, eye, Vec3::new(4.0, 61.6, z));
+            assert!((d - z).abs() < 1e-4, "{z} {d}");
+        }
+        // Le même résultat que la géométrie : du point du mur où le rayon (depuis le reflet de
+        // l'œil) le traverse jusqu'à la chose.
+        let cam = wall.reflect(eye);
+        for p in [Vec3::new(6.0, 62.0, 0.3), Vec3::new(13.0, 61.0, 0.3)] {
+            let t = -cam.z / (p.z - cam.z);
+            let m = cam + (p - cam) * t;
+            assert!(m.z.abs() < 1e-5);
+            assert!((along(&wall, eye, p) - (p - m).length()).abs() < 1e-3, "{p}");
+        }
+        // Tout près : entier ; à 1,5 bloc : à moitié ; au-delà de 2 : rien. Et tout contre le
+        // mur mais 9 blocs plus loin le long de lui : rien.
+        assert_eq!(keep(along(&wall, eye, Vec3::new(4.0, 61.6, 0.8))), 1.0);
+        assert!((keep(1.5) - 0.5).abs() < 1e-6);
+        assert_eq!(keep(along(&wall, eye, Vec3::new(4.0, 61.6, 2.1))), 0.0);
+        assert_eq!(keep(along(&wall, eye, Vec3::new(13.0, 61.6, 0.3))), 0.0);
+        // Ce qu'on voit dans le métal est à moins de `METAL_REACH` du reflet de l'œil quand le
+        // point du métal est à moins de `METAL_RANGE` de l'œil.
+        let m = Vec3::new(5.7, 61.6, 0.0);
+        assert!((m - eye).length() <= METAL_RANGE);
+        let p = m + (m - cam).normalize() * METAL_DEPTH;
+        assert!((along(&wall, eye, p) - METAL_DEPTH).abs() < 1e-3);
+        assert!((p - cam).length() <= METAL_REACH + 1e-4);
+    }
+
+    /// (v387) Les mêmes valeurs dans les shaders (le bord du reflet sur le métal, de 1 à
+    /// 2 blocs de la caméra, comme ce qu'on voit dedans).
+    #[test]
+    fn the_shaders_use_the_same_metal_values() {
+        let world = include_str!("shaders/world.wgsl");
+        let entity = include_str!("shaders/entity.wgsl");
+        for (src, name) in [(world, "world"), (entity, "entity")] {
+            for line in [
+                format!("const METAL_DEPTH_FADE: f32 = {METAL_DEPTH_FADE:.1};"),
+                format!("const METAL_DEPTH: f32 = {METAL_DEPTH:.1};"),
+            ] {
+                assert!(src.contains(&line), "{name} : {line}");
+            }
+        }
+        assert!(entity.contains(&format!("const METAL_REACH: f32 = {METAL_REACH:.1};")));
+        assert!(world.contains(&format!("const METAL_GONE: f32 = {METAL_RANGE:.1};")));
+        assert!(world.contains(&format!("const METAL_FADE: f32 = {METAL_DEPTH_FADE:.1};")));
+        // La coupe d'un métal se reconnaît (moins de 0,01), pas celle d'un miroir (1).
+        assert!(world.contains("s == 0.0 || s > 0.01"));
+        assert!(entity.contains("s > 0.0 && s <= 0.01"));
     }
 }

@@ -11,6 +11,39 @@ use sha2::{Digest, Sha256};
 /// numéro de série du BIOS, du disque système et du volume, processeur, cartes réseau
 /// physiques. Linux : /etc/machine-id et identifiant DMI.
 pub fn components() -> Vec<Vec<u8>> {
+    kept(raw())
+}
+
+/// Les composants qui ne changent pas avec ce qu'on branche (carte mère, BIOS, processeur,
+/// installation de Windows) : pas le disque ni la carte réseau. Ce qui lie à ce PC les
+/// fichiers de connexion du jeu (`minelib::account`) : un disque ou une clé Wi-Fi changés
+/// ne les ferment pas, une autre machine si.
+pub fn stable() -> Vec<Vec<u8>> {
+    let mut raw = raw();
+    raw.truncate(STABLE);
+    kept(raw)
+}
+
+/// Combien des premiers composants de `raw` sont ceux de `stable`.
+#[cfg(windows)]
+const STABLE: usize = 5;
+#[cfg(not(windows))]
+const STABLE: usize = 3;
+
+/// Composants vides ou génériques (« To be filled by O.E.M. », zéros) : ignorés.
+fn kept(mut out: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    out.retain(|c| {
+        let t = String::from_utf8_lossy(c).trim().to_lowercase();
+        t.len() >= 4
+            && !t.contains("o.e.m")
+            && !t.contains("default")
+            && !t.chars().all(|c| c == '0' || c == '-' || c == 'f')
+    });
+    out
+}
+
+/// Tous les composants, dans l'ordre, vides compris.
+fn raw() -> Vec<Vec<u8>> {
     let mut out: Vec<Vec<u8>> = Vec::new();
     #[cfg(windows)]
     {
@@ -40,14 +73,6 @@ pub fn components() -> Vec<Vec<u8>> {
         out.push(std::fs::read("/sys/class/dmi/id/product_uuid").unwrap_or_default());
         out.push(std::fs::read("/sys/class/dmi/id/board_serial").unwrap_or_default());
     }
-    // Composants vides ou génériques (« To be filled by O.E.M. », zéros) : ignorés.
-    out.retain(|c| {
-        let t = String::from_utf8_lossy(c).trim().to_lowercase();
-        t.len() >= 4
-            && !t.contains("o.e.m")
-            && !t.contains("default")
-            && !t.chars().all(|c| c == '0' || c == '-' || c == 'f')
-    });
     out
 }
 

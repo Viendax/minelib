@@ -44,6 +44,9 @@ pub struct FriendsView<'a> {
     pub logged_in: bool,
     pub friends: &'a [(String, bool)],
     pub places: &'a [FriendPlace],
+    /// (Même ordre.) Ami confirmé sur un autre relais, pas encore sur celui-ci
+    /// (`known_friends`).
+    pub elsewhere: &'a [bool],
     pub invites: &'a [WorldInvite],
     /// Demandes d'ami reçues.
     pub requests: &'a [String],
@@ -89,6 +92,50 @@ pub fn place_text(online: bool, p: Option<&FriendPlace>) -> String {
         (true, _) => "au menu".into(),
     }
 }
+
+/// Comme `place_text`, en sachant si cet ami l'est déjà sur un autre relais : chaque relais a
+/// ses listes d'amis, et sur un relais où l'ami ne nous a pas (encore) ajouté, le relais dit
+/// « demande envoyée ». Lu seul, cela faisait croire que l'amitié avait sauté.
+pub fn place_text_at(online: bool, p: Option<&FriendPlace>, elsewhere: bool) -> String {
+    match p {
+        Some(p) if p.kind == proto::FRIEND_PENDING && elsewhere => {
+            "ami sur un autre relais (pas encore sur celui-ci)".into()
+        }
+        _ => place_text(online, p),
+    }
+}
+
+/// Les amis confirmés d'un compte, relais par relais, gardés sur ce PC : (pseudo en
+/// minuscules, clé du relais où l'amitié est faite des deux côtés).
+pub type KnownFriends = Vec<(String, [u8; 32])>;
+
+/// Met à jour `known` avec la liste que vient de donner le relais `relay` (ce qu'il dit
+/// remplace ce qu'on savait de lui ; ce qu'on sait des autres relais reste), et dit pour chaque
+/// ami de la liste s'il est en attente ici mais confirmé ailleurs.
+pub fn known_friends(
+    known: &mut KnownFriends,
+    relay: [u8; 32],
+    friends: &[(String, bool)],
+    places: &[FriendPlace],
+) -> Vec<bool> {
+    let pending = |i: usize| places.get(i).is_none_or(|w| w.kind == proto::FRIEND_PENDING);
+    known.retain(|(_, r)| *r != relay);
+    let elsewhere = friends
+        .iter()
+        .enumerate()
+        .map(|(i, (p, _))| pending(i) && known.iter().any(|(q, _)| *q == p.to_lowercase()))
+        .collect();
+    for (i, (p, _)) in friends.iter().enumerate() {
+        if !pending(i) {
+            known.push((p.to_lowercase(), relay));
+        }
+    }
+    known.truncate(KNOWN_FRIENDS_MAX);
+    elsewhere
+}
+
+/// Au plus tant d'amitiés retenues sur ce PC.
+const KNOWN_FRIENDS_MAX: usize = 4000;
 
 /// (v242) Une invitation, en mots : de qui, quel monde, s'il est fermé pour l'instant.
 pub fn invite_text(inv: &WorldInvite) -> String {
@@ -330,7 +377,11 @@ pub fn panel(
             ry + 11.0 * s,
             ds,
             GREY,
-            fit(&place_text(*online, place), inner_f - 12.0 * s, ds),
+            fit(
+                &place_text_at(*online, place, v.elsewhere.get(i).copied().unwrap_or(false)),
+                inner_f - 12.0 * s,
+                ds,
+            ),
         );
         if !shown_hint.is_empty() {
             c.ui.text(lx + inner_f - hw - 2.0 * s, ry + 4.0 * s, ds, GOLD, shown_hint);
@@ -430,6 +481,29 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(place_text(false, Some(&pending)), "demande envoyée");
+        // Le relais habituel ne répondait pas, ce PC est devenu son propre relais : sur
+        // celui-ci, Haumax n'a jamais ajouté Fox. Il n'est pas montré comme une demande en
+        // attente : l'amitié est faite sur l'autre relais, et le jeu le sait.
+        let (usual, own) = ([1u8; 32], [2u8; 32]);
+        let friend = FriendPlace::default();
+        let list = vec![("Haumax".to_string(), true), ("Nouveau".to_string(), false)];
+        let mut known = KnownFriends::new();
+        let here = known_friends(&mut known, usual, &list, &[friend.clone(), pending.clone()]);
+        assert_eq!(here, vec![false, false]);
+        assert_eq!(known, vec![("haumax".to_string(), usual)]);
+        let list = vec![("Haumax".to_string(), false), ("Nouveau".to_string(), false)];
+        let here = known_friends(&mut known, own, &list, &[pending.clone(), pending.clone()]);
+        assert_eq!(here, vec![true, false]);
+        assert_eq!(
+            place_text_at(false, Some(&pending), here[0]),
+            "ami sur un autre relais (pas encore sur celui-ci)"
+        );
+        assert_eq!(place_text_at(false, Some(&pending), here[1]), "demande envoyée");
+        // De retour sur le relais habituel, où Haumax a retiré Fox entre-temps : ce relais
+        // fait foi pour lui-même, l'amitié n'est plus retenue.
+        let here = known_friends(&mut known, usual, &list, &[pending.clone(), pending.clone()]);
+        assert_eq!(here, vec![false, false]);
+        assert!(known.is_empty());
     }
 
     /// (v233) Ce qu'un clic sur un ami propose : le rejoindre dans son monde (ouvert à nous,
@@ -459,6 +533,7 @@ mod tests {
             logged_in: true,
             friends: &friends,
             places: &places,
+            elsewhere: &[],
             invites: &[],
             requests: &[],
             invisible: false,

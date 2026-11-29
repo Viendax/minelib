@@ -7,7 +7,10 @@
 //!
 //! Skin : celui du jeu par défaut, une texture de Minecraft (téléchargée une fois depuis
 //! textures.minecraft.net, gardée dans `.minelib/tetes/`), ou celui d'un joueur de Minelib
-//! (demandé au relais, tenu à jour). Les têtes sont éclairées comme les blocs autour d'elles
+//! (demandé au relais, tenu à jour). Une texture de Minecraft est un skin entier (corps,
+//! bras, jambes) dont une tête ne montre que la tête : elle est gardée découpée, dans notre
+//! format (`Skin::to_compact2`, la tête et son calque seulement : 3 à 4 fois plus petit que
+//! le PNG). Un PNG gardé par un jeu d'avant est converti la première fois qu'il sert. Les têtes sont éclairées comme les blocs autour d'elles
 //! (ciel, ombre des toits et des grottes, torches, jour et nuit) : la lumière vient du
 //! maillage des chunks (`MeshData::heads`, `MeshData::probes`).
 
@@ -706,19 +709,55 @@ impl Heads {
         }
     }
 
-    fn file(&self, hash: &str) -> PathBuf {
+    /// Fichier d'une texture gardée par un jeu d'avant : le PNG entier, tel que téléchargé.
+    fn file_png(&self, hash: &str) -> PathBuf {
         self.cache.join(format!("{hash}.png"))
+    }
+
+    /// Fichier d'une texture gardée : la tête seule, dans notre format.
+    fn file(&self, hash: &str) -> PathBuf {
+        self.cache.join(format!("{hash}.msk"))
+    }
+
+    /// Garde la tête de ce skin (`file`), et rend le skin tel qu'il sera relu : la tête
+    /// seule. Le même en mémoire qu'après un redémarrage.
+    fn keep(&self, hash: &str, skin: &Skin) -> Option<Arc<Skin>> {
+        let bytes = skin.to_compact2(true);
+        let head = Skin::from_bytes(&bytes).ok()?;
+        let _ = std::fs::create_dir_all(&self.cache);
+        if let Err(e) = std::fs::write(self.file(hash), &bytes) {
+            log::info!("texture de tête {hash} pas gardée : {e}");
+        }
+        Some(head)
+    }
+
+    /// La tête gardée sur le disque pour cette texture. Un PNG d'avant est découpé, gardé
+    /// dans notre format, puis effacé.
+    fn cached(&self, hash: &str) -> Option<Arc<Skin>> {
+        if let Ok(b) = std::fs::read(self.file(hash)) {
+            if let Ok(skin) = Skin::from_bytes(&b) {
+                return Some(skin);
+            }
+        }
+        let png = self.file_png(hash);
+        let skin = Skin::from_png(&std::fs::read(&png).ok()?).ok()?;
+        let head = self.keep(hash, &skin)?;
+        if self.file(hash).exists() {
+            let _ = std::fs::remove_file(&png);
+        }
+        Some(head)
     }
 
     /// Textures reçues, nouvelles demandes (celles de l'inventaire, puis les têtes proches).
     pub fn update(&mut self, cam: Vec3) {
         while let Ok((hash, bytes)) = self.rx.try_recv() {
             self.running = self.running.saturating_sub(1);
-            if let Some(skin) = bytes.as_deref().and_then(|b| Skin::from_png(b).ok()) {
-                if let Some(b) = &bytes {
-                    let _ = std::fs::create_dir_all(&self.cache);
-                    let _ = std::fs::write(self.file(&hash), b);
-                }
+            // Téléchargée : découpée (la tête seule) et gardée dans notre format.
+            let skin = bytes
+                .as_deref()
+                .and_then(|b| Skin::from_png(b).ok())
+                .and_then(|s| self.keep(&hash, &s));
+            if let Some(skin) = skin {
                 let s = HeadSkin::Mc(hash);
                 if store(s.clone(), skin) {
                     self.skin_changed(&s);
@@ -785,14 +824,12 @@ impl Heads {
         for hash in wanted {
             self.asked.insert(hash.clone());
             // Déjà sur le disque.
-            if let Ok(b) = std::fs::read(self.file(&hash)) {
-                if let Ok(skin) = Skin::from_png(&b) {
-                    let s = HeadSkin::Mc(hash);
-                    if store(s.clone(), skin) {
-                        self.skin_changed(&s);
-                    }
-                    continue;
+            if let Some(skin) = self.cached(&hash) {
+                let s = HeadSkin::Mc(hash);
+                if store(s.clone(), skin) {
+                    self.skin_changed(&s);
                 }
+                continue;
             }
             self.running += 1;
             let tx = self.tx.clone();
@@ -1299,6 +1336,66 @@ mod tests {
         assert_eq!(v[0].1.len(), 6 * 64 * 6);
         h.remove_at([4, 64, 5], &dir);
         assert!(!dir.join(PLACED_FILE).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// « Les têtes Minecraft importées : les découper et les sauvegarder dans notre propre
+    /// format une fois récupérées. » Une texture téléchargée est gardée découpée (la tête
+    /// seule) ; un PNG gardé par un jeu d'avant est converti la première fois qu'il sert, et
+    /// la tête se dessine exactement pareil.
+    #[test]
+    fn a_downloaded_head_is_kept_cut_out_in_our_own_format() {
+        let dir = std::env::temp_dir().join(format!("minelib_tetes_format_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = dir.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        // Un skin entier : tête, corps, bras, jambes, chapeau à trous.
+        let mut img = image::RgbaImage::new(64, 64);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            let hat = x >= 32 && y < 16;
+            *p = if hat && (x + y) % 3 != 0 {
+                image::Rgba([0, 0, 0, 0])
+            } else {
+                image::Rgba([(x * 3) as u8, (y * 3 + 40) as u8, ((x / 4 + y / 4) * 20) as u8, 255])
+            };
+        }
+        let mut png = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let png = png.into_inner();
+        let whole = Skin::from_png(&png).unwrap();
+        let same_head = |a: &Skin, b: &Skin| {
+            for face in 0..6 {
+                for v in 0..8 {
+                    for u in 0..8 {
+                        assert_eq!(
+                            a.color(5, face, u, v, [8, 8, 8]),
+                            b.color(5, face, u, v, [8, 8, 8])
+                        );
+                    }
+                }
+            }
+        };
+        let h = Heads::load(&dir, cache.clone(), [0; 3]);
+        // Gardé par un jeu d'avant : le PNG entier.
+        std::fs::write(cache.join(format!("{HASH}.png")), &png).unwrap();
+        let head = h.cached(HASH).expect("tête gardée");
+        same_head(&whole, &head);
+        assert_eq!(head.color(2, 0, 3, 3, [8, 12, 4]), None, "le corps n'est pas gardé");
+        assert!(!cache.join(format!("{HASH}.png")).exists(), "PNG converti puis effacé");
+        let kept = std::fs::read(cache.join(format!("{HASH}.msk"))).unwrap();
+        assert!(kept.starts_with(minelib_net::proto::SKIN_COMPACT2));
+        assert!(kept.len() * 2 < png.len(), "{} octets pour {}", kept.len(), png.len());
+        // Relue telle quelle ensuite : la même tête, le même skin en mémoire.
+        assert!(*h.cached(HASH).unwrap() == *head);
+        // Une texture qui vient d'arriver : gardée découpée d'emblée, jamais en PNG.
+        let other = "ab".repeat(32);
+        let fresh = h.keep(&other, &whole).unwrap();
+        assert!(*fresh == *head);
+        assert!(cache.join(format!("{other}.msk")).exists());
+        assert!(!cache.join(format!("{other}.png")).exists());
+        // Un fichier abîmé : pas de tête (elle sera retéléchargée).
+        std::fs::write(cache.join(format!("{other}.msk")), b"MSK2\x05abime").unwrap();
+        assert!(h.cached(&other).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

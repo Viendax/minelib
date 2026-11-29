@@ -75,6 +75,17 @@ impl Store {
         self.save();
     }
 
+    /// Ce compte s'est-il déjà connecté depuis cette machine ? Un jeton d'appareil de
+    /// confiance ne dispense du code 2FA que là : copié sur un autre PC, il ne vaut rien.
+    pub fn knows(&self, pseudo: &str, hw: &[[u8; 32]]) -> bool {
+        !hw.is_empty()
+            && self
+                .data
+                .seen
+                .get(&pseudo.to_ascii_lowercase())
+                .is_some_and(|v| v.iter().any(|m| same_machine(m, hw)))
+    }
+
     /// Comptes vus sur une des machines de ce compte (lui compris, en minuscules).
     pub fn siblings(&self, pseudo: &str) -> Vec<String> {
         let me = pseudo.to_ascii_lowercase();
@@ -126,5 +137,32 @@ impl Store {
         }
         self.save();
         machines.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Un jeton d'appareil de confiance volé avec les fichiers du jeu ne vaut rien d'un autre
+    /// PC : la machine doit être une de celles d'où ce compte s'est déjà connecté.
+    #[test]
+    fn an_account_is_known_only_from_the_machines_it_used() {
+        let path = std::env::temp_dir().join(format!("minelib-hw-{}.bin", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut s = Store::open(path.clone());
+        let mine = vec![[1u8; 32], [2; 32], [3; 32]];
+        let thief = vec![[7u8; 32], [8; 32], [9; 32]];
+        assert!(!s.knows("Fox", &mine));
+        s.seen("Fox", mine.clone());
+        assert!(s.knows("fox", &mine));
+        // Un composant changé (disque, carte réseau) : toujours la même machine.
+        assert!(s.knows("Fox", &[[1u8; 32], [2; 32], [4; 32]]));
+        assert!(!s.knows("Fox", &thief));
+        // Sans empreinte du tout, jamais : on ne se dit pas connu en ne disant rien.
+        assert!(!s.knows("Fox", &[]));
+        // Une autre machine du même joueur ne vaut pas pour un autre compte.
+        assert!(!s.knows("Haumax", &mine));
+        let _ = std::fs::remove_file(path);
     }
 }

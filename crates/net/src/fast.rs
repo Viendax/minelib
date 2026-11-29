@@ -56,7 +56,9 @@
 //! (v331) Une route peut aussi avoir un **chemin par TURN** : l'hôte et le joueur s'écrivent
 //! par leurs adresses relayées chez un serveur TURN (voir `TurnLink`), sans relais au milieu
 //! ni passeur. Il ne sert que quand aucun passeur ne passe, ou qu'il est nettement plus
-//! rapide qu'eux : c'est le seul chemin qui coûte (quota mensuel du serveur).
+//! rapide qu'eux : c'est le seul chemin qui coûte (quota mensuel du serveur). Et le quota
+//! est réservé aux liens lents : tant qu'un autre chemin du lien (un passeur, le relais) a
+//! un aller-retour sous 120 ms, TURN reste en attente (`TURN_RESERVE_IN`).
 
 use std::collections::HashMap;
 use std::net::{SocketAddr, SocketAddrV4, UdpSocket};
@@ -103,6 +105,10 @@ const FLAG_SLOW: u8 = 0x40;
 /// même passeur (`FLAG_PONG`). Ni l'un ni l'autre ne porte de message.
 const FLAG_PING: u8 = 0x20;
 const FLAG_PONG: u8 = 0x10;
+/// Réserve du quota TURN : celui qui écrit tient les autres chemins du lien pour lents et se
+/// sert du chemin par TURN (`TURN_RESERVE_IN`). L'autre bout le suit, pour que le lien y
+/// passe dans les deux sens ; il ne met pas ce bit lui-même tant qu'il ne fait que suivre.
+const FLAG_TURN: u8 = 0x08;
 /// Une mesure d'aller-retour par chaque passeur toutes les…
 const PING_EVERY: Duration = Duration::from_millis(500);
 /// Écart d'aller-retour (ms) au-delà duquel le passeur le plus rapide est pris à chaque
@@ -118,6 +124,14 @@ const FRESH_TURN: Duration = Duration::from_millis(1200);
 /// la route d'au moins cet écart d'aller-retour (ms) ; sinon seulement quand aucun passeur
 /// ne passe.
 const TURN_PREFER_MS: f32 = 25.0;
+/// Réserve du quota TURN (décidé le 28 novembre 2026 : le quota du mois va aux liens lents).
+/// Le chemin par TURN ne sert que si les autres chemins du lien, ses passeurs ouverts et le
+/// relais (`Endpoint::set_other_ms`), ont tous un aller-retour au-dessus de
+/// `TURN_RESERVE_IN` (ms). Une fois pris, il n'est rendu que quand l'un d'eux repasse sous
+/// `TURN_RESERVE_OUT` : entre les deux, rien ne bouge. Tant qu'aucun autre chemin n'est
+/// mesuré, comme avant : TURN sert dès qu'aucun passeur ne passe.
+const TURN_RESERVE_IN: f32 = 120.0;
+const TURN_RESERVE_OUT: f32 = 100.0;
 /// (v331) Bits de l'octet de tête qui disent par quels chemins on reçoit : les passeurs
 /// (`VIAS` au plus), puis le chemin par TURN.
 const HEARD: u8 = (1 << (VIAS + 1)) - 1;
@@ -1120,6 +1134,9 @@ struct LiveVia {
     ping: (u8, Option<Instant>),
     ping_wait: bool,
     rtt: Option<f32>,
+    /// Fiabilité mesurée du chemin : chaque mesure d'aller-retour est un essai, à l'heure
+    /// ou non (`fiabilite::Gauge`).
+    gauge: crate::fiabilite::Gauge,
     /// (v331) Chemin par TURN (`addr` : l'adresse relayée de l'autre bout) : notre adresse
     /// relayée, notre client TURN une fois trouvé, et la dernière fois qu'on l'a cherché.
     turn: Option<SocketAddrV4>,
@@ -1137,6 +1154,7 @@ impl LiveVia {
             ping: (0, None),
             ping_wait: false,
             rtt: None,
+            gauge: Default::default(),
             turn,
             link: None,
             sought: None,
@@ -1183,6 +1201,9 @@ pub struct PathInfo {
     pub open: bool,
     pub rtt_ms: Option<f32>,
     pub turn: bool,
+    /// Part des mesures revenues à l'heure par ce chemin : intervalle de confiance à 95 %
+    /// (`fiabilite::Gauge::bounds`), une fois assez d'essais faits.
+    pub proven: Option<(f32, f32)>,
 }
 
 struct Live {
@@ -1201,6 +1222,15 @@ struct Live {
     /// L'autre bout dit recevoir plus vite par le relais ; on le lui dit de notre côté.
     slow_in: bool,
     slow_out: bool,
+    /// Réserve du quota TURN : aller-retour (ms) du lien par le relais, mesuré par le jeu
+    /// (`Endpoint::set_other_ms` ; `None` : pas mesuré, ou ce chemin passe lui-même par
+    /// TURN), et si les autres chemins sont tenus pour lents en ce moment (`reserve_open`).
+    other_ms: Option<f32>,
+    turn_wanted: std::cell::Cell<bool>,
+    /// De notre côté, la réserve est ouverte et TURN sert (dit à l'autre bout : `FLAG_TURN`) ;
+    /// et l'autre bout le dit du sien dans son dernier paquet.
+    turn_own: std::cell::Cell<bool>,
+    peer_turn: bool,
     stats: Stats,
 }
 
@@ -1221,10 +1251,10 @@ impl Live {
     /// le meilleur d'entre eux d'au moins `TURN_PREFER_MS`.
     fn turn_now(&self, open: u8) -> Option<(usize, bool)> {
         let t = self.vias.iter().position(|v| v.turn.is_some())?;
-        let passeurs = (0..self.vias.len()).filter(|&i| i != t && open & (1 << i) != 0);
+        let passeurs = || (0..self.vias.len()).filter(|&i| i != t && open & (1 << i) != 0);
         let mut any = false;
         let mut best: Option<f32> = None;
-        for i in passeurs {
+        for i in passeurs() {
             any = true;
             if let Some(ms) = self.vias[i].rtt {
                 best = Some(best.map_or(ms, |b: f32| b.min(ms)));
@@ -1235,7 +1265,53 @@ impl Live {
                 (self.vias[t].rtt, best),
                 (Some(turn), Some(best)) if turn + TURN_PREFER_MS < best
             );
-        Some((t, !any || faster))
+        // Fiabilité prouvée (`fiabilite::proven_better`) : TURN est pris s'il est prouvé
+        // plus fiable que chaque passeur ouvert, et n'est pas pris pour sa seule vitesse
+        // si un passeur est prouvé plus fiable que lui.
+        let turn = &self.vias[t].gauge;
+        let safer = any
+            && open & (1 << t) != 0
+            && passeurs().all(|i| crate::fiabilite::proven_better(turn, &self.vias[i].gauge));
+        let riskier =
+            passeurs().any(|i| crate::fiabilite::proven_better(&self.vias[i].gauge, turn));
+        // Réserve du quota : seulement si les autres chemins sont lents. Des passeurs tous
+        // prouvés moins fiables que TURN ne comptent pas pour de bons chemins : reste le
+        // relais.
+        let wanted = !any || safer || (faster && !riskier);
+        let own = wanted && self.reserve_open(if safer { None } else { best });
+        self.turn_own.set(own);
+        // L'autre bout y est entré de son côté : on le suit.
+        let follow = self.peer_turn && self.heard_at.is_some_and(|at| at.elapsed() < FRESH_TURN);
+        Some((t, own || (wanted && follow)))
+    }
+
+    /// Réserve du quota TURN : les autres chemins du lien (le plus rapide de ses passeurs
+    /// ouverts, `passeur`, et le relais, `other_ms`) sont-ils assez lents pour que TURN
+    /// serve ? Au-dessus de `TURN_RESERVE_IN` on y entre, sous `TURN_RESERVE_OUT` on en
+    /// sort, entre les deux on reste où l'on est. Rien de mesuré : oui, comme avant.
+    fn reserve_open(&self, passeur: Option<f32>) -> bool {
+        let other = match (passeur, self.other_ms) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => return true,
+        };
+        let bar = if self.turn_wanted.get() {
+            TURN_RESERVE_OUT
+        } else {
+            TURN_RESERVE_IN
+        };
+        self.turn_wanted.set(other > bar);
+        other > bar
+    }
+
+    /// Chemins par lesquels un message peut partir maintenant : ceux par lesquels l'autre
+    /// bout reçoit, moins le chemin par TURN quand il est tenu en réserve (`turn_now`).
+    fn usable(&self, now: Instant) -> u8 {
+        let open = self.open(now);
+        match self.turn_now(open) {
+            Some((t, false)) => open & !(1 << t),
+            _ => open,
+        }
     }
 
     /// Le chemin d'un message qui part par un seul (`send_one`) : parmi ceux par lesquels
@@ -1248,7 +1324,17 @@ impl Live {
             return (open & (1 << t) != 0).then_some(t);
         }
         let skip = turn.map(|(t, _)| t);
-        let ok = |i: usize| open & (1 << i) != 0 && Some(i) != skip;
+        let open_one = |i: usize| open & (1 << i) != 0 && Some(i) != skip;
+        // Un passeur prouvé moins fiable qu'un autre passeur ouvert ne porte plus les
+        // messages qui partent par un seul chemin. Sans preuve, rien ne change.
+        let ok = |i: usize| {
+            open_one(i)
+                && !(0..n).any(|j| {
+                    j != i
+                        && open_one(j)
+                        && crate::fiabilite::proven_better(&self.vias[j].gauge, &self.vias[i].gauge)
+                })
+        };
         let next = (1..=n).map(|k| (self.alt + k) % n).find(|&i| ok(i))?;
         // Un passeur nettement plus rapide que les autres est pris à chaque fois ; sinon
         // on alterne (deux chemins valent mieux qu'un quand l'un perd des paquets).
@@ -1283,7 +1369,10 @@ impl Live {
     ) -> Vec<u8> {
         let mut body = Vec::with_capacity(1 + msg.len());
         let slow = if self.slow_out { FLAG_SLOW } else { 0 };
-        body.push(self.mask(now) | flags | slow);
+        // (`mask` vient de refaire le choix : `turn_own` est à jour.)
+        let mask = self.mask(now);
+        let turn = if self.turn_own.get() { FLAG_TURN } else { 0 };
+        body.push(mask | flags | slow | turn);
         body.extend_from_slice(msg);
         self.vias[i].tx_at = Some(now);
         self.stats.sent += 1;
@@ -1319,6 +1408,9 @@ impl Live {
 struct EndState {
     ways: HashMap<u64, Live>,
     by_route: HashMap<u64, u64>,
+    /// Réserve du quota TURN : ce que le jeu a dit du chemin du relais vers chaque joueur
+    /// (`set_other_ms`), gardé pour une route donnée plus tard ou redonnée autrement.
+    others: HashMap<u64, f32>,
 }
 
 /// Ce qu'un bout fait d'un message reçu : (de qui, message).
@@ -1420,6 +1512,7 @@ impl Endpoint {
             if let Some(t) = w.turn {
                 vias.push(LiveVia::new(SocketAddr::V4(t.peer), [0; 32], Some(t.mine)));
             }
+            let other_ms = st.others.get(&w.peer).copied();
             st.ways.insert(
                 w.peer,
                 Live {
@@ -1434,6 +1527,10 @@ impl Endpoint {
                     heard_at: None,
                     slow_in: false,
                     slow_out: false,
+                    other_ms,
+                    turn_wanted: std::cell::Cell::new(false),
+                    turn_own: std::cell::Cell::new(false),
+                    peer_turn: false,
                     stats: Stats::default(),
                 },
             );
@@ -1457,6 +1554,10 @@ impl Endpoint {
         }
         let open = l.open(now);
         let turn = l.turn_now(open);
+        // (Une route qui n'a que son chemin par TURN, tenu en réserve : rien ne part.)
+        if l.vias.len() == 1 && turn.is_some_and(|(_, take)| !take) {
+            return false;
+        }
         let seq = l.seq;
         l.seq += 1;
         for i in 0..l.vias.len() {
@@ -1517,8 +1618,32 @@ impl Endpoint {
         })
     }
 
-    /// La voie vers `peer` est ouverte : l'autre bout dit recevoir par au moins un passeur.
+    /// La voie vers `peer` est ouverte : l'autre bout dit recevoir par au moins un passeur,
+    /// ou par le chemin par TURN quand il n'est pas tenu en réserve (`TURN_RESERVE_IN`).
     pub fn open(&self, peer: u64) -> bool {
+        let st = self.inner.st.lock().unwrap();
+        st.ways
+            .get(&peer)
+            .is_some_and(|l| l.usable(Instant::now()) != 0)
+    }
+
+    /// Réserve du quota TURN : l'aller-retour (ms) du lien avec `peer` par le relais, tel
+    /// que le jeu le mesure. `None` : pas mesuré, ou ce chemin passe lui-même par TURN (le
+    /// chemin direct par TURN coûte alors moins) ; TURN sert comme avant.
+    pub fn set_other_ms(&self, peer: u64, ms: Option<f32>) {
+        let mut st = self.inner.st.lock().unwrap();
+        match ms {
+            Some(ms) => st.others.insert(peer, ms),
+            None => st.others.remove(&peer),
+        };
+        if let Some(l) = st.ways.get_mut(&peer) {
+            l.other_ms = ms;
+        }
+    }
+
+    /// L'autre bout reçoit par un chemin de la route vers `peer`, même tenu en réserve
+    /// (le chemin par TURN répond à ses mesures).
+    pub fn ready(&self, peer: u64) -> bool {
         let st = self.inner.st.lock().unwrap();
         st.ways
             .get(&peer)
@@ -1564,6 +1689,8 @@ impl Endpoint {
                 open: open & (1 << i) != 0,
                 rtt_ms: v.rtt,
                 turn: v.turn.is_some(),
+                proven: (v.gauge.trials() >= crate::fiabilite::MIN_TRIALS)
+                    .then(|| v.gauge.bounds()),
             })
             .collect()
     }
@@ -1667,6 +1794,7 @@ impl EndInner {
             l.heard = flags & HEARD;
             l.heard_at = Some(now);
             l.slow_in = flags & FLAG_SLOW != 0;
+            l.peer_turn = flags & FLAG_TURN != 0;
             // Mesure d'aller-retour : on renvoie le numéro par le même chemin ; au
             // retour du nôtre, le temps écoulé (lissé).
             if flags & FLAG_PING != 0 {
@@ -1682,6 +1810,7 @@ impl EndInner {
                     if id == mine && v.ping_wait {
                         let ms = now.duration_since(at).as_secs_f32() * 1000.0;
                         v.rtt = Some(v.rtt.map_or(ms, |r| r * 0.75 + ms * 0.25));
+                        v.gauge.answered(ms);
                         v.ping_wait = false;
                     }
                 }
@@ -1715,6 +1844,10 @@ impl EndInner {
                     .1
                     .is_none_or(|t| now.duration_since(t) >= PING_EVERY);
                 if due {
+                    // La mesure précédente est restée sans réponse : un essai raté.
+                    if l.vias[i].ping_wait {
+                        l.vias[i].gauge.lost();
+                    }
                     let id = l.vias[i].ping.0.wrapping_add(1);
                     l.vias[i].ping = (id, Some(now));
                     l.vias[i].ping_wait = true;
@@ -2247,6 +2380,44 @@ mod tests {
     }
 
     #[test]
+    fn a_passeur_proven_less_reliable_stops_carrying_alone() {
+        let (a, _pa) = passeur();
+        let (b, _pb) = passeur();
+        let (_guest, grx, host, _hrx) = link(&[&a, &b]);
+        // Le second passeur perd un paquet sur deux : il reste ouvert, aussi rapide que
+        // l'autre, mais la moitié de ses mesures ne reviennent pas.
+        b.lose_one_in(2);
+        let t = Instant::now();
+        loop {
+            let p = host.paths(7);
+            if let [Some((good, _)), Some((_, bad))] = [p[0].proven, p[1].proven] {
+                if good > bad {
+                    break;
+                }
+            }
+            assert!(
+                t.elapsed() < Duration::from_secs(60),
+                "jamais prouvé : {p:?}"
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        while grx.try_recv().is_ok() {}
+        let (ca, cb) = (a.carried(), b.carried());
+        for i in 0..60u8 {
+            assert!(host.send_one(7, &[i]));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // Tout est parti par le passeur fiable : rien ne s'est perdu.
+        let (da, db) = (a.carried() - ca, b.carried() - cb);
+        assert!(da >= 60 && db < 20, "{da} par le fiable, {db} par l'autre");
+        let mut got = 0;
+        while grx.recv_timeout(Duration::from_millis(300)).is_ok() {
+            got += 1;
+        }
+        assert_eq!(got, 60);
+    }
+
+    #[test]
     fn a_new_passeur_takes_back_a_port_this_game_already_used() {
         let (p, _probes) = passeur();
         let port = p.port();
@@ -2722,26 +2893,107 @@ mod tests {
         assert!(wait(|| !host.on_turn(7)), "retour au passeur");
     }
 
-    /// (v331) Un passeur bien plus lent que TURN (80 ms de plus sur l'aller-retour) : TURN
-    /// est pris ; un écart faible ne suffit pas.
+    /// (v331) Un passeur bien plus lent que TURN : TURN est pris. Réserve du quota : pas
+    /// tant que ce passeur reste sous 120 ms d'aller-retour, même bien plus lent que TURN
+    /// (avant la réserve, 25 ms d'écart suffisaient).
     #[test]
-    fn turn_is_taken_when_it_is_much_faster_than_the_passeurs() {
+    fn turn_is_taken_only_when_the_passeurs_are_slow_enough() {
         let (p, _probes) = passeur();
         let (_guest, grx, host, _hrx, _tg, _th) = link_turn(&[&p]);
         assert!(wait(|| host.stats(7).is_some_and(|s| s.heard == 3)));
-        // (Le passeur d'essai retient chaque paquet dans son seul fil : 3 ms par paquet,
-        // un peu plus de 6 ms sur l'aller-retour.)
-        p.delay_ms(3);
+        // (Le passeur d'essai retient chaque paquet dans son seul fil : 15 ms par paquet,
+        // quelques dizaines de ms sur l'aller-retour.)
+        p.delay_ms(15);
         std::thread::sleep(Duration::from_millis(1500));
-        assert!(!host.on_turn(7), "quelques ms d'écart : le passeur reste");
+        let ms = host.paths(7)[0].rtt_ms.unwrap_or(0.0);
+        assert!(ms > 10.0 && ms < TURN_RESERVE_IN, "{ms} ms par le passeur");
+        assert!(
+            !host.on_turn(7),
+            "lent, mais sous le seuil : le passeur reste"
+        );
+        // 40 ms par paquet : il ne suit plus, son aller-retour passe le seuil.
         p.delay_ms(40);
         let end = Instant::now() + Duration::from_secs(6);
         while Instant::now() < end && !host.on_turn(7) {
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(host.on_turn(7), "40 ms d'écart : TURN");
+        assert!(host.on_turn(7), "au-dessus du seuil : TURN");
         assert!(host.send_one(7, b"vite"));
         assert!(drain(&grx) >= 1);
+    }
+
+    /// Réserve du quota TURN, sans passeur : le jeu dit l'aller-retour du lien par le
+    /// relais (`set_other_ms`). Sous 120 ms, TURN reste en attente : la voie est fermée,
+    /// rien ne part par lui que ses mesures, et l'appelant passe par le relais. Au-dessus,
+    /// il porte ; il n'est rendu que sous 100 ms. Sans mesure, comme avant : il porte.
+    #[test]
+    fn the_turn_quota_is_kept_for_links_whose_other_paths_are_slow() {
+        let (guest, grx, host, _hrx, tg, th) = link_turn(&[]);
+        assert!(
+            wait(|| host.on_turn(7) && guest.on_turn(0)),
+            "sans mesure : TURN"
+        );
+        // Le relais est rapide : TURN est rendu, des deux côtés (dès que chacun a vu que
+        // l'autre n'y tient plus).
+        host.set_other_ms(7, Some(60.0));
+        guest.set_other_ms(0, Some(60.0));
+        // (Deux mesures de chaque côté : chacun a vu que l'autre n'y tient plus.)
+        std::thread::sleep(Duration::from_millis(1300));
+        assert!(
+            !host.on_turn(7) && !host.open(7) && !guest.on_turn(0) && !guest.open(0),
+            "60 ms par le relais : pas de TURN"
+        );
+        assert!(
+            wait(|| host.ready(7)),
+            "le chemin répond toujours à ses mesures"
+        );
+        drain(&grx);
+        let (before_h, before_g) = (
+            th.carried.load(Ordering::Relaxed),
+            tg.carried.load(Ordering::Relaxed),
+        );
+        for i in 0..100u8 {
+            assert!(
+                !host.send_one(7, &[i]),
+                "à l'appelant de passer par le relais"
+            );
+            assert!(!guest.send_all(0, &[i]));
+        }
+        std::thread::sleep(Duration::from_millis(1200));
+        assert_eq!(drain(&grx), 0);
+        let kept = (th.carried.load(Ordering::Relaxed) - before_h)
+            + (tg.carried.load(Ordering::Relaxed) - before_g);
+        assert!(
+            kept < 20,
+            "{kept} paquets par TURN en réserve (ses mesures seulement)"
+        );
+        // Entre les deux seuils, rien ne bouge : toujours en réserve.
+        host.set_other_ms(7, Some(110.0));
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(!host.on_turn(7) && !guest.on_turn(0), "110 ms : pas encore");
+        // Le relais devient lent pour l'hôte : TURN porte, et l'invité suit (le lien y
+        // passe dans les deux sens), sans que sa propre mesure ait changé.
+        host.set_other_ms(7, Some(130.0));
+        assert!(wait(|| host.on_turn(7) && host.open(7)), "130 ms : TURN");
+        assert!(wait(|| guest.on_turn(0)), "l'autre bout suit");
+        for i in 0..50u8 {
+            assert!(host.send_one(7, &[i]));
+        }
+        assert_eq!(drain(&grx), 50);
+        assert!(guest.send_all(0, b"entrees"));
+        // Il n'est rendu que sous 100 ms.
+        host.set_other_ms(7, Some(110.0));
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(host.on_turn(7) && guest.on_turn(0), "110 ms : gardé");
+        host.set_other_ms(7, Some(90.0));
+        std::thread::sleep(Duration::from_millis(1300));
+        assert!(
+            !host.on_turn(7) && !guest.on_turn(0) && !host.open(7),
+            "90 ms : rendu, des deux côtés"
+        );
+        // Plus de mesure (le chemin du relais passe lui-même par TURN) : comme avant.
+        host.set_other_ms(7, None);
+        assert!(wait(|| host.on_turn(7) && guest.on_turn(0)));
     }
 
     /// (v333) Voie directe des voisins : deux joueurs (numéros 11 et 22 sur le relais), une

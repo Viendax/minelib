@@ -5799,8 +5799,9 @@ impl Session {
             // centrés sur le bloc du mur sur lequel on a cliqué » : contre le côté d'un bloc, le
             // muret se couche dans l'axe de la face visée, au milieu de sa case, donc en face du
             // milieu du bloc cliqué, où qu'on ait cliqué sur la face. Debout comme avant sur le
-            // dessus ou le dessous d'un bloc, contre un poteau (muret, clôture, vitre : on
-            // prolonge la ligne), ou en tenant Maj.
+            // dessus ou le dessous d'un bloc, ou contre un poteau (muret, clôture, vitre : on
+            // prolonge la ligne). (v387) Accroupi, il suit l'axe de la face visée, même contre un
+            // poteau (voir `wall_placement`).
             if let Some(Item::Block(b)) = self.inventory.selected_item() {
                 let sneaking = keys.held(input, Action::Sneak);
                 // (Debout avec un muret debout en main : la pose ordinaire, plus bas.)
@@ -11269,7 +11270,8 @@ impl Session {
             // `/forwarder invite <n>`, et pour le seul compte qui invite
             // (`proto::can_invite_forwarders`) : pour les autres, la commande n'existe pas.
             "forwarder" | "forwarders" | "passeurs" | "passeur"
-                if minelib_net::proto::can_invite_forwarders(&self.pseudo) =>
+                if self.owner().is_some()
+                    || minelib_net::proto::can_invite_forwarders(&self.pseudo) =>
             {
                 let sub = words.get(1).map(|w| w.to_lowercase()).unwrap_or_default();
                 let (action, pseudo, reason) = match sub.as_str() {
@@ -11296,11 +11298,26 @@ impl Session {
                         return true;
                     }
                 };
-                self.relay_cmds.push(minelib_net::client::Cmd::ServerAdmin {
-                    action,
-                    pseudo,
-                    reason,
-                });
+                // (Propriétaire) Par son acte si ce PC a sa clé.
+                let cmd = match self.owner() {
+                    Some(key) => {
+                        use minelib_net::client::OwnerCmd;
+                        let act = match action {
+                            minelib_net::proto::SERVER_PASSEUR_INVITE => OwnerCmd::PasseurInvite {
+                                uses: reason.trim().parse::<u32>().map_or(4, |n| n.min(255) as u8),
+                            },
+                            minelib_net::proto::SERVER_PASSEUR_LIST => OwnerCmd::PasseurList,
+                            _ => OwnerCmd::PasseurRemove { pseudo },
+                        };
+                        minelib_net::client::Cmd::Owner { key, act }
+                    }
+                    None => minelib_net::client::Cmd::ServerAdmin {
+                        action,
+                        pseudo,
+                        reason,
+                    },
+                };
+                self.relay_cmds.push(cmd);
                 true
             }
             "unreport" | "designaler" => {
@@ -11430,10 +11447,31 @@ impl Session {
 
     /// `/fps set ct|t spawn`, `/fps set a|b|c site` (zone sélectionnée à la baguette),
     /// `/fps clear …`, `/fps info`.
-    /// (v340) Ce joueur est-il le compte qui certifie les cartes FPS (`proto::CERTIFIER`) ?
-    /// Lui seul voit et peut taper `/fps certif` (le relais le vérifie aussi).
+    /// (v340) Ce joueur est-il celui qui certifie les cartes FPS ? Lui seul voit et peut taper
+    /// `/fps certif` (le relais le vérifie aussi). (Propriétaire) Ce PC garde la clé du
+    /// propriétaire, reconnue par le jeu ; tant qu'aucune n'y est inscrite, le compte
+    /// `proto::CERTIFIER`.
     pub fn certifier(&self) -> bool {
-        minelib_net::proto::can_certify(&self.pseudo)
+        self.owner().is_some() || minelib_net::proto::can_certify(&self.pseudo)
+    }
+
+    /// (Propriétaire) La clé du propriétaire, si ce PC la garde et que le jeu la reconnaît.
+    pub fn owner(&self) -> Option<minelib_net::ed25519_dalek::SigningKey> {
+        crate::account::owner_ready()
+    }
+
+    /// (Propriétaire) Ce qui certifie la carte `sig` (ou lui retire sa certification) : l'acte
+    /// du propriétaire si ce PC a sa clé (le relais ne voit pas quel compte l'envoie), sinon
+    /// la demande du compte connecté (un compte qui en a reçu le droit).
+    pub fn certify_cmd(&self, sig: [u8; 32], on: bool) -> minelib_net::client::Cmd {
+        use minelib_net::client::{Cmd, OwnerCmd};
+        match self.owner() {
+            Some(key) => Cmd::Owner {
+                key,
+                act: OwnerCmd::Certify { sig, on },
+            },
+            None => Cmd::MapCertify { sig, on },
+        }
     }
 
     fn fps_command(&mut self, args: &[&str]) {
@@ -11481,11 +11519,92 @@ impl Session {
             }
             return;
         }
+        // (Propriétaire) `/fps proprio` : crée sur ce PC la clé du propriétaire (gardée dans
+        // `comptes`, liée à cette machine) si elle n'y est pas, et montre sa clé publique, à
+        // inscrire dans le jeu (`proto::OWNER_KEYS`). N'importe qui peut en créer une : seule
+        // une clé inscrite dans le jeu a un droit. La commande n'est pas dans l'aide.
+        if matches!(
+            args.first().map(|a| a.to_lowercase()).as_deref(),
+            Some("proprio" | "proprietaire" | "propriétaire" | "owner")
+        ) {
+            match crate::account::owner_create() {
+                Ok((key, created)) => {
+                    let pk = key.verifying_key().to_bytes();
+                    let hex = minelib_net::crypto::hex(&pk);
+                    crate::chat::copy_text(&hex);
+                    self.chat.say(
+                        if created {
+                            "Clé de propriétaire créée sur ce PC (dans le dossier comptes, liée à \
+                             cette machine : copiée ailleurs, elle ne s'ouvre pas)."
+                        } else {
+                            "Ce PC garde déjà une clé de propriétaire."
+                        },
+                        chat::LIGHT_PURPLE,
+                    );
+                    self.chat.say(
+                        format!("Sa clé publique (copiée dans le presse-papier) : {hex}"),
+                        chat::WHITE,
+                    );
+                    self.chat.say(
+                        if minelib_net::proto::is_owner_key(&pk) {
+                            "Le jeu la reconnaît : /fps certif, /fps certifplayer et /forwarder \
+                             partent signés par elle, par une connexion où aucun compte ne se \
+                             connecte."
+                        } else {
+                            "Le jeu ne la connaît pas encore : cette clé publique doit être \
+                             inscrite dans le jeu (OWNER_KEYS). Rien ne change d'ici là."
+                        },
+                        chat::GREY,
+                    );
+                }
+                Err(e) => self.chat.say(format!("Clé de propriétaire : {e:#}"), chat::RED),
+            }
+            return;
+        }
+        // (Dépôt) `/fps certifplayer <pseudo> [off]` : le compte `proto::CERTIFIER` seulement
+        // (pour les autres, la commande n'existe pas). Ce joueur pourra taper `/fps certif` à
+        // sa place ; le droit est rangé au dépôt, signé par ce compte.
+        if self.certifier()
+            && matches!(
+                args.first().map(|a| a.to_lowercase()).as_deref(),
+                Some("certifplayer" | "certifjoueur")
+            )
+        {
+            match args.get(1) {
+                Some(who) => {
+                    let on = !args.get(2).is_some_and(|w| {
+                        chat::switch(w) == Some(false)
+                            || matches!(w.to_lowercase().as_str(), "retirer" | "remove")
+                    });
+                    // (Propriétaire) Par son acte si ce PC a sa clé : la liste est signée par elle.
+                    let cmd = match self.owner() {
+                        Some(key) => minelib_net::client::Cmd::Owner {
+                            key,
+                            act: minelib_net::client::OwnerCmd::Delegate {
+                                pseudo: who.to_string(),
+                                on,
+                            },
+                        },
+                        None => minelib_net::client::Cmd::CertifPlayer {
+                            pseudo: who.to_string(),
+                            on,
+                        },
+                    };
+                    self.relay_cmds.push(cmd);
+                }
+                None => self.chat.say(
+                    "Usage : /fps certifplayer <pseudo> [off] (ce joueur pourra certifier les \
+                     cartes avec /fps certif ; off : il ne le pourra plus).",
+                    chat::GREY,
+                ),
+            }
+            return;
+        }
         // (v340) `/fps certif true|false` : le compte `proto::CERTIFIER` seulement (pour les
         // autres, la commande n'existe pas). La carte de ce monde, telle qu'elle est
         // enregistrée (sa signature), passe en tête de la liste FPS de tous les joueurs ; aussi
-        // pendant une partie sur elle.
-        if self.certifier()
+        // pendant une partie sur elle. (Dépôt) Ou un compte à qui il en a donné le droit.
+        if (self.certifier() || crate::cmdhelp::delegate())
             && matches!(
                 args.first().map(|a| a.to_lowercase()).as_deref(),
                 Some("certif" | "certify" | "certifier")
@@ -11509,10 +11628,10 @@ impl Session {
             };
             match crate::fpsmap::package(&self.dir) {
                 Ok(p) => match on {
-                    Some(on) => self.relay_cmds.push(minelib_net::client::Cmd::MapCertify {
-                        sig: p.signature(),
-                        on,
-                    }),
+                    Some(on) => {
+                        let cmd = self.certify_cmd(p.signature(), on);
+                        self.relay_cmds.push(cmd);
+                    }
                     None => self.certif_bascule = Some(p.signature()),
                 },
                 Err(e) => self
@@ -14004,16 +14123,19 @@ impl Session {
     /// automatiques du moment.
     fn machine_note(&self, at: [i32; 3]) -> (&'static str, crate::machines::Palette) {
         let center = Vec3::new(at[0] as f32 + 0.5, at[1] as f32 + 0.5, at[2] as f32 + 0.5);
+        // (v387) « Elles sont arrêtées par défaut » : sans écran, la machine est arrêtée (avant :
+        // tempo libre).
         let Some((id, on)) = self.machine_screen(center) else {
-            return ("Aucun écran à 16 blocs : tempo libre.", crate::machines::DEFAULT_PALETTE);
+            return ("Aucun écran à 16 blocs : machine arrêtée.", crate::machines::DEFAULT_PALETTE);
         };
         let auto = self
             .palettes
             .get(&id)
             .and_then(|p| p.1)
             .unwrap_or(crate::machines::DEFAULT_PALETTE);
+        // (v387) Vidéo arrêtée, en pause ou en publicité : la machine s'arrête.
         let note = if !on {
-            "Écran voisin en pause ou en publicité : tempo libre."
+            "Écran voisin à l'arrêt, en pause ou en publicité : machine arrêtée."
         } else if self.ears.get(&id).is_some_and(|e| e.0.sound().is_some()) {
             "Suit le son de l'écran voisin."
         } else {
@@ -14024,17 +14146,25 @@ impl Session {
 
     /// (v377) « Se synchronisent avec le son des télés jusqu'à 16 blocs » : l'écran le plus
     /// proche de `at`, à 16 blocs au plus (`machines::HEAR`), et s'il est à suivre (sa vidéo
-    /// joue, hors publicité : « pas pendant les pubs »).
+    /// joue, hors publicité : « pas pendant les pubs »). (v387) Celui dont la vidéo joue d'abord
+    /// (comme la machine : `machine_hears`), sinon le plus proche.
     fn machine_screen(&self, at: Vec3) -> Option<(u32, bool)> {
-        self.shown
+        let near: Vec<(u32, Vec3)> = self
+            .shown
             .iter()
             .map(|s| {
                 let (lo, hi) = s.0.hitbox();
-                (s.0.id(), ((lo + hi) / 2.0).distance(at))
+                (s.0.id(), (lo + hi) / 2.0)
             })
+            .collect();
+        if let Some(id) = machine_hears(&near, at, |id| self.displays.show_on(id)) {
+            return Some((id, true));
+        }
+        near.iter()
+            .map(|(id, c)| (*id, c.distance(at)))
             .filter(|s| s.1 <= crate::machines::HEAR)
             .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(id, _)| (id, self.displays.show_on(id)))
+            .map(|(id, _)| (id, false))
     }
 
     /// (v377) Les machines de soirée de l'image : on les cherche autour de la caméra, on dit
@@ -14101,20 +14231,14 @@ impl Session {
             .map_or(0.0, |d| d.as_secs_f64() % 86_400.0);
         let lights = self.lights_allowed();
         let (ears, palettes, displays, world) = (&self.ears, &self.palettes, &self.displays, &self.world);
+        // (v387) La machine suit l'écran le plus proche à 16 blocs dont la vidéo joue (hors
+        // publicité) ; sans lui, elle est arrêtée (« elles sont arrêtées par défaut »).
         let heard = |f: &crate::machines::Found| {
-            let at = f.center();
-            let screen = near
-                .iter()
-                .map(|(id, c)| (*id, c.distance(at)))
-                .filter(|s| s.1 <= crate::machines::HEAR)
-                .min_by(|a, b| a.1.total_cmp(&b.1));
-            match screen {
-                Some((id, _)) => crate::machines::Heard {
-                    sound: ears
-                        .get(&id)
-                        .filter(|_| displays.show_on(id))
-                        .and_then(|e| e.0.sound()),
+            match machine_hears(&near, f.center(), |id| displays.show_on(id)) {
+                Some(id) => crate::machines::Heard {
+                    sound: ears.get(&id).and_then(|e| e.0.sound()),
                     palette: palettes.get(&id).and_then(|p| p.1),
+                    playing: true,
                 },
                 None => Default::default(),
             }
@@ -15998,9 +16122,15 @@ fn give_picked_to(bag: &mut inventory::Inventory, wanted: Item, creative: bool) 
 
 /// (v368) Le muret à poser avec `held` en main (`None` : pas un muret), contre la face de
 /// normale `normal` du bloc `on` : couché dans l'axe de la face s'il s'agit d'un côté, debout
-/// sur le dessus ou le dessous, contre un poteau (on prolonge la ligne), en tenant Maj
-/// (`sneaking`), ou à la place d'une neige fine (`thin_snow`). Un muret couché en main (copié
-/// d'un muret couché) se pose comme un muret.
+/// sur le dessus ou le dessous, contre un poteau (on prolonge la ligne), ou à la place d'une
+/// neige fine (`thin_snow`). Un muret couché en main (copié d'un muret couché) se pose comme
+/// un muret.
+///
+/// (v387) « Tous les murets, dont les poutres structurelles de scène font partie, doivent se
+/// poser verticalement et horizontalement en sneak » : accroupi (`sneaking`), le muret suit
+/// l'axe de la face visée, partout : debout sur le dessus ou le dessous, couché contre un
+/// côté, même celui d'un poteau (une poutre qui part du poteau). Avant, accroupi, il était
+/// toujours debout.
 fn wall_placement(
     held: BlockId,
     normal: [i32; 3],
@@ -16015,7 +16145,7 @@ fn wall_placement(
     }
     let side = normal[1] == 0 && !thin_snow;
     let on_post = matches!(on.def().shape, Shape::Post(_));
-    if !side || on_post || sneaking {
+    if !side || (on_post && !sneaking) {
         return Some(wall);
     }
     lying_wall(wall, if normal[0] != 0 { 1 } else { 2 }).or(Some(wall))
@@ -17914,8 +18044,9 @@ mod stairs_tests {
     }
 
     /// (v368) Contre le côté d'un mur, le muret se couche dans l'axe de la face visée ;
-    /// debout sur le dessus, contre un poteau, en tenant Maj ; un muret couché en main se pose
-    /// comme un muret ; rien pour un autre bloc.
+    /// debout sur le dessus, contre un poteau ; un muret couché en main se pose comme un
+    /// muret ; rien pour un autre bloc. (v387) Accroupi, il suit l'axe de la face visée
+    /// partout, même contre un poteau.
     #[test]
     fn walls_lie_against_the_side_of_a_wall() {
         use minelib_world::registry::{lying_wall, lying_wall_axis, registry};
@@ -17932,13 +18063,30 @@ mod stairs_tests {
             assert_eq!(wall_placement(wall, n, stone, false, false), Some(z));
         }
         assert_eq!(lying_wall_axis(x), Some(1));
-        // Debout : dessus, dessous, contre un poteau (muret, clôture), Maj, neige fine.
+        // Debout : dessus, dessous, contre un poteau (muret, clôture), neige fine.
         assert_eq!(wall_placement(wall, [0, 1, 0], stone, false, false), Some(wall));
         assert_eq!(wall_placement(wall, [0, -1, 0], stone, false, false), Some(wall));
         assert_eq!(wall_placement(wall, [1, 0, 0], wall, false, false), Some(wall));
         assert_eq!(wall_placement(wall, [0, 0, 1], fence, false, false), Some(wall));
-        assert_eq!(wall_placement(wall, [1, 0, 0], stone, true, false), Some(wall));
         assert_eq!(wall_placement(wall, [1, 0, 0], stone, false, true), Some(wall));
+        // (v387) Accroupi : l'axe de la face visée, partout. Couché contre un côté, même celui
+        // d'un poteau ; debout sur le dessus et le dessous, et à la place d'une neige fine.
+        assert_eq!(wall_placement(wall, [1, 0, 0], stone, true, false), Some(x));
+        assert_eq!(wall_placement(wall, [-1, 0, 0], wall, true, false), Some(x));
+        assert_eq!(wall_placement(wall, [0, 0, 1], fence, true, false), Some(z));
+        assert_eq!(wall_placement(wall, [0, 1, 0], stone, true, false), Some(wall));
+        assert_eq!(wall_placement(wall, [0, -1, 0], wall, true, false), Some(wall));
+        assert_eq!(wall_placement(wall, [1, 0, 0], stone, true, true), Some(wall));
+        // Les poutres de scène (l'aluminium et la noire) aussi : une poutre qui part du poteau.
+        for key in ["truss", "truss_black"] {
+            let t = reg.by_key(key).unwrap();
+            let (tx, tz) = (lying_wall(t, 1).unwrap(), lying_wall(t, 2).unwrap());
+            assert_eq!(wall_placement(t, [1, 0, 0], t, false, false), Some(t), "{key}");
+            assert_eq!(wall_placement(t, [1, 0, 0], t, true, false), Some(tx), "{key}");
+            assert_eq!(wall_placement(t, [0, 0, -1], t, true, false), Some(tz), "{key}");
+            assert_eq!(wall_placement(t, [0, 1, 0], t, true, false), Some(t), "{key}");
+            assert_eq!(wall_placement(t, [0, 0, 1], stone, false, false), Some(tz), "{key}");
+        }
         // Contre un muret couché : couché aussi (au bout, on prolonge la poutre).
         assert_eq!(wall_placement(wall, [1, 0, 0], x, false, false), Some(x));
         // Un muret couché en main : comme le muret.
@@ -17998,6 +18146,24 @@ mod stairs_tests {
         .unwrap();
         assert_eq!(key(id), "stairs:planks_oak:3:bottom");
         assert!(stairs_placement(&hit([0, 1, 0]), BlockId::STONE, Vec3::X, Vec3::ZERO).is_none());
+    }
+
+    /// (v387) Une machine suit l'écran le plus proche à 16 blocs dont la vidéo joue : un écran
+    /// plus proche à l'arrêt (en pause, en publicité) ne compte pas ; sans vidéo qui joue à
+    /// portée (ou sans écran), elle est arrêtée.
+    #[test]
+    fn a_machine_follows_the_nearest_playing_screen() {
+        let at = Vec3::new(0.5, 10.5, 0.5);
+        let near = [
+            (1, Vec3::new(3.0, 10.5, 0.5)),
+            (2, Vec3::new(10.0, 10.5, 0.5)),
+            (3, Vec3::new(0.5, 10.5, 20.0)),
+        ];
+        assert_eq!(machine_hears(&near, at, |_| true), Some(1));
+        assert_eq!(machine_hears(&near, at, |id| id != 1), Some(2));
+        assert_eq!(machine_hears(&near, at, |id| id == 3), None, "à 19,5 blocs");
+        assert_eq!(machine_hears(&near, at, |_| false), None);
+        assert_eq!(machine_hears(&[], at, |_| true), None);
     }
 }
 
@@ -18588,6 +18754,18 @@ const GEAR_DETAIL: f32 = 40.0;
 /// départ) : 1 s au début, 0,39 s à 5 s de la fin, 0,15 s tout à la fin.
 fn bomb_beep_gap(left: f32) -> f32 {
     0.15 + 0.85 * (left / 40.0).clamp(0.0, 1.0).powf(0.6)
+}
+
+/// (v387) L'écran que suit une machine en `at` : le plus proche à 16 blocs au plus
+/// (`machines::HEAR`) dont la vidéo joue (`playing` : hors publicité). `None` : pas de vidéo qui
+/// joue à portée, la machine est arrêtée (« quand la vidéo s'arrête, pendant les pubs aussi,
+/// toutes les machines s'arrêtent ; et aussi, elles sont arrêtées par défaut »).
+fn machine_hears(near: &[(u32, Vec3)], at: Vec3, playing: impl Fn(u32) -> bool) -> Option<u32> {
+    near.iter()
+        .map(|(id, c)| (*id, c.distance(at)))
+        .filter(|s| s.1 <= crate::machines::HEAR && playing(s.0))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(id, _)| id)
 }
 
 /// Yeux d'un joueur aux pieds `feet` (accroupi 0..1), comme `Player::eye`.

@@ -53,6 +53,72 @@ pub struct Stats {
     pub script_by: Vec<String>,
     /// Parties aux statistiques invraisemblables (sans être impossibles).
     pub odd_games: u32,
+    /// Temps de jeu en partie FPS sur des cartes certifiées (millisecondes), absences
+    /// déduites : ce qui fait un compte de confiance (`trusted`). Ne redescend jamais : une
+    /// carte dont la certification est retirée ensuite ne retire rien à ceux qui y ont joué.
+    pub certified_ms: u64,
+}
+
+/// Statistiques enregistrées avant le temps de jeu sur cartes certifiées (relues, puis
+/// complétées : ce temps repart de zéro).
+#[derive(Deserialize)]
+struct StatsV3 {
+    pseudo: String,
+    elo: f64,
+    matches: u32,
+    wins: u32,
+    losses: u32,
+    ties: u32,
+    kills: u32,
+    deaths: u32,
+    assists: u32,
+    headshots: u32,
+    damage: u64,
+    rounds: u32,
+    mvps: u32,
+    games: u32,
+    reports: u32,
+    reported: Vec<String>,
+    reported_by: Vec<String>,
+    friends: Vec<String>,
+    trust: i32,
+    teamkills: u32,
+    absences: u32,
+    scripts: u32,
+    script_by: Vec<String>,
+    odd_games: u32,
+}
+
+impl From<StatsV3> for Stats {
+    fn from(o: StatsV3) -> Self {
+        Stats {
+            pseudo: o.pseudo,
+            elo: o.elo,
+            matches: o.matches,
+            wins: o.wins,
+            losses: o.losses,
+            ties: o.ties,
+            kills: o.kills,
+            deaths: o.deaths,
+            assists: o.assists,
+            headshots: o.headshots,
+            damage: o.damage,
+            rounds: o.rounds,
+            mvps: o.mvps,
+            games: o.games,
+            reports: o.reports,
+            reported: o.reported,
+            reported_by: o.reported_by,
+            friends: o.friends,
+            trust: o.trust,
+            teamkills: o.teamkills,
+            absences: o.absences,
+            scripts: o.scripts,
+            script_by: o.script_by,
+            odd_games: o.odd_games,
+            certified_ms: 0,
+        }
+    }
 }
 
 /// Statistiques enregistrées avant les preuves de script (relues, puis complétées).
@@ -348,6 +414,11 @@ impl Store {
                 let bytes = std::fs::read(e.path()).unwrap_or_default();
                 let read = postcard::from_bytes::<Stats>(&bytes)
                     .ok()
+                    .or_else(|| {
+                        postcard::from_bytes::<StatsV3>(&bytes)
+                            .ok()
+                            .map(Stats::from)
+                    })
                     .or_else(|| {
                         postcard::from_bytes::<StatsV2>(&bytes)
                             .ok()

@@ -56,7 +56,8 @@ pub fn resolve(pack: &ResourcePack, src: &TexSrc) -> Rgba {
         TexSrc::Or(n, fallback) => pack
             .block_image(n)
             .unwrap_or_else(|| resolve(pack, fallback)),
-        TexSrc::Truss => truss(),
+        TexSrc::Truss => truss(&ALUMINIUM),
+        TexSrc::BlackTruss => truss(&BLACK_90),
         TexSrc::Machine(kind, face) => machine(*kind, *face),
     }
 }
@@ -137,17 +138,23 @@ fn machine(kind: u8, face: u8) -> Rgba {
     }
 }
 
-/// (v376) Le treillis de la poutre de scène (`registry::truss_pixel`) : des tubes d'aluminium
-/// brossé (trois clartés, un léger grain), transparent entre eux.
-fn truss() -> Rgba {
-    const TUBE: [[u8; 3]; 3] = [[118, 124, 132], [158, 164, 172], [206, 210, 216]];
+/// (v376) Tubes de la poutre de scène : aluminium brossé (sombre, moyen, clair).
+const ALUMINIUM: [[u8; 3]; 3] = [[118, 124, 132], [158, 164, 172], [206, 210, 216]];
+
+/// (v387) « Une version noire à 90 % » : le tube moyen à 10 % du blanc (26 sur 255), le
+/// sombre et le clair dans le même rapport que l'aluminium (le relief des tubes reste).
+const BLACK_90: [[u8; 3]; 3] = [[19, 19, 20], [26, 26, 27], [34, 34, 36]];
+
+/// (v376) Le treillis de la poutre de scène (`registry::truss_pixel`) : des tubes (`tube` :
+/// trois clartés, un léger grain), transparent entre eux.
+fn truss(tube: &[[u8; 3]; 3]) -> Rgba {
     let mut data = Vec::with_capacity(16 * 16 * 4);
     for i in 0..256usize {
         match minelib_world::registry::truss_pixel(i % 16, i / 16) {
             Some(shade) => {
                 let h = ((i as u32).wrapping_mul(2654435761) >> 24) as f32 / 255.0;
                 let k = 0.95 + 0.08 * h;
-                let c = TUBE[usize::from(shade).min(2)];
+                let c = tube[usize::from(shade).min(2)];
                 data.extend(c.map(|v| (v as f32 * k).min(255.0) as u8));
                 data.push(255);
             }
@@ -750,6 +757,28 @@ fn recolor_flame(img: &Rgba, rgb: [u8; 3], keep: bool) -> Rgba {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (v387) La poutre de scène noire : le même treillis (les mêmes trous), ses tubes d'un
+    /// noir à 90 % (en moyenne 10 % du blanc), le relief des tubes gardé.
+    #[test]
+    fn the_black_truss_is_the_same_lattice_in_black() {
+        let (alu, black) = (truss(&ALUMINIUM), truss(&BLACK_90));
+        let (mut sum, mut n) = (0.0, 0.0);
+        for (a, b) in alu.data.chunks_exact(4).zip(black.data.chunks_exact(4)) {
+            assert_eq!(a[3], b[3], "les mêmes trous");
+            if b[3] > 0 {
+                sum += f32::from(b[0]) + f32::from(b[1]) + f32::from(b[2]);
+                n += 3.0;
+            }
+        }
+        let mean = sum / n / 255.0;
+        assert!((mean - 0.1).abs() < 0.015, "{mean}");
+        let light = |t: &[[u8; 3]; 3], k: usize| f32::from(t[k][0]);
+        for k in [0, 2] {
+            let (ra, rb) = (light(&ALUMINIUM, k) / light(&ALUMINIUM, 1), light(&BLACK_90, k) / light(&BLACK_90, 1));
+            assert!((ra - rb).abs() < 0.05, "{k} : {ra} {rb}");
+        }
+    }
 
     #[test]
     fn builtin_pack_has_every_registry_texture() {

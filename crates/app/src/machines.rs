@@ -64,6 +64,17 @@ const LYRE_HALF: f32 = 0.2;
 const LASER_HALF: f32 = 0.014;
 /// Lumières au plus que les machines ajoutent à une image (les plus proches).
 const MAX_LIGHTS: usize = 24;
+/// (v387) « L'arrivée d'un laser sur le sol doit donner un point au sol rendu comme la lumière
+/// des projecteurs au sol (actuellement c'est une boule en 3D, ça se voit) » : la tache d'un
+/// rayon de laser est une petite lumière de projecteur (comme celle d'une lyre), placée à
+/// `DOT_BACK` blocs avant le point touché, dans l'axe du rayon : sur une face droite devant
+/// elle, une tache de `DOT_RADIUS` blocs de rayon (allongée sur une face de biais, comme celle
+/// d'une lyre). Au plus `MAX_DOTS` par image, celles des lasers les plus proches d'abord, à
+/// moins de `LIGHT_FAR` de la caméra.
+const DOT_BACK: f32 = 0.6;
+const DOT_RADIUS: f32 = 0.1;
+const DOT_INTENSITY: f32 = 6.0;
+const MAX_DOTS: usize = 64;
 /// Tempo des machines sans musique (temps par minute).
 const IDLE_BPM: f32 = 96.0;
 /// Le temps fort s'éteint à cette vitesse (par seconde).
@@ -71,6 +82,9 @@ const BEAT_FADE: f32 = 7.0;
 /// Vitesses de la tête d'une lyre (rad/s) : un demi-tour de pan en 0,75 s, de tilt en 0,65 s.
 const PAN_SPEED: f32 = 4.2;
 const TILT_SPEED: f32 = 4.8;
+/// (v387) La place de départ de la tête d'une lyre (pan, tilt) : droite, vers le haut de la
+/// machine. Elle y revient, à sa vitesse, quand la vidéo de l'écran voisin s'arrête.
+pub const LYRE_REST: (f32, f32) = (0.0, 0.0);
 
 /// Noms des programmes de chaque machine (`Machine::preset`), dans l'ordre.
 pub fn preset_names(kind: MachineKind) -> [&'static str; 6] {
@@ -616,6 +630,12 @@ pub struct Heard {
     pub sound: Option<Sound>,
     /// Les couleurs de son image.
     pub palette: Option<Palette>,
+    /// (v387) Une vidéo joue sur un écran à 16 blocs au plus (hors publicité). « Quand la
+    /// vidéo s'arrête (pendant les pubs aussi), les machines rotatives reprennent leur position
+    /// initiale (normalement par animation) et toutes les machines s'arrêtent ; et aussi, elles
+    /// sont arrêtées par défaut » (Viendax, 29 novembre) : sans elle (vidéo arrêtée, en pause,
+    /// publicité, rien d'ouvert, pas d'écran à portée), la machine est arrêtée.
+    pub playing: bool,
 }
 
 /// Ce que les machines ajoutent à l'image.
@@ -755,6 +775,8 @@ impl Rig {
         self.show.model.clear();
         // (La liste est reprise à la fin : la boucle touche aux têtes et au spectacle.)
         let found = std::mem::take(&mut self.found);
+        // Lumières des lyres et des stroboscopes (`MAX_LIGHTS`), taches des lasers (`MAX_DOTS`).
+        let (mut lamps, mut dots) = (0, 0);
         for f in found.iter().copied() {
             let at = f.center();
             let far = at.distance(cam);
@@ -762,6 +784,9 @@ impl Rig {
                 continue;
             }
             let h = heard(&f);
+            // (v387) Pas de vidéo qui joue à portée : la machine est arrêtée (éteinte, sa tête
+            // ramenée à sa place de départ).
+            let running = lights && h.playing;
             let seed = seed_of(f.pos);
             // La phase de sa figure : en musique, elle avance au tempo entendu ; sinon, c'est
             // celle de l'heure commune.
@@ -780,12 +805,16 @@ impl Rig {
             let pal = colors(f.machine, h.palette, &sound);
             let base = f.frame();
             let model = far <= MODEL_FAR;
-            let lit = lights && far <= LIGHT_FAR && self.show.lights.len() < MAX_LIGHTS;
+            let lit = lights && far <= LIGHT_FAR && lamps < MAX_LIGHTS;
             let light = if model { ambient(at) } else { [1.0; 3] };
             let id = u64::from(seed) << 8 | 0x4d00_0000_0000_0000;
             match f.machine.kind {
                 MachineKind::Lyre => {
-                    let (pan_to, tilt_to, dim) = lyre_aim(f.machine, turn, &sound, seed);
+                    let (pan_to, tilt_to, dim) = if !h.playing {
+                        (LYRE_REST.0, LYRE_REST.1, 0.0)
+                    } else {
+                        lyre_aim(f.machine, turn, &sound, seed)
+                    };
                     let head = self.heads.entry(f.pos).or_insert((pan_to, tilt_to));
                     head.0 += (pan_to - head.0).clamp(-PAN_SPEED * dt, PAN_SPEED * dt);
                     head.1 += (tilt_to - head.1).clamp(-TILT_SPEED * dt, TILT_SPEED * dt);
@@ -820,6 +849,7 @@ impl Rig {
                         screen: 0.0,
                     });
                     if lit {
+                        lamps += 1;
                         self.show.lights.push(DynLight {
                             id,
                             kind: DynKind::Spot,
@@ -840,7 +870,7 @@ impl Rig {
                 }
                 MachineKind::Laser => {
                     let body = laser_body(base);
-                    let on = lights;
+                    let on = running;
                     let first = pal.colors[sound.beats as usize % pal.count.max(1)];
                     if model {
                         emit(&mut self.show.model, base, &LASER_BASE, light);
@@ -850,32 +880,23 @@ impl Rig {
                         continue;
                     }
                     let from = body.transform_point3(Vec3::new(0.0, 0.0, 6.0));
-                    for (d, k, force) in laser_rays(f.machine, turn, &sound, seed) {
+                    for (r, (d, k, force)) in laser_rays(f.machine, turn, &sound, seed).into_iter().enumerate() {
                         let dir = body.transform_vector3(d).normalize_or_zero();
                         let len = ray_len(world, from, dir, LASER_REACH);
                         let c = lin(pal.colors[k % pal.count.max(1)]);
-                        self.show
-                            .beams
-                            .push(beam(from, from + dir * len, c, force, 0.75 * force, LASER_HALF));
-                        // Le point qu'il fait sur ce qu'il touche (de près seulement).
-                        if len < LASER_REACH - 0.01 && far <= MODEL_FAR {
-                            let p = from + dir * (len - 0.03);
-                            self.show.beams.push(BoltSeg {
-                                a: [p.x, p.y, p.z, minelib_render::BOLT_BALL],
-                                b: [p.x, p.y, p.z, minelib_render::BOLT_BALL],
-                                color: c,
-                                force_a: 0.9 * force,
-                                force_b: 0.6,
-                                width_a: 0.14,
-                                width_b: 0.14,
-                                screen: 0.0,
-                            });
+                        let hit = from + dir * len;
+                        self.show.beams.push(beam(from, hit, c, force, 0.75 * force, LASER_HALF));
+                        // (v387) La tache qu'il fait sur ce qu'il touche : une petite lumière de
+                        // projecteur, comme celle d'une lyre (avant : une boule de lumière).
+                        if len < LASER_REACH - 0.01 && dots < MAX_DOTS && hit.distance(cam) <= LIGHT_FAR {
+                            dots += 1;
+                            self.show.lights.push(laser_dot(id | (r as u64 + 1), hit, dir, len, c, force));
                         }
                     }
                 }
                 MachineKind::Strobe => {
                     let body = strobe_body(base);
-                    let flash = if lights {
+                    let flash = if running {
                         strobe_flash(f.machine, clock, &sound)
                     } else {
                         0.0
@@ -904,6 +925,7 @@ impl Rig {
                         screen: 0.0,
                     });
                     if lit {
+                        lamps += 1;
                         let front = body.transform_vector3(Vec3::Z).normalize_or_zero();
                         self.show.lights.push(DynLight {
                             id,
@@ -922,6 +944,30 @@ impl Rig {
             }
         }
         self.found = found;
+    }
+}
+
+/// (v387) La tache d'un rayon de laser de couleur `color` (linéaire) et de force `force`, de
+/// direction `dir`, arrêté en `hit` après `len` blocs : un projecteur sans ombre, un peu avant
+/// le point touché (`DOT_BACK`, moins si le rayon est plus court), de cône assez serré pour une
+/// tache de `DOT_RADIUS` blocs, qui ne porte qu'un demi-bloc au-delà (dans le bloc touché : rien
+/// n'est éclairé derrière lui).
+fn laser_dot(id: u64, hit: Vec3, dir: Vec3, len: f32, color: [f32; 3], force: f32) -> DynLight {
+    let back = DOT_BACK.min(len * 0.5).max(0.05);
+    let outer = 2.0 * (DOT_RADIUS / back).atan().to_degrees();
+    DynLight {
+        id,
+        kind: DynKind::Spot,
+        pos: (hit - dir * back).to_array(),
+        dir: dir.to_array(),
+        color,
+        intensity: DOT_INTENSITY * force,
+        range: back + 0.5,
+        outer_deg: outer,
+        inner_deg: 0.45 * outer,
+        shadows: false,
+        beam: 0.0,
+        ..Default::default()
     }
 }
 
@@ -1470,6 +1516,12 @@ mod tests {
     /// (pan) et bascule (tilt) ; sa tête rejoint sa cible à sa vitesse, sans saut ; son
     /// faisceau part de sa lentille, dans l'axe de sa tête, et s'arrête au premier bloc plein ;
     /// elle éclaire là où il tombe, sans dépasser le mur. Tout tient dans son bloc.
+    /// (v387) Une vidéo joue à portée, sans musique entendue (les machines vont au tempo de
+    /// l'heure commune). Sans vidéo, elles sont arrêtées.
+    fn playing(_: &Found) -> Heard {
+        Heard { playing: true, ..Default::default() }
+    }
+
     #[test]
     fn the_lyre_turns_its_head_and_throws_a_beam_where_it_points() {
         let mut w = world();
@@ -1482,7 +1534,7 @@ mod tests {
         let f = found(MachineKind::Lyre, 5, 2, 0);
         let mut rig = Rig { found: vec![f], ..Default::default() };
         let cam = Vec3::new(4.5, 12.0, 0.0);
-        let quiet = |_: &Found| Heard::default();
+        let quiet = playing;
         let day = |_: Vec3| [1.0; 3];
         for _ in 0..120 {
             rig.update(&w, cam, 1.0 / 60.0, 5.0, &quiet, &day, true);
@@ -1546,18 +1598,21 @@ mod tests {
     fn the_laser_fans_thin_rays_from_its_window_towards_its_front() {
         let w = world();
         let video = Palette { colors: [[1.0, 0.0, 0.0], [0.0, 1.0, 1.0], [1.0, 0.0, 0.0]], count: 2 };
-        let seen = move |_: &Found| Heard { sound: None, palette: Some(video) };
+        let seen = move |_: &Found| Heard { sound: None, palette: Some(video), playing: true };
         let day = |_: Vec3| [1.0; 3];
+        let mut all_spots = 0;
         for (yaw, front) in [(0u8, Vec3::Z), (1, Vec3::X), (2, Vec3::NEG_Z), (3, Vec3::NEG_X)] {
             for preset in 1..6 {
                 let f = found(MachineKind::Laser, preset, 0, yaw);
                 let mut rig = Rig { found: vec![f], ..Default::default() };
                 let mut most = 0;
+                let cam = Vec3::new(4.5, 12.0, 0.0);
                 for i in 0..90 {
-                    rig.update(&w, Vec3::new(4.5, 12.0, 0.0), 1.0 / 60.0, 3.0 + i as f64 / 30.0, &seen, &day, true);
+                    rig.update(&w, cam, 1.0 / 60.0, 3.0 + i as f64 / 30.0, &seen, &day, true);
                     let rays: Vec<&BoltSeg> =
                         rig.show.beams.iter().filter(|b| b.a[3] == minelib_render::BOLT_BEAM).collect();
                     most = most.max(rays.len());
+                    let mut spots = 0;
                     for r in &rays {
                         let (a, b) = (Vec3::from_slice(&r.a[..3]), Vec3::from_slice(&r.b[..3]));
                         // De sa fenêtre, dans son bloc ; vers son devant ; fin.
@@ -1571,18 +1626,40 @@ mod tests {
                         let red = r.color[0] > 0.9 && r.color[1] < 0.02;
                         let cyan = r.color[0] < 0.02 && r.color[1] > 0.9;
                         assert!(red || cyan, "{:?}", r.color);
+                        // (v387) Arrêté sur un bloc, à portée des lumières : sa tache, une
+                        // petite lumière de projecteur juste avant le point touché, dans l'axe
+                        // du rayon, de sa couleur ; pas de boule de lumière.
+                        if a.distance(b) < LASER_REACH - 0.01 && b.distance(cam) <= LIGHT_FAR {
+                            let dot = rig.show.lights.iter().find(|l| {
+                                let tip = Vec3::from(l.pos) + Vec3::from(l.dir) * (l.range - 0.5);
+                                tip.distance(b) < 1e-3
+                            });
+                            let dot = dot.unwrap_or_else(|| panic!("pas de tache en {b}"));
+                            assert!(dot.kind == DynKind::Spot && !dot.shadows && dot.beam == 0.0);
+                            assert!(Vec3::from(dot.dir).dot(d) > 0.999 && dot.color == r.color);
+                            let back = Vec3::from(dot.pos).distance(b);
+                            let radius = back * (dot.outer_deg * 0.5).to_radians().tan();
+                            assert!((radius - DOT_RADIUS).abs() < 1e-3, "{radius}");
+                            assert!(back <= DOT_BACK + 1e-4 && dot.range <= back + 0.5 + 1e-4);
+                            spots += 1;
+                        }
                     }
-                    assert!(rig.show.lights.is_empty());
+                    assert_eq!(rig.show.lights.len(), spots, "rien d'autre que ses taches");
+                    all_spots += spots;
+                    assert!(!rig.show.beams.iter().any(|b| b.a[3] == minelib_render::BOLT_BALL));
                 }
                 assert!((6..=12).contains(&most), "programme {preset} : {most} rayons");
             }
         }
+        assert!(all_spots > 100, "{all_spots} taches");
         // De loin (150 blocs) : ses rayons sont toujours là.
         let f = found(MachineKind::Laser, 1, 3, 0);
         let mut rig = Rig { found: vec![f], ..Default::default() };
         rig.update(&w, Vec3::new(150.0, 12.0, 4.0), 1.0 / 60.0, 3.0, &seen, &day, true);
         assert_eq!(rig.show.beams.iter().filter(|b| b.a[3] == minelib_render::BOLT_BEAM).count(), 9);
         assert!(rig.show.model.is_empty());
+        // (v387) Ses taches, si loin : non (`LIGHT_FAR`).
+        assert!(rig.show.lights.is_empty());
     }
 
     /// « Se synchronisent avec le son des télés » : une machine qui entend de la musique fait
@@ -1599,6 +1676,7 @@ mod tests {
             let music = move |_: &Found| Heard {
                 sound: Some(Sound { bass: 0.5, mid: 0.5, treble: 0.5, beat: 0.0, beats: 3, bpm }),
                 palette: None,
+                playing: true,
             };
             let mut rig = Rig { found: vec![f], ..Default::default() };
             rig.update(&w, cam, 0.0, 50.0, &music, &day, true);
@@ -1620,6 +1698,7 @@ mod tests {
             let music = move |_: &Found| Heard {
                 sound: Some(Sound { bass: 0.5, mid: 0.5, treble: 0.5, beat: 0.0, beats: 3, bpm }),
                 palette: None,
+                playing: true,
             };
             rig.update(&w, cam, 1.0 / 60.0, 50.0 + i as f64 / 60.0, &music, &day, true);
             let p = rig.spin[&f.pos];
@@ -1630,7 +1709,7 @@ mod tests {
             last = Some(p);
         }
         // Plus de musique : la figure de l'heure commune, la même pour tous.
-        let quiet = |_: &Found| Heard::default();
+        let quiet = playing;
         rig.update(&w, cam, 1.0 / 60.0, 60.0, &quiet, &day, true);
         assert!(rig.spin.is_empty());
         assert_eq!(idle_phase(60.0, seed_of(f.pos)), idle_phase(60.0, seed_of(f.pos)));
@@ -1642,12 +1721,77 @@ mod tests {
             move |_: &Found| Heard {
                 sound: Some(Sound { bass: 0.5, mid: 0.5, treble: 0.5, beat, beats: 9, bpm: 120.0 }),
                 palette: None,
+                playing: true,
             }
         };
         rig.update(&w, cam, 1.0 / 60.0, 7.3, &heard(1.0), &day, true);
         assert_eq!(rig.show.lights.len(), 1);
         rig.update(&w, cam, 1.0 / 60.0, 7.4, &heard(0.2), &day, true);
         assert!(rig.show.lights.is_empty());
+    }
+
+    /// (v387) « Quand la vidéo s'arrête (pendant les pubs aussi), les machines rotatives
+    /// reprennent leur position initiale (normalement par animation) et toutes les machines
+    /// s'arrêtent ; et aussi, elles sont arrêtées par défaut » : la lyre éteinte ramène sa tête
+    /// à sa place de départ, à sa vitesse (sans saut), le laser et le stroboscope s'éteignent ;
+    /// leurs modèles restent. Sans vidéo (ni écran) dès le départ : arrêtées, la tête de la
+    /// lyre à sa place. La vidéo repart : elles aussi.
+    #[test]
+    fn a_stopped_video_stops_the_machines_and_brings_the_lyre_home() {
+        let w = world();
+        let day = |_: Vec3| [1.0; 3];
+        let cam = Vec3::new(4.5, 12.0, 0.0);
+        let music = |_: &Found| Heard {
+            sound: Some(Sound { bass: 0.5, mid: 0.5, treble: 0.5, beat: 0.5, beats: 3, bpm: 120.0 }),
+            palette: None,
+            playing: true,
+        };
+        let stopped = |_: &Found| Heard::default();
+        // La lyre « Fixe », posée sans vidéo : arrêtée, la tête à sa place de départ.
+        let lyre = found(MachineKind::Lyre, 5, 1, 0);
+        let mut rig = Rig { found: vec![lyre], ..Default::default() };
+        let dt = 1.0 / 60.0;
+        rig.update(&w, cam, dt, 5.0, &stopped, &day, true);
+        assert_eq!(rig.heads[&lyre.pos], LYRE_REST);
+        assert!(rig.show.beams.is_empty() && rig.show.lights.is_empty());
+        assert!(!rig.show.model.is_empty(), "son modèle est là");
+        // La vidéo joue : sa tête va devant elle, à 45°.
+        for _ in 0..60 {
+            rig.update(&w, cam, 1.0 / 60.0, 5.0, &music, &day, true);
+        }
+        assert!((rig.heads[&lyre.pos].1 - FRAC_PI_2 / 2.0).abs() < 1e-3);
+        assert!(!rig.show.beams.is_empty() && !rig.show.lights.is_empty());
+        // La vidéo s'arrête : éteinte tout de suite, la tête revient à sa vitesse.
+        let mut last = rig.heads[&lyre.pos];
+        let mut frames = 0;
+        while rig.heads[&lyre.pos] != LYRE_REST {
+            rig.update(&w, cam, dt, 5.0, &stopped, &day, true);
+            let now = rig.heads[&lyre.pos];
+            assert!((now.0 - last.0).abs() <= PAN_SPEED * dt + 1e-5);
+            assert!((now.1 - last.1).abs() <= TILT_SPEED * dt + 1e-5);
+            assert!(rig.show.beams.is_empty() && rig.show.lights.is_empty());
+            assert!(!rig.show.model.is_empty(), "son modèle reste");
+            last = now;
+            frames += 1;
+            assert!(frames < 60, "en moins d'une seconde");
+        }
+        assert!(frames > 3, "en plusieurs images, pas d'un saut : {frames}");
+        // Elle reste à sa place tant que la vidéo est arrêtée ; elle repart avec elle.
+        rig.update(&w, cam, dt, 5.0, &stopped, &day, true);
+        assert_eq!(rig.heads[&lyre.pos], LYRE_REST);
+        rig.update(&w, cam, dt, 5.0, &music, &day, true);
+        assert!(!rig.show.beams.is_empty());
+        assert!(rig.heads[&lyre.pos].1 > 0.0);
+        // Le laser et le stroboscope « Fixe » : éteints sans vidéo, allumés quand elle joue.
+        for (kind, preset) in [(MachineKind::Laser, 1), (MachineKind::Strobe, 5)] {
+            let f = found(kind, preset, 1, 0);
+            let mut rig = Rig { found: vec![f], ..Default::default() };
+            rig.update(&w, cam, dt, 5.0, &stopped, &day, true);
+            assert!(rig.show.beams.is_empty() && rig.show.lights.is_empty(), "{kind:?}");
+            assert!(!rig.show.model.is_empty());
+            rig.update(&w, cam, dt, 5.0, &playing, &day, true);
+            assert!(!rig.show.beams.is_empty(), "{kind:?} : la vidéo joue");
+        }
     }
 
     /// Le stroboscope : des éclats brefs (allumé un instant, éteint le reste du temps) ; « au
@@ -1690,7 +1834,7 @@ mod tests {
         let w = world();
         let f = found(MachineKind::Strobe, 1, 1, 0);
         let mut rig = Rig { found: vec![f], ..Default::default() };
-        let none = |_: &Found| Heard::default();
+        let none = playing;
         let day = |_: Vec3| [1.0; 3];
         let cam = Vec3::new(4.5, 12.0, 0.0);
         rig.update(&w, cam, 1.0 / 60.0, 10.01, &none, &day, true);
@@ -1758,7 +1902,7 @@ mod tests {
         }
         // Et elle fait son spectacle de là : le laser suspendu tire vers son devant, de sous
         // la poutre.
-        let quiet = |_: &Found| Heard::default();
+        let quiet = playing;
         let day = |_: Vec3| [1.0; 3];
         rig.update(&w, Vec3::new(20.0, 13.0, 8.0), 1.0 / 60.0, 3.0, &quiet, &day, true);
         let hung = at(&rig, [20, 15, 4]);

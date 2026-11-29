@@ -728,14 +728,34 @@ fn behind_mirror(p: vec3<f32>) -> bool {
     return dot(g.clip.xyz, p) + g.clip.w < 0.0;
 }
 
+/// (v387) Image d'un métal (fer, or, diamant ; voir planar.rs) : sa coupe a une normale de
+/// longueur `METAL_CLIP` (1/1 024 ; celle d'un miroir : 1, de l'eau : 1 000). Part de ce qui
+/// est en `p` (`rel` : depuis la caméra de l'image, le reflet de l'œil) qui s'y voit : on n'y
+/// voit que ce qui est tout près du métal, à moins de `METAL_DEPTH` blocs le long du reflet
+/// (du point du métal où on le voit jusqu'à `p`), effacé peu à peu à partir de
+/// `METAL_DEPTH_FADE`. 1 hors de ces images. (Même calcul dans entity.wgsl.)
+fn metal_keep(p: vec3<f32>, rel: vec3<f32>) -> f32 {
+    let s = abs(g.clip.x) + abs(g.clip.y) + abs(g.clip.z);
+    if s == 0.0 || s > 0.01 {
+        return 1.0;
+    }
+    // Devant le métal ; et du reflet de l'œil (derrière lui) jusqu'à `p`, le long de sa
+    // normale : `p` est sur le rayon, à cette part du trajet après le métal.
+    let h = max((dot(g.clip.xyz, p) + g.clip.w) / s, 0.0);
+    let across = max(dot(g.clip.xyz, rel) / s, 1e-4);
+    return 1.0 - smoothstep(METAL_DEPTH_FADE, METAL_DEPTH, length(rel) * h / across);
+}
+
 /// (v190) Blocs vus dans un miroir (opaques et ceux qui reflètent, sans leurs reflets).
+/// (v387) Dans l'image d'un métal, la part qui s'y voit (a, couleur multipliée par a).
 @fragment
 fn fs_block_mirror(i: VOut) -> @location(0) vec4<f32> {
-    if cut_out(i, 0.3) || behind_mirror(i.world) {
+    let keep = metal_keep(i.world, i.rel);
+    if cut_out(i, 0.3) || behind_mirror(i.world) || keep <= 0.0 {
         discard;
     }
     let c = shade_with(i, false, false, false);
-    return vec4<f32>(c.rgb, 1.0);
+    return vec4<f32>(c.rgb * keep, keep);
 }
 
 /// (v190) Miroirs et métaux vus dans un miroir : un miroir y montre son image s'il
@@ -743,27 +763,43 @@ fn fs_block_mirror(i: VOut) -> @location(0) vec4<f32> {
 /// si le raytracing est activé.
 @fragment
 fn fs_block_mirror_reflect(i: VOut) -> @location(0) vec4<f32> {
-    if cut_out(i, 0.3) || behind_mirror(i.world) {
+    let keep = metal_keep(i.world, i.rel);
+    if cut_out(i, 0.3) || behind_mirror(i.world) || keep <= 0.0 {
         discard;
     }
     let c = shade_with(i, true, false, false);
-    return vec4<f32>(c.rgb, 1.0);
+    return vec4<f32>(c.rgb * keep, keep);
 }
 
-/// (v190) Eau, glace, verre vus dans un miroir.
+/// (v190) Eau, glace, verre vus dans un miroir. (v387) Dans l'image d'un métal, moins
+/// couvrants à mesure qu'ils s'éloignent de lui (mélangés : la couleur suit).
 @fragment
 fn fs_block_translucent_mirror(i: VOut) -> @location(0) vec4<f32> {
-    if cut_out(i, 0.02) || behind_mirror(i.world) {
+    let keep = metal_keep(i.world, i.rel);
+    if cut_out(i, 0.02) || behind_mirror(i.world) || keep <= 0.0 {
         discard;
     }
     let c = shade_with(i, true, true, true);
-    return vec4<f32>(c.rgb, max(c.a, 0.25));
+    return vec4<f32>(c.rgb, max(c.a, 0.25) * keep);
+}
+
+/// (v387) Ce qu'une face lit dans l'image redessinée de son plan (`planar_mirror`).
+struct PlanarHit {
+    /// La face est sur l'un des plans redessinés à cette image.
+    on: bool,
+    /// Couleur du reflet.
+    rgb: vec3<f32>,
+    /// Part de la face qu'il couvre : 1 pour un miroir ; pour un métal, moins là où ce qu'on
+    /// y voit s'éloigne de lui, 0 là où rien n'est assez près (`METAL_DEPTH`).
+    cover: f32,
 }
 
 /// (v190) Reflet d'une face de miroir redessiné à part (voir planar.rs) : si la face en `p`
 /// (normale `n`) est sur l'un des plans redessinés à cette image, la scène vue de l'autre
-/// côté, lue dans son image (a = 1) ; sinon a = 0 (raytracing ou ciel, comme avant).
-fn planar_mirror(p: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
+/// côté, lue dans son image ; sinon rien (raytracing ou ciel, comme avant). (v387) Un métal
+/// (`metal`) y lit aussi la part couverte : l'image d'un métal a sa couleur multipliée par
+/// elle (a), celle d'un miroir est couverte partout.
+fn planar_mirror(p: vec3<f32>, n: vec3<f32>, metal: bool) -> PlanarHit {
     let count = u32(g.mirror_count.x);
     for (var k = 0u; k < count; k = k + 1u) {
         let m = g.mirror_info[k];
@@ -780,9 +816,13 @@ fn planar_mirror(p: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
         let uv = clip.xy / clip.w * vec2<f32>(0.5, -0.5) + 0.5;
         let dims = vec2<i32>(textureDimensions(mirror_tex).xy);
         let px = clamp(vec2<i32>(uv * vec2<f32>(dims)), vec2<i32>(0), dims - 1);
-        return vec4<f32>(textureLoad(mirror_tex, px, i32(m.w), 0).rgb, 1.0);
+        let c = textureLoad(mirror_tex, px, i32(m.w), 0);
+        if metal {
+            return PlanarHit(true, c.rgb / max(c.a, 1e-3), c.a);
+        }
+        return PlanarHit(true, c.rgb, 1.0);
     }
-    return vec4<f32>(0.0);
+    return PlanarHit(false, vec3<f32>(0.0), 0.0);
 }
 
 /// (v200) Joueurs et objets reflétés dans l'eau au point `p` de sa surface : lus dans
@@ -1186,22 +1226,26 @@ fn shade_rt(i: VOut, reflections: bool, cached: bool, cheap: bool, rt: bool) -> 
         // l'image redessinée de son plan (planar.rs, `METAL_RANGE`), teintée de sa couleur,
         // qui s'efface de `METAL_FADE` à `METAL_GONE` blocs de la caméra ; au-delà, rien (le
         // reflet des objets proches lancé en rayon, jusqu'à la v222, n'existe plus).
+        // (v387) « 2 blocs de distance dans le miroir, pas plus ; disparition progressive ;
+        // le bord du miroir plus progressif aussi » : on n'y voit que ce qui est tout près du
+        // métal (`METAL_DEPTH`), et son bord s'efface de 1 à 2 blocs de la caméra. Son image
+        // dit quelle part de la face est couverte, le reste garde sa couleur.
         let short = i.short != 0u;
         let metal_fade = 1.0 - smoothstep(METAL_FADE, METAL_GONE, dist);
         // (v190) Miroir redessiné à part : son image, sans lancer de rayon.
-        var planar = vec4<f32>(0.0);
+        var planar = PlanarHit(false, vec3<f32>(0.0), 0.0);
         if (i.reflect > 0.99 && !short) || (short && metal_fade > 0.0) {
-            planar = planar_mirror(i.world, n);
+            planar = planar_mirror(i.world, n, short);
         }
-        let deepest = in_mirror && i.reflect > 0.99 && !short && planar.a < 0.5;
-        var reflect_fade = select(rt_fade, mirror_fade, planar.a > 0.5 || deepest);
+        let deepest = in_mirror && i.reflect > 0.99 && !short && !planar.on;
+        var reflect_fade = select(rt_fade, mirror_fade, planar.on || deepest);
         if short {
             reflect_fade = metal_fade;
         }
         if short {
             env = planar.rgb;
-            cover = planar.a;
-        } else if planar.a > 0.5 {
+            cover = planar.cover;
+        } else if planar.on {
             env = planar.rgb;
         } else if deepest {
             env = vec3<f32>(0.0);
@@ -1259,7 +1303,7 @@ fn shade_rt(i: VOut, reflections: bool, cached: bool, cheap: bool, rt: bool) -> 
         // Points lumineux : chaque source proche se reflète (couleur de sa flamme), net
         // sur un miroir, plus étalé sur le métal ; avec ou sans raytracing. (Pas sur un
         // miroir redessiné : les flammes sont déjà dans son image.)
-        if (g.rt.x < 0.5 || i.reflect < 0.99) && planar.a < 0.5 && !deepest {
+        if (g.rt.x < 0.5 || i.reflect < 0.99) && !planar.on && !deepest {
             color += specular(i.world, r, i.reflect, i.light, rt) * flicker * reflect_fade;
         }
     }
@@ -1939,10 +1983,16 @@ fn refl_range() -> f32 {
 }
 /// (v223) Reflets des métaux : l'image redessinée de leur plan (comme un miroir), entière
 /// jusqu'à `METAL_FADE` blocs de la caméra, effacée à `METAL_GONE` (aussi dans planar.rs :
-/// `METAL_RANGE`, `METAL_FADE`) ; part du reflet sur le métal.
-const METAL_FADE: f32 = 1.75;
+/// `METAL_RANGE`) ; part du reflet sur le métal. (v387) Le bord du reflet s'efface peu à peu,
+/// de 1 à 2 blocs, comme ce qu'on voit dedans (`METAL_DEPTH_FADE`, `METAL_DEPTH`).
+const METAL_FADE: f32 = 1.0;
 const METAL_GONE: f32 = 2.0;
 const METAL_MIRROR: f32 = 0.85;
+/// (v387) Ce qu'on voit dans un métal : à moins de `METAL_DEPTH` blocs de lui le long du
+/// reflet, effacé à partir de `METAL_DEPTH_FADE` (mêmes valeurs dans planar.rs et
+/// entity.wgsl) ; voir `metal_keep`.
+const METAL_DEPTH_FADE: f32 = 1.0;
+const METAL_DEPTH: f32 = 2.0;
 
 fn march(o: vec3<f32>, d: vec3<f32>, max_t: f32) -> RayHit {
     var cell = vec3<i32>(floor(o));

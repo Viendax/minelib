@@ -6,6 +6,19 @@
 //! la liste des cartes. Les joueurs qui ont une carte proposée la renvoient au relais s'il
 //! ne l'a pas (un relais qui change, un PC-relais éteint) : elle reste disponible tant
 //! que quelqu'un l'a.
+//!
+//! (Cartes compactes) Chaque carte est gardée deux fois : ses octets d'origine (`file`,
+//! ceux de sa signature, donnés aux jeux d'avant par `Request::MapGet`) et, à côté, son
+//! écriture compacte (`packed_file`, `minelib_net::compact` : 13 à 20 fois plus petite pour
+//! une carte importée), donnée aux jeux qui savent la lire (`Request::MapGetPacked`) et
+//! servie par le nœud du relais. Un jeu à jour l'envoie déjà ainsi ; le relais écrit celle
+//! des cartes reçues autrement (`pack_stored`, en tâche de fond).
+//!
+//! (Place) Une carte FPS que personne n'a lancée depuis `place::IDLE_MIN_DAYS` jours (le délai
+//! d'un monde de construction abandonné) quitte la liste et son fichier est effacé
+//! (`Store::sweep_idle`) : sauf si elle est certifiée, ou qu'une partie l'attend ou la joue.
+//! L'heure de sa dernière partie est dans `actives.bin` ; une carte d'avant ce fichier compte
+//! comme lancée au moment où le relais l'ouvre (elle a ses trente jours).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -76,6 +89,51 @@ pub struct Store {
     /// (v340) Cartes certifiées par le compte `proto::CERTIFIER` : en tête de la liste
     /// (fichier `certifiees.bin`).
     certified: std::collections::HashSet<[u8; 32]>,
+    /// Cartes gardées aussi en écriture compacte (`packed_file`) : taille de ce fichier.
+    packed: HashMap<[u8; 32], u64>,
+    /// (Place) Dernière fois qu'une carte de la liste FPS a été lancée ou jouée en ligne
+    /// (secondes ; fichier `actives.bin`).
+    last: HashMap<[u8; 32], u64>,
+}
+
+/// (Place) Fichier des heures de dernière partie des cartes FPS.
+const ACTIVE_FILE: &str = "actives.bin";
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Une carte reçue en entier et vérifiée (`check`).
+pub struct Checked {
+    sig: [u8; 32],
+    /// Ses octets d'origine (ceux de sa signature).
+    map: Vec<u8>,
+    /// Les octets reçus, s'ils étaient en écriture compacte.
+    packed: Option<Vec<u8>>,
+    players: u8,
+}
+
+/// Vérifie une carte reçue en entier, écrite en compact ou non : que c'est une carte, et
+/// celle de cette signature. Lire une grande carte compacte prend du temps (jusqu'à une
+/// seconde ou deux) : à faire sans tenir l'état du relais (`crate::prepare`).
+pub fn check(sig: [u8; 32], bytes: Vec<u8>) -> Option<Checked> {
+    let (map, packed) = if minelib_net::compact::is_packed(&bytes) {
+        (minelib_net::compact::unpack_map(&bytes, MAP_MAX)?, Some(bytes))
+    } else {
+        (bytes, None)
+    };
+    if game::signature(&map) != sig {
+        return None;
+    }
+    let package = postcard::from_bytes::<game::MapPackage>(&map).ok()?;
+    Some(Checked {
+        sig,
+        map,
+        packed,
+        players: package.fps.players(),
+    })
 }
 
 pub enum Put {
@@ -132,14 +190,106 @@ impl Store {
             .unwrap_or_default()
             .into_iter()
             .collect();
-        Ok(Self {
+        let packed = index
+            .keys()
+            .filter_map(|sig| {
+                let len = std::fs::metadata(dir.join(packed_file(sig))).ok()?.len();
+                (len > 0).then_some((*sig, len))
+            })
+            .collect();
+        let mut last: HashMap<[u8; 32], u64> = std::fs::read(dir.join(ACTIVE_FILE))
+            .ok()
+            .and_then(|b| postcard::from_bytes::<Vec<([u8; 32], u64)>>(&b).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        // Une carte de la liste sans heure (relais d'avant ce fichier) : comme lancée
+        // maintenant. Elle a ses trente jours, rien n'est effacé d'un coup à la mise à jour.
+        let now = unix_now();
+        let mut fresh = false;
+        for sig in &fps {
+            if !last.contains_key(sig) {
+                last.insert(*sig, now);
+                fresh = true;
+            }
+        }
+        let s = Self {
             dir,
             index,
             uploads: HashMap::new(),
             fps,
             notes,
             certified,
-        })
+            packed,
+            last,
+        };
+        if fresh {
+            s.save_last();
+        }
+        Ok(s)
+    }
+
+    fn save_last(&self) {
+        let v: Vec<(&[u8; 32], &u64)> = self.last.iter().collect();
+        if let Ok(b) = postcard::to_allocvec(&v) {
+            let _ = crate::accounts::write_atomic(&self.dir.join(ACTIVE_FILE), &b);
+        }
+    }
+
+    fn save_fps(&self) {
+        let v: Vec<[u8; 32]> = self.fps.iter().copied().collect();
+        if let Ok(b) = postcard::to_allocvec(&v) {
+            let _ = crate::accounts::write_atomic(&self.dir.join("fps.bin"), &b);
+        }
+    }
+
+    /// (Place) Cette carte vient d'être lancée ou jouée en ligne. (Écrit au plus une fois par
+    /// heure et par carte : c'est un compte en jours.)
+    fn touch(&mut self, sig: &[u8; 32], now: u64) {
+        let before = self.last.insert(*sig, now);
+        if before.is_none_or(|t| now.saturating_sub(t) >= 3600) {
+            self.save_last();
+        }
+    }
+
+    /// (Place) Retire de la liste FPS et efface les cartes que personne n'a lancées depuis
+    /// `days` jours : ni certifiées, ni dans `keep` (une partie l'attend ou la joue, un monde
+    /// gardé s'en sert), ni en train d'arriver. Rend leurs signatures et les octets libérés.
+    pub fn sweep_idle(
+        &mut self,
+        now: u64,
+        days: u64,
+        keep: &std::collections::HashSet<[u8; 32]>,
+    ) -> (Vec<[u8; 32]>, u64) {
+        let idle = |s: &[u8; 32]| {
+            now.saturating_sub(self.last.get(s).copied().unwrap_or(now)) >= days * 86_400
+        };
+        let gone: Vec<[u8; 32]> = self
+            .fps
+            .iter()
+            .filter(|s| !self.certified.contains(*s) && !keep.contains(*s))
+            .filter(|s| !self.uploads.contains_key(*s) && idle(s))
+            .copied()
+            .collect();
+        if gone.is_empty() {
+            return (gone, 0);
+        }
+        let mut bytes = 0;
+        for sig in &gone {
+            self.fps.remove(sig);
+            self.last.remove(sig);
+            self.notes.remove(sig);
+            if let Some(m) = self.index.remove(sig) {
+                bytes += m.size + self.packed.remove(sig).unwrap_or(0);
+            }
+            let _ = std::fs::remove_file(self.dir.join(file(sig)));
+            let _ = std::fs::remove_file(self.dir.join(packed_file(sig)));
+        }
+        self.save_fps();
+        self.save_last();
+        self.save_notes();
+        self.save_index();
+        (gone, bytes)
     }
 
     /// (v340) Cette carte est-elle dans la liste FPS (proposée à tous, entière sur le relais) ?
@@ -235,14 +385,13 @@ impl Store {
         true
     }
 
-    /// Cette carte a été lancée en partie FPS en ligne : proposée à tous désormais.
+    /// Cette carte a été lancée en partie FPS en ligne : proposée à tous désormais. (Place)
+    /// Et elle compte comme jouée aujourd'hui.
     pub fn mark_fps(&mut self, sig: [u8; 32]) {
         if self.fps.insert(sig) {
-            let v: Vec<[u8; 32]> = self.fps.iter().copied().collect();
-            if let Ok(b) = postcard::to_allocvec(&v) {
-                let _ = crate::accounts::write_atomic(&self.dir.join("fps.bin"), &b);
-            }
+            self.save_fps();
         }
+        self.touch(&sig, unix_now());
     }
 
     fn save_index(&self) {
@@ -284,9 +433,35 @@ impl Store {
             m.plays += 1;
             self.save_index();
         }
+        if self.fps.contains(sig) {
+            self.touch(sig, unix_now());
+        }
         self.seen(sig, players);
     }
 
+    /// Ce morceau (`len` octets à `offset`) finit-il un envoi en cours ? Alors tout ce qui
+    /// est déjà reçu, pour le vérifier d'avance sans tenir l'état du relais (`check`).
+    pub fn pending(&self, sig: &[u8; 32], offset: u64, total: u64, len: usize) -> Option<Vec<u8>> {
+        if self.has(sig) || offset.checked_add(len as u64) != Some(total) {
+            return None;
+        }
+        // Une carte qui tient en un seul morceau (la plupart, en écriture compacte).
+        if offset == 0 {
+            return Some(Vec::new());
+        }
+        let up = self.uploads.get(sig)?;
+        (up.2 == total && offset == up.3.len() as u64).then(|| up.3.clone())
+    }
+
+    /// Abandonne l'envoi en cours de cette carte par `from` (elle s'est révélée fausse).
+    pub fn cancel(&mut self, sig: &[u8; 32], from: u64) {
+        if self.uploads.get(sig).is_some_and(|u| u.0 == from) {
+            self.uploads.remove(sig);
+        }
+    }
+
+    /// `checked` : la carte déjà vérifiée par `check`, si ce morceau la finit (sinon elle
+    /// l'est ici).
     #[allow(clippy::too_many_arguments)]
     pub fn put(
         &mut self,
@@ -297,6 +472,7 @@ impl Store {
         offset: u64,
         total: u64,
         data: &[u8],
+        checked: Option<Checked>,
     ) -> Put {
         if self.has(&sig) {
             return Put::Complete;
@@ -321,14 +497,22 @@ impl Store {
             return Put::Partial(up.3.len() as u64);
         }
         let (_, name, _, bytes) = self.uploads.remove(&sig).expect("envoi");
-        let Some(package) = postcard::from_bytes::<game::MapPackage>(&bytes)
-            .ok()
-            .filter(|_| game::signature(&bytes) == sig)
-        else {
+        // Vérifiée d'avance si ce sont bien ces octets-là, sinon ici.
+        let checked = checked
+            .filter(|c| c.sig == sig && *c.packed.as_ref().unwrap_or(&c.map) == bytes)
+            .or_else(|| check(sig, bytes));
+        let Some(c) = checked else {
             return Put::Refused("signature de la carte fausse");
         };
-        if crate::accounts::write_atomic(&self.dir.join(file(&sig)), &bytes).is_err() {
+        if crate::accounts::write_atomic(&self.dir.join(file(&sig)), &c.map).is_err() {
             return Put::Refused("écriture impossible");
+        }
+        // Reçue en écriture compacte : gardée aussi ainsi, telle quelle (la même empreinte
+        // que chez le jeu qui l'a envoyée).
+        if let Some(p) = &c.packed {
+            if crate::accounts::write_atomic(&self.dir.join(packed_file(&sig)), p).is_ok() {
+                self.packed.insert(sig, p.len() as u64);
+            }
         }
         self.index.insert(
             sig,
@@ -336,14 +520,72 @@ impl Store {
                 sig,
                 name,
                 author: author.to_string(),
-                size: total,
+                size: c.map.len() as u64,
                 plays: 0,
-                players: package.fps.players(),
+                players: c.players,
             },
         );
         self.save_index();
-        log::info!("carte {} reçue de « {author} »", crypto::hex(&sig[..6]));
+        log::info!(
+            "carte {} reçue de « {author} » ({} octets{})",
+            crypto::hex(&sig[..6]),
+            c.map.len(),
+            c.packed
+                .as_ref()
+                .map_or(String::new(), |p| format!(", {} en écriture compacte", p.len()))
+        );
         Put::Complete
+    }
+
+    /// Morceau d'une carte telle qu'on la donne aux jeux qui lisent l'écriture compacte :
+    /// son fichier compact s'il est là, sinon ses octets d'origine. (Taille totale, octets.)
+    pub fn get_packed(&self, sig: &[u8; 32], offset: u64) -> Option<(u64, Vec<u8>)> {
+        let Some(&size) = self.packed.get(sig).filter(|_| self.index.contains_key(sig)) else {
+            return self.get(sig, offset);
+        };
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = std::fs::File::open(self.dir.join(packed_file(sig))).ok()?;
+        f.seek(SeekFrom::Start(offset)).ok()?;
+        let mut buf = vec![0u8; MAP_PART.min(size.saturating_sub(offset) as usize)];
+        f.read_exact(&mut buf).ok()?;
+        Some((size, buf))
+    }
+
+    /// Le fichier de cette carte à servir par le nœud du relais : le compact s'il est là.
+    pub fn served_file(&self, sig: &[u8; 32]) -> PathBuf {
+        if self.packed.contains_key(sig) {
+            self.dir.join(packed_file(sig))
+        } else {
+            self.dir.join(file(sig))
+        }
+    }
+
+    /// Les cartes qui n'ont pas encore leur écriture compacte.
+    pub fn unpacked(&self) -> Vec<[u8; 32]> {
+        let mut v: Vec<[u8; 32]> = self
+            .index
+            .keys()
+            .filter(|s| !self.packed.contains_key(*s))
+            .copied()
+            .collect();
+        v.sort_unstable();
+        v
+    }
+
+    /// L'écriture compacte de cette carte vient d'être posée à côté d'elle (`pack_stored`).
+    /// Faux si la carte n'est plus là.
+    pub fn note_packed(&mut self, sig: [u8; 32], size: u64) -> bool {
+        if !self.index.contains_key(&sig) {
+            let _ = std::fs::remove_file(self.dir.join(packed_file(&sig)));
+            return false;
+        }
+        self.packed.insert(sig, size);
+        true
+    }
+
+    /// Taille de l'écriture compacte de cette carte (0 : pas encore écrite).
+    pub fn packed_size(&self, sig: &[u8; 32]) -> u64 {
+        self.packed.get(sig).copied().unwrap_or(0)
     }
 
     /// Morceau d'une carte : (taille totale, octets).
@@ -375,9 +617,12 @@ impl Store {
             .collect()
     }
 
-    /// (v350) Taille de cette carte sur le disque (0 : pas ici).
+    /// (v350) Taille de cette carte sur le disque (0 : pas ici) : ses octets d'origine et
+    /// son écriture compacte.
     pub fn size_of(&self, sig: &[u8; 32]) -> u64 {
-        self.index.get(sig).map_or(0, |m| m.size)
+        self.index
+            .get(sig)
+            .map_or(0, |m| m.size + self.packed_size(sig))
     }
 
     /// (v350) Les cartes qui ne servent plus : ni carte FPS, ni carte d'une partie ou d'un
@@ -408,9 +653,10 @@ impl Store {
         let mut bytes = 0;
         for sig in &gone {
             if let Some(m) = self.index.remove(sig) {
-                bytes += m.size;
+                bytes += m.size + self.packed.remove(sig).unwrap_or(0);
             }
             let _ = std::fs::remove_file(self.dir.join(file(sig)));
+            let _ = std::fs::remove_file(self.dir.join(packed_file(sig)));
             self.notes.remove(sig);
         }
         if !gone.is_empty() {
@@ -427,6 +673,31 @@ impl Store {
 
 pub(crate) fn file(sig: &[u8; 32]) -> String {
     format!("{}.map", crypto::hex(sig))
+}
+
+/// Fichier de l'écriture compacte d'une carte, à côté de `file`.
+pub(crate) fn packed_file(sig: &[u8; 32]) -> String {
+    format!("{}.mcp", crypto::hex(sig))
+}
+
+/// Écrit en compact les cartes du dossier `dir` qui ne le sont pas encore (`sigs`), une par
+/// une, sans tenir l'état du relais ; `done` est appelé pour chacune (signature, taille du
+/// fichier compact). À lancer dans un fil à part : une grande carte prend une seconde.
+pub(crate) fn pack_stored(dir: &std::path::Path, sigs: &[[u8; 32]], mut done: impl FnMut([u8; 32], u64)) {
+    for sig in sigs {
+        let Ok(map) = std::fs::read(dir.join(file(sig))) else {
+            continue;
+        };
+        if game::signature(&map) != *sig {
+            continue;
+        }
+        let packed = minelib_net::compact::pack_map(&map);
+        if crate::accounts::write_atomic(&dir.join(packed_file(sig)), &packed).is_ok() {
+            done(*sig, packed.len() as u64);
+        }
+        // (Le relais sert d'abord ses joueurs.)
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 /// (v340) Fichier des cartes certifiées.
@@ -521,6 +792,59 @@ mod tests {
         s.save_index();
         let again = Store::open(dir).unwrap();
         assert!(again.rankable(&[1; 32]) && !again.rankable(&[2; 32]));
+    }
+
+    /// (Place) Une carte FPS que personne n'a lancée depuis trente jours quitte la liste et
+    /// son fichier est effacé ; une carte certifiée reste, comme une carte qu'une partie
+    /// attend, ou une carte lancée depuis. Une carte d'avant le fichier des heures a ses
+    /// trente jours à partir de la mise à jour.
+    #[test]
+    fn a_map_nobody_launched_for_thirty_days_goes_but_certified_maps_stay() {
+        const DAY: u64 = 86_400;
+        let s = store(&[(1, 3), (2, 3), (3, 3), (4, 3), (5, 3)]);
+        let dir = s.dir.clone();
+        for n in 1u8..=5 {
+            std::fs::write(dir.join(file(&[n; 32])), b"carte").unwrap();
+            std::fs::write(dir.join(packed_file(&[n; 32])), b"c").unwrap();
+        }
+        s.save_index();
+        // Relais d'avant `actives.bin` : la liste FPS existe, sans heures.
+        let v: Vec<[u8; 32]> = (1u8..=5).map(|n| [n; 32]).collect();
+        std::fs::write(dir.join("fps.bin"), postcard::to_allocvec(&v).unwrap()).unwrap();
+        let mut s = Store::open(dir.clone()).unwrap();
+        let t0 = unix_now();
+        let none = std::collections::HashSet::new();
+        // À la mise à jour, rien ne part, même trente jours plus tard moins une heure.
+        assert!(s.sweep_idle(t0 + 30 * DAY - 3600, 30, &none).0.is_empty());
+        assert!(s.certify([2; 32], true));
+        s.last.insert([3; 32], t0 + 10 * DAY);
+        let waiting: std::collections::HashSet<[u8; 32]> = [[4; 32]].into_iter().collect();
+        let (mut gone, bytes) = s.sweep_idle(t0 + 30 * DAY, 30, &waiting);
+        gone.sort();
+        assert_eq!(gone, vec![[1; 32], [5; 32]]);
+        assert_eq!(bytes, 2 * (1 + 1));
+        for n in [1u8, 5] {
+            assert!(!s.listed(&[n; 32]) && !s.has(&[n; 32]));
+            assert!(!dir.join(file(&[n; 32])).exists() && !dir.join(packed_file(&[n; 32])).exists());
+        }
+        // Certifiée, attendue, lancée depuis : là.
+        for n in [2u8, 3, 4] {
+            assert!(s.listed(&[n; 32]), "carte {n}");
+        }
+        // Après un redémarrage : les heures sont relues, les cartes effacées ne reviennent pas.
+        let mut again = Store::open(dir.clone()).unwrap();
+        assert!(!again.listed(&[1; 32]) && again.listed(&[3; 32]));
+        assert_eq!(again.last[&[3; 32]], t0 + 10 * DAY);
+        // La carte 3 a été jouée au jour 10 : elle part au jour 40, pas avant. La carte 4
+        // reste tant qu'une partie l'attend.
+        assert!(again.sweep_idle(t0 + 40 * DAY - 1, 30, &waiting).0.is_empty());
+        assert_eq!(again.sweep_idle(t0 + 40 * DAY, 30, &waiting).0, vec![[3; 32]]);
+        assert!(again.listed(&[2; 32]), "certifiée : toujours là");
+        assert!(again.listed(&[4; 32]), "attendue : toujours là");
+        // Lancée en ligne : la carte compte comme jouée ce jour-là.
+        again.mark_fps([4; 32]);
+        assert!(again.sweep_idle(unix_now() + 30 * DAY - 60, 30, &none).0.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// (v340) Une certification reste après un redémarrage du relais, et se retire.

@@ -145,6 +145,13 @@ fn now() -> u64 {
     crate::now()
 }
 
+/// La carte d'origine que portent ces octets gardés (écrits en compact ou non,
+/// `minelib_net::compact`), si c'est bien celle de cette signature.
+fn map_of(bytes: Vec<u8>, sig: &[u8; 32]) -> Option<Vec<u8>> {
+    minelib_net::compact::canonical(bytes, MAP_MAX)
+        .filter(|m| minelib_net::game::signature(m) == *sig)
+}
+
 fn tag_name(sig: &[u8; 32]) -> String {
     format!("carte/{}", minelib_net::crypto::hex(sig))
 }
@@ -310,7 +317,8 @@ impl Cartes {
         std::mem::take(&mut self.gone.lock().unwrap())
     }
 
-    /// Une carte gardée ici, entière (elle compte comme servie maintenant).
+    /// Une carte gardée ici, entière (elle compte comme servie maintenant) : ses octets
+    /// d'origine, même gardée en écriture compacte.
     pub fn get_map(&self, sig: &[u8; 32]) -> Option<Vec<u8>> {
         let hash = {
             let mut idx = self.index.lock().unwrap();
@@ -319,7 +327,7 @@ impl Cartes {
             Hash::from(h.hash)
         };
         let b = self.rt.block_on(self.store.blobs().get_bytes(hash)).ok()?;
-        (minelib_net::game::signature(&b) == *sig).then(|| b.to_vec())
+        map_of(b.to_vec(), sig)
     }
 
     fn insert(&self, h: Held) {
@@ -350,17 +358,29 @@ impl Cartes {
         self.save();
     }
 
-    /// Garde une carte qu'on a déjà entière (reçue, ou faite et envoyée par ce jeu). Rend
-    /// son empreinte BLAKE3.
+    /// Garde une carte qu'on a déjà entière (reçue, ou faite et envoyée par ce jeu), telle
+    /// qu'on la donne : en écriture compacte ou non. Rend son empreinte BLAKE3.
     pub fn keep_bytes(&self, sig: [u8; 32], bytes: &[u8]) -> Result<[u8; 32]> {
-        if let Some(h) = self.index.lock().unwrap().get_mut(&sig) {
-            h.used = now();
-            return Ok(h.hash);
-        }
         let size = bytes.len() as u64;
+        // Déjà gardée sous cette forme : rien à refaire. Sous l'autre (non compacte, d'avant) :
+        // remplacée, pour donner la même empreinte que le relais.
+        let other = {
+            let mut idx = self.index.lock().unwrap();
+            match idx.get_mut(&sig) {
+                Some(h) if h.size == size || h.external => {
+                    h.used = now();
+                    return Ok(h.hash);
+                }
+                Some(_) => true,
+                None => false,
+            }
+        };
+        if other {
+            self.forget(&[sig]);
+        }
         anyhow::ensure!(size > 0 && size <= MAP_MAX, "carte trop grande");
         anyhow::ensure!(
-            minelib_net::game::signature(bytes) == sig,
+            minelib_net::compact::signature_of(bytes, MAP_MAX) == Some(sig),
             "signature de la carte fausse"
         );
         let tag = self
@@ -386,12 +406,14 @@ impl Cartes {
     /// (Relais) Sert une carte de son dossier `maps` sans la copier. Le fichier ne doit
     /// plus changer : les cartes sont nommées par leur contenu.
     pub fn keep_file(&self, sig: [u8; 32], path: &Path) -> Result<[u8; 32]> {
+        let size = std::fs::metadata(path)?.len();
+        // Déjà servie, et c'est le même fichier (le relais qui réécrit une carte en compact
+        // la sert ensuite ainsi : sa taille a changé).
         if let Some(h) = self.index.lock().unwrap().get(&sig) {
-            if h.external {
+            if h.external && h.size == size {
                 return Ok(h.hash);
             }
         }
-        let size = std::fs::metadata(path)?.len();
         anyhow::ensure!(size > 0 && size <= MAP_MAX, "carte trop grande");
         let opts = AddPathOptions {
             path: path.to_path_buf(),
@@ -476,11 +498,8 @@ impl Cartes {
                     .rt
                     .block_on(self.store.blobs().get_bytes(h))
                     .map_err(|e| anyhow!("{e}"))?;
-                anyhow::ensure!(
-                    minelib_net::game::signature(&b) == sig,
-                    "carte altérée (ce n'est pas celle demandée)"
-                );
-                Ok(b.to_vec())
+                map_of(b.to_vec(), &sig)
+                    .ok_or_else(|| anyhow!("carte altérée (ce n'est pas celle demandée)"))
             });
         if got.is_ok() {
             let tagged = self.rt.block_on(

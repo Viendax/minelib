@@ -95,17 +95,45 @@ use serde::{Deserialize, Serialize};
 /// après).
 /// (v350, toujours 75) `Response::RelayLevel` (poussé aux jeux de la v350 ou après) et
 /// `Request::WakeKept` (envoyé seulement à un relais qui a dit son niveau).
+/// (Cartes compactes, toujours 75) `Request::MapGetPacked`, et `Request::MapPut` qui porte
+/// une carte en écriture compacte (`compact::pack_map`) : seulement vers un relais de niveau
+/// `MAP_PACKED_LEVEL`.
+/// (Dépôt, toujours 75) `Request::DepotPut`, `Request::DepotGet`, `Request::DepotForget` et
+/// `Response::Depot` : seulement avec un relais de niveau `DEPOT_LEVEL`.
+/// (Propriétaire, secours, toujours 75) `Request::Owner`, `Request::RecoverySet`,
+/// `Request::RecoveryClear`, `Request::AccountRecover`, `Response::Recovery` et
+/// `Response::Recovered` : seulement avec un relais de niveau `DEPOT_LEVEL`.
 pub const PROTOCOL: u32 = 75;
 
 /// (v350) Ce que sait faire un relais, dit aux jeux (`Response::RelayLevel`) : 350, il garde
 /// les mondes endormis et les rouvre sans le PC de personne (`Request::WakeKept`) ; (v352)
-/// 352, il dit où prendre une carte (`Request::MapWhere`). Un relais qui ne dit rien est
-/// d'avant.
-pub const RELAY_LEVEL: u32 = 352;
+/// 352, il dit où prendre une carte (`Request::MapWhere`) ; 368, il prend et donne les cartes
+/// en écriture compacte (`MAP_PACKED_LEVEL`) ; 371, il tient un dépôt (`DEPOT_LEVEL`), lit les
+/// actes du propriétaire et les clés de secours. Un relais qui ne dit rien est d'avant. (Un
+/// seuil, pas un numéro de version : les versions 371 à 377 sont parues sans ce niveau, et
+/// leurs relais disent 352.)
+pub const RELAY_LEVEL: u32 = 371;
+/// Relais qui tient un dépôt (`minelib_net::depot`) : il garde les objets scellés des comptes
+/// (dernier skin, sauvegarde de secours, droit de certifier) et va les poser pour eux chez
+/// des gardiens du dehors. Il lit aussi les actes du propriétaire (`Request::Owner`) et les
+/// clés de secours (`Request::RecoverySet`, `Request::AccountRecover`). Un seuil, pas un
+/// numéro de version du jeu.
+pub const DEPOT_LEVEL: u32 = 371;
 /// (v350) Relais qui garde les mondes endormis (`RELAY_LEVEL`).
 pub const RELAY_KEEPS_WORLDS: u32 = 350;
 /// (v352) Relais qui dit où prendre une carte (`Request::MapWhere`, `Request::MapHave`).
 pub const MAP_SOURCES_LEVEL: u32 = 352;
+/// Relais qui prend une carte en écriture compacte (`Request::MapPut` dont les octets
+/// commencent par `compact::MAP_PACKED`), la garde et la donne ainsi
+/// (`Request::MapGetPacked`, et son nœud aux machines qui la prennent par iroh-blobs) : 13 à
+/// 20 fois moins d'octets pour une carte importée. Ce n'est qu'un seuil, pas un numéro de
+/// version du jeu : un jeu qui lit ce niveau envoie compact, sinon comme avant.
+pub const MAP_PACKED_LEVEL: u32 = 368;
+/// (Dépôt) Mot que le jeu ajoute à la fin de son bonjour (`Request::Hello::client`) quand il
+/// sait lire `Response::RelayLevel` dès le bonjour, avant de se connecter : le relais ne
+/// l'envoie si tôt qu'à ceux-là. (Les jeux d'avant annoncent leurs cartes dès qu'ils lisent le
+/// niveau : avant la connexion, le relais leur répondrait par un refus.)
+pub const HELLO_WANTS_LEVEL: &str = "niveau";
 /// (v350) Jeux qui lisent `Response::RelayLevel` (le relais ne l'envoie qu'à eux).
 pub const RELAY_LEVEL_SINCE: u32 = 350;
 /// (v353) Jeux qui lisent `Response::Ops` (le relais ne l'envoie qu'à eux).
@@ -237,6 +265,11 @@ pub const PASSEUR_INVITE_MAX: u8 = 16;
 /// format 64 × 64, bit 1 : couleurs directes au lieu de la palette), puis les données
 /// (deflate). Le jeu l'écrit et le lit (`skin.rs`) ; le relais le garde et le donne tel quel.
 pub const SKIN_COMPACT: &[u8; 4] = b"MSK1";
+/// Début d'un skin au format compact n° 2 (`skin.rs` : même contenu, écrit par le codeur de
+/// `compact`, environ un quart plus petit ; ou la tête seule, pour les têtes des cartes). Les
+/// jeux le lisent ; ils envoient encore le n° 1, que tous lisent. Le relais le garde tel
+/// quel, comme le n° 1.
+pub const SKIN_COMPACT2: &[u8; 4] = b"MSK2";
 /// (v348) Taille maximale d'un skin compact (souvent 1 à 2 Ko ; un PNG : 24 Ko au plus).
 pub const SKIN_COMPACT_MAX: usize = 16 * 1024;
 
@@ -1159,6 +1192,73 @@ pub enum Request {
     MapsToKeep {
         room: u64,
     },
+    /// Un morceau de la carte telle que le relais la garde (`Response::MapPart`) : en
+    /// écriture compacte (`compact::MAP_PACKED`) s'il l'a ainsi, sinon comme `MapGet`.
+    /// Seulement à un relais de niveau `MAP_PACKED_LEVEL` (un relais d'avant fermerait la
+    /// connexion). `total` peut changer d'un morceau à l'autre (le relais vient de la
+    /// réécrire) : le jeu reprend alors du début.
+    MapGetPacked {
+        sig: [u8; 32],
+        offset: u64,
+    },
+    /// (Dépôt) Range un objet scellé chez ce relais, qui le posera aussi dehors : un
+    /// événement signé (`depot::evenement`), et une marque de son contenu que seul le
+    /// déposant sait calculer (même marque : rien n'est refait avant sept jours). Compte
+    /// connecté. Seulement à un relais de niveau `DEPOT_LEVEL`. Réponse : `Response::Done`.
+    DepotPut {
+        evenement: String,
+        marque: [u8; 8],
+    },
+    /// (Dépôt) Les objets gardés à cette adresse (`Response::Depot`, vide s'il n'y en a
+    /// pas : le relais les cherche alors dehors, redemander quelques secondes plus tard).
+    /// Permis avant la connexion : c'est par là qu'un compte que ce relais ne connaît pas
+    /// retrouve sa sauvegarde.
+    DepotGet {
+        adresse: [u8; 32],
+    },
+    /// (Dépôt) Efface ce que ce compte a rangé à cette adresse sur ce relais. `effacement` :
+    /// la demande d'effacement pour les gardiens du dehors (`nostr::deletion`), signée par
+    /// la clé qui a signé l'objet, que le relais leur porte ; vide : il s'y efface seul à sa
+    /// date de fin.
+    DepotForget {
+        adresse: [u8; 32],
+        effacement: String,
+    },
+    /// (Propriétaire) Un acte du propriétaire du jeu (`OwnerAct`, en postcard), signé par une
+    /// de ses clés (`key`, une de `owner_keys`) : `sig` signe `owner_signed(acte)`. Permis
+    /// sans compte connecté : le jeu l'envoie par une connexion à part, qui ne se connecte à
+    /// aucun compte. Réponse : `Done`, `ServerAdmin` (un texte) ou `Error`.
+    Owner {
+        key: [u8; 32],
+        acte: Vec<u8>,
+        sig: Vec<u8>,
+    },
+    /// (Secours) Compte connecté, avec la double authentification : sa clé de secours est
+    /// désormais celle dont `key` est la clé publique (tirée de la clé de secours, que le
+    /// relais ne voit jamais), et sa sauvegarde de secours est rangée au dépôt à `adresse`.
+    /// L'ancienne clé ne vaut plus. `code` : un code de la double authentification ; sans,
+    /// seulement dans les dix minutes qui suivent son activation sur cette connexion.
+    /// Réponse : `Recovery`, avec l'adresse de la sauvegarde d'avant (à effacer).
+    RecoverySet {
+        key: [u8; 32],
+        adresse: [u8; 32],
+        code: Option<u32>,
+    },
+    /// (Secours) Compte connecté, double authentification retirée : il n'a plus de clé de
+    /// secours. Réponse : `Recovery`.
+    RecoveryClear,
+    /// (Secours) Le compte `pseudo`, qui existe ici et y a une clé de secours, prend un
+    /// nouveau mot de passe (`auth`, `vault`, comme `Register`), prouvé par sa clé de secours
+    /// (`proof` signe `recovery_signed`, avec `when` à dix minutes près). Sa double
+    /// authentification, ses appareils de confiance et sa clé de secours lui sont retirés :
+    /// elle ne sert qu'une fois. Permis sans compte connecté. Réponse : `Recovered`.
+    AccountRecover {
+        pseudo: String,
+        auth: [u8; 32],
+        vault: Vec<u8>,
+        when: u64,
+        proof: Vec<u8>,
+    },
 }
 
 /// (v352) Une carte gardée par une machine : sa signature, son empreinte BLAKE3 (celle
@@ -1407,14 +1507,123 @@ pub struct MapEntry {
     pub certified: bool,
 }
 
-/// (v340) Le seul compte qui certifie les cartes FPS (`Request::MapCertify`) : celui de
-/// Viendax. La commande (`/fps certif true|false`) n'est montrée qu'à lui.
+/// (v340) Le seul compte qui certifiait les cartes FPS (`Request::MapCertify`) : celui de
+/// Viendax. (Propriétaire) Seulement tant qu'aucune clé du propriétaire n'est inscrite
+/// (`OWNER_KEYS`) : un pseudo se prend sur tout relais où il est libre.
 pub const CERTIFIER: &str = "Fox";
 
-/// (v340) Ce compte peut-il certifier les cartes FPS ? Sans casse, comme les pseudos du
-/// registre.
+/// (Propriétaire) Les clés publiques du propriétaire du jeu (Viendax) : des clés Ed25519 à
+/// part de tout compte, créées sur ses PC (`/fps proprio`) et gardées là, liées à la machine.
+/// Elles signent ses actes (`OwnerAct`) : certifier une carte FPS, donner le droit de
+/// certifier (`depot::DROITS`), inviter des passeurs de confiance. Un relais vérifie la
+/// signature, pas un pseudo. Le jeu envoie ces actes par une connexion à part, où aucun compte
+/// ne se connecte : le relais ne voit pas quel compte les envoie, et les autres joueurs rien.
+/// Plusieurs clés : une par PC (une machine perdue n'emporte pas tout).
+/// Vide : aucune clé inscrite, le propriétaire est encore reconnu à son pseudo (`CERTIFIER`).
+pub const OWNER_KEYS: &[[u8; 32]] = &[];
+
+/// (Essais) Clés acceptées en plus de `OWNER_KEYS`, dans ce programme seulement.
+static EXTRA_OWNER_KEYS: std::sync::Mutex<Vec<[u8; 32]>> = std::sync::Mutex::new(Vec::new());
+
+/// (Essais) Accepte aussi cette clé comme clé du propriétaire, dans ce programme seulement
+/// (un relais d'essai). Ne change rien au repli sur le pseudo (`owner_by_pseudo`).
+#[doc(hidden)]
+pub fn add_owner_key_for_tests(key: [u8; 32]) {
+    let mut v = EXTRA_OWNER_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    if !v.contains(&key) {
+        v.push(key);
+    }
+}
+
+/// (Propriétaire) Les clés du propriétaire que ce programme accepte.
+pub fn owner_keys() -> Vec<[u8; 32]> {
+    let mut v = OWNER_KEYS.to_vec();
+    v.extend(EXTRA_OWNER_KEYS.lock().unwrap_or_else(|e| e.into_inner()).iter().copied());
+    v
+}
+
+/// (Propriétaire) Une clé du propriétaire ?
+pub fn is_owner_key(key: &[u8; 32]) -> bool {
+    owner_keys().contains(key)
+}
+
+/// (Propriétaire) Aucune clé du propriétaire n'est inscrite dans le jeu : il est encore
+/// reconnu à son pseudo (`CERTIFIER`), comme avant.
+pub fn owner_by_pseudo() -> bool {
+    OWNER_KEYS.is_empty()
+}
+
+/// (Propriétaire) Ce qu'un acte du propriétaire fait faire au relais.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub enum OwnerWhat {
+    /// Certifier une carte FPS de la liste du relais, ou lui retirer sa certification.
+    Certify { sig: [u8; 32], on: bool },
+    /// Une invitation pour `uses` passeurs de confiance (`SERVER_PASSEUR_INVITE`).
+    PasseurInvite { uses: u8 },
+    /// La liste des passeurs de confiance (`SERVER_PASSEUR_LIST`).
+    PasseurList,
+    /// Retirer sa confiance à un passeur (`SERVER_PASSEUR_REMOVE`).
+    PasseurRemove { pseudo: String },
+    /// Un objet du dépôt signé par cette même clé (`depot::DROITS` : la liste des comptes qui
+    /// peuvent certifier), que le relais garde et pose dehors.
+    Depot { evenement: String },
+}
+
+/// (Propriétaire) Un acte du propriétaire : pour un relais (sa clé `Noise`), à une heure
+/// près, une fois.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct OwnerAct {
+    /// La clé du relais à qui l'acte est destiné (celle de la connexion) : il ne vaut pas
+    /// ailleurs.
+    pub relay: [u8; 32],
+    /// Quand (secondes depuis 1970) : il ne vaut qu'à `OWNER_ACT_WINDOW_S` près.
+    pub when: u64,
+    /// Au hasard : un relais ne prend un acte qu'une fois.
+    pub nonce: [u8; 16],
+    pub what: OwnerWhat,
+}
+
+/// (Propriétaire) Écart permis entre l'heure d'un acte et celle du relais.
+pub const OWNER_ACT_WINDOW_S: u64 = 600;
+
+/// (Propriétaire) Ce que signe la clé du propriétaire pour un acte (en postcard).
+pub fn owner_signed(acte: &[u8]) -> Vec<u8> {
+    [b"minelib/proprietaire/acte/v1".as_slice(), acte].concat()
+}
+
+/// (Propriétaire) La signature d'un acte est-elle de cette clé du propriétaire ?
+pub fn owner_verify(key: &[u8; 32], acte: &[u8], sig: &[u8]) -> bool {
+    use ed25519_dalek::Verifier;
+    let (Ok(k), Ok(sig)) = (
+        ed25519_dalek::VerifyingKey::from_bytes(key),
+        ed25519_dalek::Signature::from_slice(sig),
+    ) else {
+        return false;
+    };
+    is_owner_key(key) && k.verify(&owner_signed(acte), &sig).is_ok()
+}
+
+/// (Secours) Ce que signe la clé de secours d'un compte pour lui donner un nouveau mot de
+/// passe (`Request::AccountRecover`) : pour ce relais (sa clé `Noise`), ce compte, ce mot de
+/// passe et ce coffre, à cette heure.
+pub fn recovery_signed(relay: &[u8; 32], pseudo: &str, auth: &[u8; 32], vault: &[u8], when: u64) -> Vec<u8> {
+    use sha2::Digest;
+    let mut m = b"minelib/secours/compte/v1".to_vec();
+    m.extend_from_slice(relay);
+    let p = pseudo.to_lowercase();
+    m.extend_from_slice(&(p.len() as u32).to_le_bytes());
+    m.extend_from_slice(p.as_bytes());
+    m.extend_from_slice(auth);
+    m.extend_from_slice(&sha2::Sha256::digest(vault));
+    m.extend_from_slice(&when.to_le_bytes());
+    m
+}
+
+/// (v340) Ce compte peut-il certifier les cartes FPS par son pseudo ? Sans casse, comme les
+/// pseudos du registre. (Propriétaire) Seulement tant qu'aucune clé du propriétaire n'est
+/// inscrite (`owner_by_pseudo`).
 pub fn can_certify(pseudo: &str) -> bool {
-    pseudo.eq_ignore_ascii_case(CERTIFIER)
+    owner_by_pseudo() && pseudo.eq_ignore_ascii_case(CERTIFIER)
 }
 
 /// (v346) Ce compte peut-il inviter des passeurs sans joueur (`SERVER_PASSEUR_INVITE`, la
@@ -2231,6 +2440,19 @@ pub enum Response {
     Ops {
         ops: Vec<String>,
     },
+    /// (Dépôt) Réponse à `Request::DepotGet` : les objets de cette adresse, du plus récent au
+    /// plus ancien (un par déposant ; c'est à celui qui lit de garder le premier qui s'ouvre
+    /// et qui est signé par qui il faut).
+    Depot {
+        evenements: Vec<String>,
+    },
+    /// (Secours) Réponse à `Request::RecoverySet` et `Request::RecoveryClear` : l'adresse au
+    /// dépôt de la sauvegarde de secours d'avant, s'il y en avait une.
+    Recovery {
+        before: Option<[u8; 32]>,
+    },
+    /// (Secours) Réponse à `Request::AccountRecover` : le compte a son nouveau mot de passe.
+    Recovered,
 }
 
 /// (v349) Un monde endormi oublié par le relais (`Response::WorldsForgotten`) : de quoi faire
@@ -3039,6 +3261,8 @@ mod version_tests {
     #[test]
     fn reads_the_game_version_in_the_hello() {
         assert_eq!(super::client_version("minelib 0.1.0 v95"), 95);
+        // (Dépôt) Le mot ajouté à la fin du bonjour ne change pas la version lue.
+        assert_eq!(super::client_version("minelib 0.1.0 v370 niveau"), 370);
         assert_eq!(super::client_version("minelib-garant 0.1.0 v7"), 7);
         assert_eq!(super::client_version("minelib 0.1.0"), 0);
         assert_eq!(super::client_version("relais minelib 0.1.0"), 0);
@@ -3115,5 +3339,51 @@ mod push_tests {
         }
         assert!(!Response::MapSources { source: None }.is_push());
         assert!(!Response::MapsToKeep { list: Vec::new() }.is_push());
+    }
+
+    /// (Propriétaire) Un acte se vérifie avec la clé du propriétaire qui l'a signé, pour lui
+    /// seul : une autre clé (même valable), un acte changé d'un octet, ou une clé que le jeu
+    /// ne connaît pas, et c'est non. Le pseudo `CERTIFIER` reste le repli tant qu'aucune clé
+    /// n'est inscrite dans le jeu.
+    #[test]
+    fn an_owner_act_is_verified_by_the_owner_key_only() {
+        use ed25519_dalek::{Signer, SigningKey};
+        let owner = SigningKey::from_bytes(&[77; 32]);
+        let stranger = SigningKey::from_bytes(&[78; 32]);
+        let pk = owner.verifying_key().to_bytes();
+        let act = OwnerAct {
+            relay: [1; 32],
+            when: 1_795_900_000,
+            nonce: [2; 16],
+            what: OwnerWhat::Certify { sig: [3; 32], on: true },
+        };
+        let acte = postcard::to_allocvec(&act).unwrap();
+        let sig = owner.sign(&owner_signed(&acte)).to_bytes().to_vec();
+        assert!(!owner_verify(&pk, &acte, &sig), "clé pas encore connue du jeu");
+        add_owner_key_for_tests(pk);
+        assert!(owner_verify(&pk, &acte, &sig));
+        let mut changed = acte.clone();
+        *changed.last_mut().unwrap() ^= 1;
+        assert!(!owner_verify(&pk, &changed, &sig));
+        let other = stranger.sign(&owner_signed(&acte)).to_bytes().to_vec();
+        assert!(!owner_verify(&pk, &acte, &other));
+        assert!(!owner_verify(&stranger.verifying_key().to_bytes(), &acte, &other), "pas une clé du propriétaire");
+        assert!(!owner_verify(&pk, &acte, &sig[..63]));
+        // Ce que signe une clé de secours change avec chaque champ.
+        let base = recovery_signed(&[1; 32], "Fox", &[2; 32], b"coffre", 10);
+        assert_eq!(base, recovery_signed(&[1; 32], "fox", &[2; 32], b"coffre", 10));
+        for other in [
+            recovery_signed(&[9; 32], "Fox", &[2; 32], b"coffre", 10),
+            recovery_signed(&[1; 32], "Fax", &[2; 32], b"coffre", 10),
+            recovery_signed(&[1; 32], "Fox", &[3; 32], b"coffre", 10),
+            recovery_signed(&[1; 32], "Fox", &[2; 32], b"coffrf", 10),
+            recovery_signed(&[1; 32], "Fox", &[2; 32], b"coffre", 11),
+        ] {
+            assert_ne!(base, other);
+        }
+        // Aucune clé inscrite dans le jeu : le pseudo d'avant (et lui seul) certifie encore.
+        assert_eq!(owner_by_pseudo(), OWNER_KEYS.is_empty());
+        assert_eq!(can_certify("fox"), OWNER_KEYS.is_empty());
+        assert!(!can_certify("Haumax"));
     }
 }

@@ -53,6 +53,133 @@ pub(crate) fn world_link_slow() -> bool {
     minelib_p2p::node_direct(ad.node) == Some(false) && !minelib_p2p::own_relays_in_use()
 }
 
+/// Aller-retour avec le relais du monde (ms), mesuré par le fil réseau du jeu (`Event::Rtt`,
+/// toutes les deux secondes) : rien du temps d'une image n'y entre. 0 : pas encore mesuré.
+static WORLD_RTT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub(crate) fn set_world_rtt(ms: u16) {
+    WORLD_RTT.store(u32::from(ms.max(1)), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn world_rtt() -> Option<f32> {
+    match WORLD_RTT.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => None,
+        ms => Some(ms as f32),
+    }
+}
+
+/// Empreinte du matériel de ce PC (`minelib_net::hw::stable` : carte mère, BIOS, processeur,
+/// installation de Windows), lue une fois. Sous Windows la lecture passe par PowerShell (une
+/// seconde environ) : `warm_machine` la fait d'avance, hors du fil des images.
+fn machine_digest() -> &'static [u8; 32] {
+    static MACHINE: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    MACHINE.get_or_init(|| {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"minelib/machine/v1");
+        for c in minelib_net::hw::stable() {
+            h.update((c.len() as u32).to_le_bytes());
+            h.update(&c);
+        }
+        h.finalize().into()
+    })
+}
+
+/// Lit le matériel d'avance (au lancement, pendant que le jeu cherche son relais).
+fn warm_machine() {
+    let _ = std::thread::Builder::new()
+        .name("empreinte du PC".into())
+        .spawn(|| {
+            machine_digest();
+        });
+}
+
+/// (Propriétaire) Le dossier du relais de ce PC (`comptes` est à côté), su au lancement.
+static RELAY_DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+/// (Propriétaire) La clé du propriétaire lue sur ce PC (`None` : pas encore lue).
+static OWNER: std::sync::Mutex<Option<Option<minelib_net::ed25519_dalek::SigningKey>>> =
+    std::sync::Mutex::new(None);
+
+/// (Propriétaire) Fichier de la clé du propriétaire de ce PC, et la clé qui le scelle : celle
+/// des fichiers de connexion (liée au matériel de ce PC), à part.
+fn owner_file() -> Option<(PathBuf, [u8; 32])> {
+    use sha2::{Digest, Sha256};
+    let dir = RELAY_DIR.lock().ok()?.clone()?;
+    let mut h = Sha256::new();
+    h.update(b"minelib/proprietaire/fichier/v1");
+    h.update(session_key_of(&dir, Some(machine_digest())));
+    Some((dir.with_file_name("comptes").join("proprietaire.cle"), h.finalize().into()))
+}
+
+/// (Propriétaire) La clé du propriétaire gardée sur ce PC (lue une fois), reconnue ou non par
+/// le jeu.
+pub(crate) fn owner_key() -> Option<minelib_net::ed25519_dalek::SigningKey> {
+    // (Dossier pas encore su : rien n'est retenu, on relira.)
+    let (path, key) = owner_file()?;
+    let mut cache = OWNER.lock().ok()?;
+    if let Some(k) = cache.as_ref() {
+        return k.clone();
+    }
+    let k = std::fs::read(path)
+        .ok()
+        .and_then(|sealed| crypto::open(&key, &sealed).ok())
+        .and_then(|plain| <[u8; 32]>::try_from(plain.as_slice()).ok())
+        .map(|seed| minelib_net::ed25519_dalek::SigningKey::from_bytes(&seed));
+    *cache = Some(k.clone());
+    k
+}
+
+/// (Propriétaire) La clé du propriétaire de ce PC, si le jeu la reconnaît (`OWNER_KEYS`) : ses
+/// actes partent signés par elle (`Cmd::Owner`).
+pub(crate) fn owner_ready() -> Option<minelib_net::ed25519_dalek::SigningKey> {
+    owner_key().filter(|k| proto::is_owner_key(&k.verifying_key().to_bytes()))
+}
+
+/// (Propriétaire) Crée la clé du propriétaire sur ce PC (`/fps proprio`), si elle n'y est pas
+/// déjà. Rend la clé, et si elle vient d'être créée.
+pub(crate) fn owner_create() -> anyhow::Result<(minelib_net::ed25519_dalek::SigningKey, bool)> {
+    if let Some(k) = owner_key() {
+        return Ok((k, false));
+    }
+    let (path, key) = owner_file().ok_or_else(|| anyhow::anyhow!("dossier des comptes inconnu"))?;
+    if path.exists() {
+        anyhow::bail!(
+            "le fichier de la clé de propriétaire de ce PC ne s'ouvre pas (copié d'une autre \
+             machine ?) : rien n'a été remplacé"
+        );
+    }
+    let k = minelib_net::ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    std::fs::write(&path, crypto::seal(&key, &k.to_bytes()))?;
+    if let Ok(mut c) = OWNER.lock() {
+        *c = Some(Some(k.clone()));
+    }
+    Ok((k, true))
+}
+
+/// Clé des fichiers de connexion gardés dans `comptes` à côté de `relay_dir`. `machine` :
+/// l'empreinte du matériel (`None` : la clé d'avant, des seuls noms de la session Windows,
+/// que quiconque connaît ces noms pouvait refaire sur un autre PC).
+fn session_key_of(relay_dir: &std::path::Path, machine: Option<&[u8; 32]>) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(match machine {
+        Some(_) => b"minelib/session/v2".as_slice(),
+        None => b"minelib/session/v1".as_slice(),
+    });
+    for var in ["COMPUTERNAME", "USERNAME", "USERDOMAIN", "HOSTNAME", "USER"] {
+        h.update(std::env::var(var).unwrap_or_default().as_bytes());
+        h.update([0]);
+    }
+    h.update(relay_dir.to_string_lossy().as_bytes());
+    if let Some(m) = machine {
+        h.update(m);
+    }
+    h.finalize().into()
+}
+
 /// (v341) Le lien avec le relais du monde passe-t-il par TURN ? Faux sans tunnel (relais
 /// de ce PC, du réseau local).
 pub(crate) fn world_link_turn() -> bool {
@@ -471,6 +598,12 @@ pub enum Page {
     Profile,
     TotpSetup,
     TotpDisable,
+    /// (Secours) La clé de secours qui vient d'être donnée (montrée une fois).
+    Recovery,
+    /// (Secours) En demander une nouvelle (code de la double authentification).
+    RecoveryNew,
+    /// (Secours) Retrouver son compte avec sa clé de secours.
+    Recover,
 }
 
 /// Ce que l'écran demande au jeu.
@@ -512,6 +645,10 @@ pub struct Accounts {
     need_totp: bool,
     /// Secret 2FA en cours d'activation et son adresse `otpauth://`.
     totp_setup: Option<(Vec<u8>, String)>,
+    /// (Secours) La clé de secours qui vient d'être donnée, le temps de la montrer (jamais
+    /// écrite nulle part) ; la clé tapée pour retrouver un compte.
+    recovery_key: Option<String>,
+    recover_key: String,
     /// Clé de relais nouvellement retenue (à enregistrer dans les options).
     pub new_relay_key: Option<String>,
     /// Pseudo à enregistrer dans les options après une connexion réussie.
@@ -541,6 +678,9 @@ pub struct Accounts {
     /// (v231) Où ils sont (même ordre), invitations reçues dans le monde d'un ami (la plus
     /// récente d'abord), statut invisible voulu (redit au relais à chaque connexion).
     pub friend_places: Vec<proto::FriendPlace>,
+    /// (Même ordre.) Ami confirmé sur un autre relais, pas encore sur celui-ci : voir
+    /// `note_friends`.
+    pub friend_elsewhere: Vec<bool>,
     pub world_invites: Vec<crate::friends::WorldInvite>,
     pub invisible: bool,
     /// (v231) Demandes d'ami reçues (dernière liste, et poussées depuis), celles pas encore
@@ -647,6 +787,12 @@ impl Accounts {
 
     pub fn new(relay_addr: String, relay_key: &str, relay_dir: PathBuf, pseudo: String) -> Self {
         let relay_key = crypto::unhex(relay_key).and_then(|v| v.try_into().ok());
+        // (Les fichiers de connexion sont liés au matériel de ce PC : lu d'avance.)
+        #[cfg(not(test))]
+        warm_machine();
+        if let Ok(mut d) = RELAY_DIR.lock() {
+            *d = Some(relay_dir.clone());
+        }
         Self {
             client: None,
             relay_addr,
@@ -664,6 +810,8 @@ impl Accounts {
             info: None,
             need_totp: false,
             totp_setup: None,
+            recovery_key: None,
+            recover_key: String::new(),
             new_relay_key: None,
             new_pseudo: None,
             servers: Vec::new(),
@@ -677,6 +825,7 @@ impl Accounts {
             rank_asked: 0,
             friends: Vec::new(),
             friend_places: Vec::new(),
+            friend_elsewhere: Vec::new(),
             world_invites: Vec::new(),
             invisible: false,
             friend_requests: Vec::new(),
@@ -732,16 +881,22 @@ impl Accounts {
         self.relay_dir.with_file_name("comptes").join("session")
     }
 
+    /// La clé des fichiers de connexion de ce PC (`session`, `<pseudo>.appareil`) : tirée du
+    /// matériel de cette machine (`machine_digest`), des noms de la session Windows et du
+    /// dossier du jeu. Copiés sur un autre PC, même avec les mêmes noms d'utilisateur et de
+    /// machine, ces fichiers ne s'ouvrent pas.
     fn session_key(&self) -> [u8; 32] {
-        use sha2::{Digest, Sha256};
-        let mut h = Sha256::new();
-        h.update(b"minelib/session/v1");
-        for var in ["COMPUTERNAME", "USERNAME", "USERDOMAIN", "HOSTNAME", "USER"] {
-            h.update(std::env::var(var).unwrap_or_default().as_bytes());
-            h.update([0]);
+        session_key_of(&self.relay_dir, Some(machine_digest()))
+    }
+
+    /// Ouvre un fichier de connexion. Un fichier d'avant (clé sans le matériel) s'ouvre encore
+    /// une fois : `true`, à réécrire avec la clé d'aujourd'hui.
+    fn open_login_file(&self, sealed: &[u8]) -> Option<(Vec<u8>, bool)> {
+        if let Ok(plain) = crypto::open(&self.session_key(), sealed) {
+            return Some((plain, false));
         }
-        h.update(self.relay_dir.to_string_lossy().as_bytes());
-        h.finalize().into()
+        let plain = crypto::open(&session_key_of(&self.relay_dir, None), sealed).ok()?;
+        Some((plain, true))
     }
 
     fn remember(&self, pseudo: &str, password: &str) {
@@ -755,9 +910,12 @@ impl Accounts {
 
     fn remembered(&self) -> Option<(String, String)> {
         let sealed = std::fs::read(self.session_path()).ok()?;
-        let plain = crypto::open(&self.session_key(), &sealed).ok()?;
+        let (plain, old) = self.open_login_file(&sealed)?;
         let text = String::from_utf8(plain).ok()?;
         let (pseudo, password) = text.split_once('\n')?;
+        if old {
+            self.remember(pseudo, password);
+        }
         Some((pseudo.to_string(), password.to_string()))
     }
 
@@ -771,8 +929,13 @@ impl Accounts {
 
     fn device(&self, pseudo: &str) -> Option<[u8; 32]> {
         let sealed = std::fs::read(self.device_path(pseudo)).ok()?;
-        crypto::open(&self.session_key(), &sealed)
-            .ok()?
+        let (plain, old) = self.open_login_file(&sealed)?;
+        if old {
+            if let Ok(token) = <[u8; 32]>::try_from(plain.as_slice()) {
+                self.keep_device(pseudo, &token);
+            }
+        }
+        plain
             .try_into()
             .ok()
     }
@@ -803,6 +966,57 @@ impl Accounts {
             device,
         });
         self.busy = None;
+    }
+
+    /// Les amitiés confirmées de ce compte, relais par relais, gardées sur ce PC (scellées
+    /// comme la session). Chaque relais a ses propres listes d'amis : sur un relais où un ami
+    /// ne nous a pas ajouté (le relais de ce PC, pris parce que l'habituel ne répondait pas),
+    /// le jeu sait ainsi que l'amitié existe ailleurs, et ne la montre plus comme une
+    /// « demande envoyée ».
+    fn friends_path(&self, pseudo: &str) -> PathBuf {
+        self.relay_dir
+            .with_file_name("comptes")
+            .join(format!("{}.amis", pseudo.to_lowercase()))
+    }
+
+    /// La liste d'amis vient d'arriver du relais : ce qu'il confirme est retenu, et ce qu'il
+    /// donne en attente est comparé à ce qu'on sait des autres relais.
+    fn note_friends(&mut self) {
+        let Some(me) = self.account.as_ref().map(|a| a.pseudo.clone()) else {
+            self.friend_elsewhere.clear();
+            return;
+        };
+        let path = self.friends_path(&me);
+        let mut known: crate::friends::KnownFriends = std::fs::read(&path)
+            .ok()
+            .and_then(|sealed| crypto::open(&self.session_key(), &sealed).ok())
+            .and_then(|plain| String::from_utf8(plain).ok())
+            .map(|text| {
+                text.lines()
+                    .filter_map(|l| {
+                        let (p, k) = l.split_once('\t')?;
+                        Some((p.to_string(), crypto::unhex(k)?.try_into().ok()?))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let before = known.clone();
+        self.friend_elsewhere = crate::friends::known_friends(
+            &mut known,
+            self.relay_key.unwrap_or([0; 32]),
+            &self.friends,
+            &self.friend_places,
+        );
+        if known != before {
+            let plain: String = known
+                .iter()
+                .map(|(p, k)| format!("{p}\t{}\n", crypto::hex(k)))
+                .collect();
+            if let Some(d) = path.parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            let _ = std::fs::write(path, crypto::seal(&self.session_key(), plain.as_bytes()));
+        }
     }
 
     /// Coffre du compte gardé sur ce PC (chiffré par le mot de passe).
@@ -1138,6 +1352,9 @@ impl Accounts {
                     self.confirm.clear();
                     self.code.clear();
                     self.new_pseudo = Some(pseudo.clone());
+                    // (Dépôt) Ce compte a-t-il reçu le droit de certifier les cartes
+                    // (`/fps certifplayer`) ? La réponse règle ce que montre l'aide de /fps.
+                    self.client().send(Cmd::CertifRight);
                     // (v344) Ce PC retient qui a la double authentification : copié sur un
                     // relais qui ne l'avait pas, le compte l'y perd (`AccountCopied`).
                     if totp {
@@ -1196,6 +1413,26 @@ impl Accounts {
                         self.note_totp(&p, true);
                     }
                     self.info = Some("Double authentification activée.".into());
+                }
+                // (Secours) À montrer une fois (`Page::Recovery`).
+                Event::RecoveryKey(k) => {
+                    self.busy = None;
+                    self.code.clear();
+                    self.recovery_key = Some(k.0);
+                }
+                // (Secours) Compte retrouvé : la connexion suit avec ce mot de passe.
+                Event::Recovered { pseudo, reset } => {
+                    self.pseudo = pseudo.clone();
+                    self.sent = Some((pseudo, self.password.clone()));
+                    self.recover_key.clear();
+                    self.info = Some(if reset {
+                        "Compte retrouvé : nouveau mot de passe. Sa double authentification est \
+                         retirée sur ce relais : réactive-la (une nouvelle clé de secours vient \
+                         avec)."
+                            .into()
+                    } else {
+                        "Compte retrouvé et inscrit sur ce relais, qui ne le connaissait pas.".into()
+                    });
                 }
                 Event::TotpOff => {
                     self.busy = None;
@@ -1406,6 +1643,7 @@ impl Accounts {
                     invites,
                 } => {
                     self.friend_places = places;
+                    self.note_friends();
                     // (v242) Le relais garde les invitations jusqu'à la réponse : sa liste fait
                     // foi.
                     self.world_invites = invites;
@@ -1503,6 +1741,8 @@ impl Accounts {
                 | Event::MapProgress(..)
                 | Event::MapUploaded(_)
                 | Event::MapCertified { .. }
+                | Event::CertifPlayer { .. }
+                | Event::CertifRight(_)
                 | Event::MapDownloaded { .. }
                 | Event::MapFailed(..)
                 | Event::Zones { .. }
@@ -2200,6 +2440,10 @@ impl Accounts {
             self.send(Cmd::TotpBegin);
             self.busy = Some("Création du secret…".into());
         }
+        if page == Page::Recover {
+            self.password.clear();
+            self.confirm.clear();
+        }
     }
 
     /// Champs de la page : (titre, valeur, masqué, chiffres seulement).
@@ -2230,9 +2474,19 @@ impl Accounts {
                 ),
                 ("Confirmer le mot de passe", &mut self.confirm, true, false),
             ],
-            Page::TotpSetup | Page::TotpDisable => {
+            Page::TotpSetup | Page::TotpDisable | Page::RecoveryNew => {
                 vec![("Code à 6 chiffres", &mut self.code, false, true)]
             }
+            Page::Recover => vec![
+                ("Clé de secours", &mut self.recover_key, false, false),
+                (
+                    "Nouveau mot de passe (8 caractères minimum)",
+                    &mut self.password,
+                    true,
+                    false,
+                ),
+                ("Confirmer le mot de passe", &mut self.confirm, true, false),
+            ],
             _ => Vec::new(),
         }
     }
@@ -2249,6 +2503,9 @@ impl Accounts {
             if let Some((_, value, _, digits)) = self.fields(page).into_iter().nth(focus) {
                 let max = if digits {
                     6
+                } else if focus == 0 && page == Page::Recover {
+                    // (Secours) 24 signes, avec tirets ou espaces.
+                    40
                 } else if focus == 0 {
                     16
                 } else {
@@ -2268,7 +2525,14 @@ impl Accounts {
             Page::Login | Page::Register => self.form(c, input, page, time),
             Page::Profile => self.profile(c),
             Page::TotpSetup | Page::TotpDisable => self.totp_page(c, input, page, time),
+            Page::Recovery => self.recovery_page(c, input),
+            Page::RecoveryNew => self.recovery_new_page(c, input, time),
+            Page::Recover => self.recover_page(c, input, time),
         };
+        // (Secours) Une clé de secours vient d'être donnée : elle est montrée tout de suite.
+        if self.recovery_key.is_some() && page != Page::Recovery {
+            return Outcome::Goto(Page::Recovery);
+        }
         // Ligne d'état : en cours, erreur ou information.
         let (msg, color) = if let Some(b) = &self.busy {
             (b.clone(), GOLD)
@@ -2424,6 +2688,18 @@ impl Accounts {
         {
             self.passkey_login_start();
         }
+        // (Secours) Mot de passe oublié, téléphone perdu, relais qui ne connaît pas le compte.
+        let recover = page == Page::Login
+            && c.button(
+                "Retrouver mon compte (clé de secours)",
+                cx,
+                y + if crate::passkeys::available() { 44.0 } else { 18.0 } * s,
+                310.0,
+                idle,
+            );
+        if recover {
+            return Outcome::Goto(Page::Recover);
+        }
         let back = c.button("Retour", cx + 80.0 * s, by, 150.0, true);
         if go || (ok && input.pressed(KeyCode::Enter)) {
             let pseudo = self.pseudo.trim().to_string();
@@ -2487,6 +2763,12 @@ impl Accounts {
         };
         let idle = self.busy.is_none();
         let toggle = c.button(toggle_label, cx, y, 310.0, idle);
+        // (Secours) Une nouvelle clé de secours (l'ancienne ne vaut plus), avec un code de la
+        // double authentification.
+        let renew = a.totp && {
+            y += 24.0 * s;
+            c.button("Nouvelle clé de secours", cx, y, 310.0, idle && self.relay_level >= proto::DEPOT_LEVEL)
+        };
         y += 24.0 * s;
         let logout = c.button("Se déconnecter", cx, y, 310.0, idle);
         // (v240) Clés d'accès : les voir, en ajouter, en retirer.
@@ -2556,6 +2838,9 @@ impl Accounts {
             } else {
                 Page::TotpSetup
             });
+        }
+        if renew {
+            return Outcome::Goto(Page::RecoveryNew);
         }
         if logout {
             self.login_secret = None;
@@ -2642,6 +2927,128 @@ impl Accounts {
             .is_some_and(|a| a.totp == (page == Page::TotpSetup));
         if done || back || input.pressed(KeyCode::Escape) {
             return Outcome::Goto(Page::Profile);
+        }
+        Outcome::None
+    }
+}
+
+impl Accounts {
+    /// (Secours) La clé de secours, montrée une fois : à noter.
+    fn recovery_page(&mut self, c: &mut Ctx, input: &Input) -> Outcome {
+        let s = c.s;
+        let cx = c.w / 2.0;
+        let ds = (s / 2.0).floor().max(1.0);
+        c.text_center("Ta clé de secours", 14.0 * s, s * 2.0, WHITE);
+        let Some(key) = self.recovery_key.clone() else {
+            return Outcome::Goto(Page::Profile);
+        };
+        let mut y = c.h * 0.26;
+        let big = if Ui::text_width(&key, s * 2.0) < c.w * 0.9 { s * 2.0 } else { s };
+        c.text_center(&key, y, big, GOLD);
+        y += 30.0 * s;
+        for (line, color) in [
+            ("Note-la sur papier ou dans un gestionnaire de mots de passe : elle ne sera plus montrée.", WHITE),
+            ("Mot de passe oublié, téléphone perdu, relais qui ne connaît pas ton compte : elle te le rend.", GREY),
+            ("Ne la donne à personne : elle ouvre ton compte. Une nouvelle (page Compte) remplace celle-ci.", GREY),
+        ] {
+            c.text_center(line, y, ds, color);
+            y += 12.0 * s;
+        }
+        let by = c.h - 48.0 * s;
+        if c.button("Copier", cx - 80.0 * s, by, 150.0, true) {
+            crate::chat::copy_text(&key);
+            self.info = Some("Clé de secours copiée.".into());
+        }
+        if c.button("J'ai noté ma clé", cx + 80.0 * s, by, 150.0, true)
+            || input.pressed(KeyCode::Enter)
+        {
+            self.recovery_key = None;
+            return Outcome::Goto(Page::Profile);
+        }
+        Outcome::None
+    }
+
+    /// (Secours) Demander une nouvelle clé de secours : un code de la double authentification.
+    fn recovery_new_page(&mut self, c: &mut Ctx, input: &Input, time: f32) -> Outcome {
+        let s = c.s;
+        let cx = c.w / 2.0;
+        let ds = (s / 2.0).floor().max(1.0);
+        c.text_center("Nouvelle clé de secours", 14.0 * s, s * 2.0, WHITE);
+        c.text_center(
+            "Entre un code de ton appli de double authentification : une nouvelle clé de secours",
+            40.0 * s,
+            ds,
+            GREY,
+        );
+        c.text_center(
+            "te sera donnée, et l'ancienne ne marchera plus (sa sauvegarde est effacée).",
+            48.0 * s,
+            ds,
+            GREY,
+        );
+        self.draw_fields(c, Page::RecoveryNew, c.h * 0.32, time);
+        let ok = self.busy.is_none() && self.code.len() == 6;
+        let by = c.h - 48.0 * s;
+        let go = c.button("Valider", cx - 80.0 * s, by, 150.0, ok);
+        let back = c.button("Annuler", cx + 80.0 * s, by, 150.0, true);
+        if go || (ok && input.pressed(KeyCode::Enter)) {
+            let code = self.code.parse().unwrap_or(0);
+            self.code.clear();
+            self.error = None;
+            self.busy = Some("Création de la clé de secours…".into());
+            self.client().send(Cmd::RecoveryNew { code: Some(code) });
+        }
+        if back || input.pressed(KeyCode::Escape) {
+            return Outcome::Goto(Page::Profile);
+        }
+        Outcome::None
+    }
+
+    /// (Secours) Retrouver son compte : sa clé de secours et un nouveau mot de passe.
+    fn recover_page(&mut self, c: &mut Ctx, input: &Input, time: f32) -> Outcome {
+        let s = c.s;
+        let cx = c.w / 2.0;
+        let ds = (s / 2.0).floor().max(1.0);
+        c.text_center("Retrouver mon compte", 14.0 * s, s * 2.0, WHITE);
+        let y = self.draw_fields(c, Page::Recover, c.h * 0.2, time);
+        c.text_center(
+            "La clé de secours donnée quand tu as activé la double authentification. Ton compte",
+            y - 6.0 * s,
+            ds,
+            GREY,
+        );
+        c.text_center(
+            "prend ce nouveau mot de passe ; sur ce relais, sa double authentification est retirée.",
+            y + 4.0 * s,
+            ds,
+            GREY,
+        );
+        let idle = self.busy.is_none();
+        let key_ok = minelib_net::secours::Secours::lire(&self.recover_key).is_some();
+        let ok = idle && key_ok && proto::valid_password(&self.password) && self.password == self.confirm;
+        if !self.recover_key.is_empty() && !key_ok && idle && self.recover_key.len() >= 24 {
+            c.text_center("Clé illisible : 24 signes, six groupes de quatre.", y + 16.0 * s, ds, RED);
+        } else if !self.confirm.is_empty() && self.password != self.confirm && idle {
+            c.text_center("Les deux mots de passe sont différents.", y + 16.0 * s, ds, RED);
+        }
+        let by = c.h - 48.0 * s;
+        let go = c.button("Retrouver", cx - 80.0 * s, by, 150.0, ok);
+        let back = c.button("Retour", cx + 80.0 * s, by, 150.0, true);
+        if go || (ok && input.pressed(KeyCode::Enter)) {
+            self.send(Cmd::Recover {
+                key: minelib_net::client::Secret(self.recover_key.trim().to_string()),
+                password: minelib_net::client::Secret(self.password.clone()),
+            });
+        }
+        if self.account.is_some() {
+            self.password.clear();
+            self.confirm.clear();
+            return Outcome::Leave;
+        }
+        if back || input.pressed(KeyCode::Escape) {
+            self.password.clear();
+            self.confirm.clear();
+            return Outcome::Goto(Page::Login);
         }
         Outcome::None
     }
@@ -2931,5 +3338,74 @@ mod list_tests {
         assert_eq!(names, ["neuf", "vieux", "a", "b", "c"]);
         own_first(&mut l, "");
         assert_eq!(l[2].name, "a", "sans compte : rien ne bouge");
+    }
+}
+
+#[cfg(test)]
+mod login_file_tests {
+    use super::*;
+
+    /// Les fichiers de connexion (compte gardé, jeton d'appareil) sont liés au matériel : la
+    /// même session Windows, le même dossier, sur une autre machine, ne donnent pas la clé.
+    #[test]
+    fn a_login_file_copied_to_another_machine_does_not_open() {
+        let dir = std::path::Path::new("C:/Users/x/AppData/Roaming/.minelib/relay");
+        let (here, there) = ([7u8; 32], [8u8; 32]);
+        let key = session_key_of(dir, Some(&here));
+        let sealed = crypto::seal(&key, b"Fox\nmot de passe");
+        assert!(crypto::open(&session_key_of(dir, Some(&here)), &sealed).is_ok());
+        assert!(crypto::open(&session_key_of(dir, Some(&there)), &sealed).is_err());
+        // La clé d'avant (sans le matériel) ne l'ouvre pas non plus.
+        assert!(crypto::open(&session_key_of(dir, None), &sealed).is_err());
+    }
+
+    /// (Les essais qui changent le dossier des comptes de ce programme, un à la fois.)
+    static DOSSIER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// (Propriétaire) La clé du propriétaire est créée une fois sur ce PC, relue telle quelle,
+    /// jamais remplacée par une autre ; un fichier qui ne s'ouvre pas (venu d'une autre
+    /// machine) n'est pas écrasé. Le jeu ne la reconnaît que si elle est inscrite.
+    #[test]
+    fn the_owner_key_is_made_once_on_this_pc_and_never_replaced() {
+        let _seul = DOSSIER.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("minelib-proprio-{}", std::process::id()));
+        let relay_dir = tmp.join("relay");
+        let _a = Accounts::new("127.0.0.1:1".into(), "", relay_dir.clone(), String::new());
+        *OWNER.lock().unwrap() = None;
+        let (k, created) = owner_create().unwrap();
+        assert!(created);
+        let (again, created) = owner_create().unwrap();
+        assert!(!created && again.to_bytes() == k.to_bytes());
+        *OWNER.lock().unwrap() = None;
+        assert_eq!(owner_key().map(|k| k.to_bytes()), Some(k.to_bytes()), "relue du fichier");
+        assert!(owner_ready().is_none() || proto::is_owner_key(&k.verifying_key().to_bytes()));
+        // Un fichier d'une autre machine : il ne s'ouvre pas, et il n'est pas remplacé.
+        let path = tmp.join("comptes").join("proprietaire.cle");
+        let ailleurs = crypto::seal(&[9; 32], &[1; 32]);
+        std::fs::write(&path, &ailleurs).unwrap();
+        *OWNER.lock().unwrap() = None;
+        assert!(owner_key().is_none());
+        assert!(owner_create().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), ailleurs);
+        *OWNER.lock().unwrap() = None;
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    /// Un fichier d'avant s'ouvre encore une fois, et il est réécrit lié à ce PC.
+    #[test]
+    fn a_login_file_from_before_is_read_once_then_bound_to_this_machine() {
+        let _seul = DOSSIER.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("minelib-session-{}", std::process::id()));
+        let relay_dir = tmp.join("relay");
+        std::fs::create_dir_all(tmp.join("comptes")).unwrap();
+        let a = Accounts::new("127.0.0.1:1".into(), "", relay_dir.clone(), String::new());
+        let old = crypto::seal(&session_key_of(&relay_dir, None), b"Fox\nsecret");
+        std::fs::write(a.session_path(), &old).unwrap();
+        assert_eq!(a.remembered(), Some(("Fox".into(), "secret".into())));
+        let now = std::fs::read(a.session_path()).unwrap();
+        assert!(crypto::open(&session_key_of(&relay_dir, None), &now).is_err());
+        assert!(crypto::open(&a.session_key(), &now).is_ok());
+        assert_eq!(a.remembered(), Some(("Fox".into(), "secret".into())));
+        let _ = std::fs::remove_dir_all(tmp);
     }
 }

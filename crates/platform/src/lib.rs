@@ -479,20 +479,43 @@ impl<G: GameLoop> App<G> {
     fn set_grab(&mut self, grab: bool) {
         let Some(w) = &self.window else { return };
         if grab {
-            // `Locked` n'existe pas partout (Windows) : on se rabat sur `Confined`.
-            let ok = w
-                .set_cursor_grab(CursorGrabMode::Locked)
-                .or_else(|_| w.set_cursor_grab(CursorGrabMode::Confined))
-                .is_ok();
-            if !ok {
+            if !grab_cursor(w) {
                 log::warn!("impossible de capturer le curseur");
             }
-            w.set_cursor_visible(false);
         } else {
             let _ = w.set_cursor_grab(CursorGrabMode::None);
             w.set_cursor_visible(true);
         }
         self.input.grabbed = grab;
+    }
+}
+
+/// Capture le curseur (caché) ; `false` si le système refuse.
+///
+/// (v387) Sous Windows : « quand la souris est capturée, qu'elle ne puisse jamais sortir de
+/// la fenêtre » (il ne la voyait pas partir ; au clic, il était hors du jeu, qui la
+/// relâchait). winit 0.30 y accepte `Locked`, qui retient le curseur sur le pixel où il se
+/// trouve, et ne refait cette retenue qu'à l'entrée et à la sortie de la fenêtre : si elle
+/// se perd (un autre logiciel, Windows, la fenêtre qui change de taille, de place ou d'écran
+/// : plein écran, écran branché sur la carte qui dessine), le curseur repart, et à la sortie
+/// de la fenêtre il est retenu là, dehors. Maintenant : `Confined`, curseur caché d'abord,
+/// que winit retient sur le pixel du centre de la fenêtre (jamais ailleurs), refait à chaque
+/// image (`about_to_wait`).
+fn grab_cursor(w: &Window) -> bool {
+    #[cfg(windows)]
+    {
+        w.set_cursor_visible(false);
+        w.set_cursor_grab(CursorGrabMode::Confined).is_ok()
+    }
+    // `Locked` n'existe pas partout (X11) : on se rabat sur `Confined`.
+    #[cfg(not(windows))]
+    {
+        let ok = w
+            .set_cursor_grab(CursorGrabMode::Locked)
+            .or_else(|_| w.set_cursor_grab(CursorGrabMode::Confined))
+            .is_ok();
+        w.set_cursor_visible(false);
+        ok
     }
 }
 
@@ -691,6 +714,15 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
         // peut manquer au premier affichage de la fenêtre).
         if let Some(w) = &self.window {
             self.input.focused = w.has_focus();
+            // (v387) Sous Windows, le curseur capturé est remis sur le centre de la fenêtre à
+            // chaque image (voir `grab_cursor`) : winit ne touche à Windows que si la retenue
+            // s'est perdue ou si le centre a bougé (quelques microsecondes sinon).
+            #[cfg(windows)]
+            {
+                if self.input.grabbed && self.input.focused {
+                    let _ = w.set_cursor_grab(CursorGrabMode::Confined);
+                }
+            }
         }
         catch_missed_presses(&mut self.input);
         self.input.report_presses(false);

@@ -397,6 +397,18 @@ async fn serve_loop(link: &mut Link, state: &Arc<Mutex<State>>, peer: &str, id: 
                         c.garant_only = client.starts_with("minelib-garant");
                         c.version = proto::client_version(&client);
                         c.pow_extra = extra;
+                        // (Dépôt) Le niveau du relais dès le bonjour, aux jeux qui le demandent
+                        // (`proto::HELLO_WANTS_LEVEL` ; il est redit à l'entrée du compte,
+                        // `place::tell`) : un jeu en a besoin avant de se connecter, pour
+                        // chercher la sauvegarde d'un compte que ce relais ne connaît pas.
+                        if client.split_whitespace().any(|w| w == proto::HELLO_WANTS_LEVEL) {
+                            minelib_net::transport::push(
+                                &c.tx,
+                                &Response::RelayLevel {
+                                    level: proto::RELAY_LEVEL,
+                                },
+                            );
+                        }
                     }
                     Some(Response::Hello {
                         protocol: proto::PROTOCOL,
@@ -424,12 +436,21 @@ async fn serve_loop(link: &mut Link, state: &Arc<Mutex<State>>, peer: &str, id: 
                 None => {
                     // (v276) Le mot de passe d'une connexion ou d'une inscription est
                     // vérifié ou haché ici, sur un fil à part : le relais n'attend pas.
-                    let prepared = if matches!(
-                        req,
-                        Request::Login { .. }
-                            | Request::Register { .. }
-                            | Request::AccountMove { .. }
-                    ) {
+                    // Le dernier morceau d'une carte aussi : la lire en entier pour la
+                    // vérifier prend du temps quand elle est en écriture compacte.
+                    let last_part = matches!(
+                        &req,
+                        Request::MapPut { offset, total, data, .. }
+                            if offset.saturating_add(data.len() as u64) >= *total
+                    );
+                    let prepared = if last_part
+                        || matches!(
+                            req,
+                            Request::Login { .. }
+                                | Request::Register { .. }
+                                | Request::AccountMove { .. }
+                        )
+                    {
                         let (st, r, p) = (state.clone(), req.clone(), peer.to_string());
                         tokio::task::spawn_blocking(move || crate::prepare(&r, &st, &p))
                             .await

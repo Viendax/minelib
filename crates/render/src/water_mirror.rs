@@ -27,6 +27,7 @@ pub fn plane(level: f32) -> Plane {
         coord: level,
         lo: [0.0; 2],
         hi: [0.0; 2],
+        metal: false,
     }
 }
 
@@ -258,14 +259,17 @@ mod tests {
         assert!(c.y > 500.0);
         for axis in 0..3 {
             for side in [-1.0, 1.0] {
-                let m = Plane {
-                    axis,
-                    side,
-                    coord: 3.0,
-                    lo: [0.0; 2],
-                    hi: [0.0; 2],
-                };
-                assert!(m.clip()[1] <= 1.0);
+                for metal in [false, true] {
+                    let m = Plane {
+                        axis,
+                        side,
+                        coord: 3.0,
+                        lo: [0.0; 2],
+                        hi: [0.0; 2],
+                        metal,
+                    };
+                    assert!(m.clip()[1] <= 1.0);
+                }
             }
         }
         let players = include_str!("shaders/players.wgsl");

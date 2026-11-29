@@ -3,7 +3,10 @@
 //! - `level.txt`   : nom, graine, dates, joueur, horloge, inventaire (texte lisible) ;
 //! - `edits.bin`   : blocs modifiés par le joueur (le reste est régénéré depuis la graine) ;
 //! - `torches.txt` : torches posées (sel chimique, instant d'allumage) ;
-//! - `chunks.bin`  : chunks importés (monde Minecraft converti), compressés.
+//! - `chunks.bin`  : chunks importés (monde Minecraft converti), par plages (`MLCH`). Ou,
+//!   si le joueur l'a choisi (`compact_files`), en écriture compacte (`minelib_net::compact` :
+//!   chaque bloc deviné d'après ses voisins, 13 à 18 fois plus petit) : le fichier d'avant
+//!   est alors réécrit la première fois qu'on ouvre son monde. Les deux se lisent toujours.
 //!
 //! Un dossier qui contient un monde Minecraft (`level.dat` + `region/`) sans `level.txt`
 //! est converti au chargement ; la sauvegarde suivante l'écrit au format Minelib à côté
@@ -563,21 +566,154 @@ fn note_bases_on_disk(dir: &Path, world: &World) {
     }
 }
 
+/// Plages au-delà desquelles `chunks.bin` reste à l'ancien format : lire l'écriture
+/// compacte prend du temps (0,05 à 0,1 seconde par Mo de plages), à chaque ouverture du
+/// monde. Une carte de partie FPS fait 0,4 à 2,5 Mo ; un monde Minecraft entier, bien plus
+/// gros, garde son fichier d'avant, qui se lit d'un coup.
+const COMPACT_FILE_MAX: usize = 16 << 20;
+
+/// (Essais) `chunks.bin` en écriture compacte, sans le fichier du joueur.
+#[cfg(test)]
+pub(crate) static COMPACT_FILES_IN_TESTS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// `chunks.bin` est-il gardé en écriture compacte ? Seulement si le joueur l'a choisi : un
+/// fichier vide `chunks_compacts` dans le dossier du jeu (`.minelib`). Pas par défaut : un
+/// jeu d'une version d'avant ne sait pas lire l'écriture compacte, et verrait vides les
+/// cartes importées qu'un jeu à jour a réécrites. Sans ce fichier, un `chunks.bin` compact
+/// est réécrit à l'ancien format à l'ouverture de son monde : le choix se défait.
+pub(crate) fn compact_files() -> bool {
+    #[cfg(test)]
+    if COMPACT_FILES_IN_TESTS.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| minelib_assets::data_dir().join("chunks_compacts").exists())
+}
+
+/// Octets de `chunks.bin` pour ces chunks (x, z, plages) : en écriture compacte si
+/// `compact` ; à l'ancien format (`MLCH`) sinon, au-delà de `COMPACT_FILE_MAX`, ou si
+/// l'écriture compacte ne les rendait pas à l'identique (jamais vu).
+pub(crate) fn chunks_file_as(chunks: &[(i32, i32, Vec<u8>)], compact: bool) -> Vec<u8> {
+    let total: usize = chunks.iter().map(|c| c.2.len()).sum();
+    if compact && total <= COMPACT_FILE_MAX {
+        if let Some(packed) = minelib_net::compact::pack_chunks(chunks) {
+            return packed;
+        }
+    }
+    let mut bin = b"MLCH".to_vec();
+    bin.extend_from_slice(&(chunks.len() as u32).to_le_bytes());
+    for (x, z, data) in chunks {
+        bin.extend_from_slice(&x.to_le_bytes());
+        bin.extend_from_slice(&z.to_le_bytes());
+        bin.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        bin.extend_from_slice(data);
+    }
+    bin
+}
+
+/// Octets de `chunks.bin` pour ces chunks, au format choisi par le joueur (`compact_files`).
+pub(crate) fn chunks_file(chunks: &[(i32, i32, Vec<u8>)]) -> Vec<u8> {
+    chunks_file_as(chunks, compact_files())
+}
+
+/// Chunks d'un `chunks.bin` (x, z, plages), dans l'ordre du fichier : écriture compacte, ou
+/// ancien format. Aucun si le fichier est d'un autre format ou abîmé.
+pub(crate) fn read_chunks_file(bin: &[u8]) -> Vec<(i32, i32, Vec<u8>)> {
+    if bin.starts_with(minelib_net::compact::CHUNKS_PACKED) {
+        // (Un fichier de ce PC : pas de taille à borner, sa somme de contrôle le vérifie.)
+        return minelib_net::compact::unpack_chunks(bin, u64::MAX).unwrap_or_else(|| {
+            log::error!("chunks.bin illisible (fichier abîmé) : chunks importés ignorés");
+            Vec::new()
+        });
+    }
+    let mut out = Vec::new();
+    if bin.get(..4) != Some(b"MLCH") {
+        return out;
+    }
+    let mut o = 8;
+    while let Some(h) = bin.get(o..o + 12) {
+        let x = i32::from_le_bytes(h[0..4].try_into().unwrap());
+        let z = i32::from_le_bytes(h[4..8].try_into().unwrap());
+        let n = u32::from_le_bytes(h[8..12].try_into().unwrap()) as usize;
+        let Some(data) = bin.get(o + 12..o + 12 + n) else {
+            break;
+        };
+        out.push((x, z, data.to_vec()));
+        o += 12 + n;
+    }
+    out
+}
+
+/// Écrit `chunks.bin` (fichier temporaire à soi puis renommage : jamais de fichier à moitié
+/// écrit, même si deux programmes le font en même temps).
+fn write_chunks_bytes(dir: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = dir.join(format!(
+        "chunks.bin.{}-{:x}.tmp",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    fs::write(&tmp, bytes)?;
+    if let Err(e) = fs::rename(&tmp, dir.join("chunks.bin")) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+/// Triés : le même fichier pour les mêmes chunks, et des voisins qui se suivent.
+fn sorted_chunks(mut chunks: Vec<(i32, i32, Vec<u8>)>) -> Vec<(i32, i32, Vec<u8>)> {
+    chunks.sort_by_key(|c| (c.0, c.1));
+    chunks
+}
+
+/// Le `chunks.bin` du monde `dir` (ses octets `bin`, ses chunks) est-il au format voulu
+/// (`compact`) ? Sinon il est réécrit, avec les mêmes chunks : en compact quand le joueur
+/// vient de le choisir, à l'ancien format quand il ne le veut plus. Vrai s'il a été réécrit.
+pub(crate) fn settle_chunks_file(
+    dir: &Path,
+    bin: &[u8],
+    chunks: &[(i32, i32, Vec<u8>)],
+    compact: bool,
+) -> bool {
+    let is_compact = bin.starts_with(minelib_net::compact::CHUNKS_PACKED);
+    let total: usize = chunks.iter().map(|c| c.2.len()).sum();
+    if chunks.is_empty() || is_compact == (compact && total <= COMPACT_FILE_MAX) {
+        return false;
+    }
+    let new = chunks_file_as(&sorted_chunks(chunks.to_vec()), compact);
+    if new.starts_with(minelib_net::compact::CHUNKS_PACKED) == is_compact {
+        return false;
+    }
+    match write_chunks_bytes(dir, &new) {
+        Ok(()) => {
+            log::info!(
+                "chunks.bin réécrit {} : {} octets au lieu de {}",
+                if is_compact {
+                    "à l'ancien format"
+                } else {
+                    "en compact"
+                },
+                new.len(),
+                bin.len()
+            );
+            true
+        }
+        Err(e) => {
+            log::info!("chunks.bin gardé tel quel : {e}");
+            false
+        }
+    }
+}
+
 /// `chunks.bin` : chunks importés (monde Minecraft converti).
 fn write_chunks_bin(dir: &Path, world: &World) -> Result<()> {
     if world.base_count() > 0 && !bases_on_disk(dir, world) {
-        // Écriture dans un fichier temporaire puis renommage : pas de fichier à moitié écrit.
-        let mut bin = b"MLCH".to_vec();
-        bin.extend_from_slice(&(world.base_count() as u32).to_le_bytes());
-        for (c, data) in world.bases() {
-            bin.extend_from_slice(&c.x.to_le_bytes());
-            bin.extend_from_slice(&c.z.to_le_bytes());
-            bin.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            bin.extend_from_slice(data);
-        }
-        let tmp = dir.join("chunks.bin.tmp");
-        fs::write(&tmp, bin)?;
-        fs::rename(&tmp, dir.join("chunks.bin"))?;
+        let chunks = world
+            .bases()
+            .map(|(c, data)| (c.x, c.z, data.to_vec()))
+            .collect();
+        write_chunks_bytes(dir, &chunks_file(&sorted_chunks(chunks)))?;
         note_bases_on_disk(dir, world);
     }
     Ok(())
@@ -758,7 +894,15 @@ pub fn load_world(dir: &Path) -> Result<(SaveData, World)> {
         };
     if !reimported {
         if let Ok(bin) = fs::read(dir.join("chunks.bin")) {
-            world.set_bases(read_chunks_bin(&bin));
+            let chunks = read_chunks_file(&bin);
+            // Pas au format que veut le joueur (`compact_files`) : réécrit, une fois.
+            settle_chunks_file(dir, &bin, &chunks, compact_files());
+            world.set_bases(
+                chunks
+                    .into_iter()
+                    .map(|(x, z, data)| (ChunkPos { x, z }, data))
+                    .collect(),
+            );
             // (v209) Ce qui est sur le disque : pas à réécrire.
             note_bases_on_disk(dir, &world);
         }
@@ -795,25 +939,6 @@ pub fn load_world(dir: &Path) -> Result<(SaveData, World)> {
         }
     }
     Ok((data, world))
-}
-
-fn read_chunks_bin(bin: &[u8]) -> HashMap<ChunkPos, Vec<u8>> {
-    let mut out = HashMap::new();
-    if bin.get(..4) != Some(b"MLCH") {
-        return out;
-    }
-    let mut o = 8;
-    while let Some(h) = bin.get(o..o + 12) {
-        let x = i32::from_le_bytes(h[0..4].try_into().unwrap());
-        let z = i32::from_le_bytes(h[4..8].try_into().unwrap());
-        let n = u32::from_le_bytes(h[8..12].try_into().unwrap()) as usize;
-        let Some(data) = bin.get(o + 12..o + 12 + n) else {
-            break;
-        };
-        out.insert(ChunkPos { x, z }, data.to_vec());
-        o += 12 + n;
-    }
-    out
 }
 
 /// Convertit un monde Minecraft (lecture seule) en monde Minelib en mémoire.

@@ -80,7 +80,10 @@ const POS_RELAY_DIRECT: f32 = 1.0 / 16.0;
 /// (v333) Tant qu'une position d'un joueur est venue directement il y a moins de ce temps,
 /// celles du relais (plus vieilles, et plus rares) ne comptent pas pour lui.
 const DIRECT_FRESH: f32 = 0.25;
-const POS_CLOSE: usize = 3;
+const POS_CLOSE: usize = minelib_net::transport::POS_CLOSE_256;
+/// Voisins au plus pour 128 positions par seconde, et l'intervalle de ce palier.
+const POS_NEAR: usize = minelib_net::transport::POS_NEAR_128;
+const POS_NEAR_EVERY: f32 = 1.0 / 128.0;
 /// Positions reçues par seconde qu'on vise au plus (tous les voisins proches réunis) : le
 /// rythme d'envoi de chacun baisse quand il y a du monde autour.
 const POS_BUDGET: f32 = 960.0;
@@ -101,12 +104,14 @@ fn pos_fastest(turn: bool) -> f32 {
     }
 }
 
-/// Intervalle entre deux envois de sa position, selon le nombre de joueurs autour : 60
-/// fois par seconde jusqu'à 16 voisins, puis de moins en moins (30 à 32 voisins), jamais
-/// moins de 10.
+/// Intervalle entre deux envois de sa position, selon le nombre de joueurs autour. Règle :
+/// 128 par seconde au minimum tant qu'on peut, 256 quand on peut ; dans une foule (plus de
+/// `POS_NEAR` voisins), 56 puis de moins en moins (30 à 32 voisins), jamais moins de 10.
 ///
-/// (v275) Avec `POS_CLOSE` voisins au plus (4 joueurs au même endroit), 256 fois par
-/// seconde : chacun en reçoit alors 768 au plus, sous `POS_BUDGET`, et le relais ne les
+/// (v275) Avec `POS_CLOSE` voisins au plus, 256 fois par seconde ; jusqu'à `POS_NEAR`, 128
+/// fois. Ces nombres (8 et 16 ; 3 seulement pour 256 jusqu'à la v352, et 60 au-delà)
+/// viennent de la mesure réelle des relais : voir `minelib_net::transport::POS_MEASURED`.
+/// Chacun reçoit alors 2048 positions par seconde au plus, et le relais ne les
 /// retient plus 20 ms (`transport::FAST_LINGER`). Une position part au plus par image :
 /// il faut que le jeu tourne à 256 images par seconde pour y arriver. Au-delà de
 /// `POS_CLOSE` voisins rien ne change (le relais regroupe les positions par 20 ms : en
@@ -126,6 +131,9 @@ fn pos_fastest(turn: bool) -> f32 {
 fn pos_every(others: usize, slow: bool) -> f32 {
     if !slow && (1..=POS_CLOSE).contains(&others) {
         return POS_FASTEST;
+    }
+    if !slow && (1..=POS_NEAR).contains(&others) {
+        return POS_NEAR_EVERY;
     }
     let hz = (POS_BUDGET / others.max(1) as f32).clamp(1.0 / POS_EVERY, 1.0 / POS_CROWD);
     1.0 / hz
@@ -3253,23 +3261,34 @@ mod tests {
     use minelib_net::client::{Client, Cmd, Event};
     use std::time::{Duration, Instant};
 
-    /// (v275) 256 positions par seconde avec 3 voisins au plus ; au-delà et seul, comme
-    /// avant (60, puis de moins en moins dans une foule, jamais moins de 10).
+    /// (v275) 256 positions par seconde avec peu de voisins (8 au plus ; 3 jusqu'à la v352),
+    /// 128 jusqu'à 16 ; au-delà et seul, comme avant (60 au plus, puis de moins en moins
+    /// dans une foule, jamais moins de 10).
     #[test]
     fn a_position_goes_256_times_a_second_to_three_neighbours_at_most() {
         let hz = |others: usize| (1.0 / pos_every(others, false)).round() as u32;
-        assert_eq!([hz(1), hz(2), hz(3)], [256, 256, 256]);
+        assert_eq!([hz(1), hz(2), hz(3), hz(8)], [256, 256, 256, 256]);
+        assert_eq!([hz(9), hz(12), hz(16)], [128, 128, 128]);
         // Par le relais d'une région ou d'une province (hébergé par un joueur) : 60.
         assert_eq!((1.0 / pos_every(2, true)).round() as u32, 60);
-        assert_eq!([hz(0), hz(4), hz(16), hz(32), hz(96), hz(3000)], [60, 60, 60, 30, 10, 10]);
-        // (v341) Par TURN : 128 au plus, même à 3 voisins ; au-delà, rien ne change.
+        assert_eq!((1.0 / pos_every(12, true)).round() as u32, 60);
+        assert_eq!([hz(0), hz(17), hz(32), hz(96), hz(3000)], [60, 56, 30, 10, 10]);
+        // (v341) Par TURN : 128 au plus, même à 3 voisins ; dans une foule, rien ne change.
         let turn =
             |others: usize| (1.0 / pos_every(others, false).max(pos_fastest(true))).round() as u32;
-        assert_eq!([turn(1), turn(3), turn(4), turn(32)], [128, 128, 60, 30]);
-        // Chacun reçoit au plus `POS_BUDGET` positions par seconde, à tout nombre de voisins.
+        assert_eq!([turn(1), turn(3), turn(8), turn(16)], [128, 128, 128, 128]);
+        assert_eq!([turn(17), turn(32)], [56, 30]);
+        // Chacun reçoit au plus 2048 positions par seconde de ses voisins rapides, et
+        // `POS_BUDGET` dans une foule.
+        let fast = (POS_CLOSE * 256).max(POS_NEAR * 128) as f32;
         for others in 1..200 {
             let got = hz(others) as f32 * others as f32;
-            assert!(got <= POS_BUDGET + 100.0 || hz(others) == 10, "{others} voisins : {got}");
+            let room = if others <= POS_NEAR {
+                fast
+            } else {
+                POS_BUDGET + 100.0
+            };
+            assert!(got <= room || hz(others) == 10, "{others} voisins : {got}");
         }
     }
 
@@ -8517,11 +8536,61 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// (v285) Six joueurs au même endroit, par un vrai relais : chacun voit arriver à
-    /// chaque image les positions de ses 3 voisins les plus proches (256 par seconde quand
-    /// la machine suit), et celles des 2 autres au rythme d'avant (60 par seconde).
+    /// Six joueurs au même endroit, par un vrai relais : chacun voit arriver à chaque image
+    /// les positions de ses 5 voisins (256 par seconde quand la machine suit). Jusqu'à la
+    /// v352 c'était déjà une foule : seuls les 3 plus proches, les autres à 60 par seconde.
+    #[test]
+    fn six_players_at_one_place_see_each_other_at_every_frame() {
+        let (frames, counts) = close_run(6);
+        assert_eq!(counts.len(), 5, "les 5 autres sont vus");
+        assert!(frames > 150, "{frames} images : machine trop chargée pour juger");
+        // Chacun des 5 : au moins la moitié de ce qui pouvait arriver (une par image, 256
+        // par seconde au plus).
+        assert!(counts[4] * 2 >= frames.min(512), "{counts:?} pour {frames} images");
+    }
+
+    /// Douze joueurs au même endroit (le palier du milieu : 9 à `POS_NEAR` voisins), par un
+    /// vrai relais : chacun reçoit de chacun des 11 autres 128 positions par seconde au
+    /// moins, soit 256 en 2 s (les 3 plus proches davantage). Jugé quand la machine suit.
+    #[test]
+    fn twelve_players_at_one_place_get_128_positions_a_second_from_each() {
+        let (frames, counts) = close_run(12);
+        assert_eq!(counts.len(), 11, "les 11 autres sont vus");
+        if frames < 400 {
+            eprintln!("FOULE {frames} images : machine trop chargée pour juger");
+            return;
+        }
+        // Bien au-dessus du rythme d'une foule (112 à 120 en 2 s), pour le moins vu aussi.
+        assert!(counts[10] > 190, "{counts:?} pour {frames} images");
+    }
+
+    /// (v285) Une foule (plus de `POS_NEAR` voisins : 18 joueurs au même endroit), par un
+    /// vrai relais : chacun voit arriver à chaque image les positions de ses 3 voisins les
+    /// plus proches (256 par seconde quand la machine suit), et celles des autres au rythme
+    /// d'une foule (56 par seconde). Dix-huit jeux sur une machine : jugé seulement quand
+    /// elle suit.
     #[test]
     fn in_a_crowd_the_three_closest_are_seen_at_every_frame() {
+        let (frames, counts) = close_run(POS_NEAR + 2);
+        assert_eq!(counts.len(), POS_NEAR + 1, "tous les autres sont vus");
+        if frames <= 150 {
+            eprintln!("FOULE {frames} images : machine trop chargée pour juger");
+            return;
+        }
+        // Les 3 plus proches : au moins la moitié de ce qui pouvait arriver (une par image,
+        // 256 par seconde au plus). Les autres : 56 par seconde, soit 112 (un peu plus
+        // quand la machine hoquette) ; jugé seulement quand il y a assez d'images pour
+        // les distinguer.
+        assert!(counts[2] * 2 >= frames.min(512), "{counts:?} pour {frames} images");
+        if frames >= 400 {
+            assert!(counts[3] <= 170, "{counts:?} : les autres au rythme d'une foule");
+        }
+    }
+
+    /// `n` joueurs au même endroit pendant 4 s, une image toutes les 2 à 4 ms : les images
+    /// comptées sur les 2 dernières secondes, et pour le premier joueur, de chacun des
+    /// autres, celles où une de ses positions venait d'arriver (du plus au moins vu).
+    fn close_run(n: usize) -> (u32, Vec<u32>) {
         let dir = std::env::temp_dir().join(format!("minelib-foule-{}", rand_u32()));
         let h = minelib_relay::start(minelib_relay::Config {
             dir: dir.clone(),
@@ -8555,7 +8624,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         bots[0].start_net(true);
-        for i in 1..6 {
+        for i in 1..n {
             let mut b = Bot::new(&addr, h.public, &format!("Joueur{i}"), false);
             b.c.send(Cmd::Join(room.unwrap()));
             b.wait(|e| matches!(e, Event::Joined { .. }));
@@ -8572,7 +8641,7 @@ mod tests {
             let dt = last.elapsed().as_secs_f32();
             last = Instant::now();
             for (i, b) in bots.iter_mut().enumerate() {
-                b.pos.x += (i as f32 - 2.5) * 0.2 * dt;
+                b.pos.x += (i as f32 - (n as f32 - 1.0) / 2.0) * 0.2 * dt;
                 b.tick(dt);
             }
             if t.elapsed() > Duration::from_secs(2) {
@@ -8585,18 +8654,11 @@ mod tests {
         }
         let mut counts: Vec<u32> = got.values().copied().collect();
         counts.sort_unstable_by(|a, b| b.cmp(a));
-        eprintln!("FOULE {frames} images en 2 s ; positions reçues de chacun : {counts:?}");
-        assert_eq!(counts.len(), 5, "les 5 autres sont vus");
-        assert!(frames > 150, "{frames} images : machine trop chargée pour juger");
-        // Les 3 plus proches : au moins la moitié de ce qui pouvait arriver (une par image,
-        // 256 par seconde au plus). Les 2 autres : 60 par seconde, soit 120 (un peu plus
-        // quand la machine hoquette) ; jugé seulement quand il y a assez d'images pour
-        // les distinguer.
-        assert!(counts[2] * 2 >= frames.min(512), "{counts:?} pour {frames} images");
-        if frames >= 400 {
-            assert!(counts[3] <= 170, "{counts:?} : les autres au rythme d'avant");
-        }
+        eprintln!(
+            "FOULE {n} joueurs, {frames} images en 2 s ; positions reçues de chacun : {counts:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
+        (frames, counts)
     }
 
     #[test]

@@ -26,6 +26,19 @@ pub struct Account {
     pub devices: Vec<[u8; 32]>,
     /// (v240) Clés d'accès (`PASSKEYS_MAX` au plus).
     pub passkeys: Vec<Passkey>,
+    /// (Secours) Sa clé de secours, donnée avec la double authentification
+    /// (`Request::RecoverySet`) ; aucune : pas de clé de secours.
+    pub recovery: Option<Recovery>,
+}
+
+/// (Secours) La clé de secours d'un compte, telle que la connaît le relais : la clé publique
+/// qu'on en tire (pas la clé elle-même, que seul le joueur a), et l'adresse au dépôt de la
+/// sauvegarde de secours qu'elle ouvre.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Recovery {
+    pub key: [u8; 32],
+    pub adresse: [u8; 32],
+    pub since: u64,
 }
 
 /// (v240) Clés d'accès d'un compte, au plus.
@@ -46,6 +59,23 @@ pub struct Passkey {
     pub name: String,
     pub created: u64,
     pub used: u64,
+}
+
+/// Compte enregistré avant les clés de secours (relu, puis réenregistré au nouveau format).
+/// (Postcard ne dit pas où finit un enregistrement : un format plus court se relit d'un plus
+/// long en perdant la fin. Les formats sont donc essayés du plus récent au plus ancien.)
+#[derive(Deserialize)]
+struct AccountV3 {
+    pseudo: String,
+    pubkey: [u8; 32],
+    auth_hash: String,
+    vault: Vec<u8>,
+    totp: Option<Vec<u8>>,
+    totp_pending: Option<Vec<u8>>,
+    last_totp_step: u64,
+    created: u64,
+    devices: Vec<[u8; 32]>,
+    passkeys: Vec<Passkey>,
 }
 
 /// Compte enregistré avant les clés d'accès (relu, puis réenregistré au nouveau format).
@@ -111,6 +141,7 @@ impl Account {
                 .map_or(0, |d| d.as_secs()),
             devices: Vec::new(),
             passkeys: Vec::new(),
+            recovery: None,
         }
     }
 }
@@ -171,6 +202,22 @@ impl Store {
         postcard::from_bytes(&bytes)
             .ok()
             .or_else(|| {
+                let o: AccountV3 = postcard::from_bytes(&bytes).ok()?;
+                Some(Account {
+                    pseudo: o.pseudo,
+                    pubkey: o.pubkey,
+                    auth_hash: o.auth_hash,
+                    vault: o.vault,
+                    totp: o.totp,
+                    totp_pending: o.totp_pending,
+                    last_totp_step: o.last_totp_step,
+                    created: o.created,
+                    devices: o.devices,
+                    passkeys: o.passkeys,
+                    recovery: None,
+                })
+            })
+            .or_else(|| {
                 let o: AccountV2 = postcard::from_bytes(&bytes).ok()?;
                 Some(Account {
                     pseudo: o.pseudo,
@@ -183,6 +230,7 @@ impl Store {
                     created: o.created,
                     devices: o.devices,
                     passkeys: Vec::new(),
+                    recovery: None,
                 })
             })
             .or_else(|| {
@@ -198,6 +246,7 @@ impl Store {
                     created: o.created,
                     devices: Vec::new(),
                     passkeys: Vec::new(),
+                    recovery: None,
                 })
             })
     }
@@ -208,5 +257,63 @@ impl Store {
 
     pub fn remove(&self, pseudo: &str) {
         let _ = std::fs::remove_file(self.path(pseudo));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// (Secours) Un compte enregistré avant les clés de secours se relit entier (ses clés
+    /// d'accès comprises), et un compte avec une clé de secours la garde.
+    #[test]
+    fn an_account_saved_before_recovery_keys_is_read_whole() {
+        let dir = std::env::temp_dir().join(format!("minelib-comptes-{}", rand::random::<u32>()));
+        let store = Store::new(dir.clone()).unwrap();
+        #[derive(Serialize)]
+        struct V3<'a> {
+            pseudo: &'a str,
+            pubkey: [u8; 32],
+            auth_hash: &'a str,
+            vault: Vec<u8>,
+            totp: Option<Vec<u8>>,
+            totp_pending: Option<Vec<u8>>,
+            last_totp_step: u64,
+            created: u64,
+            devices: Vec<[u8; 32]>,
+            passkeys: Vec<Passkey>,
+        }
+        let key = Passkey {
+            id: vec![1, 2],
+            key: vec![3],
+            count: 4,
+            vault: vec![5],
+            name: "Windows Hello".into(),
+            created: 6,
+            used: 7,
+        };
+        let old = V3 {
+            pseudo: "Fox",
+            pubkey: [9; 32],
+            auth_hash: "$argon2id$x",
+            vault: vec![8; 40],
+            totp: Some(vec![1; 20]),
+            totp_pending: None,
+            last_totp_step: 12,
+            created: 34,
+            devices: vec![[2; 32]],
+            passkeys: vec![key],
+        };
+        write_atomic(&store.path("Fox"), &postcard::to_allocvec(&old).unwrap()).unwrap();
+        let mut a = store.load("fox").unwrap();
+        assert_eq!(a.passkeys.len(), 1);
+        assert_eq!(a.passkeys[0].name, "Windows Hello");
+        assert_eq!((a.last_totp_step, a.devices.len(), a.recovery.clone()), (12, 1, None));
+        a.recovery = Some(Recovery { key: [3; 32], adresse: [4; 32], since: 5 });
+        store.save(&a).unwrap();
+        let again = store.load("Fox").unwrap();
+        assert_eq!(again.recovery, a.recovery);
+        assert_eq!(again.passkeys.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

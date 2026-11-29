@@ -39,6 +39,9 @@ pub enum TexSrc {
     /// (v376) Treillis de la poutre de scène, dessiné par le jeu (pas d'image dans le pack) :
     /// des tubes d'aluminium, du vide entre eux (`truss_pixel`).
     Truss,
+    /// (v387) Le même treillis peint en noir (« une version noire à 90 % ») : la poutre de
+    /// scène noire.
+    BlackTruss,
     /// (v377) Carter d'une machine de soirée, dessiné par le jeu : la sorte de machine
     /// (`MachineKind` : 0 lyre, 1 laser, 2 stroboscope) et la face (0 dessus, 1 côtés,
     /// 2 dessous). C'est l'image du bloc tenu en main et dans l'inventaire ; posée, la machine
@@ -2024,6 +2027,8 @@ fn build() -> Registry {
     party_machines(&mut b);
     // (v381) Trappes ouvertes depuis le plafond : à la fin aussi.
     trapdoors_from_the_ceiling(&mut b);
+    // (v387) Poutre de scène noire : à la fin aussi.
+    black_truss(&mut b);
     b.r
 }
 
@@ -2287,14 +2292,21 @@ fn party_machines(b: &mut Builder) {
 /// `truss:z`, les mêmes raccords) dont la texture est un treillis de tubes (`TexSrc::Truss`) :
 /// on voit au travers entre les tubes.
 fn stage_truss(b: &mut Builder) {
-    let tex = [TexSrc::Truss, TexSrc::Truss, TexSrc::Truss];
-    let id = b.add(
-        "truss".into(),
-        "poutre de scène".into(),
-        Shape::Post(PostKind::Wall),
-        &tex,
-        PART,
-    );
+    add_truss(b, "truss", "poutre de scène", TexSrc::Truss);
+}
+
+/// (v387) « Les poutres structurelles de scène : une version noire à 90 % en plus »
+/// (Viendax, 29 novembre) : la même poutre (`truss_black`, `truss_black:x`, `truss_black:z`),
+/// son treillis peint d'un noir à 90 % (`TexSrc::BlackTruss`). À la fin du registre, après les
+/// trappes du plafond : les numéros d'avant ne changent pas.
+fn black_truss(b: &mut Builder) {
+    add_truss(b, "truss_black", "poutre de scène noire", TexSrc::BlackTruss);
+}
+
+/// Une poutre de scène (`key`, debout) et ses deux variantes couchées (`key:x`, `key:z`).
+fn add_truss(b: &mut Builder, key: &str, name: &str, look: TexSrc) {
+    let tex = [look.clone(), look.clone(), look];
+    let id = b.add(key.into(), name.into(), Shape::Post(PostKind::Wall), &tex, PART);
     let base = b.r.defs[id as usize].clone();
     for (axis, min, max) in [
         ("x", [0u8, 4, 4], [16u8, 12, 12]),
@@ -2316,12 +2328,20 @@ fn stage_truss(b: &mut Builder) {
 }
 
 /// (v376) La poutre de scène, debout ou couchée : son treillis laisse voir au travers (ses
-/// faces du fond se dessinent aussi : `mesh`).
+/// faces du fond se dessinent aussi : `mesh`). (v387) La noire aussi.
 pub fn is_truss(id: BlockId) -> bool {
-    static T: OnceLock<[u16; 3]> = OnceLock::new();
+    static T: OnceLock<[u16; 6]> = OnceLock::new();
     let t = T.get_or_init(|| {
         let reg = registry();
-        ["truss", "truss:x", "truss:z"].map(|k| reg.by_key(k).map_or(u16::MAX, |b| b.0))
+        [
+            "truss",
+            "truss:x",
+            "truss:z",
+            "truss_black",
+            "truss_black:x",
+            "truss_black:z",
+        ]
+        .map(|k| reg.by_key(k).map_or(u16::MAX, |b| b.0))
     });
     t.contains(&id.0)
 }
@@ -4972,6 +4992,43 @@ mod lying_wall_tests {
             .map(|y| (5..11).filter(|x| truss_pixel(*x, y).is_none()).count())
             .sum();
         assert!(seen >= 40, "{seen} pixels vides sur une face du poteau");
+    }
+
+    /// (v387) La poutre de scène noire : à la fin du registre (rien d'avant ne bouge), la même
+    /// poutre que l'autre (forme, propriétés, variantes couchées, raccords, vue au travers), son
+    /// treillis peint en noir.
+    #[test]
+    fn the_black_stage_truss_is_the_same_truss_in_black() {
+        let reg = registry();
+        let key = |k: &str| reg.by_key(k).unwrap_or_else(|| panic!("{k}"));
+        let (alu, ax, az) = (key("truss"), key("truss:x"), key("truss:z"));
+        let (black, bx, bz) = (key("truss_black"), key("truss_black:x"), key("truss_black:z"));
+        let n = reg.defs.len();
+        assert_eq!([black.0, bx.0, bz.0].map(usize::from), [n - 3, n - 2, n - 1]);
+        assert!(black.0 > key("iron_trapdoor:5:top").0, "après les trappes du plafond");
+        assert_eq!(key("truss_black").def().name, "poutre de scène noire");
+        for (a, b) in [(alu, black), (ax, bx), (az, bz)] {
+            let (da, db) = (a.def(), b.def());
+            assert_eq!(da.boxes(), db.boxes());
+            assert_eq!(
+                (da.solid, da.full, da.target, da.translucent),
+                (db.solid, db.full, db.target, db.translucent)
+            );
+            assert!(is_wall(b) && is_truss(b));
+            assert!(matches!(reg.textures[db.tex[1] as usize], TexSrc::BlackTruss));
+            let s = rt_stand_in(b);
+            assert!(s != BlockId::AIR && (s.0 as usize) < RT_IDS, "{}", db.key);
+        }
+        assert!(matches!(black.def().shape, Shape::Post(PostKind::Wall)));
+        assert_eq!((lying_wall(black, 1), lying_wall(black, 2)), (Some(bx), Some(bz)));
+        assert_eq!((standing_wall(bx), lying_wall_axis(bz)), (black, Some(2)));
+        // Elle se raccorde à l'autre poutre et aux murets comme elle.
+        let got = shape_boxes(bx, |dx, dy, dz| match (dx, dy, dz) {
+            (0, -1, 0) => key("wall_cobblestone"),
+            (0, 0, 1) => az,
+            _ => BlockId::AIR,
+        });
+        assert_eq!(got, vec![([0, 4, 4], [16, 12, 12]), wall_stub(4), wall_stub(3)]);
     }
 
     /// (v381) Chaque trappe sait où elle est et d'où elle se relève ; une trappe ouverte

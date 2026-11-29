@@ -229,6 +229,7 @@ pub struct Build {
     /// Droit d'envoyer de chaque joueur : (dernier compte, positions encore permises).
     pos_tokens: HashMap<u64, (Instant, f32)>,
     wide_tokens: HashMap<u64, (Instant, f32)>,
+    mid_tokens: HashMap<u64, (Instant, f32)>,
     /// Joueurs par chunk (même contenu que `positions`, rangé pour trouver les voisins
     /// sans parcourir tout le monde) ; `indexed` : nombre de joueurs rangés.
     by_chunk: HashMap<[i32; 2], Vec<u64>>,
@@ -297,7 +298,8 @@ pub fn reach(n: u32) -> usize {
 /// modifié). De quoi absorber une rafale (réseau qui regroupe les envois).
 ///
 /// (v275) Deux limites. Le jeu en envoie de nouveau jusqu'à 256, mais seulement quand il a
-/// 3 voisins ou moins (`pos_every` dans crates/app/src/buildnet.rs) : `POS_MAX_HZ` vaut
+/// peu de voisins (`pos_every` dans crates/app/src/buildnet.rs : 3 jusqu'à la v352,
+/// `POS_CLOSE_256` depuis) : `POS_MAX_HZ` vaut
 /// pour une position qui part à `POS_FEW` joueurs au plus. Dès qu'elle part à davantage
 /// (ou que la région a plusieurs relais : c'est une foule), c'est la limite d'avant,
 /// `POS_WIDE_HZ` : un jeu modifié ne fait pas travailler le relais plus qu'avant.
@@ -305,7 +307,13 @@ pub const POS_MAX_HZ: f32 = 280.0;
 const POS_BURST: f32 = 32.0;
 pub const POS_WIDE_HZ: f32 = 66.0;
 const POS_WIDE_BURST: f32 = 8.0;
-pub const POS_FEW: usize = 4;
+pub const POS_FEW: usize = minelib_net::transport::POS_CLOSE_256 + 1;
+/// Palier du milieu : le jeu envoie 128 positions par seconde jusqu'à `POS_NEAR_128`
+/// voisins (`minelib_net::transport`). Une position qui part à `POS_MID` joueurs au plus
+/// passe `POS_MID_HZ` fois par seconde ; au-delà c'est une foule (`POS_WIDE_HZ`).
+pub const POS_MID: usize = minelib_net::transport::POS_NEAR_128 + 1;
+pub const POS_MID_HZ: f32 = 140.0;
+const POS_MID_BURST: f32 = 16.0;
 /// (v285) Voisins qui reçoivent les positions rapprochées d'un joueur (`closest`).
 pub const POS_CLOSE_TO: usize = 3;
 
@@ -588,8 +596,8 @@ impl Build {
     }
 
     /// (v275) Cette position, qui partirait à `to` joueurs, peut-elle partir ? À
-    /// `POS_FEW` au plus, oui (`pos_due` l'a déjà comptée) ; à davantage, `POS_WIDE_HZ`
-    /// par seconde, lissé.
+    /// `POS_FEW` au plus, oui (`pos_due` l'a déjà comptée) ; jusqu'à `POS_MID`,
+    /// `POS_MID_HZ` par seconde ; à davantage, `POS_WIDE_HZ` par seconde, lissé.
     pub fn pos_fits(&mut self, id: u64, to: usize) -> bool {
         self.pos_fits_at(id, to, Instant::now())
     }
@@ -598,9 +606,14 @@ impl Build {
         if to <= POS_FEW {
             return true;
         }
-        let t = self.wide_tokens.entry(id).or_insert((now, POS_WIDE_BURST));
-        let gained = now.saturating_duration_since(t.0).as_secs_f32() * POS_WIDE_HZ;
-        *t = (now, (t.1 + gained).min(POS_WIDE_BURST));
+        let (tokens, hz, burst) = if to <= POS_MID {
+            (&mut self.mid_tokens, POS_MID_HZ, POS_MID_BURST)
+        } else {
+            (&mut self.wide_tokens, POS_WIDE_HZ, POS_WIDE_BURST)
+        };
+        let t = tokens.entry(id).or_insert((now, burst));
+        let gained = now.saturating_duration_since(t.0).as_secs_f32() * hz;
+        *t = (now, (t.1 + gained).min(burst));
         if t.1 < 1.0 {
             return false;
         }
@@ -1059,6 +1072,7 @@ impl Build {
         self.pos_count.remove(&id);
         self.pos_tokens.remove(&id);
         self.wide_tokens.remove(&id);
+        self.mid_tokens.remove(&id);
     }
 }
 
@@ -1705,8 +1719,8 @@ mod tests {
         assert_eq!(b.logs_in(|_| true)[0].1.len(), 2);
     }
 
-    /// (v275) Une position qui part à peu de joueurs passe 256 fois par seconde ; dès
-    /// qu'elle part à davantage, 66 fois comme avant, quel que soit le rythme d'envoi.
+    /// (v275) Une position qui part à peu de joueurs passe 256 fois par seconde ; à un peu
+    /// plus, 128 fois ; à une foule, 66 fois comme avant, quel que soit le rythme d'envoi.
     #[test]
     fn positions_pass_256_times_a_second_to_few_players_and_66_to_a_crowd() {
         let passed = |to: usize, hz: u32| {
@@ -1720,16 +1734,22 @@ mod tests {
                 .count() as f32
                 / 4.0
         };
-        // Le jeu : 256 par seconde à 3 voisins, 60 au-delà ; rien n'est écarté.
+        // Le jeu : 256 par seconde jusqu'à 8 voisins, 128 jusqu'à 16, 60 au plus au-delà ;
+        // rien n'est écarté.
         assert_eq!(passed(3, 256), 256.0);
+        assert_eq!(passed(minelib_net::transport::POS_CLOSE_256, 256), 256.0);
         assert_eq!(passed(POS_FEW, 256), 256.0);
-        assert_eq!(passed(16, 60), 60.0);
+        assert_eq!(passed(minelib_net::transport::POS_NEAR_128, 128), 128.0);
+        assert_eq!(passed(POS_MID, 128), 128.0);
+        assert_eq!(passed(POS_MID + 1, 56), 56.0);
         assert_eq!(passed(2048, 10), 10.0);
         // Un jeu modifié : 280 au plus vers peu de joueurs, 66 vers une foule (rafale du
         // début comprise).
         let few = passed(3, 1000);
         assert!((270.0..=290.0).contains(&few), "{few}");
-        let crowd = passed(POS_FEW + 1, 1000);
+        let mid = passed(POS_FEW + 1, 1000);
+        assert!((130.0..=148.0).contains(&mid), "{mid}");
+        let crowd = passed(POS_MID + 1, 1000);
         assert!((60.0..=70.0).contains(&crowd), "{crowd}");
         let crowd = passed(2048, 256);
         assert!((60.0..=70.0).contains(&crowd), "{crowd}");

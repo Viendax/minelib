@@ -28,6 +28,37 @@ struct Globals {
 /// c'est dans le bloc miroir lui-même (plein), donc forcément un joueur ou un objet qui s'y
 /// enfonce un peu. Plus loin, c'est de l'autre côté du bloc : coupé.
 const MIRROR_SLACK: f32 = 0.9;
+
+/// (v387) Ce qu'on voit dans un métal (fer, or, diamant ; voir planar.rs et world.wgsl) : à
+/// moins de `METAL_DEPTH` blocs de lui le long du reflet, effacé peu à peu à partir de
+/// `METAL_DEPTH_FADE` ; rien de plus loin que `METAL_REACH` du reflet de l'œil (le métal vu
+/// est à moins de 2 blocs de l'œil).
+const METAL_DEPTH_FADE: f32 = 1.0;
+const METAL_DEPTH: f32 = 2.0;
+const METAL_REACH: f32 = 4.0;
+
+/// (v387) Passe de l'image d'un métal : sa coupe a une normale de longueur 1/1 024 (celle
+/// d'un miroir : 1, de l'eau : 1 000).
+fn metal_image() -> bool {
+    let s = abs(g.clip.x) + abs(g.clip.y) + abs(g.clip.z);
+    return s > 0.0 && s <= 0.01;
+}
+
+/// (v387) Part de ce qui est en `p` (`rel` : depuis la caméra de l'image, le reflet de
+/// l'œil) qui se voit dans l'image d'un métal (comme `metal_keep` de world.wgsl), 0 s'il est
+/// derrière le métal de plus de `MIRROR_SLACK` ; 1 hors de ces images.
+fn metal_keep(p: vec3<f32>, rel: vec3<f32>) -> f32 {
+    if !metal_image() {
+        return 1.0;
+    }
+    let s = abs(g.clip.x) + abs(g.clip.y) + abs(g.clip.z);
+    let h = (dot(g.clip.xyz, p) + g.clip.w) / s;
+    if h < -MIRROR_SLACK {
+        return 0.0;
+    }
+    let across = max(dot(g.clip.xyz, rel) / s, 1e-4);
+    return 1.0 - smoothstep(METAL_DEPTH_FADE, METAL_DEPTH, length(rel) * max(h, 0.0) / across);
+}
 @group(0) @binding(1) var blocks: texture_2d_array<f32>;
 @group(0) @binding(2) var block_sampler: sampler;
 
@@ -130,10 +161,12 @@ fn fs_main(i: VOut) -> @location(0) vec4<f32> {
     // (v198) Sauf à moins d'un bloc : c'est encore dans le bloc miroir, donc un joueur
     // collé au miroir (sa tête, son bras, ce qu'il tient) ; coupé, son reflet avait des
     // trous.
-    if dot(g.clip.xyz, i.world) + g.clip.w < -MIRROR_SLACK {
+    // (v387) Dans l'image d'un métal, la part qui s'y voit (a, couleur multipliée par a).
+    let keep = metal_keep(i.world, i.rel);
+    if dot(g.clip.xyz, i.world) + g.clip.w < -MIRROR_SLACK || keep <= 0.0 {
         discard;
     }
-    return vec4<f32>(fogged(shade(i), i.world, entity_fog(i.world)), 1.0);
+    return vec4<f32>(fogged(shade(i), i.world, entity_fog(i.world)) * keep, keep);
 }
 
 /// Avec l'anticrénelage : couleur, mouvement, et de quoi y ajouter les lumières dynamiques

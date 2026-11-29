@@ -16,6 +16,10 @@
 //! ces mondes-là ne tiennent pas, le journal le dit. (v350) Les cartes d'avant des mondes (une
 //! par ouverture) que plus rien ne demande sont effacées à chaque fois.
 //!
+//! (Place) Les cartes FPS ont le même délai : une carte que personne n'a lancée depuis
+//! `IDLE_MIN_DAYS` jours quitte la liste et son fichier est effacé, sauf si elle est certifiée
+//! (`sweep_idle_maps`).
+//!
 //! Un monde oublié ne disparaît pas pour ceux qui y ont joué : son créateur et celui qui en
 //! garde le dernier état l'apprennent à leur prochaine connexion (`Response::WorldsForgotten`,
 //! avec la clé de son terrain, et sa graine pour son créateur). Leur jeu fait alors de sa
@@ -175,12 +179,36 @@ pub(crate) fn sweep_maps(st: &mut State) -> (usize, u64) {
     (n, bytes)
 }
 
+/// (Place) Retire de la liste et efface les cartes FPS que personne n'a lancées depuis
+/// `IDLE_MIN_DAYS` jours (le délai d'un monde de construction abandonné) : jamais une carte
+/// certifiée, ni celle d'une partie (en attente ou en cours) ou d'un monde gardé.
+pub(crate) fn sweep_idle_maps(st: &mut State, now: u64) -> usize {
+    let keep: std::collections::HashSet<[u8; 32]> = st
+        .rooms
+        .values()
+        .map(|r| r.map_sig)
+        .chain(st.kept.map_sigs())
+        .collect();
+    let (gone, bytes) = st.maps.sweep_idle(now, IDLE_MIN_DAYS, &keep);
+    if !gone.is_empty() {
+        super::partage::maps_changed(st, Vec::new());
+        log::info!(
+            "place des cartes : {} cartes FPS effacées ({:.1} Mo), personne ne les avait \
+             lancées depuis {IDLE_MIN_DAYS} jours (les certifiées restent)",
+            gone.len(),
+            bytes as f64 / 1e6
+        );
+    }
+    gone.len()
+}
+
 /// À chaque entretien : une fois par heure, la place.
 pub(crate) fn upkeep(st: &mut State) {
     if st.place_checked.elapsed() < CHECK_EVERY {
         return;
     }
     st.place_checked = Instant::now();
+    sweep_idle_maps(st, mondes::now());
     sweep_maps(st);
     free(st, mondes::now());
 }

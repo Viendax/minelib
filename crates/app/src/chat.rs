@@ -231,7 +231,7 @@ fn wrap_hint(text: &str, s: f32, max_w: f32) -> Vec<String> {
 }
 
 /// (v236) Copie `text` dans le presse-papier du système.
-fn copy_text(text: &str) {
+pub(crate) fn copy_text(text: &str) {
     if cfg!(test) {
         return;
     }

@@ -10,6 +10,7 @@ mod accounts;
 mod bags;
 mod confiance;
 mod contacts;
+mod depot;
 mod gardes;
 mod guards;
 mod hardware;
@@ -22,12 +23,15 @@ pub mod passeur_seul;
 mod passeurs;
 mod partage;
 mod place;
+mod proprio;
 mod provinces;
 mod registry;
 mod servers;
 pub mod shard;
 mod stats;
 mod tasks;
+#[doc(hidden)]
+pub mod ws;
 mod zones;
 
 use std::collections::{HashSet, VecDeque};
@@ -801,6 +805,17 @@ impl Handle {
 
     /// (v352) Le nœud de ce relais sert aussi ses cartes (`minelib_p2p::cartes`), sans les
     /// copier : les jeux les y prennent, avec celles des autres machines qui les ont.
+    /// (Dépôt, essais et réglages) Remplace les gardiens du dehors de ce relais.
+    #[doc(hidden)]
+    pub fn depot_points(&self, points: Vec<minelib_net::depot::Point>) {
+        self.state.lock().unwrap().depot.set_points(points);
+    }
+
+    /// (Dépôt) (objets, octets) gardés par le dépôt de ce relais.
+    pub fn depot_place(&self) -> (usize, u64) {
+        self.state.lock().unwrap().depot.place()
+    }
+
     pub fn share_maps(&self, cartes: Arc<minelib_p2p::cartes::Cartes>) {
         let mut st = self.state.lock().unwrap();
         let all: std::collections::HashSet<[u8; 32]> = st.maps.index.keys().copied().collect();
@@ -810,7 +825,11 @@ impl Handle {
             .copied()
             .collect();
         st.cartes = Some(cartes.clone());
-        partage::serve_files(cartes, st.maps.dir().to_path_buf(), all, new);
+        let new = new
+            .into_iter()
+            .map(|s| (s, st.maps.served_file(&s)))
+            .collect();
+        partage::serve_files(cartes, all, new);
     }
 }
 
@@ -1044,6 +1063,15 @@ struct Conn {
     light_rate: (Instant, u32),
     /// (v347) Demandes de skins dans la seconde en cours (`SKIN_RATE`).
     skin_rate: (Instant, u32),
+    /// (Dépôt) Lectures du dépôt dans la seconde en cours (`DEPOT_RATE` au plus).
+    depot_rate: (Instant, u32),
+    /// Jeton d'appareil de confiance (son empreinte) donné sur cette connexion à un compte qui
+    /// déménage ici (`Request::AccountMove`) : sa machine n'est pas encore connue, il vaut
+    /// pour la connexion qui suit sur ce même lien.
+    fresh_device: Option<[u8; 32]>,
+    /// (Secours) La double authentification vient d'être activée sur cette connexion : sa
+    /// première clé de secours peut s'y donner sans code, pendant dix minutes.
+    totp_fresh: Option<Instant>,
     /// (v347) Venue par le tunnel sans adresse IP connue (« iroh:… ») : son lien passe par
     /// un serveur relais d'iroh, ou des passeurs, ou TURN (le relais ne sait pas lequel).
     /// Les skins qui lui partent sont comptés (`skin_get`).
@@ -1122,6 +1150,9 @@ impl Conn {
             talked: HashMap::new(),
             item_rate: (Instant::now(), 0),
             skin_rate: (Instant::now(), 0),
+            depot_rate: (Instant::now(), 0),
+            fresh_device: None,
+            totp_fresh: None,
             no_ip: false,
             tunnel_node: None,
             map_node: None,
@@ -1528,6 +1559,13 @@ struct State {
     /// Fréquentation des joueurs entre eux (voir `contacts`).
     contacts: contacts::Contacts,
     maps: maps::Store,
+    /// (Dépôt) Objets scellés des comptes, gardés ici et posés dehors (`depot`).
+    depot: depot::Store,
+    /// (Dépôt) Skins demandés qu'on est allé chercher dehors : adresse → pseudo (pour
+    /// prévenir ceux qui le voient quand il arrive).
+    depot_skins: HashMap<[u8; 32], String>,
+    /// (Propriétaire) Actes déjà pris (`proprio`), contre le rejeu : nonce → heure.
+    owner_seen: HashMap<[u8; 16], u64>,
     hardware: hardware::Store,
     /// (v345) Passeurs de confiance par invitation (`confiance`).
     passeurs_ok: confiance::Store,
@@ -1702,6 +1740,9 @@ pub fn start(cfg: Config) -> Result<Handle> {
         stats,
         contacts: contacts::Contacts::open(cfg_dir.join("frequentation.bin")),
         maps,
+        depot: depot::Store::open(cfg_dir.join("depot")),
+        depot_skins: HashMap::new(),
+        owner_seen: HashMap::new(),
         hardware: hardware::Store::open(cfg_dir.join("hardware.bin")),
         passeurs_ok: confiance::Store::open(cfg_dir.join("passeurs_confiance.bin")),
         skin_no_ip: (SKIN_NO_IP_BURST, Instant::now()),
@@ -1751,6 +1792,27 @@ pub fn start(cfg: Config) -> Result<Handle> {
     }));
     let state_for_handle = state.clone();
     let state_for_guards = state.clone();
+    // Cartes pas encore en écriture compacte (celles d'avant, celles reçues d'un jeu
+    // d'avant) : écrites en tâche de fond, tant que le relais vit.
+    let state_for_maps = Arc::downgrade(&state);
+    let _ = std::thread::Builder::new()
+        .name("relais : cartes compactes".into())
+        .spawn(move || {
+            let mut failed = std::collections::HashSet::new();
+            loop {
+                let Some(state) = state_for_maps.upgrade() else {
+                    return;
+                };
+                partage::pack_pending(&state, &mut failed);
+                drop(state);
+                std::thread::sleep(Duration::from_secs(3));
+            }
+        });
+    // (Dépôt) Ce qui se fait dehors (poser, revoir, chercher) : jamais verrou tenu.
+    let state_for_depot = Arc::downgrade(&state);
+    let _ = std::thread::Builder::new()
+        .name("relais : dépôt".into())
+        .spawn(move || depot_thread(state_for_depot));
     let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let killed_accept = killed.clone();
     let killed_guards = killed.clone();
@@ -2700,11 +2762,69 @@ fn garant_ok(st: &State, g: u64, players: &[String]) -> bool {
     trusted(st, p) && unrelated(st, p, players)
 }
 
-/// Assez de parties jouées et peu de signalements : on peut lui confier un rôle (garant,
-/// passeur de la voie rapide).
+/// Temps de jeu sur cartes certifiées à partir duquel on confie un rôle à un compte : une
+/// heure. (Avant : trois parties commencées, sur n'importe quelle carte.)
+const TRUSTED_MS: u64 = 60 * 60 * 1000;
+
+/// Assez de temps de jeu sur des cartes certifiées et peu de signalements : on peut lui
+/// confier un rôle (garant, passeur de la voie rapide). Le compteur ne redescend jamais
+/// (`stats::Stats::certified_ms`).
 fn trusted(st: &State, p: &str) -> bool {
     let me = st.stats.get(p).cloned().unwrap_or_default();
-    !(me.games < 3 || me.ratio() > 0.25)
+    me.certified_ms >= TRUSTED_MS && me.ratio() <= 0.25
+}
+
+/// (Dépôt) Ce compte peut-il certifier les cartes FPS (`Request::MapCertify`) : un compte à
+/// qui le propriétaire en a donné le droit (`/fps certifplayer`). Ce droit est une liste de
+/// clés de comptes signée par une clé du propriétaire (`proto::owner_keys`), rangée au dépôt
+/// (`depot::DROITS`) : tout relais la retrouve. (Le propriétaire lui-même certifie par ses
+/// actes, `proprio`.) Tant qu'aucune clé du propriétaire n'est inscrite : le compte
+/// `proto::CERTIFIER`, et la liste qu'il a signée, comme avant.
+fn may_certify(st: &mut State, pseudo: &str) -> bool {
+    use minelib_net::depot as d;
+    if proto::can_certify(pseudo) {
+        return true;
+    }
+    let Some((_, me)) = st.registry.lookup(pseudo).cloned() else {
+        return false;
+    };
+    let now = unix_now();
+    let has = |c: Option<Vec<u8>>| {
+        c.and_then(|c| postcard::from_bytes::<Vec<([u8; 32], String)>>(&c).ok())
+            .is_some_and(|l| l.iter().any(|(k, _)| *k == me))
+    };
+    for owner in proto::owner_keys() {
+        if has(st.depot.lire_de(d::DROITS, &owner, &owner, now, true)) {
+            return true;
+        }
+    }
+    if !proto::owner_by_pseudo() {
+        return false;
+    }
+    let Some((_, owner)) = st.registry.lookup(proto::CERTIFIER).cloned() else {
+        return false;
+    };
+    has(st.depot.lire(d::DROITS, &owner, now))
+}
+
+/// Certifie une carte de la liste FPS de ce relais, ou lui retire sa certification (par un
+/// compte qui en a le droit, `Request::MapCertify`, ou par le propriétaire, `proprio`).
+pub(crate) fn certify_map(st: &mut State, sig: [u8; 32], on: bool) -> Response {
+    if !st.maps.listed(&sig) {
+        return err(
+            ErrorCode::Refused,
+            "Cette carte n'est pas dans la liste FPS du relais : ajoute-la depuis \
+             Multijoueur → FPS (« Ajouter une carte »), ou lance-la une fois en ligne.",
+        );
+    }
+    if st.maps.certify(sig, on) {
+        log::info!(
+            "carte {} {}",
+            minelib_net::crypto::hex(&sig[..6]),
+            if on { "certifiée" } else { "plus certifiée" }
+        );
+    }
+    Response::Done
 }
 
 /// Aucun lien entre `p` et ces joueurs (amis, signalements, fréquentation), ni entre eux
@@ -4918,6 +5038,61 @@ fn root_of(st: &State, rid: u64) -> [u8; 32] {
         })
 }
 
+/// Le temps de jeu sur carte certifiée est rangé au dépôt par tranches de…
+const TIME_SLICE_MS: u64 = 10 * 60_000;
+
+/// Range au dépôt le temps de jeu sur carte certifiée de `pseudo` (`depot::TEMPS`) : un objet
+/// scellé comme les autres, au sujet de la clé de son compte, signé par ce relais (c'est lui
+/// qui a compté). Posé chez les gardiens du dehors, il survit au disque du relais.
+fn depot_time(st: &mut State, pseudo: &str) {
+    use minelib_net::depot as d;
+    let Some(account) = registry_key(st, pseudo) else {
+        return;
+    };
+    let Some(ms) = st.stats.get(pseudo).map(|s| s.certified_ms) else {
+        return;
+    };
+    let signer = SigningKey::from_bytes(&st.id.sign_seed);
+    let now = unix_now();
+    let expire = now + d::VIE_MAX_S;
+    let Ok(corps) = postcard::to_allocvec(&ms) else {
+        return;
+    };
+    let Some(scelle) = d::sceller(&d::cle(d::TEMPS, &account), &signer, d::TEMPS, now, expire, corps) else {
+        return;
+    };
+    let key = d::cle_nostr(d::TEMPS, &st.id.sign_seed);
+    let ev = d::evenement(&key, &d::adresse(d::TEMPS, &account), &scelle, now, expire);
+    if let Ok(text) = serde_json::to_string(&ev) {
+        st.depot.pose_relais(&text, now);
+    }
+}
+
+/// À la connexion d'un compte : le temps de jeu que ce relais lui avait compté et rangé au
+/// dépôt lui est rendu s'il est plus grand que celui du disque (disque perdu ou remis d'une
+/// vieille copie). Jamais l'inverse : le compteur ne descend pas. Seul compte un objet signé
+/// par ce relais ; celui d'un autre relais ne vaut rien ici (n'importe qui peut en tenir un).
+/// Un compte que ce relais n'a jamais vu jouer est aussi cherché chez les gardiens du dehors.
+fn depot_time_back(st: &mut State, pseudo: &str) {
+    use minelib_net::depot as d;
+    let Some(account) = registry_key(st, pseudo) else {
+        return;
+    };
+    let relay = SigningKey::from_bytes(&st.id.sign_seed).verifying_key().to_bytes();
+    let unknown = st.stats.get(pseudo).is_none();
+    let Some(corps) = st.depot.lire_de(d::TEMPS, &account, &relay, unix_now(), unknown) else {
+        return;
+    };
+    let Ok(ms) = postcard::from_bytes::<u64>(&corps) else {
+        return;
+    };
+    if st.stats.get(pseudo).map_or(0, |s| s.certified_ms) < ms {
+        st.stats.get_mut(pseudo).certified_ms = ms;
+        st.stats.save(pseudo);
+        log::info!("« {pseudo} » : temps de jeu sur carte certifiée repris du dépôt ({} min)", ms / 60_000);
+    }
+}
+
 /// Clé du compte `pseudo` au registre de ce relais.
 fn registry_key(st: &State, pseudo: &str) -> Option<[u8; 32]> {
     st.registry.lookup(pseudo).map(|r| r.1)
@@ -6464,6 +6639,30 @@ fn settle_absences(st: &mut State, room: &mut Room, spared: &[String]) -> HashSe
     room.settled = true;
     let pause = room.paused_total + room.paused_since.map_or(0.0, |t| t.elapsed().as_secs_f64());
     let len = (t0.elapsed().as_secs_f64() - pause).max(1.0);
+    // Temps de jeu sur carte certifiée : la durée de la partie moins les absences de chacun,
+    // pour les joueurs du début. La carte doit être certifiée à ce moment-là ; ce qui est
+    // compté reste compté si elle ne l'est plus ensuite.
+    if st.maps.is_certified(&room.map_sig) {
+        for p in &room.roster {
+            let away = room
+                .away
+                .get(p)
+                .map_or(0.0, |(since, total)| total + since.map_or(0.0, |t| t.elapsed().as_secs_f64()));
+            let played = (len - away).clamp(0.0, MATCH_COUNTED_S);
+            if played >= 1.0 {
+                let me = st.stats.get_mut(p);
+                let before = me.certified_ms;
+                me.certified_ms += (played * 1000.0) as u64;
+                let after = me.certified_ms;
+                st.stats.save(p);
+                // Rangé au dépôt à chaque tranche franchie (pas à chaque partie : moins de
+                // dépôts chez les gardiens du dehors).
+                if before / TIME_SLICE_MS != after / TIME_SLICE_MS {
+                    depot_time(st, p);
+                }
+            }
+        }
+    }
     for (p, (since, total)) in &room.away {
         let away = total + since.map_or(0.0, |t| t.elapsed().as_secs_f64());
         let pen = stats::Stats::absence_penalty(away, len);
@@ -7159,6 +7358,97 @@ fn find_room(st: &State, group: &[String], map_sig: [u8; 32], version: u32) -> O
     best.map(|b| b.1)
 }
 
+/// (Dépôt) Le relais va-t-il poser et chercher chez les gardiens du dehors ? Réglé par celui
+/// qui le lance (`minelib-relay`, ou le jeu qui tient un relais) : jamais de lui-même, pour
+/// qu'aucun essai ne parte sur le vrai réseau.
+static DEPOT_DEHORS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_depot_outside(on: bool) {
+    DEPOT_DEHORS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// (Dépôt) Fil du dépôt : toutes les cinq secondes, ce qu'il y a à faire dehors, verrou
+/// lâché pendant qu'on y est ; le ménage des objets périmés une fois par heure.
+fn depot_thread(state: std::sync::Weak<Mutex<State>>) {
+    let mut tour = 0u64;
+    loop {
+        std::thread::sleep(Duration::from_secs(5));
+        let Some(state) = state.upgrade() else {
+            return;
+        };
+        let taches = {
+            let mut st = state.lock().unwrap();
+            st.depot
+                .set_dehors(DEPOT_DEHORS.load(std::sync::atomic::Ordering::Relaxed));
+            if tour % 720 == 0 {
+                let n = st.depot.sweep(unix_now());
+                if n > 0 {
+                    log::info!("relais (dépôt) : {n} objets périmés effacés");
+                }
+            }
+            st.depot.travail(unix_now())
+        };
+        for t in taches {
+            let rendus = depot::fais(t);
+            let mut st = state.lock().unwrap();
+            for r in rendus {
+                st.depot.rendu(unix_now(), r);
+            }
+            depot_skin_found(&mut st);
+        }
+        let mut st = state.lock().unwrap();
+        st.depot.sauve();
+        if tour % 720 == 1 && st.depot.place().0 > 0 {
+            log::info!("relais ({})", st.depot.etat());
+        }
+        tour += 1;
+    }
+}
+
+/// (Dépôt) Un skin qu'on était allé chercher dehors est arrivé : il est rangé comme les
+/// autres, et les joueurs de construction qui voient ce joueur sont prévenus.
+fn depot_skin_found(st: &mut State) {
+    use minelib_net::depot as d;
+    let attendus: Vec<([u8; 32], String)> = st.depot_skins.iter().map(|(a, p)| (*a, p.clone())).collect();
+    for (adresse, who) in attendus {
+        let Some((_, cle)) = st.registry.lookup(&who).cloned() else {
+            st.depot_skins.remove(&adresse);
+            continue;
+        };
+        let Some(corps) = st.depot.lire(d::SKIN, &cle, unix_now()).filter(|c| valid_skin(c)) else {
+            continue;
+        };
+        st.depot_skins.remove(&adresse);
+        let path = skin_path(&st.cfg.dir, &who);
+        if path.exists() {
+            continue;
+        }
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if accounts::write_atomic(&path, &corps).is_err() {
+            continue;
+        }
+        let rooms: Vec<u64> = st
+            .conns
+            .values()
+            .filter(|c| c.pseudo.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&who)))
+            .filter_map(|c| c.room)
+            .collect();
+        for rid in rooms {
+            let Some(r) = st.rooms.get(&rid).filter(|r| r.kind == 1) else {
+                continue;
+            };
+            let to: Vec<u64> = r.members.iter().copied().chain([r.host]).collect();
+            for m in to {
+                if let Some(c) = st.conns.get(&m) {
+                    transport::push(&c.tx, &Response::SkinChanged { pseudo: who.clone() });
+                }
+            }
+        }
+    }
+}
+
 /// Fichier du skin d'un joueur (nom tiré du pseudo : rien de dangereux dans le chemin).
 fn skin_path(dir: &Path, pseudo: &str) -> PathBuf {
     use sha2::{Digest, Sha256};
@@ -7272,6 +7562,11 @@ fn wake_kept(st: &mut State, id: u64, pseudo: &str, key: &str) -> Response {
 /// (v347) Skins qu'une connexion peut demander par seconde (v348 : le jeu en demande 16 au
 /// plus, 16 d'un coup) ; au-delà : « plus tard » (`proto::SKIN_LATER`).
 const SKIN_RATE: u32 = 64;
+/// Temps de jeu compté pour une seule partie FPS, au plus (trois heures : une partie restée
+/// ouverte une nuit ne fait pas un joueur de confiance).
+const MATCH_COUNTED_S: f64 = 3.0 * 3600.0;
+/// (Dépôt) Lectures du dépôt qu'une connexion peut demander par seconde.
+const DEPOT_RATE: u32 = 16;
 /// (v347) Skins envoyés en tout aux connexions sans adresse IP (`Conn::no_ip`) : octets par
 /// seconde, et d'un coup au plus. Leur lien passe sans doute par un serveur relais d'iroh,
 /// et tous ces liens passent alors par la seule connexion du relais à ce serveur (environ
@@ -7325,10 +7620,32 @@ fn skin_get(st: &mut State, id: u64, who: String) -> Response {
         }
         None => false,
     };
-    let png = std::fs::read(skin_path(&st.cfg.dir, &who))
+    let mut png = std::fs::read(skin_path(&st.cfg.dir, &who))
         .ok()
         .filter(|p| valid_skin(p))
         .unwrap_or_default();
+    // (Dépôt) Pas de skin ici pour ce compte : celui qu'il a rangé au dépôt (sur ce relais ou,
+    // par les gardiens du dehors, sur un autre). S'il faut aller le chercher, il arrivera plus
+    // tard : ceux qui voient ce joueur seront prévenus (`depot_skin_found`).
+    if png.is_empty() {
+        if let Some((_, cle)) = st.registry.lookup(&who).cloned() {
+            use minelib_net::depot as d;
+            match st.depot.lire(d::SKIN, &cle, unix_now()).filter(|c| valid_skin(c)) {
+                Some(corps) => {
+                    let path = skin_path(&st.cfg.dir, &who);
+                    if let Some(dir) = path.parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                    let _ = accounts::write_atomic(&path, &corps);
+                    png = corps;
+                }
+                None if st.depot_skins.len() < 4096 => {
+                    st.depot_skins.insert(d::adresse(d::SKIN, &cle), who.to_lowercase());
+                }
+                None => {}
+            }
+        }
+    }
     if no_ip && !png.is_empty() {
         let (left, at) = &mut st.skin_no_ip;
         *left = (*left + at.elapsed().as_secs_f32() * SKIN_NO_IP_PER_S).min(SKIN_NO_IP_BURST);
@@ -7347,6 +7664,10 @@ fn skin_get(st: &mut State, id: u64, who: String) -> Response {
 fn valid_skin(png: &[u8]) -> bool {
     if png.starts_with(proto::SKIN_COMPACT) {
         return png.len() > 5 && png.len() <= proto::SKIN_COMPACT_MAX && png[4] & !3 == 0;
+    }
+    // Format compact n° 2 (`proto::SKIN_COMPACT2`) : gardé et donné tel quel, lui aussi.
+    if png.starts_with(proto::SKIN_COMPACT2) {
+        return png.len() > 5 && png.len() <= proto::SKIN_COMPACT_MAX && png[4] & !7 == 0;
     }
     const MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
     if png.len() > 24 * 1024 || png.len() < 33 || png[..8] != MAGIC || &png[12..16] != b"IHDR" {
@@ -7634,6 +7955,15 @@ fn passeur_trust(st: &mut State, pseudo: &str, action: u8, target: &str, arg: &s
     if !proto::can_invite_forwarders(pseudo) {
         return err(ErrorCode::Refused, "Commande réservée.");
     }
+    passeur_owner(st, pseudo, action, target, arg)
+}
+
+/// (v346) Inviter des passeurs, la liste, retirer : pour qui en a le droit (`by` : qui
+/// invite, tel qu'écrit dans la liste). (Propriétaire) Par un acte du propriétaire aussi
+/// (`proprio`).
+pub(crate) fn passeur_owner(st: &mut State, pseudo: &str, action: u8, target: &str, arg: &str) -> Response {
+    let now = unix_now();
+    let text = |t: String| Response::ServerAdmin { text: t };
     match action {
         proto::SERVER_PASSEUR_INVITE => {
             let uses = arg.trim().parse::<u32>().map_or(4, |n| n.min(255) as u8);
@@ -7998,6 +8328,10 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
             let path = skin_path(&st.cfg.dir, pseudo);
             if png.is_empty() {
                 let _ = std::fs::remove_file(&path);
+                // (Dépôt) Plus de skin : la copie du dépôt ne doit pas le faire revenir.
+                if let Some((_, cle)) = st.registry.lookup(pseudo).cloned() {
+                    st.depot.forget(pseudo, &minelib_net::depot::adresse(minelib_net::depot::SKIN, &cle));
+                }
             } else if !valid_skin(&png) {
                 // (Un skin compact faux est refusé de même : il ne commence pas comme il faut,
                 // ou il est trop gros.)
@@ -8040,6 +8374,21 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
             Response::Done
         }
         Request::SkinGet { pseudo: who } => skin_get(st, id, who),
+        // (Dépôt) Un compte range un objet scellé : gardé ici, puis posé dehors par le fil du
+        // dépôt. À ses adresses publiques (skin, fiche), seulement ce qu'il a signé.
+        Request::DepotPut { evenement, marque } => {
+            let Some((_, cle)) = st.registry.lookup(pseudo).cloned() else {
+                return Some(err(ErrorCode::Refused, "Compte inconnu du registre."));
+            };
+            match st.depot.put(pseudo, &cle, &evenement, marque, unix_now()) {
+                Ok(_) => Response::Done,
+                Err(e) => err(ErrorCode::Refused, e),
+            }
+        }
+        Request::DepotForget { adresse, effacement } => {
+            st.depot.efface(pseudo, &adresse, &effacement, unix_now());
+            Response::Done
+        }
         Request::WakeKept { world } => wake_kept(st, id, pseudo, &world),
         Request::Report { pseudo: target } => {
             let Some(room) = my_room.and_then(|r| st.rooms.get(&r)) else {
@@ -8841,24 +9190,10 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
         // (v340) Certification d'une carte FPS : le seul compte `proto::CERTIFIER`, et une
         // carte de la liste FPS (proposée à tous, entière sur ce relais).
         Request::MapCertify { sig, on } => {
-            if !proto::can_certify(pseudo) {
+            if !may_certify(st, pseudo) {
                 return Some(err(ErrorCode::Refused, "Commande réservée."));
             }
-            if !st.maps.listed(&sig) {
-                return Some(err(
-                    ErrorCode::Refused,
-                    "Cette carte n'est pas dans la liste FPS du relais : ajoute-la depuis \
-                     Multijoueur → FPS (« Ajouter une carte »), ou lance-la une fois en ligne.",
-                ));
-            }
-            if st.maps.certify(sig, on) {
-                log::info!(
-                    "carte {} {}",
-                    minelib_net::crypto::hex(&sig[..6]),
-                    if on { "certifiée" } else { "plus certifiée" }
-                );
-            }
-            Response::Done
+            certify_map(st, sig, on)
         }
         Request::MapPut {
             sig,
@@ -8867,7 +9202,21 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
             total,
             data,
             fps,
-        } => match st.maps.put(id, pseudo, sig, &name, offset, total, &data) {
+        } => {
+            // (La carte entière, déjà vérifiée par `prepare` si ce morceau la finit.)
+            let checked = match st.prepared.take() {
+                Some(Prepared::Map(Some(c))) => Some(c),
+                Some(Prepared::Map(None)) => {
+                    st.maps.cancel(&sig, id);
+                    return Some(err(ErrorCode::Refused, "signature de la carte fausse"));
+                }
+                Some(Prepared::Busy) => return Some(busy()),
+                _ => None,
+            };
+            match st
+                .maps
+                .put(id, pseudo, sig, &name, offset, total, &data, checked)
+            {
             maps::Put::Partial(o) => Response::MapStored {
                 offset: o,
                 complete: false,
@@ -8883,8 +9232,9 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
                     complete: true,
                 }
             }
-            maps::Put::Refused(m) => err(ErrorCode::Refused, m),
-        },
+                maps::Put::Refused(m) => err(ErrorCode::Refused, m),
+            }
+        }
         // (v352) Cartes partagées : voir `partage`.
         Request::MapWhere { sig } => Response::MapSources {
             source: partage::sources(st, id, &sig),
@@ -8897,6 +9247,16 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
             list: partage::to_keep(st, id, room),
         },
         Request::MapGet { sig, offset } => match st.maps.get(&sig, offset) {
+            Some((total, data)) => Response::MapPart {
+                sig,
+                offset,
+                total,
+                data,
+            },
+            None => err(ErrorCode::Refused, "Carte introuvable sur le relais."),
+        },
+        // La carte telle que le relais la garde : en écriture compacte s'il l'a ainsi.
+        Request::MapGetPacked { sig, offset } => match st.maps.get_packed(&sig, offset) {
             Some((total, data)) => Response::MapPart {
                 sig,
                 offset,
@@ -9944,6 +10304,10 @@ pub(crate) enum Prepared {
     },
     /// Inscription : `auth` hachée.
     Register { auth: [u8; 32], hash: String },
+    /// Dernier morceau d'une carte : la carte entière, vérifiée (`maps::check` ; `None` :
+    /// fausse). Lire une grande carte en écriture compacte prend jusqu'à une seconde ou
+    /// deux : tout le relais attendrait ce temps-là si c'était fait verrou tenu.
+    Map(Option<maps::Checked>),
     /// Trop de calculs en attente : la demande est refusée, à refaire plus tard.
     Busy,
 }
@@ -10041,6 +10405,52 @@ pub(crate) fn prepare(req: &Request, state: &Mutex<State>, peer: &str) -> Option
                     || !crypto::pow_ok(pseudo, pubkey, *pow, st.cfg.pow_bits)
                     || st.registry.lookup(pseudo).is_some()
                     || vault.len() > 256
+                {
+                    return None;
+                }
+                st.auth_gate.clone()
+            };
+            let Some(_slot) = AuthSlot::take(gate) else {
+                return Some(Prepared::Busy);
+            };
+            let hash = accounts::hash_auth(auth).ok()?;
+            Some(Prepared::Register { auth: *auth, hash })
+        }
+        // Dernier morceau d'une carte : elle est vérifiée ici.
+        Request::MapPut {
+            sig,
+            offset,
+            total,
+            data,
+            ..
+        } => {
+            let (mut bytes, gate) = {
+                let st = state.lock().unwrap();
+                let bytes = st.maps.pending(sig, *offset, *total, data.len())?;
+                (bytes, st.auth_gate.clone())
+            };
+            // (Pas plus de calculs à la fois que pour les mots de passe.)
+            let Some(_slot) = AuthSlot::take(gate) else {
+                return Some(Prepared::Busy);
+            };
+            bytes.extend_from_slice(data);
+            Some(Prepared::Map(maps::check(*sig, bytes)))
+        }
+        // (Secours) Nouveau mot de passe par la clé de secours : haché ici, une fois la preuve
+        // vérifiée (sans elle, rien à calculer).
+        Request::AccountRecover {
+            pseudo,
+            auth,
+            vault,
+            when,
+            proof,
+        } => {
+            let gate = {
+                let st = state.lock().unwrap();
+                let record = st.accounts.load(pseudo)?;
+                if login_keys(pseudo, peer).iter().any(|k| st.limits.wait(k).is_some())
+                    || vault.len() > 256
+                    || !recovery_proof_ok(&st, &record, pseudo, auth, vault, *when, proof)
                 {
                     return None;
                 }
@@ -10223,6 +10633,9 @@ fn handle_locked(
             | Request::Maps
             | Request::MapPut { .. }
             | Request::MapGet { .. }
+            | Request::MapGetPacked { .. }
+            | Request::DepotPut { .. }
+            | Request::DepotForget { .. }
             | Request::MapWhere { .. }
             | Request::MapHave { .. }
             | Request::MapsToKeep { .. }
@@ -10283,6 +10696,22 @@ fn handle_locked(
         Request::WitnessLogin { .. } | Request::WitnessProve { .. }
     ) {
         return Some(guards::witness_login(st, session, req));
+    }
+    // (Dépôt) Lecture : permise avant la connexion (un compte que ce relais ne connaît pas y
+    // retrouve sa sauvegarde), quelques-unes par seconde et par connexion.
+    if let Request::DepotGet { adresse } = &req {
+        if let Some(c) = st.conns.get_mut(&id) {
+            if c.depot_rate.0.elapsed() >= Duration::from_secs(1) {
+                c.depot_rate = (Instant::now(), 0);
+            }
+            c.depot_rate.1 += 1;
+            if c.depot_rate.1 > DEPOT_RATE {
+                return Some(err(ErrorCode::Refused, "Trop de demandes au dépôt : attends une seconde."));
+            }
+        }
+        return Some(Response::Depot {
+            evenements: st.depot.get(adresse, unix_now()),
+        });
     }
     // Voie rapide des parties FPS : passeurs et routes (`passeurs`).
     if matches!(
@@ -10481,6 +10910,9 @@ fn handle_account(
             if let Err(e) = st.accounts.save(&record) {
                 return err(ErrorCode::Internal, format!("{e:#}"));
             }
+            if let Some(c) = st.conns.get_mut(&id) {
+                c.fresh_device = Some(<sha2::Sha256 as sha2::Digest>::digest(device).into());
+            }
             log::info!("compte « {pseudo} » déménagé ici avec sa double authentification");
             Response::Moved { index, device }
         }
@@ -10581,9 +11013,17 @@ fn handle_account(
             if let Some(c) = st.conns.get_mut(&id) {
                 c.hw = hw.clone();
             }
-            st.hardware.seen(&record.pseudo, hw);
-            // Appareil de confiance (code 2FA déjà donné sur cet appareil) : pas de 2FA.
-            let trusted = device.is_some_and(|d| record.trusts(&d));
+            // Appareil de confiance (code 2FA déjà donné sur cet appareil) : pas de 2FA. Le
+            // jeton ne vaut que sur une machine d'où ce compte s'est déjà connecté jusqu'au
+            // bout : volé avec les fichiers du jeu et présenté d'un autre PC, le code est
+            // redemandé. (Regardé avant de noter cette machine, et elle n'est notée qu'une
+            // fois le code donné : un essai raté ne la fait pas connaître.)
+            let known = st.hardware.knows(&record.pseudo, &hw)
+                || device.is_some_and(|d| {
+                    let h: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(d).into();
+                    st.conns.get(&id).and_then(|c| c.fresh_device) == Some(h)
+                });
+            let trusted = known && device.is_some_and(|d| record.trusts(&d));
             let mut new_device = None;
             if let (Some(sealed), false) = (&record.totp, trusted) {
                 let Some(code) = totp else {
@@ -10604,6 +11044,7 @@ fn handle_account(
                     }
                 }
             }
+            st.hardware.seen(&record.pseudo, hw);
             for k in &keys {
                 st.limits.succeeded(k);
             }
@@ -10898,6 +11339,7 @@ fn handle_account(
             if let Some(c) = st.conns.get_mut(&id) {
                 c.pseudo = Some(pseudo.clone());
             }
+            depot_time_back(st, &pseudo);
             Response::Welcome { pseudo, totp }
         }
         // (v240) Clés d'accès : défi, connexion.
@@ -11101,10 +11543,157 @@ fn handle_account(
             if let Err(e) = st.accounts.save(&record) {
                 return err(ErrorCode::Internal, format!("{e:#}"));
             }
+            // (Secours) La première clé de secours vient juste après, sans redemander de code.
+            if matches!(resp, Response::TotpOn) {
+                if let Some(c) = st.conns.get_mut(&id) {
+                    c.totp_fresh = Some(Instant::now());
+                }
+            }
             resp
+        }
+        // (Propriétaire) Permis sans compte connecté (`proprio`).
+        Request::Owner { key, acte, sig } => proprio::act(st, key, &acte, &sig),
+        // (Secours) La clé de secours du compte connecté, qui a la double authentification :
+        // un code de celle-ci, ou dans les dix minutes qui suivent son activation sur cette
+        // connexion. L'ancienne clé ne vaut plus ; l'adresse de sa sauvegarde est rendue.
+        Request::RecoverySet { key, adresse, code } => {
+            let Session::LoggedIn { pseudo } = &*session else {
+                return err(ErrorCode::NotLoggedIn, "");
+            };
+            let Some(mut record) = st.accounts.load(pseudo) else {
+                return err(ErrorCode::NotLoggedIn, "");
+            };
+            let Some(secret) = record.totp.as_ref().and_then(|s| crypto::open(&st.id.vault_key, s).ok()) else {
+                return err(
+                    ErrorCode::Refused,
+                    "La clé de secours vient avec la double authentification : active-la d'abord.",
+                );
+            };
+            match code {
+                Some(code) => match totp::check(&secret, code, totp::now_step()) {
+                    Some(step) if step > record.last_totp_step => record.last_totp_step = step,
+                    _ => return err(ErrorCode::WrongTotp, ""),
+                },
+                None => {
+                    let fresh = st.conns.get_mut(&id).and_then(|c| c.totp_fresh.take());
+                    if !fresh.is_some_and(|t| t.elapsed() < Duration::from_secs(600)) {
+                        return err(ErrorCode::WrongTotp, "");
+                    }
+                }
+            }
+            let before = record
+                .recovery
+                .replace(accounts::Recovery {
+                    key,
+                    adresse,
+                    since: unix_now(),
+                })
+                .map(|r| r.adresse);
+            if let Err(e) = st.accounts.save(&record) {
+                return err(ErrorCode::Internal, format!("{e:#}"));
+            }
+            log::info!("compte « {pseudo} » : nouvelle clé de secours");
+            Response::Recovery { before }
+        }
+        // (Secours) Double authentification retirée : la clé de secours part avec elle.
+        Request::RecoveryClear => {
+            let Session::LoggedIn { pseudo } = &*session else {
+                return err(ErrorCode::NotLoggedIn, "");
+            };
+            let Some(mut record) = st.accounts.load(pseudo) else {
+                return err(ErrorCode::NotLoggedIn, "");
+            };
+            if record.totp.is_some() {
+                return err(
+                    ErrorCode::Refused,
+                    "La double authentification est encore active : la clé de secours reste.",
+                );
+            }
+            let before = record.recovery.take().map(|r| r.adresse);
+            if let Err(e) = st.accounts.save(&record) {
+                return err(ErrorCode::Internal, format!("{e:#}"));
+            }
+            Response::Recovery { before }
+        }
+        // (Secours) Nouveau mot de passe prouvé par la clé de secours (permis sans compte
+        // connecté) : la double authentification, les appareils de confiance et la clé de
+        // secours sont retirés (elle ne sert qu'une fois).
+        Request::AccountRecover {
+            pseudo,
+            auth,
+            vault,
+            when,
+            proof,
+        } => {
+            let keys = login_keys(&pseudo, peer);
+            if let Some(wait) = keys.iter().filter_map(|k| st.limits.wait(k)).max() {
+                return err(ErrorCode::TooManyAttempts, format!("Réessaie dans {wait} s."));
+            }
+            let Some(mut record) = st.accounts.load(&pseudo) else {
+                return err(ErrorCode::Refused, "Compte inconnu de ce relais.");
+            };
+            if !recovery_proof_ok(st, &record, &pseudo, &auth, &vault, when, &proof) {
+                for k in &keys {
+                    st.limits.failed(k);
+                }
+                return err(
+                    ErrorCode::Refused,
+                    "Clé de secours refusée : ce n'est pas celle de ce compte sur ce relais (une \
+                     clé remplacée ne sert plus), ou l'heure de ce PC est fausse.",
+                );
+            }
+            if vault.len() > 256 {
+                return err(ErrorCode::Internal, "coffre trop grand");
+            }
+            let hash = match st.prepared.take() {
+                Some(Prepared::Busy) => return busy(),
+                Some(Prepared::Register { auth: a, hash }) if a == auth => Ok(hash),
+                _ => accounts::hash_auth(&auth),
+            };
+            match hash {
+                Ok(h) => record.auth_hash = h,
+                Err(e) => return err(ErrorCode::Internal, format!("{e:#}")),
+            }
+            record.vault = vault;
+            record.totp = None;
+            record.totp_pending = None;
+            record.devices.clear();
+            record.recovery = None;
+            if let Err(e) = st.accounts.save(&record) {
+                return err(ErrorCode::Internal, format!("{e:#}"));
+            }
+            for k in &keys {
+                st.limits.succeeded(k);
+            }
+            log::info!(
+                "compte « {pseudo} » : nouveau mot de passe par sa clé de secours (double \
+                 authentification et appareils de confiance retirés)"
+            );
+            Response::Recovered
         }
         _ => err(ErrorCode::Internal, "requête inattendue"),
     }
+}
+
+/// (Secours) La preuve d'un nouveau mot de passe (`Request::AccountRecover`) est-elle signée
+/// par la clé de secours de ce compte sur ce relais, à dix minutes près ?
+fn recovery_proof_ok(
+    st: &State,
+    record: &accounts::Account,
+    pseudo: &str,
+    auth: &[u8; 32],
+    vault: &[u8],
+    when: u64,
+    proof: &[u8],
+) -> bool {
+    let Some(r) = &record.recovery else {
+        return false;
+    };
+    let (Ok(k), Ok(sig)) = (VerifyingKey::from_bytes(&r.key), Signature::from_slice(proof)) else {
+        return false;
+    };
+    when.abs_diff(unix_now()) <= 600
+        && k.verify(&proto::recovery_signed(&st.id.noise_public, pseudo, auth, vault, when), &sig).is_ok()
 }
 
 /// Essais (jeux en réseau simulés) : donne des parties jouées à un compte avant de lancer
@@ -11113,6 +11702,8 @@ fn handle_account(
 pub fn test_seed_games(dir: &Path, pseudo: &str, games: u32) {
     if let Ok(mut st) = stats::Store::open(dir.join("stats")) {
         st.get_mut(pseudo).games = games;
+        // (Confiance : une heure de jeu sur cartes certifiées ; ici vingt minutes par partie.)
+        st.get_mut(pseudo).certified_ms = games as u64 * 20 * 60_000;
         st.save(pseudo);
     }
 }
@@ -12163,7 +12754,7 @@ mod tests {
             let mut crowd = Crowd::new();
             assert!(matches!(
                 st.maps
-                    .put(0, "Proprio", sig, "monde", 0, bytes.len() as u64, &bytes),
+                    .put(0, "Proprio", sig, "monde", 0, bytes.len() as u64, &bytes, None),
                 maps::Put::Complete
             ));
             let owner = crowd.conn(st, "Proprio", false);
@@ -12272,7 +12863,7 @@ mod tests {
             let sig = game::signature(&bytes);
             assert!(matches!(
                 st.maps
-                    .put(0, "Proprio", sig, "monde", 0, bytes.len() as u64, &bytes),
+                    .put(0, "Proprio", sig, "monde", 0, bytes.len() as u64, &bytes, None),
                 maps::Put::Complete
             ));
             let key = "proprio/enorme".to_string();
@@ -12351,7 +12942,7 @@ mod tests {
             let mut st = h.state.lock().unwrap();
             assert!(matches!(
                 st.maps
-                    .put(0, "Auteur", sig, "carte", 0, bytes.len() as u64, &bytes),
+                    .put(0, "Auteur", sig, "carte", 0, bytes.len() as u64, &bytes, None),
                 maps::Put::Complete
             ));
             st.maps.mark_fps(sig);
@@ -12488,7 +13079,7 @@ mod tests {
             let sig = game::signature(&bytes);
             assert!(matches!(
                 st.maps
-                    .put(0, "Proprio", sig, "monde", 0, bytes.len() as u64, &bytes),
+                    .put(0, "Proprio", sig, "monde", 0, bytes.len() as u64, &bytes, None),
                 maps::Put::Complete
             ));
             let owner = crowd.conn(st, "Proprio", false);
@@ -13360,6 +13951,74 @@ mod tests {
             Event::MapDownloaded { bytes: got, .. } => assert_eq!(got, bytes),
             _ => unreachable!(),
         }
+        // (Cartes compactes) Ce jeu d'essai n'annonce pas de version : le relais lui parle
+        // comme à un jeu d'avant, et la carte est arrivée telle quelle. Le relais écrit
+        // lui-même son fichier compact, en tâche de fond, à côté des octets d'origine.
+        let t = Instant::now();
+        while h.state.lock().unwrap().maps.packed_size(&sig) == 0 {
+            assert!(t.elapsed() < Duration::from_secs(30), "jamais écrite en compact");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let maps = dir.join("maps");
+        let packed = std::fs::read(maps.join(maps::packed_file(&sig))).expect("fichier compact");
+        assert!(minelib_net::compact::is_packed(&packed));
+        assert!(packed.len() < bytes.len());
+        assert_eq!(
+            minelib_net::compact::unpack_map(&packed, proto::MAP_MAX).as_deref(),
+            Some(&bytes[..])
+        );
+        assert_eq!(std::fs::read(maps.join(maps::file(&sig))).unwrap(), bytes);
+        {
+            let st = h.state.lock().unwrap();
+            // Un jeu d'avant (`MapGet`) reçoit les octets d'origine ; un jeu à jour
+            // (`MapGetPacked`), ceux du fichier compact.
+            let (total, part) = st.maps.get(&sig, 0).unwrap();
+            assert_eq!((total, &part[..]), (bytes.len() as u64, &bytes[..part.len()]));
+            let (total, part) = st.maps.get_packed(&sig, 0).unwrap();
+            assert_eq!((total, &part[..]), (packed.len() as u64, &packed[..part.len()]));
+            assert_eq!(st.maps.size_of(&sig), (bytes.len() + packed.len()) as u64);
+        }
+        // Une carte importée envoyée en écriture compacte (ce que fait un jeu à jour) : le
+        // relais la vérifie, garde ce qu'il a reçu, et ses octets d'origine à côté.
+        let ground: Vec<u8> = [(1u16, 16_384u16), (2, 768), (0, 65_535), (0, 48_385)]
+            .iter()
+            .flat_map(|(id, n)| [id.to_le_bytes(), n.to_le_bytes()].concat())
+            .collect();
+        let import = game::MapPackage {
+            seed: 1,
+            generator: "void".into(),
+            chunks: (0..40).map(|k| (k % 8, k / 8, ground.clone())).collect(),
+            ..Default::default()
+        }
+        .to_bytes();
+        let import_sig = game::signature(&import);
+        let sent = minelib_net::compact::pack_map(&import);
+        assert!(sent.len() * 4 < import.len(), "{} pour {}", sent.len(), import.len());
+        c.send(Cmd::UploadMap {
+            sig: import_sig,
+            name: "Importée".into(),
+            bytes: sent.clone(),
+            fps: true,
+        });
+        wait(&c, |e| matches!(e, Event::MapUploaded(_)));
+        assert_eq!(std::fs::read(maps.join(maps::packed_file(&import_sig))).unwrap(), sent);
+        assert_eq!(std::fs::read(maps.join(maps::file(&import_sig))).unwrap(), import);
+        c.send(Cmd::DownloadMap(import_sig));
+        match wait(&c, |e| matches!(e, Event::MapDownloaded { .. })) {
+            Event::MapDownloaded { bytes: got, .. } => assert_eq!(got, import),
+            _ => unreachable!(),
+        }
+        // Un envoi compact sous la signature d'une autre carte est refusé.
+        c.send(Cmd::UploadMap {
+            sig: [7; 32],
+            name: "Fausse".into(),
+            bytes: sent,
+            fps: true,
+        });
+        assert!(matches!(
+            wait(&c, |e| matches!(e, Event::MapFailed(..))),
+            Event::MapFailed(..)
+        ));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -16286,6 +16945,7 @@ mod tests {
         {
             let mut st = stats::Store::open(dir.join("stats")).unwrap();
             st.get_mut("Viendax").games = 5;
+            st.get_mut("Viendax").certified_ms = 100 * 60_000;
             st.save("Viendax");
         }
         let h = start(Config {
@@ -16404,6 +17064,7 @@ mod tests {
             let mut st = stats::Store::open(dir.join("stats")).unwrap();
             for g in ["Menu", "Menu2", "Actif"] {
                 st.get_mut(g).games = 5;
+                st.get_mut(g).certified_ms = 100 * 60_000;
                 st.save(g);
             }
         }
@@ -16477,6 +17138,7 @@ mod tests {
             let mut st = stats::Store::open(dir.join("stats")).unwrap();
             for g in ["Garant", "Verif"] {
                 st.get_mut(g).games = 5;
+                st.get_mut(g).certified_ms = 100 * 60_000;
                 st.save(g);
             }
         }
@@ -16641,6 +17303,7 @@ mod tests {
                 let mut st = stats::Store::open(dir.join("stats")).unwrap();
                 for g in ["Garant", "Verif", "Arbitre", "Arbitre2"] {
                     st.get_mut(g).games = 5;
+                    st.get_mut(g).certified_ms = 100 * 60_000;
                     st.save(g);
                 }
             }
@@ -17633,6 +18296,93 @@ mod tests {
             );
         }
         drop(guard);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// (Propriétaire) Un acte du propriétaire vaut sur ce relais, à dix minutes près, une fois :
+    /// rejoué, pour un autre relais, trop vieux ou d'une autre clé, il est refusé. La liste des
+    /// droits qu'il range au dépôt fait certifier le compte qu'elle nomme ; aucun compte ne peut
+    /// ranger à sa place.
+    #[test]
+    fn an_owner_act_counts_once_for_this_relay_only() {
+        use ed25519_dalek::Signer;
+        use minelib_net::depot as d;
+        use minelib_net::proto::{OwnerAct, OwnerWhat};
+        let owner = SigningKey::from_bytes(&[61; 32]);
+        let pk = owner.verifying_key().to_bytes();
+        proto::add_owner_key_for_tests(pk);
+        let (h, dir) = crowd_world("proprio");
+        let mut guard = h.state.lock().unwrap();
+        let st = &mut *guard;
+        let relay = st.id.noise_public;
+        let signe = |k: &SigningKey, a: &OwnerAct| {
+            let acte = postcard::to_allocvec(a).unwrap();
+            let sig = k.sign(&proto::owner_signed(&acte)).to_bytes().to_vec();
+            (acte, sig)
+        };
+        let now = unix_now();
+        let mut n = 0u8;
+        let mut acte = |what: OwnerWhat, relay: [u8; 32], when: u64| {
+            n += 1;
+            OwnerAct { relay, when, nonce: [n; 16], what }
+        };
+        let refus = |r: Response| match r {
+            Response::Error { message, .. } => message,
+            r => panic!("{r:?}"),
+        };
+        // Une carte de la liste FPS, certifiée par l'acte.
+        let sig = [8u8; 32];
+        st.maps.index.insert(
+            sig,
+            maps::Meta { sig, name: "c".into(), author: "a".into(), size: 1, plays: 0, players: 10 },
+        );
+        st.maps.mark_fps(sig);
+        let a = acte(OwnerWhat::Certify { sig, on: true }, relay, now);
+        let (bytes, s) = signe(&owner, &a);
+        assert!(matches!(proprio::act(st, pk, &bytes, &s), Response::Done));
+        assert!(st.maps.is_certified(&sig));
+        // Rejoué : non.
+        assert!(refus(proprio::act(st, pk, &bytes, &s)).contains("déjà pris"));
+        // Pour un autre relais, trop vieux, d'une autre clé : non.
+        let (b, s2) = signe(&owner, &acte(OwnerWhat::PasseurList, [1; 32], now));
+        assert!(refus(proprio::act(st, pk, &b, &s2)).contains("autre relais"));
+        let (b, s2) = signe(&owner, &acte(OwnerWhat::PasseurList, relay, now - 3_600));
+        assert!(refus(proprio::act(st, pk, &b, &s2)).contains("vieux"));
+        let intrus = SigningKey::from_bytes(&[62; 32]);
+        let (b, s2) = signe(&intrus, &acte(OwnerWhat::PasseurList, relay, now));
+        assert!(refus(proprio::act(st, intrus.verifying_key().to_bytes(), &b, &s2)).contains("signature"));
+        assert!(refus(proprio::act(st, pk, &b, &s2)).contains("signature"));
+        // Invitation de passeurs : par « le propriétaire », sans pseudo.
+        let (b, s2) = signe(&owner, &acte(OwnerWhat::PasseurInvite { uses: 2 }, relay, now));
+        assert!(matches!(proprio::act(st, pk, &b, &s2), Response::ServerAdmin { .. }));
+        let (b, s2) = signe(&owner, &acte(OwnerWhat::PasseurList, relay, now));
+        match proprio::act(st, pk, &b, &s2) {
+            Response::ServerAdmin { text } => assert!(text.contains("Invitations ouvertes : 1"), "{text}"),
+            r => panic!("{r:?}"),
+        }
+        // La liste des droits : « Joueur » peut certifier, « Autre » non.
+        let joueur = SigningKey::from_bytes(&[63; 32]).verifying_key().to_bytes();
+        st.registry.append(Body::Register { pseudo: "Joueur".into(), pubkey: joueur }).unwrap();
+        st.registry.append(Body::Register { pseudo: "Autre".into(), pubkey: [64; 32] }).unwrap();
+        assert!(!may_certify(st, "Joueur"));
+        let liste = postcard::to_allocvec(&vec![(joueur, "Joueur".to_string())]).unwrap();
+        let (adresse, cle) = (d::adresse(d::DROITS, &pk), d::cle(d::DROITS, &pk));
+        let scelle = d::sceller(&cle, &owner, d::DROITS, now, now + 86_400, liste).unwrap();
+        let ev = d::evenement(&d::cle_nostr(d::DROITS, &owner.to_bytes()), &adresse, &scelle, now, now + 86_400);
+        let evenement = serde_json::to_string(&ev).unwrap();
+        let (b, s2) = signe(&owner, &acte(OwnerWhat::Depot { evenement: evenement.clone() }, relay, now));
+        assert!(matches!(proprio::act(st, pk, &b, &s2), Response::Done));
+        assert!(may_certify(st, "Joueur") && !may_certify(st, "Autre"));
+        // La même version redonnée : non (une plus récente, ou la même, est gardée).
+        let (b, s2) = signe(&owner, &acte(OwnerWhat::Depot { evenement: evenement.clone() }, relay, now));
+        assert!(refus(proprio::act(st, pk, &b, &s2)).contains("plus récente"));
+        // Un compte ne range rien à la place du propriétaire.
+        assert_eq!(
+            st.depot.put("Autre", &[64; 32], &evenement, [0; 8], now),
+            Err("Dépôt refusé : cette place est au propriétaire du jeu.")
+        );
+        drop(guard);
+        h.stop();
         let _ = std::fs::remove_dir_all(dir);
     }
 

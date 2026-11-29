@@ -572,6 +572,8 @@ fn place_of(key: &str, index: usize) -> (usize, SortKey) {
         "slab" => (base(parts.get(1).copied().unwrap_or("")), 2),
         _ if first.starts_with("wall_") => (base(&first["wall_".len()..]), 3),
         "fence_nether" => (base("nether_brick"), 4),
+        // (v387) La poutre de scène noire juste après l'autre.
+        "truss_black" => (base("truss"), 1),
         _ if first.starts_with("fence_") => {
             (base(&format!("planks_{}", &first["fence_".len()..])), 4)
         }

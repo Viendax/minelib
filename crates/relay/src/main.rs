@@ -65,6 +65,9 @@ fn main() -> Result<()> {
     if std::env::args().any(|a| a == "--journaux") {
         minelib_relay::set_receive_logs(true);
     }
+    // (Dépôt) Les objets scellés des comptes sont posés aussi chez des gardiens du dehors
+    // (relais Nostr publics), sauf avec `--sans-depot-dehors`.
+    minelib_relay::set_depot_outside(!std::env::args().any(|a| a == "--sans-depot-dehors"));
     let mut cfg = minelib_relay::Config {
         dir: "relay_data".into(),
         bind: format!("0.0.0.0:{}", minelib_net::DEFAULT_PORT),
@@ -73,7 +76,7 @@ fn main() -> Result<()> {
     };
     let mut args: Vec<String> = std::env::args().collect();
     let dht = !args.iter().any(|a| a == "--no-dht");
-    args.retain(|a| a != "--no-dht");
+    args.retain(|a| a != "--no-dht" && a != "--sans-depot-dehors" && a != "--journaux");
     let mut admins: Vec<String> = Vec::new();
     let mut i = 1;
     while i < args.len() {

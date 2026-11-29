@@ -176,10 +176,39 @@ mod tests {
             name_of(q, &req(Request::SkinGet { pseudo: "x".into() })),
             "SkinGet"
         );
-        assert_eq!(q.last(), Some(&"MapsToKeep"));
+        assert_eq!(q.last(), Some(&"AccountRecover"));
+        assert_eq!(
+            name_of(
+                q,
+                &req(Request::Owner {
+                    key: [0; 32],
+                    acte: vec![],
+                    sig: vec![],
+                })
+            ),
+            "Owner"
+        );
+        assert_eq!(
+            name_of(q, &req(Request::DepotGet { adresse: [0; 32] })),
+            "DepotGet"
+        );
+        assert_eq!(
+            name_of(s, &resp(Response::Depot { evenements: Vec::new() })),
+            "Depot"
+        );
         assert_eq!(
             name_of(q, &req(Request::MapsToKeep { room: 1 << 30 })),
             "MapsToKeep"
+        );
+        assert_eq!(
+            name_of(
+                q,
+                &req(Request::MapGetPacked {
+                    sig: [0; 32],
+                    offset: 0,
+                })
+            ),
+            "MapGetPacked"
         );
         assert_eq!(
             name_of(
@@ -202,7 +231,8 @@ mod tests {
             ),
             "Skin"
         );
-        assert_eq!(s.last(), Some(&"Ops"));
+        assert_eq!(s.last(), Some(&"Recovered"));
+        assert_eq!(name_of(s, &resp(Response::Recovery { before: None })), "Recovery");
         assert_eq!(
             name_of(s, &resp(Response::MapsToKeep { list: Vec::new() })),
             "MapsToKeep"

@@ -3112,8 +3112,8 @@ impl Renderer {
                     let dx = (c.min.x - n.eye.x).max(0.0).max(n.eye.x - c.max.x);
                     let dz = (c.min.z - n.eye.z).max(0.0).max(n.eye.z - c.max.z);
                     let d = (dx * dx + dz * dz).sqrt();
-                    (d <= fog_end && planar::aabb_inside(&n.portal, c.min, c.max))
-                        .then_some((d, *key))
+                    // (v387) Pour un métal : seulement à portée de ce qu'on y voit.
+                    (d <= fog_end && n.sees(c.min, c.max)).then_some((d, *key))
                 })
                 .collect();
             list.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
@@ -3132,10 +3132,12 @@ impl Renderer {
             let mut by_page: Vec<&(f32, MeshKey)> = list.iter().collect();
             by_page.sort_by_key(|(_, k)| self.meshes[k].slot.page);
             let mut groups = Vec::new();
+            // (v387) Pour un métal : seulement les tranches à portée.
+            let sections = n.sections();
             for (_, key) in by_page {
                 let c = &self.meshes[key];
                 if c.count > 0 {
-                    chunk_commands(c, occlusion::ALL, n.eye, &mut cmds, &mut groups);
+                    chunk_commands(c, sections, n.eye, &mut cmds, &mut groups);
                 }
             }
             let chunks = list
@@ -3190,6 +3192,7 @@ impl Renderer {
                     scissor: n.scissor,
                     groups,
                     chunks,
+                    metal: n.plane.metal,
                 },
             ));
         }
@@ -3215,7 +3218,8 @@ impl Renderer {
 
     /// (v190) Dessine les images des miroirs préparées par `prepare_mirrors` : ciel, blocs,
     /// blocs qui reflètent (sans leur reflet), entités et joueurs (et soi-même), puis l'eau
-    /// et le verre, seulement dans le rectangle du miroir.
+    /// et le verre, seulement dans le rectangle du miroir. (v387) Celle d'un métal part vide
+    /// (a = 0), sans ciel : rien ne s'y voit au-delà de `planar::METAL_DEPTH`.
     fn encode_mirrors(&self, encoder: &mut wgpu::CommandEncoder) {
         let Some(pipes) = self.planar_pipes.try_get() else {
             return;
@@ -3228,7 +3232,11 @@ impl Renderer {
                     view: &self.planar.images[d.array].layers[d.layer],
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        load: wgpu::LoadOp::Clear(if d.metal {
+                            wgpu::Color::TRANSPARENT
+                        } else {
+                            wgpu::Color::BLACK
+                        }),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -3289,9 +3297,12 @@ impl Renderer {
             self.entities.draw_mirror(&mut pass, group);
             pass.set_bind_group(0, group, &[]);
             // (v203) Le ciel après les opaques, là où rien n'a été dessiné (voir
-            // `draw_opaque`), avant les translucides qui se mélangent à lui.
-            pass.set_pipeline(&self.sky_pipeline);
-            pass.draw(0..3, 0..1);
+            // `draw_opaque`), avant les translucides qui se mélangent à lui. (v387) Pas dans
+            // l'image d'un métal : il est loin.
+            if !d.metal {
+                pass.set_pipeline(&self.sky_pipeline);
+                pass.draw(0..3, 0..1);
+            }
             pass.set_pipeline(&pipes.translucent);
             let mut bound = usize::MAX;
             for key in d.chunks.iter().rev() {

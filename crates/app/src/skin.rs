@@ -6,6 +6,10 @@
 //! aux autres joueurs. Aucun skin n'est fourni avec le jeu (le modèle par défaut est dessiné
 //! pour Minelib). (v348) Il part au format compact (`Skin::to_compact`) : seulement les
 //! pixels dont le modèle se sert, par une palette, compressés. Le relais le garde tel quel.
+//! Un format compact n° 2 (`Skin::to_compact2`) écrit les mêmes pixels avec le codeur des
+//! cartes (`minelib_net::compact`) : environ un quart plus petit. Tous les jeux le lisent
+//! depuis qu'il existe ; ils envoient encore le n° 1, que les jeux d'avant lisent aussi. Il
+//! sert déjà aux têtes des cartes, gardées sur le disque découpées (la tête seule).
 
 use std::sync::Arc;
 
@@ -67,9 +71,66 @@ impl Skin {
     pub fn from_bytes(bytes: &[u8]) -> Result<Arc<Skin>> {
         if bytes.starts_with(minelib_net::proto::SKIN_COMPACT) {
             Self::from_compact(bytes)
+        } else if bytes.starts_with(minelib_net::proto::SKIN_COMPACT2) {
+            Self::from_compact2(bytes)
         } else {
             Self::from_png(bytes)
         }
+    }
+
+    /// Au format compact n° 2 (`proto::SKIN_COMPACT2`) : les pixels dont le modèle se sert
+    /// (`used`), ou ceux de la tête seule (`head_only` : une tête de carte ne montre rien
+    /// d'autre), écrits par le codeur des cartes. Chaque pixel d'après ses voisins de
+    /// gauche et du dessus ; une couleur nouvelle d'après celle du voisin. Rien n'est perdu
+    /// de ce que le jeu dessine : un pixel est vide sous 128 d'opacité, plein au-dessus
+    /// (`layer_color`, `face`, et le shader des reflets ne regardent rien d'autre).
+    pub fn to_compact2(&self, head_only: bool) -> Vec<u8> {
+        use minelib_net::compact::{Enc, Model};
+        let mask = used2(self.wide, head_only);
+        let mut out = minelib_net::proto::SKIN_COMPACT2.to_vec();
+        out.push(self.wide as u8 | (head_only as u8) << 2);
+        let mut px: Vec<u32> = self
+            .px
+            .iter()
+            .map(|p| if p[3] >= 128 { rgb(*p) } else { EMPTY })
+            .collect();
+        let mut m = Model::new(COMPACT2_TABLE, COMPACT2_LIMIT, COMPACT2_BUDGET);
+        let mut e = Enc::new(out);
+        code_pixels(&mut e, &mut m, &mask, &mut px);
+        e.finish()
+    }
+
+    /// Lit un skin compact n° 2 (voir `to_compact2`), en le vérifiant : un message faux ne
+    /// fait rien réserver de grand ni calculer longtemps.
+    fn from_compact2(bytes: &[u8]) -> Result<Arc<Skin>> {
+        use minelib_net::compact::{Dec, Model};
+        if bytes.len() > minelib_net::proto::SKIN_COMPACT_MAX {
+            bail!("skin trop gros ({} Ko)", bytes.len() / 1024);
+        }
+        let Some(&flags) = bytes.get(4) else {
+            bail!("skin incomplet");
+        };
+        if flags & !5 != 0 {
+            bail!("skin d'un format inconnu");
+        }
+        let (wide, head_only) = (flags & 1 != 0, flags & 4 != 0);
+        let mask = used2(wide, head_only);
+        let mut colors = vec![EMPTY; 64 * 64];
+        let mut m = Model::new(COMPACT2_TABLE, COMPACT2_LIMIT, COMPACT2_BUDGET);
+        let mut d = Dec::new(&bytes[5..]);
+        if !code_pixels(&mut d, &mut m, &mask, &mut colors) || m.dead() || !d.exact() {
+            bail!("skin faux");
+        }
+        let mut px = vec![[0u8; 4]; 64 * 64];
+        for (p, c) in px.iter_mut().zip(&colors) {
+            if *c != EMPTY {
+                *p = [(c >> 16) as u8, (c >> 8) as u8, *c as u8, 255];
+            }
+        }
+        if !wide && !head_only {
+            copy_left_limbs(&mut px);
+        }
+        Ok(Arc::new(Skin { px, wide }))
     }
 
     /// (v348) Au format compact (`proto::SKIN_COMPACT`) : les pixels dont le modèle se sert
@@ -351,6 +412,166 @@ fn used(wide: bool) -> &'static [(u8, u8)] {
         })
     });
     &both[wide as usize]
+}
+
+/// Pixel vide (format compact n° 2).
+const EMPTY: u32 = u32::MAX;
+/// Format compact n° 2 : table de 2^16 probabilités, qui apprennent vite (peu de pixels), et
+/// décisions au plus (un skin en demande moins de 150 000).
+const COMPACT2_TABLE: u32 = 16;
+const COMPACT2_LIMIT: u32 = 60;
+const COMPACT2_BUDGET: u64 = 400_000;
+
+/// Pixels écrits au format compact n° 2 : ceux dont le modèle se sert (`used`), ou ceux de
+/// la tête seule (ses deux calques : les 16 rangées du haut).
+fn used2(wide: bool, head_only: bool) -> Vec<(u8, u8)> {
+    used(wide)
+        .iter()
+        .copied()
+        .filter(|&(_, y)| !head_only || y < 16)
+        .collect()
+}
+
+/// Code (ou lit) les pixels de `mask` (ligne par ligne) : `px` = couleur 0xRRGGBB, ou
+/// `EMPTY`. Chaque pixel : le même que celui de gauche ? du dessus ? d'en haut à gauche ?
+/// d'en haut à droite ? Sinon une couleur déjà vue (son rang), ou une nouvelle (ses trois
+/// octets, sachant ceux du voisin). Faux : flux faux (lecture).
+fn code_pixels<C: minelib_net::compact::Coder>(
+    c: &mut C,
+    m: &mut minelib_net::compact::Model,
+    mask: &[(u8, u8)],
+    px: &mut [u32],
+) -> bool {
+    const OUT: u16 = u16::MAX;
+    let mut palette: Vec<u32> = Vec::new();
+    // Rang dans la palette + 1 ; 0 : vide ; OUT : hors du masque (ou pas encore écrit).
+    let mut idx = vec![OUT; 64 * 64];
+    let at = |idx: &[u16], x: i32, y: i32| -> u16 {
+        if x < 0 || y < 0 || x > 63 {
+            OUT
+        } else {
+            idx[(y * 64 + x) as usize]
+        }
+    };
+    for &(x, y) in mask {
+        let (x, y) = (i32::from(x), i32::from(y));
+        let i = (y * 64 + x) as usize;
+        let (w, n) = (at(&idx, x - 1, y), at(&idx, x, y - 1));
+        let (nw, ne) = (at(&idx, x - 1, y - 1), at(&idx, x + 1, y - 1));
+        let (ww, nn) = (at(&idx, x - 2, y), at(&idx, x, y - 2));
+        // (Écriture : le rang de ce pixel, s'il a une couleur déjà vue.)
+        let known: Option<u16> = if px[i] == EMPTY {
+            Some(0)
+        } else {
+            palette
+                .iter()
+                .position(|&p| p == px[i])
+                .map(|k| k as u16 + 1)
+        };
+        let (w6, n6, nw6) = (u64::from(w), u64::from(n), u64::from(nw));
+        let eq = u64::from(w == n)
+            | u64::from(w == nw) << 1
+            | u64::from(n == nw) << 2
+            | u64::from(n == ne) << 3
+            | u64::from(w == ww) << 4
+            | u64::from(n == nn) << 5;
+        let c3 = w6 | n6 << 16 | nw6 << 32;
+        let ctx = |t: u64| {
+            [
+                w6 | t << 60,
+                c3 | t << 60,
+                (w6 | n6 << 16 | eq << 40) | t << 60,
+                eq | 1 << 20 | t << 60,
+            ]
+        };
+        let mut got: Option<u16> = None;
+        if w != OUT && m.code(c, &ctx(1), 12, known == Some(w)) {
+            got = Some(w);
+        }
+        if got.is_none() && n != OUT && n != w && m.code(c, &ctx(2), 13, known == Some(n)) {
+            got = Some(n);
+        }
+        if got.is_none()
+            && nw != OUT
+            && nw != w
+            && nw != n
+            && m.code(c, &ctx(3), 14, known == Some(nw))
+        {
+            got = Some(nw);
+        }
+        if got.is_none()
+            && ne != OUT
+            && ne != w
+            && ne != n
+            && ne != nw
+            && m.code(c, &ctx(4), 15, known == Some(ne))
+        {
+            got = Some(ne);
+        }
+        let v = match got {
+            Some(v) => v,
+            None => {
+                let seen = (palette.len() as u64).min(63);
+                let fresh = m.code(
+                    c,
+                    &[5 << 60, seen | 5 << 60, eq | 1 << 20 | 6 << 60],
+                    16,
+                    known.is_none(),
+                );
+                if fresh {
+                    // Trois octets, sachant ceux du voisin de gauche (ou du dessus).
+                    let near = [w, n]
+                        .into_iter()
+                        .find(|&k| k != OUT && k != 0)
+                        .map(|k| palette[k as usize - 1]);
+                    let mut col = 0u32;
+                    for ch in 0..3u32 {
+                        let shift = 16 - 8 * ch;
+                        let near_ch = near.map_or(256, |p| (p >> shift) & 255);
+                        // L'écart du canal d'avant avec celui du voisin : une ombre décale
+                        // souvent les trois canaux pareil.
+                        let drift = match (ch, near) {
+                            (0, _) | (_, None) => 0,
+                            (_, Some(p)) => {
+                                let s = shift + 8;
+                                ((col >> s) & 255) + 256 - ((p >> s) & 255)
+                            }
+                        };
+                        let key = [
+                            u64::from(ch) | 7 << 60,
+                            u64::from(ch) | u64::from(near_ch) << 8 | 7 << 60,
+                            u64::from(ch)
+                                | u64::from(near_ch >> 3) << 8
+                                | u64::from(drift) << 20
+                                | 8 << 60,
+                        ];
+                        let have = if px[i] == EMPTY { 0 } else { (px[i] >> shift) & 255 };
+                        col |= m.number(c, &key, 17, 8, have) << shift;
+                    }
+                    if palette.len() >= mask.len() {
+                        return false;
+                    }
+                    palette.push(col);
+                    palette.len() as u16
+                } else {
+                    let bits = (usize::BITS - palette.len().leading_zeros()).max(1);
+                    let key = [9 << 60, w6 | 9 << 60, (w6 | n6 << 16) | 10 << 60];
+                    let v = m.number(c, &key, 18, bits, u32::from(known.unwrap_or(0)));
+                    if v as usize > palette.len() {
+                        return false;
+                    }
+                    v as u16
+                }
+            }
+        };
+        idx[i] = v;
+        px[i] = if v == 0 {
+            EMPTY
+        } else {
+            palette[v as usize - 1]
+        };
+    }
+    true
 }
 
 /// Dessine un visage de skin (8 × 8) dans un carré de l'interface. (v209) Passé au gris
@@ -980,6 +1201,149 @@ mod tests {
         assert!(bomb.len() <= minelib_net::proto::SKIN_COMPACT_MAX);
         assert!(Skin::from_bytes(&bomb).is_err());
         assert!(Skin::from_bytes(minelib_net::proto::SKIN_COMPACT).is_err());
+    }
+
+    /// La tête seule se dessine pareil (ses six faces, ses deux calques, le visage).
+    fn head_alike(a: &Skin, b: &Skin) {
+        for face in 0..6 {
+            for v in 0..8 {
+                for u in 0..8 {
+                    assert_eq!(
+                        a.color(5, face, u, v, [8, 8, 8]),
+                        b.color(5, face, u, v, [8, 8, 8]),
+                        "face {face}, ({u}, {v})"
+                    );
+                    assert_eq!(
+                        a.layer_color(5, face, u, v, [8, 8, 8], true),
+                        b.layer_color(5, face, u, v, [8, 8, 8], true),
+                    );
+                }
+            }
+        }
+        assert!(a.face() == b.face());
+    }
+
+    /// Un skin dessiné comme le font les joueurs (celui de l'essai du format n° 1).
+    fn drawn() -> Vec<u8> {
+        png(64, 64, |x, y| {
+            let over =
+                (x >= 32 && y < 16) || (y >= 32 && y < 48) || (y >= 48 && (x < 16 || x >= 48));
+            let shade = ((x / 4 + y / 4) % 5) as u8 * 9;
+            if !over {
+                let base = match y {
+                    0..=15 => [200, 150, 120],
+                    16..=31 => [40, 90, 200],
+                    _ => [60, 60, 70],
+                };
+                [base[0] - shade, base[1] - shade, base[2] - shade, 255]
+            } else if (x + y) % 3 == 0 {
+                [20 + shade, 160, 40, if x % 7 == 0 { 140 } else { 255 }]
+            } else {
+                [0, 0, 0, 0]
+            }
+        })
+    }
+
+    /// « Optimiser encore la taille des skins » : le format compact n° 2 se dessine
+    /// exactement comme le PNG (format récent, ancien format, plus de 255 couleurs, pixels à
+    /// moitié transparents), il est plus petit que le n° 1, et la tête seule (les têtes des
+    /// cartes) plus petite encore. Un skin faux, tronqué ou rallongé est refusé.
+    #[test]
+    fn the_second_compact_format_draws_the_same_and_weighs_less() {
+        let a = Skin::from_png(&drawn()).unwrap();
+        let (one, two) = (a.to_compact(), a.to_compact2(false));
+        assert!(two.starts_with(minelib_net::proto::SKIN_COMPACT2));
+        draws_alike(&a, &Skin::from_bytes(&two).unwrap());
+        assert!(two.len() < one.len(), "n° 2 : {}, n° 1 : {}", two.len(), one.len());
+        // La tête seule : rien d'autre n'est gardé.
+        let head = a.to_compact2(true);
+        let h = Skin::from_bytes(&head).unwrap();
+        head_alike(&a, &h);
+        assert!(head.len() * 2 < two.len(), "tête {}, entier {}", head.len(), two.len());
+        assert_eq!(h.color(2, 0, 3, 3, [8, 12, 4]), None, "pas de corps");
+        // Relue puis réécrite : les mêmes octets (ce qu'on garde ne change plus).
+        assert_eq!(h.to_compact2(true), head);
+        // Skins des bots, plus de 255 couleurs, ancien format.
+        for (name, team) in [
+            ("BOT Alpha", minelib_net::game::CT),
+            ("BOT Zulu", minelib_net::game::T),
+        ] {
+            let b = crate::bot_skin::bot_skin(name, team);
+            let c = b.to_compact2(false);
+            draws_alike(&b, &Skin::from_bytes(&c).unwrap());
+            assert!(c.len() < b.to_compact().len(), "{name}");
+        }
+        let noise = png(64, 64, |x, y| {
+            let mut v = (y * 64 + x).wrapping_mul(2_654_435_761);
+            v ^= v >> 13;
+            let v = v.wrapping_mul(1_103_515_245).to_be_bytes();
+            [v[0], v[1], v[2], 255]
+        });
+        let n = Skin::from_png(&noise).unwrap();
+        let c = n.to_compact2(false);
+        assert!(c.len() <= minelib_net::proto::SKIN_COMPACT_MAX, "{}", c.len());
+        assert!(c.len() < n.to_compact().len());
+        draws_alike(&n, &Skin::from_bytes(&c).unwrap());
+        let old = png(64, 32, |x, y| [x as u8 * 4, y as u8 * 8, 99, 255]);
+        let o = Skin::from_png(&old).unwrap();
+        let c = o.to_compact2(false);
+        assert_eq!(c[4], 0);
+        draws_alike(&o, &Skin::from_bytes(&c).unwrap());
+        head_alike(&o, &Skin::from_bytes(&o.to_compact2(true)).unwrap());
+        // Faux, tronqué, rallongé, d'un format inconnu : refusés, sans panique.
+        assert!(Skin::from_bytes(&two[..two.len() - 2]).is_err());
+        let mut long = two.clone();
+        long.push(0);
+        assert!(Skin::from_bytes(&long).is_err());
+        let mut bad = two.clone();
+        bad[4] = 2;
+        assert!(Skin::from_bytes(&bad).is_err());
+        for i in (5..two.len() - 4).step_by(3) {
+            let mut bad = two.clone();
+            bad[i] ^= 0x41;
+            if let Ok(s) = Skin::from_bytes(&bad) {
+                assert!(*s != *Skin::from_bytes(&two).unwrap(), "octet {i}");
+            }
+        }
+        assert!(Skin::from_bytes(minelib_net::proto::SKIN_COMPACT2).is_err());
+        let mut zeros = minelib_net::proto::SKIN_COMPACT2.to_vec();
+        zeros.extend_from_slice(&[1; 6000]);
+        assert!(Skin::from_bytes(&zeros).is_err());
+    }
+
+    /// Mesure sur de vrais skins : `MINELIB_SKINS=<dossier de PNG> cargo test -p minelib
+    /// vrais_skins -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn vrais_skins() {
+        let Ok(dir) = std::env::var("MINELIB_SKINS") else {
+            return;
+        };
+        let (mut n, mut png, mut one, mut two, mut head) = (0, 0, 0, 0, 0);
+        for f in std::fs::read_dir(dir).unwrap().flatten() {
+            let Ok(bytes) = std::fs::read(f.path()) else {
+                continue;
+            };
+            let Ok(s) = Skin::from_png(&bytes) else {
+                continue;
+            };
+            let (a, b, h) = (s.to_compact(), s.to_compact2(false), s.to_compact2(true));
+            draws_alike(&s, &Skin::from_bytes(&a).unwrap());
+            draws_alike(&s, &Skin::from_bytes(&b).unwrap());
+            head_alike(&s, &Skin::from_bytes(&h).unwrap());
+            n += 1;
+            png += bytes.len();
+            one += a.len();
+            two += b.len();
+            head += h.len();
+        }
+        println!(
+            "{n} skins : PNG {png} octets (moyenne {}), compact n° 1 {one} ({}), n° 2 {two} ({}), tête seule {head} ({})",
+            png / n,
+            one / n,
+            two / n,
+            head / n
+        );
     }
 
     /// (v347) « Si y'avait vraiment 4000 joueurs » : les skins des plus proches sont demandés

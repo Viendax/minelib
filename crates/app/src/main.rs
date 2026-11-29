@@ -627,6 +627,8 @@ impl Game {
         // il est le relais, l'a demandé (paramètres avancés).
         minelib_net::netlog::set_share(options.share_netlog == Some(true));
         minelib_relay::set_receive_logs(options.receive_netlogs);
+        // (Dépôt) Le relais tenu par ce PC pose-t-il dehors (`depot_dehors=`).
+        minelib_relay::set_depot_outside(options.depot_outside);
         // (v349) Place des mondes du relais tenu par ce PC (`place_mondes_mo=`).
         minelib_relay::set_world_space(options.world_space_mb as u64 * 1_000_000);
         // (v352) Cartes partagées avec les autres joueurs (`partage_cartes_mo=`, `_ko=`).
@@ -1159,6 +1161,7 @@ impl Game {
             logged_in: accounts.logged_in(),
             friends: &accounts.friends,
             places: &accounts.friend_places,
+            elsewhere: &accounts.friend_elsewhere,
             invites: &accounts.world_invites,
             requests: &accounts.friend_requests,
             invisible: accounts.invisible,
@@ -1988,6 +1991,8 @@ impl Game {
                 }
                 // (v165) Ping avec le relais du monde (construction : montré aux autres).
                 Event::Rtt(ms) => {
+                    // (Réserve du quota TURN : l'aller-retour par le relais se calcule avec.)
+                    account::set_world_rtt(*ms);
                     if let Some(b) = self.session.as_mut().and_then(|s| s.build.as_mut()) {
                         b.set_world_ping(*ms);
                     }
@@ -2063,6 +2068,29 @@ impl Game {
                         ));
                         self.accounts.room(Cmd::Maps);
                     }
+                }
+                // (Dépôt) Réponse à `/fps certifplayer`.
+                Event::CertifPlayer { pseudo, on, total } => {
+                    if let Some(s) = &mut self.session {
+                        s.chat.say(
+                            if *on {
+                                format!(
+                                    "« {pseudo} » peut maintenant certifier les cartes \
+                                     (/fps certif). {total} joueur(s) ont ce droit."
+                                )
+                            } else {
+                                format!(
+                                    "« {pseudo} » ne peut plus certifier les cartes. \
+                                     {total} joueur(s) ont ce droit."
+                                )
+                            },
+                            chat::LIGHT_PURPLE,
+                        );
+                    }
+                }
+                // (Dépôt) Ce compte a-t-il reçu le droit de certifier (demandé à la connexion).
+                Event::CertifRight(ok) => {
+                    cmdhelp::DELEGATE.store(*ok, std::sync::atomic::Ordering::Relaxed);
                 }
                 // (v340) Réponse du relais à `/fps certif`.
                 Event::MapCertified { on, .. } => {
@@ -2331,7 +2359,15 @@ impl Game {
                                     let pending = places.get(i).is_some_and(|w| {
                                         w.kind == minelib_net::proto::FRIEND_PENDING
                                     });
-                                    if pending {
+                                    let elsewhere = self
+                                        .accounts
+                                        .friend_elsewhere
+                                        .get(i)
+                                        .copied()
+                                        .unwrap_or(false);
+                                    if pending && elsewhere {
+                                        format!("{p} (ami sur un autre relais)")
+                                    } else if pending {
                                         format!("{p} (demande envoyée)")
                                     } else if *on {
                                         format!("{p} (en ligne)")
@@ -2510,11 +2546,20 @@ impl Game {
                     .maps
                     .iter()
                     .any(|m| m.sig == sig && m.certified);
-                s.relay_cmds.push(Cmd::MapCertify { sig, on });
+                let cmd = s.certify_cmd(sig, on);
+                s.relay_cmds.push(cmd);
             }
             for cmd in std::mem::take(&mut s.relay_cmds) {
                 // (v340) `/fps certif` : sa réponse aussi est dite (tchat), même en solo.
-                if matches!(cmd, Cmd::MapCertify { .. }) {
+                // (Propriétaire) Aussi par son acte.
+                if matches!(
+                    cmd,
+                    Cmd::MapCertify { .. }
+                        | Cmd::Owner {
+                            act: minelib_net::client::OwnerCmd::Certify { .. },
+                            ..
+                        }
+                ) {
                     self.certif_asked = Some(self.time);
                 }
                 // (v271) `/ami <pseudo>` : sa réponse aussi est dite (tchat et panneau).
