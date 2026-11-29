@@ -6,10 +6,17 @@
 //! - Pendant le jeu : vérification toutes les 10 minutes ; une version trouvée fait
 //!   apparaître le bouton « Mettre à jour » sur l'accueil.
 //!
-//! Remplacement sous Windows : l'exécutable en cours est renommé (`….old`), le nouveau
-//! prend son nom, il est lancé, et l'ancien est effacé au démarrage suivant.
+//! Remplacement sous Windows : l'exécutable en cours est renommé (`….old`, ou `….old1`,
+//! `….old2`… si un `….old` ne s'efface pas), le nouveau prend son nom, il est lancé, et
+//! l'ancien est effacé au démarrage suivant.
+//!
+//! (v386) Une version posée à la place de celle qui tourne (par le lanceur, ou installée à la
+//! main pendant qu'on joue) est proposée telle quelle : « Mettre à jour » relance le jeu
+//! dessus, sans rien télécharger, et une version publiée plus ancienne qu'elle n'est jamais
+//! installée par-dessus.
 //! `MINELIB_NO_UPDATE=1` désactive tout.
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
@@ -58,17 +65,35 @@ pub fn clear_match_lock(root: &std::path::Path) {
 }
 
 /// Numéro de cette version (l'étiquette GitHub est `v` suivi de ce nombre).
-pub const VERSION: u32 = 385;
+pub const VERSION: u32 = 386;
 const REPO: &str = "https://api.github.com/repos/Viendax/minelib/releases";
 const EVERY: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Release {
     pub version: u32,
+    /// Vide : version déjà posée sur le disque à la place de celle qui tourne (`on_disk`).
     pub url: String,
     pub size: u64,
     /// Empreinte SHA-256 publiée avec l'exécutable (fichier `.sha256`), si elle existe.
     pub sha256_url: Option<String>,
+}
+
+impl Release {
+    /// (v386) La version `version`, déjà posée à la place de celle qui tourne : il n'y a qu'à
+    /// relancer le jeu.
+    fn installed(version: u32) -> Self {
+        Self {
+            version,
+            url: String::new(),
+            size: 0,
+            sha256_url: None,
+        }
+    }
+
+    pub fn on_disk(&self) -> bool {
+        self.url.is_empty()
+    }
 }
 
 /// Client HTTPS : certificats du système (Windows), pour passer aussi derrière un
@@ -216,26 +241,118 @@ fn download(r: &Release, done: &AtomicU64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// (v386) Le jeu installé par le lanceur (`minelib.exe`, avec `version.txt` à côté) ? Une
+/// copie gardée à côté (`minelib_v380.exe`) ou un exécutable téléchargé à la main n'en est
+/// pas un : `version.txt` ne parle pas d'eux.
+fn is_installed_game(exe: &Path) -> bool {
+    exe.file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("minelib.exe") || n == "minelib")
+}
+
+/// (v386) Version du jeu installé, d'après `version.txt` (voir `is_installed_game`).
+fn installed_version(exe: &Path) -> Option<u32> {
+    if !is_installed_game(exe) {
+        return None;
+    }
+    std::fs::read_to_string(exe.with_file_name("version.txt"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// (v386) Taille et date de l'exécutable du jeu, notées au lancement : un exécutable posé à
+/// sa place pendant que le jeu tourne les change.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ExeStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+fn exe_stamp(exe: &Path) -> Option<ExeStamp> {
+    let m = std::fs::metadata(exe).ok()?;
+    Some(ExeStamp {
+        len: m.len(),
+        modified: m.modified().ok(),
+    })
+}
+
+/// (v386) Version posée à la place de celle qui tourne, plus récente qu'elle : l'exécutable
+/// du jeu installé a changé depuis le lancement (`started`), et `version.txt` dit plus que
+/// `VERSION`. Rien tant que le fichier n'a pas changé : un `version.txt` en avance sur
+/// l'exécutable lui-même ne fait pas relancer le jeu en boucle.
+fn replaced_by_newer(exe: &Path, started: Option<ExeStamp>) -> Option<u32> {
+    let now = exe_stamp(exe)?;
+    if started.is_none() || Some(now) == started {
+        return None;
+    }
+    installed_version(exe).filter(|&v| v > VERSION)
+}
+
+/// (v386) Que proposer, d'après GitHub et ce qui est posé sur le disque (`on_disk`, voir
+/// `replaced_by_newer`) : une version publiée plus récente que tout, sinon la version posée
+/// sur le disque (relancer, rien à télécharger). Jamais une version publiée plus ancienne
+/// que celle posée sur le disque : elle la remplacerait.
+fn offer(latest: Result<Latest>, on_disk: Option<u32>) -> Msg {
+    match (latest, on_disk) {
+        (Ok(Latest::Newer(r)), Some(v)) if r.version > v => Msg::Found(r),
+        (_, Some(v)) => Msg::Found(Release::installed(v)),
+        (Ok(Latest::Newer(r)), None) => Msg::Found(r),
+        (Ok(Latest::UpToDate), None) => Msg::UpToDate,
+        (Ok(Latest::NoRelease), None) => Msg::NoRelease,
+        (Err(e), None) => Msg::Failed(format!("{e:#}")),
+    }
+}
+
+/// (v386) Où mettre de côté l'exécutable en cours : `….old`, ou, s'il ne s'efface pas,
+/// `….old1`, `….old2`… Un `….old` ne s'efface pas quand une version d'avant tourne encore
+/// dessus : mise de côté pendant qu'elle tournait (version posée à sa place par le lanceur ou
+/// à la main), elle n'a pas été fermée depuis. Avant, la mise à jour s'arrêtait là (« mise de
+/// côté de l'ancienne version : accès refusé », 29 novembre).
+fn aside_name(exe: &Path) -> PathBuf {
+    for i in 0..10 {
+        let p = old_name(exe, i);
+        let _ = std::fs::remove_file(&p);
+        if std::fs::symlink_metadata(&p).is_err() {
+            return p;
+        }
+    }
+    exe.with_extension(format!("old{}", unix_now()))
+}
+
+/// `….old` (0), `….old1`, `….old2`…
+fn old_name(exe: &Path, i: u32) -> PathBuf {
+    if i == 0 {
+        exe.with_extension("old")
+    } else {
+        exe.with_extension(format!("old{i}"))
+    }
+}
+
 /// Remplace l'exécutable en cours par `bytes` et lance la nouvelle version.
 fn install_and_restart(bytes: &[u8], version: u32) -> Result<()> {
     let exe = std::env::current_exe()?;
     let new = exe.with_extension("new");
-    let old = exe.with_extension("old");
     std::fs::write(&new, bytes).context("écriture de la nouvelle version")?;
-    let _ = std::fs::remove_file(&old);
+    let old = aside_name(&exe);
     std::fs::rename(&exe, &old).context("mise de côté de l'ancienne version")?;
     if let Err(e) = std::fs::rename(&new, &exe) {
         let _ = std::fs::rename(&old, &exe);
         return Err(e).context("mise en place de la nouvelle version");
     }
-    // Jeu installé par le lanceur : il lit la version dans `version.txt`, à côté.
-    if let Some(v) = exe
-        .parent()
-        .map(|d| d.join("version.txt"))
-        .filter(|v| v.exists())
+    // Jeu installé par le lanceur : il lit la version dans `version.txt`, à côté. (v386) Pas
+    // pour une copie gardée à côté : `version.txt` ne parle pas d'elle.
+    if let Some(v) = Some(exe.with_file_name("version.txt"))
+        .filter(|v| is_installed_game(&exe) && v.exists())
     {
         let _ = std::fs::write(v, version.to_string());
     }
+    restart()
+}
+
+/// Lance l'exécutable du jeu (la version qui vient d'être posée) et ferme celui-ci.
+fn restart() -> Result<()> {
+    let exe = std::env::current_exe()?;
     let args: Vec<String> = std::env::args().skip(1).collect();
     // (v344) La nouvelle version prend la place de celle-ci : elle doit pouvoir prendre le
     // verrou du jeu (`hold_instance_lock`).
@@ -280,12 +397,19 @@ pub fn release_instance_lock() {
     INSTANCE_LOCK.lock().unwrap().take();
 }
 
-/// Efface l'ancienne version laissée par une mise à jour.
+/// Efface l'ancienne version laissée par une mise à jour (`….old`, `….old1`… : voir
+/// `aside_name`) et un téléchargement resté en plan (`….new`).
 pub fn cleanup() {
     if let Ok(exe) = std::env::current_exe() {
-        let _ = std::fs::remove_file(exe.with_extension("old"));
-        let _ = std::fs::remove_file(exe.with_extension("new"));
+        cleanup_beside(&exe);
     }
+}
+
+fn cleanup_beside(exe: &Path) {
+    for i in 0..10 {
+        let _ = std::fs::remove_file(old_name(exe, i));
+    }
+    let _ = std::fs::remove_file(exe.with_extension("new"));
 }
 
 /// L'exécutable en cours est-il celui publié pour cette version ? Une vérification
@@ -351,7 +475,10 @@ pub struct Updater {
     /// Partie FPS en ligne en cours dans cette version : pas de mise à jour avant sa fin.
     pub hold: Option<u32>,
     /// (v344) Téléchargée, installée dans un instant : le temps d'afficher ce qui se passe.
+    /// (v386) Sans octets : version déjà posée sur le disque, le jeu n'a qu'à redémarrer.
     installing: Option<(Vec<u8>, u32, Instant)>,
+    /// (v386) L'exécutable du jeu au lancement (voir `replaced_by_newer`).
+    started: Option<ExeStamp>,
 }
 
 /// (v344) Le message du redémarrage reste affiché ce temps avant que la fenêtre se ferme.
@@ -389,6 +516,7 @@ impl Updater {
         // Le lanceur met le jeu à jour avant de le lancer ; ensuite, comme sans lanceur, le
         // jeu vérifie toutes les 10 minutes et propose « Mettre à jour » sur l'accueil.
         let enabled = cfg!(windows) && std::env::var_os("MINELIB_NO_UPDATE").is_none();
+        let started = std::env::current_exe().ok().and_then(|e| exe_stamp(&e));
         let mut integrity_rx = None;
         if enabled {
             cleanup();
@@ -425,6 +553,7 @@ impl Updater {
             integrity: Integrity::Unknown,
             hold: None,
             installing: None,
+            started,
         }
     }
 
@@ -449,8 +578,15 @@ impl Updater {
             .is_some_and(|(_, _, t)| t.elapsed().as_secs_f32() >= RESTART_SAY_S)
         {
             if let Some((bytes, version, _)) = self.installing.take() {
-                if let Err(e) = install_and_restart(&bytes, version) {
+                let done = if bytes.is_empty() {
+                    restart()
+                } else {
+                    install_and_restart(&bytes, version)
+                };
+                if let Err(e) = done {
                     self.downloading = false;
+                    // (v386) Dit aussi dans le journal (avant : à l'écran seulement).
+                    log::warn!("mise à jour vers la version {version} impossible : {e:#}");
                     self.status = Some(format!("Mise à jour impossible : {e:#}"));
                 }
             }
@@ -466,11 +602,12 @@ impl Updater {
         }
         if self.rx.is_none() && !self.downloading && Instant::now() >= self.next_check {
             self.next_check = Instant::now() + EVERY;
-            self.spawn(|| match fetch_latest() {
-                Ok(Latest::Newer(r)) => Msg::Found(r),
-                Ok(Latest::UpToDate) => Msg::UpToDate,
-                Ok(Latest::NoRelease) => Msg::NoRelease,
-                Err(e) => Msg::Failed(format!("{e:#}")),
+            let started = self.started;
+            self.spawn(move || {
+                let on_disk = std::env::current_exe()
+                    .ok()
+                    .and_then(|exe| replaced_by_newer(&exe, started));
+                offer(fetch_latest(), on_disk)
             });
         }
         let Some(rx) = &self.rx else { return };
@@ -478,7 +615,14 @@ impl Updater {
         self.rx = None;
         match msg {
             Msg::Found(r) => {
-                log::info!("version {} disponible (ici {VERSION})", r.version);
+                if r.on_disk() {
+                    log::info!(
+                        "version {} posée à la place de celle-ci (ici {VERSION}) : à relancer",
+                        r.version
+                    );
+                } else {
+                    log::info!("version {} disponible (ici {VERSION})", r.version);
+                }
                 self.available = Some(r);
                 if fresh && self.hold.is_none() {
                     self.start();
@@ -498,6 +642,7 @@ impl Updater {
             // (v344) Installée un peu après : le message du redémarrage a le temps d'être vu.
             Msg::Downloaded(bytes) => {
                 let version = self.available.as_ref().map_or(VERSION, |r| r.version);
+                log::info!("version {version} téléchargée et vérifiée : installation");
                 self.status = Some(restart_note(version));
                 self.installing = Some((bytes, version, Instant::now()));
             }
@@ -531,6 +676,13 @@ impl Updater {
             return;
         }
         self.downloading = true;
+        // (v386) Déjà posée sur le disque : rien à télécharger, le jeu redémarre dessus.
+        if r.on_disk() {
+            log::info!("redémarrage sur la version {} posée sur le disque", r.version);
+            self.status = Some(restart_note(r.version));
+            self.installing = Some((Vec::new(), r.version, Instant::now()));
+            return;
+        }
         self.done.store(0, Ordering::Relaxed);
         self.status = Some(format!("Mise à jour vers la version {}…", r.version));
         let done = self.done.clone();
@@ -553,6 +705,10 @@ impl Updater {
             );
         }
         let (state, color) = match (&self.available, self.check) {
+            (Some(r), _) if r.on_disk() => (
+                format!("version {} installée : relance le jeu", r.version),
+                ORANGE,
+            ),
             (Some(r), _) => (
                 format!("mise à jour disponible : version {}", r.version),
                 ORANGE,
@@ -603,11 +759,111 @@ mod tests {
         assert!(note.contains("345") && note.contains("ne le relance pas"));
         assert!((1.0..=4.0).contains(&RESTART_SAY_S));
         let src = include_str!("update.rs");
+        let restart = &src[src.find("fn restart(").unwrap()..];
+        let restart = &restart[..restart.find("\n}\n").unwrap()];
+        assert!(
+            restart.find("release_instance_lock()").unwrap() < restart.find(".spawn()").unwrap()
+        );
         let install = &src[src.find("fn install_and_restart(").unwrap()..];
         let install = &install[..install.find("\n}\n").unwrap()];
-        assert!(
-            install.find("release_instance_lock()").unwrap() < install.find(".spawn()").unwrap()
-        );
+        assert!(install.trim_end().ends_with("restart()"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (v386) « Une erreur pendant la dernière mise à jour du jeu par le jeu » (Viendax, 29
+    /// novembre). Le jeu ouvert (v380) tournait sur un `minelib.old` : son exécutable avait été
+    /// mis de côté pendant qu'il tournait, une version plus récente (v384) posée à sa place.
+    /// « Mettre à jour (v382) » (GitHub) n'a pas pu mettre de côté `minelib.exe` sur ce
+    /// `minelib.old` qui ne s'effaçait pas ; et sans cette erreur, la v382 aurait remplacé la
+    /// v384. Maintenant : un autre nom quand `….old` ne s'efface pas, et une version posée à la
+    /// place de celle qui tourne est proposée telle quelle (relancer), jamais remplacée par une
+    /// version publiée plus ancienne.
+    #[test]
+    fn an_update_never_stops_on_an_old_file_nor_replaces_a_newer_version() {
+        let dir = std::env::temp_dir().join(format!("minelib-maj-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("minelib.exe");
+        std::fs::write(&exe, b"MZ celle qui tourne").unwrap();
+
+        // Mise de côté : `minelib.old`, ou le premier nom libre quand il ne s'efface pas (ici
+        // des dossiers ; sous Windows, une version qui tourne encore sur le fichier).
+        assert_eq!(aside_name(&exe), dir.join("minelib.old"));
+        std::fs::write(dir.join("minelib.old"), b"x").unwrap();
+        assert_eq!(aside_name(&exe), dir.join("minelib.old"), "un fichier qui s'efface");
+        assert!(!dir.join("minelib.old").exists());
+        std::fs::create_dir(dir.join("minelib.old")).unwrap();
+        std::fs::create_dir(dir.join("minelib.old1")).unwrap();
+        assert_eq!(aside_name(&exe), dir.join("minelib.old2"));
+        // Au lancement suivant, tout ce qui reste est effacé.
+        for n in ["minelib.old3", "minelib.old9", "minelib.new"] {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+        cleanup_beside(&exe);
+        for n in ["minelib.old3", "minelib.old9", "minelib.new"] {
+            assert!(!dir.join(n).exists(), "{n}");
+        }
+        assert!(exe.exists());
+
+        // La version du jeu installé (`version.txt`) ; pas pour une copie gardée à côté.
+        std::fs::write(dir.join("version.txt"), format!("{}\n", VERSION + 2)).unwrap();
+        assert_eq!(installed_version(&exe), Some(VERSION + 2));
+        assert_eq!(installed_version(&dir.join("minelib_v380.exe")), None);
+        // Rien tant que l'exécutable n'a pas changé depuis le lancement (pas de relance en
+        // boucle sur un `version.txt` en avance) ; posé à sa place pendant qu'il tourne : sa
+        // version, si elle est plus récente.
+        let started = exe_stamp(&exe);
+        assert_eq!(replaced_by_newer(&exe, started), None);
+        assert_eq!(replaced_by_newer(&exe, None), None);
+        std::fs::write(&exe, b"MZ la version posee a sa place").unwrap();
+        assert_eq!(replaced_by_newer(&exe, started), Some(VERSION + 2));
+        std::fs::write(dir.join("version.txt"), VERSION.to_string()).unwrap();
+        assert_eq!(replaced_by_newer(&exe, started), None, "pas plus récente");
+
+        // Que proposer.
+        let rel = |v: u32| Release {
+            version: v,
+            url: format!("https://x/minelib_v{v}.exe"),
+            size: 1,
+            sha256_url: None,
+        };
+        let found = |m: Msg| match m {
+            Msg::Found(r) => Some(r),
+            _ => None,
+        };
+        let posed = Some(VERSION + 2);
+        // Publiée, mais plus ancienne que celle posée sur le disque : relancer, rien à
+        // télécharger.
+        let r = found(offer(Ok(Latest::Newer(rel(VERSION + 1))), posed)).unwrap();
+        assert!(r.on_disk() && r.version == VERSION + 2);
+        let r = found(offer(Ok(Latest::Newer(rel(VERSION + 2))), posed)).unwrap();
+        assert!(r.on_disk());
+        // Plus récente que tout : téléchargée.
+        let r = found(offer(Ok(Latest::Newer(rel(VERSION + 3))), posed)).unwrap();
+        assert!(!r.on_disk() && r.version == VERSION + 3);
+        // GitHub injoignable, à jour ou sans version publiée : celle posée sur le disque.
+        for latest in [Err(anyhow!("injoignable")), Ok(Latest::UpToDate), Ok(Latest::NoRelease)] {
+            assert!(found(offer(latest, posed)).is_some_and(|r| r.on_disk()));
+        }
+        // Rien de posé : comme avant.
+        assert!(matches!(offer(Ok(Latest::UpToDate), None), Msg::UpToDate));
+        assert!(matches!(offer(Ok(Latest::NoRelease), None), Msg::NoRelease));
+        assert!(matches!(offer(Err(anyhow!("injoignable")), None), Msg::Failed(_)));
+        assert!(found(offer(Ok(Latest::Newer(rel(VERSION + 1))), None))
+            .is_some_and(|r| !r.on_disk()));
+
+        // « Mettre à jour » sur une version posée sur le disque : redémarrer dessus, sans rien
+        // télécharger.
+        let mut u = Updater::new();
+        u.available = Some(Release::installed(VERSION + 2));
+        assert!(u.line().0.contains(&format!("version {} installée", VERSION + 2)));
+        u.start();
+        assert!(u.busy() && u.rx.is_none(), "rien à télécharger");
+        assert!(u
+            .installing
+            .as_ref()
+            .is_some_and(|(b, v, _)| b.is_empty() && *v == VERSION + 2));
+        assert!(u.status.as_deref().is_some_and(|s| s.contains("redémarre")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
