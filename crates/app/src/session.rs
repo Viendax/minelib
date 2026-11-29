@@ -477,11 +477,21 @@ const BREAK_S: f32 = 0.5;
 /// jeu n'a pas fini d'être chargé : ça ne doit pas être possible ; corrige, note-le bien dans
 /// le projet, fais en sorte que dans le code on ne puisse pas changer ça »). Avant, on entrait
 /// une fois affichés les chunks à 4 chunks de soi (le reste de la distance de rendu
-/// apparaissait sous ses yeux), et de force au bout de 30 s. Maintenant : **toute** la
-/// distance de rendu, aucune sortie au bout d'un temps, une seule porte (`loading_done`,
-/// appelée par `check_loaded`, le seul endroit qui ferme l'écran de chargement). Les essais
+/// apparaissait sous ses yeux), et de force au bout de 30 s. Maintenant : aucune sortie au
+/// bout d'un temps, une seule porte (`loading_done`, appelée par `check_loaded`, le seul
+/// endroit qui ferme l'écran de chargement). Les essais
 /// `nothing_is_entered_before_everything_is_loaded` échouent si cela change.
+///
+/// (v415) **Les chunks : ceux à `LOAD_RADIUS` (8) chunks autour de soi**, plus toute la
+/// distance de rendu (v283 à v414). Viendax, 29 novembre, 23 h 25 : « tu peux connecter le
+/// joueur s'il a tout chargé et 8 chunks autour de lui ». Tout le reste est toujours attendu
+/// (les shaders, la météo du serveur en ligne) ; le reste de la distance de rendu arrive
+/// pendant qu'on joue.
 const LOAD_MIN_S: f32 = 0.5;
+
+/// (v415) Chunks autour de soi qui doivent être affichés pour entrer dans le monde (voir
+/// `LOAD_MIN_S`) : 8 de part et d'autre (moins si la distance de rendu est plus courte).
+const LOAD_RADIUS: i32 = 8;
 
 /// (v343) Chunks de part et d'autre d'une arrivée (téléporté, réapparu) qui doivent déjà être
 /// affichés pour continuer à jouer sans écran de chargement (le reste de la distance de rendu
@@ -537,7 +547,7 @@ impl Loading {
 pub struct LoadingView {
     /// Part de la barre (0 à 1).
     pub bar: f32,
-    /// Chunks affichés, et combien il en faut (toute la distance de rendu).
+    /// Chunks affichés, et combien il en faut ((v415) à `LOAD_RADIUS` chunks autour de soi).
     pub chunks: (usize, usize),
     /// Shaders : part prête, en pour cent (100 : prêts ; 99 au plus avant).
     pub shaders: u32,
@@ -591,9 +601,10 @@ fn load_bar(elapsed: f32, left: f32) -> f32 {
     (e / (e + left.max(0.0)).max(1e-3)).min(0.99)
 }
 
-/// (v283) La seule porte d'entrée dans le monde (voir `LOAD_MIN_S`) : chaque chunk de toute la
-/// distance de rendu affiché (maillé et envoyé à la carte graphique ; un chunk vide ou refusé
-/// faute de mémoire vidéo compte aussi), les shaders du monde prêts (et ceux des lumières dans
+/// (v283) La seule porte d'entrée dans le monde (voir `LOAD_MIN_S`) : chaque chunk à
+/// `LOAD_RADIUS` chunks autour de soi affiché ((v415) avant : toute la distance de rendu ;
+/// maillé et envoyé à la carte graphique ; un chunk vide ou refusé faute de mémoire vidéo
+/// compte aussi), les shaders du monde prêts (et ceux des lumières dans
 /// un monde qui en a), en ligne la météo du serveur arrivée (`weather`), et l'écran montré au
 /// moins `LOAD_MIN_S`. Aucune condition de
 /// temps ne l'ouvre : un monde qui ne se charge pas garde son écran (Échap reste possible).
@@ -8769,8 +8780,9 @@ impl Session {
         }
         if let Some(l) = &mut self.loading {
             let p = self.player.pos;
-            // (v283) Toute la distance de rendu (avant : 4 chunks autour de soi).
-            l.shown = self.streamer.shown_within(p.x, p.z, self.streamer.radius);
+            // (v415) Les chunks à `LOAD_RADIUS` chunks autour de soi (v283 à v414 : toute la
+            // distance de rendu ; avant : 4 chunks autour de soi).
+            l.shown = self.streamer.shown_within(p.x, p.z, LOAD_RADIUS);
             l.shaders = renderer.world_ready() && (!lights || renderer.dyn_lights_ready());
             // (v247) « On ne doit pas pouvoir rejoindre tant que tout n'est pas chargé (il y
             // avait un orage et les nuages étaient mal chargés) » : en ligne, aussi la météo du
@@ -8790,7 +8802,7 @@ impl Session {
             l.bar = l.bar.max(load_bar(elapsed, left));
             if loading_done(l, weather) {
                 log::info!(
-                    "monde chargé en {:.1} s ({} chunks affichés : toute la distance de rendu)",
+                    "monde chargé en {:.1} s ({} chunks affichés à {LOAD_RADIUS} chunks autour)",
                     l.since.elapsed().as_secs_f32(),
                     l.shown.1
                 );
@@ -17925,11 +17937,12 @@ mod loading_tests {
 
     /// (v283) RÈGLE DE VIENDAX : « je suis encore en jeu alors que le jeu n'a pas fini d'être
     /// chargé : ça ne doit pas être possible ; fais en sorte que dans le code on ne puisse pas
-    /// changer ça ». On n'entre qu'une fois chaque chunk de toute la distance de rendu affiché,
-    /// les shaders prêts et (en ligne) la météo du serveur arrivée, même une heure après ; et
-    /// le code n'a qu'une porte : si quelqu'un ajoute une sortie au bout d'un temps, ferme
-    /// l'écran de chargement ailleurs ou ne compte qu'une partie de la distance de rendu, cet
-    /// essai échoue.
+    /// changer ça ». On n'entre qu'une fois chaque chunk à `LOAD_RADIUS` (8) chunks autour de
+    /// soi affiché ((v415) « tu peux connecter le joueur s'il a tout chargé et 8 chunks autour
+    /// de lui » ; avant : toute la distance de rendu), les shaders prêts et (en ligne) la météo
+    /// du serveur arrivée, même une heure après ; et le code n'a qu'une porte : si quelqu'un
+    /// ajoute une sortie au bout d'un temps, ferme l'écran de chargement ailleurs ou compte
+    /// moins de chunks, cet essai échoue.
     #[test]
     fn nothing_is_entered_before_everything_is_loaded() {
         let long_ago = std::time::Instant::now() - std::time::Duration::from_secs(3600);
@@ -17960,7 +17973,8 @@ mod loading_tests {
         let check = &src[src.find("fn check_loaded(").unwrap()..];
         let check = &check[..check.find("\n    }\n").unwrap()];
         assert!(check.contains(close) && check.contains("loading_done(l, weather)"));
-        assert!(check.contains("shown_within(p.x, p.z, self.streamer.radius)"));
+        assert!(check.contains("shown_within(p.x, p.z, LOAD_RADIUS)"));
+        assert_eq!(LOAD_RADIUS, 8, "« tout chargé et 8 chunks autour de lui »");
         let gate = &src[src.find("fn loading_done(").unwrap()..];
         let gate = &gate[..gate.find("\n}\n").unwrap()];
         assert!(!gate.contains("||"), "une autre façon d'entrer : {gate}");
