@@ -68,13 +68,18 @@ pub const LYRE_REACH: f32 = 40.0;
 /// Demi-largeur (blocs) du faisceau d'une lyre, d'un rayon de laser (un trait fin : de loin,
 /// le rendu lui garde quelques pixels).
 const LYRE_HALF: f32 = 0.2;
-const LASER_HALF: f32 = 0.014;
+/// (v418) 0,03 (0,014 avant) : « le laser n'a toujours pas de rayon visible sur tout son
+/// parcours » (Viendax, 29 novembre, 23 h 50). Rendu de sa scène : à 0,014 et 0,3, des fils à
+/// peine visibles ; à 0,03 et 0,6 (`LASER_LIGHT`), un trait léger qu'on suit jusqu'au point
+/// touché, sans devenir un tube.
+const LASER_HALF: f32 = 0.03;
 /// (v412) Force du trait d'un rayon de laser, en part de sa force (de 0,6 à 1 selon la
 /// musique), la même de sa fenêtre au point touché. « Garder le trait, en plus léger : moins
 /// opaque, comme de la lumière dans la fumée, de la même force du laser jusqu'au point
 /// touché » (Viendax, 29 novembre, 23 h 06). Avant : sa force à la fenêtre, les trois quarts
-/// au bout, un trait vif (son cœur blanchi, au-dessus de 1 : plein, comme un tube).
-const LASER_LIGHT: f32 = 0.3;
+/// au bout, un trait vif (son cœur blanchi, au-dessus de 1 : plein, comme un tube). (v418) 0,6
+/// (0,3 avant), avec un trait deux fois plus large (`LASER_HALF`).
+const LASER_LIGHT: f32 = 0.6;
 /// (v416) Intensité d'un laser réglée sur sa page (`LaserSettings`) : de 0 à 3 (300 %), 1 par
 /// défaut (ses traits et ses taches de la v412).
 pub const LASER_INTENSITY_MAX: f32 = 3.0;
@@ -2926,8 +2931,9 @@ mod tests {
                         assert!((a - f.center()).abs().max_element() < 0.5);
                         let d = (b - a).normalize();
                         assert!(d.dot(front) > 0.5, "programme {preset}, sens {yaw} : {d}");
-                        // (v412) Léger, de la même force jusqu'au point touché.
-                        assert!(r.width_a <= 0.02 && r.force_a == r.force_b);
+                        // (v412) Léger, de la même force jusqu'au point touché. (v418) Un trait
+                        // fin d'un vingtième de bloc au plus (0,03 de demi-largeur), pas un tube.
+                        assert!(r.width_a <= 0.03 + 1e-6 && r.width_a > 0.02 && r.force_a == r.force_b);
                         assert!(r.force_a >= 0.6 * LASER_LIGHT - 1e-6 && r.force_a <= LASER_LIGHT + 1e-6);
                         // Jamais sous le sol (plein, à y = 11), ni plus long que sa portée.
                         assert!(b.y > 10.95 && a.distance(b) <= LASER_REACH + 0.01, "{b}");

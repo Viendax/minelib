@@ -2459,6 +2459,17 @@ fn lying_wall_table() -> &'static (Vec<Option<(u8, BlockId)>>, HashMap<(BlockId,
 /// travers. Leur texture y est celle du muret de pierre (comme les piles de tapis, `rt_stand_in`).
 pub const LYING_WALL_RT: [&str; 2] = ["reserved31", "barrier"];
 
+/// (v418) Cases de la palette du raytracing des poutres de scène (debout, couchées le long de
+/// X, de Z) : celles de trois lumières invisibles des cartes (jamais dans la grille, comme
+/// `LYING_WALL_RT`). La palette y met la forme et la texture du muret de pierre (les reflets
+/// voient la poutre comme avant), plus un bit qui dit aux ombres des lumières de la traverser
+/// (`minelib_render::rt::RT_NO_SHADOW`) : son treillis laisse passer la lumière. Viendax,
+/// 30 novembre, 0 h 03 : « il y a des projecteurs où la lumière au sol affiche une ombre alors
+/// qu'il n'y en a pas » (des lyres suspendues sous une poutre : le muret plein qui la
+/// remplaçait cachait une part de leur faisceau). Pour toutes les lumières, pas seulement les
+/// lyres (« le même code qu'un projecteur classique »).
+pub const TRUSS_RT: [&str; 3] = ["light:4", "light:8", "light:12"];
+
 /// (v283) Sortes de tapis : les 16 teintures (`DYES`), puis la mousse et la mousse pâle. Leur
 /// numéro sert de couleur aux couches d'une pile (`Layers::Carpet`, `World::carpet_layers`).
 pub const CARPET_KINDS: [&str; 18] = [
@@ -2601,6 +2612,11 @@ pub fn rt_stand_in(id: BlockId) -> BlockId {
     // (v377) Une machine de soirée (dessinée à part, sa tête tourne) : rien dans la grille.
     if is_machine(id) {
         return BlockId::AIR;
+    }
+    // (v418) Poutre de scène : la case de la palette réservée à sa forme (`TRUSS_RT`).
+    if is_truss(id) {
+        let k = lying_wall_axis(id).map_or(0, usize::from);
+        return registry().by_key(TRUSS_RT[k]).unwrap_or(BlockId::AIR);
     }
     // (v368) Muret couché : la case de la palette réservée à sa forme.
     if let Some(axis) = lying_wall_axis(id) {
@@ -5210,6 +5226,13 @@ mod count_tests {
                 "{} sans bloc pour le raytracing",
                 reg.defs[i].key
             );
+            // (v418) Poutres de scène : leur case réservée (la palette y met leur forme et dit
+            // aux ombres de les traverser).
+            if super::is_truss(id) {
+                let k = super::lying_wall_axis(id).map_or(0, usize::from);
+                assert_eq!(s.def().key, super::TRUSS_RT[k], "{}", reg.defs[i].key);
+                continue;
+            }
             // (v368) Murets couchés : leur case réservée (la palette y met leur forme, voir
             // `minelib_render::rt`).
             if let Some(axis) = super::lying_wall_axis(id) {

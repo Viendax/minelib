@@ -167,6 +167,11 @@ const VL_EPI_LIGHTS: usize = 16;
 /// (v251) Demi-longueur la plus grande de ce lissage (pixels des rayons) : 8, soit 32 pixels de
 /// l'image au quart de la résolution.
 const VL_EPI_HALF: f32 = 8.0;
+/// (v418) Au-delà de `VL_EXT_SEEN / densité` blocs d'une lumière, ses rayons ne se voient plus :
+/// l'absorption de la marche (Beer-Lambert, `exp(−densité × distance)` depuis la lumière, puis
+/// jusqu'à l'œil) n'en laisse pas 2 %. Pour le choix de la lumière du lissage, sa portée s'arrête
+/// là (`vl_epi_lights`) : 80 blocs à la densité de 0,05 (rien ne change en deçà), 8 à 0,5.
+const VL_EXT_SEEN: f32 = 4.0;
 
 /// (v251) Les lumières posées à rayons les plus fortes vues de `eye`, pour la reprise : (position
 /// depuis la caméra et portée ; force, et (v406) pour un projecteur son axe plié en deux nombres
@@ -194,7 +199,15 @@ fn vl_epi_lights(lights: &[DynLight], eye: Vec3) -> Vec<([f32; 4], [f32; 4])> {
                     cone = [ox, oy, half.cos()];
                 }
             }
-            let range = l.range.max(0.1);
+            // (v418) Pas plus loin que là où ses rayons se voient (`VL_EXT_SEEN`) : une lyre très
+            // dense (densité 0,5, force 5, intensité 20) guidait le lissage dans tout son cône,
+            // jusqu'à 73 blocs, alors que ses rayons s'y éteignent en quelques blocs ; le
+            // faisceau d'une voisine qui y passait était lissé le long de ses droites, en travers
+            // de ses bords (« ça bave »).
+            let range = l
+                .range
+                .max(0.1)
+                .min(VL_EXT_SEEN / l.density.clamp(0.0005, 2.0));
             let gap = (rel.length() - range).max(0.0);
             let rank = strength * range * range / (1.0 + gap * gap);
             ([rel.x, rel.y, rel.z, range], [strength, cone[0], cone[1], cone[2]], rank)
@@ -1110,9 +1123,61 @@ fn dense_wanted(was: bool, calm: &mut u32, need: u32, roomy: u32) -> bool {
 
 /// (v378) La lumière `l` attend-elle sa carte d'ombre pour s'allumer (`DynLight::wait_for_map`) ?
 /// `block_maps` : les cartes se calculent (la grille de blocs est là) ; `tile` : la sienne est
-/// prête.
+/// prête. (v418) Toute lumière posée aussi (pas portée par un joueur) : une lyre qui se rallume
+/// derrière une trentaine de taches de laser, au-delà du budget des premières cartes, éclairait
+/// une image ou plus à travers les blocs. Sa carte est presque toujours faite à l'image même
+/// (`bake_lists`) ; sinon elle attend, éteinte. Une lumière portée (lampe torche) reste allumée.
 fn waits_for_map(l: &DynLight, block_maps: bool, tile: Option<u32>) -> bool {
-    l.wait_for_map && block_maps && tile.is_none()
+    (l.wait_for_map || l.owner == 0) && block_maps && tile.is_none()
+}
+
+/// (v418) Les cartes d'ombre à faire sans attendre (renvoyées), retirées des premières cartes
+/// (`first`) et de celles à refaire (`again`, indices dans `lights`) :
+///
+/// - (v202, v217) celles des lumières portées (torche tenue, lampe torche) : elles bougent à
+///   chaque image, leur carte doit suivre ;
+/// - celles des lumières posées qui ont bougé depuis leur carte (faite pour une autre place ou
+///   une autre direction) : une lyre qui tourne la tête, la tache d'un laser, une lumière
+///   qu'on déplace dans l'éditeur. Viendax, 30 novembre : « il y a des projecteurs où la
+///   lumière au sol affiche une ombre alors qu'il n'y en a pas » ; « le problème de
+///   continuité de la lumière de la pointe au sol ». Dans le budget des cartes à refaire
+///   (15 cases par image), sa scène (10 lyres, une trentaine de taches de laser) gardait à
+///   chaque image 23 à 34 cartes faites pour une autre direction, dont celles de 6 à 9 lyres
+///   sur 10 : leur ombre tombait ailleurs et leur faisceau s'arrêtait en route.
+///
+/// Les portées d'abord, puis les plus grandes : si la limite des calculs d'une image
+/// (`MAX_JOBS`) est atteinte, ce sont les petites (les taches de laser) qui attendent. Le
+/// budget ne compte plus que pour les cartes refaites après un changement de blocs (des
+/// dizaines de torches d'un coup) et les premières.
+fn bake_lists(
+    lights: &[DynLight],
+    cache: &ShadowCache,
+    first: &mut Vec<usize>,
+    again: &mut Vec<usize>,
+) -> Vec<usize> {
+    let mut now = vec![false; lights.len()];
+    for &i in first.iter().chain(again.iter()) {
+        let moved = cache
+            .slots
+            .get(&lights[i].id)
+            .is_some_and(|s| s.baked && !s.current());
+        now[i] = lights[i].owner != 0 || moved;
+    }
+    let mut urgent: Vec<usize> = first
+        .iter()
+        .chain(again.iter())
+        .copied()
+        .filter(|&i| now[i])
+        .collect();
+    urgent.sort_by(|&a, &b| {
+        let (la, lb) = (&lights[a], &lights[b]);
+        (la.owner == 0)
+            .cmp(&(lb.owner == 0))
+            .then(lb.range.total_cmp(&la.range))
+    });
+    first.retain(|&i| !now[i]);
+    again.retain(|&i| !now[i]);
+    urgent
 }
 
 /// Une lumière dans le format du shader. `tile` : première case d'ombre prête (sinon pas
@@ -3562,21 +3627,9 @@ impl DynGpu {
             }
         }
         self.cache.sweep(frame, 120);
-        // (v202) Les lumières portées (torche tenue, lampe torche) d'abord : elles bougent à
-        // chaque image, leur carte doit suivre. Derrière des torches à refaire (blocs changés,
-        // grille de blocs déplacée), elles attendaient leur tour et leurs ombres sautaient.
-        again.sort_by_key(|&i| self.lights[i].owner == 0);
-        // (v217) Et avant tout le reste, sans limite : une lumière portée dont la carte est à
-        // faire ou à refaire (derrière les premiers calculs d'autres lumières, elle pouvait
-        // garder sa carte d'avant une image ou plus : l'ombre de ce qu'elle éclairait avant).
-        let carried: Vec<usize> = first
-            .iter()
-            .chain(again.iter())
-            .copied()
-            .filter(|&i| self.lights[i].owner != 0)
-            .collect();
-        first.retain(|&i| self.lights[i].owner == 0);
-        again.retain(|&i| self.lights[i].owner == 0);
+        // (v202, v217, v418) Avant tout le reste et sans limite : les lumières portées et
+        // celles qui ont bougé depuis leur carte (`bake_lists`).
+        let carried = bake_lists(&self.lights, &self.cache, &mut first, &mut again);
         // 2. Cases à calculer : premiers calculs d'abord (jusqu'à 4 fois le budget), puis les
         // cartes périmées dans la limite du budget (au moins une lumière par image).
         // (v378) Le budget compte en cases de la qualité : quatre cases deux fois plus
@@ -4782,6 +4835,146 @@ mod tests {
     /// du long, au milieu et près des bords ; sur sa pointe et autour, toujours elle ; là où elle
     /// passe dans le faisceau, large et plus fort, d'une autre lyre, encore elle ; loin de tout
     /// faisceau, comme avant.
+    /// (v418) « Le projecteur à droite : le problème de continuité de la lumière de la pointe au
+    /// sol […], et ça bave aussi » (Viendax, 30 novembre, 0 h 25). Sa lyre la plus dense (densité
+    /// 0,5, force 5, intensité 20, 23°, portée 73,5) guidait le lissage dans tout son cône, alors
+    /// que ses rayons s'éteignent à quelques blocs d'elle (`VL_EXT_SEEN`) : le faisceau d'une
+    /// autre lyre qui y passait était lissé le long de ses droites à elle, en travers de ses
+    /// bords. Ses dix lyres (réglages du 30 novembre) dans 400 poses au hasard, vues de quatre
+    /// places devant la scène, le long des faisceaux des neuf autres : la lyre dense guidait pour
+    /// 12 % des points, maintenant 2 % ; chaque faisceau est guidé par sa propre lyre pour 83 %
+    /// des points au lieu de 74 %. Près d'elle, dans ses rayons, c'est toujours elle.
+    #[test]
+    fn a_dense_beam_only_guides_the_smoothing_where_its_rays_are_seen() {
+        // (x, z, angle, intensité, force des rayons, densité, portée) : son `machines.txt`.
+        let rows: [(f32, f32, f32, f32, f32, f32, f32); 10] = [
+            (-83.0, -53.0, 11.0, 6.0, 1.0, 0.05, 40.0),
+            (-83.0, -57.0, 30.0, 6.0, 5.0, 0.05, 40.0),
+            (-83.0, -60.0, 11.0, 6.0, 2.0, 0.05, 40.0),
+            (-83.0, -72.0, 11.0, 6.0, 2.0, 0.05, 40.0),
+            (-83.0, -75.0, 30.0, 6.0, 5.0, 0.05, 40.0),
+            (-83.0, -79.0, 11.0, 6.0, 1.0, 0.05, 40.0),
+            (-87.0, -49.0, 23.0, 20.0, 5.0, 0.5, 73.5),
+            (-87.0, -83.0, 11.0, 20.0, 1.0, 0.05, 40.0),
+            (-93.0, -49.0, 11.0, 6.0, 2.0, 0.05, 40.0),
+            (-93.0, -83.0, 11.0, 12.0, 2.0, 0.05, 45.1),
+        ];
+        const DENSE: usize = 6;
+        let mut seed = 12345u64;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % 10000) as f32 / 10000.0
+        };
+        let eyes = [
+            Vec3::new(-101.6, 132.6, -64.8),
+            Vec3::new(-110.0, 133.0, -40.0),
+            Vec3::new(-115.0, 133.0, -90.0),
+            Vec3::new(-125.0, 140.0, -66.0),
+        ];
+        let (mut total, mut own_old, mut own_new, mut dense_old, mut dense_new) = (0, 0, 0, 0, 0);
+        for trial in 0..400 {
+            let lights: Vec<DynLight> = rows
+                .iter()
+                .enumerate()
+                .map(|(k, r)| {
+                    // La tête vers le bas, tournée au hasard jusqu'à 70° de la verticale.
+                    let turn = rnd() * std::f32::consts::TAU;
+                    let tilt = (rnd() * 70.0).to_radians();
+                    DynLight {
+                        id: k as u64 + 1,
+                        kind: DynKind::Spot,
+                        pos: [r.0 + 0.5, 148.6, r.1 + 0.5],
+                        dir: [tilt.sin() * turn.cos(), -tilt.cos(), tilt.sin() * turn.sin()],
+                        color: [1.0, 0.3, 0.6],
+                        intensity: r.3,
+                        beam: r.4,
+                        density: r.5,
+                        range: r.6,
+                        outer_deg: r.2,
+                        inner_deg: r.2 * 0.6,
+                        ..Default::default()
+                    }
+                })
+                .collect();
+            let eye = eyes[trial % 4];
+            let found = vl_epi_lights(&lights, eye);
+            let index = |l: &DynLight| {
+                found
+                    .iter()
+                    .position(|(a, _)| (Vec3::new(a[0], a[1], a[2]) + eye - Vec3::from(l.pos)).length() < 1e-3)
+                    .unwrap()
+            };
+            // Avant : toute sa portée.
+            let mut old = found.clone();
+            old[index(&lights[DENSE])].0[3] = lights[DENSE].range;
+            assert!((found[index(&lights[DENSE])].0[3] - 8.0).abs() < 1e-3, "4 / 0,5");
+            for (k, l) in lights.iter().enumerate() {
+                if k == DENSE {
+                    continue;
+                }
+                assert_eq!(found[index(l)].0[3], l.range, "densité de 0,05 : toute sa portée");
+                let dir = Vec3::from(l.dir).normalize();
+                for i in 1..=24 {
+                    let p = Vec3::from(l.pos) + dir * (i as f32 * 0.75);
+                    if p.y < 131.0 {
+                        break;
+                    }
+                    let d = (p - eye).normalize();
+                    let (o, n) = (vl_main_light(&old, d), vl_main_light(&found, d));
+                    total += 1;
+                    own_old += usize::from(o == Some(index(l)));
+                    own_new += usize::from(n == Some(index(l)));
+                    dense_old += usize::from(o == Some(index(&lights[DENSE])));
+                    dense_new += usize::from(n == Some(index(&lights[DENSE])));
+                }
+            }
+        }
+        let pct = |n: usize| 100.0 * n as f32 / total as f32;
+        assert!(pct(dense_old) > 10.0, "avant : {:.1} %", pct(dense_old));
+        assert!(pct(dense_new) < 3.0, "la lyre dense guide encore {:.1} %", pct(dense_new));
+        assert!(
+            pct(own_old) < 76.0 && pct(own_new) > 81.0,
+            "sa propre lyre : {:.1} % → {:.1} %",
+            pct(own_old),
+            pct(own_new)
+        );
+        // Près d'elle, dans ses rayons : elle.
+        let dense = DynLight {
+            id: 1,
+            kind: DynKind::Spot,
+            pos: [0.5, 148.6, 0.5],
+            dir: [1.0, 0.0, 0.0],
+            intensity: 20.0,
+            beam: 5.0,
+            density: 0.5,
+            range: 73.5,
+            outer_deg: 23.0,
+            inner_deg: 14.0,
+            ..Default::default()
+        };
+        let lyre = DynLight {
+            id: 2,
+            kind: DynKind::Spot,
+            pos: [30.5, 149.6, 0.5],
+            dir: [0.0, -1.0, 0.0],
+            intensity: 6.0,
+            density: 0.05,
+            range: 40.0,
+            outer_deg: 11.0,
+            inner_deg: 6.0,
+            ..Default::default()
+        };
+        let p = Vec3::from(dense.pos) + Vec3::X * 3.0;
+        let eye = p - Vec3::Z * 10.0;
+        let found = vl_epi_lights(&[lyre, dense], eye);
+        let near = found
+            .iter()
+            .position(|(a, _)| (Vec3::new(a[0], a[1], a[2]) + eye - Vec3::from(dense.pos)).length() < 1e-3);
+        assert_eq!(vl_main_light(&found, (p - eye).normalize()), near);
+    }
+
     #[test]
     fn the_rays_of_a_lyre_beam_follow_it_to_the_end() {
         let light = |pos: [f32; 3], dir: [f32; 3], color: [f32; 3], intensity, beam, density, range, outer| DynLight {
@@ -5083,7 +5276,61 @@ mod tests {
         assert!(waits_for_map(&game, true, None));
         assert!(!waits_for_map(&game, true, Some(3)));
         assert!(!waits_for_map(&game, false, None));
-        assert!(!waits_for_map(&DynLight::default(), true, None));
+        // (v418) Une lumière posée aussi (lyre, projecteur de l'éditeur) ; pas une lumière
+        // portée (lampe torche).
+        assert!(waits_for_map(&DynLight::default(), true, None));
+        assert!(!waits_for_map(&DynLight::default(), true, Some(0)));
+        let lamp = DynLight {
+            owner: 1,
+            ..Default::default()
+        };
+        assert!(!waits_for_map(&lamp, true, None));
+        assert!(pack_light(&DynLight::default(), None, 0, [0.0; 3], [0.0; 4], false, false, false).tint[3] == 0.0,
+            "une lumière posée n'est pas une lumière du jeu pour le shader (`DL_MINOR`)");
+    }
+
+    /// (v418) « Des projecteurs où la lumière au sol affiche une ombre alors qu'il n'y en a
+    /// pas » : une lyre qui a tourné la tête, la tache d'un laser qui a glissé et la lampe torche
+    /// refont leur carte sans attendre (la lyre avant la tache) ; une torche dont un bloc voisin
+    /// a changé reste dans le budget, une lumière nouvelle dans les premières cartes.
+    #[test]
+    fn a_light_that_moved_rebakes_its_map_at_once() {
+        let mut c = ShadowCache::default();
+        c.reset(64);
+        let mut lyre = spot(1, [0.5, 149.0, 0.5], [0.0, -1.0, 0.0], 40.0, 11.0);
+        let mut dot = spot(2, [3.5, 131.2, 0.5], [0.0, -1.0, 0.0], 0.8, 40.0);
+        let torch = DynLight {
+            id: 3,
+            pos: [6.5, 132.5, 0.5],
+            range: 8.0,
+            ..Default::default()
+        };
+        let fresh = spot(4, [9.5, 140.0, 0.5], [0.0, -1.0, 0.0], 20.0, 30.0);
+        let mut lamp = spot(5, [12.5, 132.6, 0.5], [0.0, 0.0, -1.0], 30.0, 45.0);
+        lamp.owner = 1;
+        for l in [&lyre, &dot, &torch, &lamp] {
+            baked_slot(&mut c, l, 1.0);
+        }
+        // À l'image suivante : la lyre et la lampe ont tourné, la tache a glissé, un bloc a
+        // changé près de la torche, la lumière nouvelle arrive.
+        lyre.dir = [0.3, -0.95, 0.0];
+        dot.pos = [3.7, 131.2, 0.5];
+        lamp.dir = [0.2, 0.0, -0.98];
+        c.slots.get_mut(&3).unwrap().dirty = true;
+        let lights = [dot, torch, fresh, lyre, lamp];
+        let (mut first, mut again) = (Vec::new(), Vec::new());
+        for (i, l) in lights.iter().enumerate() {
+            let s = c.request(l, 2).unwrap();
+            if !s.baked {
+                first.push(i);
+            } else if s.dirty {
+                again.push(i);
+            }
+        }
+        let urgent = bake_lists(&lights, &c, &mut first, &mut again);
+        assert_eq!(urgent, vec![4, 3, 0], "la lampe, la lyre, la tache");
+        assert_eq!(first, vec![2], "la lumière nouvelle");
+        assert_eq!(again, vec![1], "la torche");
     }
 
     /// Carte faite (pour la lumière telle qu'elle est) avec une grille qui en voyait `cover`.

@@ -2,7 +2,14 @@
 //! joueur (texture 3D d'identifiants) et, pour chaque bloc, ses couches de texture.
 //! Les surfaces réfléchissantes y lancent un rayon, case par case, depuis le shader.
 
-use minelib_world::registry::{post_arms, registry, BlockDef, PostKind, Shape, LYING_WALL_RT};
+use minelib_world::registry::{
+    post_arms, registry, BlockDef, PostKind, Shape, LYING_WALL_RT, TRUSS_RT,
+};
+
+/// (v418) Bit 12 du mot `w` d'une case de la palette : les ombres des lumières traversent ce
+/// bloc comme l'air (les poutres de scène, `TRUSS_RT` : leur treillis laisse passer la
+/// lumière) ; les reflets le voient.
+pub const RT_NO_SHADOW: u16 = 1 << 12;
 
 use crate::textures::BlockTextures;
 
@@ -234,6 +241,25 @@ pub fn palette_data() -> Vec<u16> {
         };
         put_palette(&mut data, at.0 as usize, wall.def());
     }
+    // (v418) Poutres de scène (après le 4096ᵉ bloc) : leurs cases réservées (`TRUSS_RT`, jamais
+    // dans la grille) prennent la forme du muret de pierre (debout, couché le long de X, de Z)
+    // et sa texture, comme avant, plus `RT_NO_SHADOW` : les ombres des lumières les traversent.
+    if let Some(stone) = reg.by_key("wall_cobblestone") {
+        for (k, slot) in TRUSS_RT.iter().enumerate() {
+            let Some(at) = reg.by_key(slot).filter(|b| (b.0 as u32) < PALETTE) else {
+                continue;
+            };
+            let wall = if k == 0 {
+                Some(stone)
+            } else {
+                minelib_world::registry::lying_wall(stone, k as u8)
+            };
+            if let Some(wall) = wall {
+                put_palette(&mut data, at.0 as usize, wall.def());
+                data[at.0 as usize * 4 + 3] |= RT_NO_SHADOW;
+            }
+        }
+    }
     data
 }
 
@@ -378,6 +404,51 @@ mod tests {
         // Les autres blocs gardent leur case.
         let stone = reg.by_key("stone").unwrap().0 as usize;
         assert_eq!(shape_at(stone), shape_texel(reg.by_key("stone").unwrap().def()));
+    }
+
+    /// (v418) « Des projecteurs où la lumière au sol affiche une ombre alors qu'il n'y en a pas » :
+    /// les poutres de scène sont dans la grille sous leurs cases réservées, qui ont la forme et
+    /// la texture du muret de pierre (les reflets les voient) et, seules, `RT_NO_SHADOW` (les
+    /// ombres des lumières les traversent).
+    #[test]
+    fn stage_trusses_let_every_light_through() {
+        use minelib_world::registry::{is_truss, lying_wall, lying_wall_axis, rt_stand_in};
+        let reg = registry();
+        let data = palette_data();
+        let word = |i: usize| data[i * 4 + 3];
+        let shape_at = |i: usize| {
+            let j = (PALETTE as usize + i) * 4;
+            [data[j], data[j + 1], data[j + 2], data[j + 3]]
+        };
+        let stone = reg.by_key("wall_cobblestone").unwrap();
+        let mut slots = Vec::new();
+        for (i, d) in reg.defs.iter().enumerate() {
+            let id = minelib_world::BlockId(i as u16);
+            if !is_truss(id) {
+                continue;
+            }
+            assert!(traced(d), "{}", d.key);
+            let slot = rt_stand_in(id).0 as usize;
+            assert!(slot < PALETTE as usize);
+            let wall = match lying_wall_axis(id) {
+                Some(axis) => lying_wall(stone, axis).unwrap(),
+                None => stone,
+            };
+            assert_eq!(shape_at(slot), shape_texel(wall.def()), "{}", d.key);
+            assert_eq!(data[slot * 4..slot * 4 + 3], wall.def().tex[..], "{}", d.key);
+            assert!(word(slot) & RT_NO_SHADOW != 0, "{}", d.key);
+            slots.push(slot);
+        }
+        assert_eq!(slots.len(), 6, "trois poutres de chaque couleur");
+        for k in TRUSS_RT {
+            assert!(!traced(reg.by_key(k).unwrap().def()), "{k} serait dans la grille");
+        }
+        // Aucune autre case n'a ce bit.
+        for i in 0..PALETTE as usize {
+            if !slots.contains(&i) {
+                assert_eq!(word(i) & RT_NO_SHADOW, 0, "{}", reg.defs.get(i).map_or("?", |d| d.key.as_str()));
+            }
+        }
     }
 
     #[test]

@@ -355,7 +355,8 @@ fn dl_block_exact(o: vec3<f32>, q: vec3<f32>, t_from: f32, t_to: f32, own: bool)
         }
         let pal = textureLoad(palette, i32(id), 0);
         // Verre : il teinte la lumière, il ne l'arrête pas. Torche : elle n'en fait pas.
-        if ((pal.w >> 11u) & 1u) == 1u || ((pal.w >> 8u) & 7u) != 0u {
+        // (v418) Poutre de scène (bit 12) : la lumière passe dans son treillis.
+        if ((pal.w >> 11u) & 1u) == 1u || ((pal.w >> 8u) & 7u) != 0u || ((pal.w >> 12u) & 1u) == 1u {
             continue;
         }
         let shp = textureLoad(palette, i32(id) + 4096, 0);

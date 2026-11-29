@@ -283,7 +283,7 @@ fn shadow_march(o: vec3<f32>, d: vec3<f32>, max_t: f32, skip_start: bool, tint: 
         if raw == 0xffffu {
             break; // hors de la grille : rien de connu au-delà
         }
-        let id = raw & 4095u;
+        var id = raw & 4095u;
         let at_start = all(cell == start);
         let own = skip_start && at_start;
         var pal = vec4<u32>(0u);
@@ -291,6 +291,13 @@ fn shadow_march(o: vec3<f32>, d: vec3<f32>, max_t: f32, skip_start: bool, tint: 
         if id != 0u {
             pal = textureLoad(palette, i32(id), 0);
             shp = textureLoad(palette, i32(id) + 4096, 0);
+            // (v418) Poutre de scène (bit 12 de la palette, `rt::RT_NO_SHADOW`) : la lumière
+            // passe dans son treillis, comme dans l'air.
+            if ((pal.w >> 12u) & 1u) == 1u {
+                id = 0u;
+                pal = vec4<u32>(0u);
+                shp = vec4<u32>(0u);
+            }
         }
         // (v262) Bloc de verre plein (pas une vitre : bit 11 de la palette, forme pleine).
         let glass_cube = id != 0u && !own && ((pal.w >> 11u) & 1u) == 1u && (shp.w & 3u) != 2u;
