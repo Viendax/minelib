@@ -35,6 +35,17 @@
 //! `HKLM\SOFTWARE\Policies\minelib`, pour tous les comptes du PC (stratégie de groupe).
 //! Code oublié : la même fenêtre administrateur ouvre les paramètres à sa place.
 //!
+//! (v382, 29/11) « Si on n'est pas sur une session admin, on ne peut pas configurer le contrôle
+//! parental sans une vérification de privilège » (3 h 44), puis (4 h 04) « on peut passer de
+//! 12 ans et plus par défaut à tout public dans les deux sens et sans privilège tant que le code
+//! de contrôle parental n'a pas été défini » et « 12 ans et plus est bien par défaut ». Donc :
+//! 12 ans par défaut partout ; tout public ⇄ 12 ans librement, sans question, tant qu'aucun
+//! code n'est posé (avec un code, la page elle-même demande le code) ; sur un compte Windows
+//! **standard** (`Verrous::standard`), 18 ans demande la fenêtre administrateur de Windows
+//! (`Demande::Autoriser` : la valeur `Palier` du compte dans le registre de la machine, sans
+//! code), comme poser, changer ou enlever un code ; sur un compte administrateur, 18 ans se
+//! confirme (son âge).
+//!
 //! Limites : un enfant administrateur de son PC passe la fenêtre de Windows d'un clic ; le code
 //! (haché, PBKDF2-SHA256) se lit dans le registre, et un code court se devine hors du jeu (6
 //! chiffres ou plus conseillés). Le jeu ne contourne jamais ce que posent la machine ou le
@@ -127,6 +138,9 @@ impl Palier {
 static EFFECTIF: AtomicU8 = AtomicU8::new(Palier::Douze as u8);
 /// Le palier le plus haut que permet le verrou de ce PC (255 : pas de verrou).
 static VERROU_MAX: AtomicU8 = AtomicU8::new(u8::MAX);
+/// (v382) Ce compte Windows est standard et aucun administrateur ne lui a permis plus que 12
+/// ans (`Verrous::max`) : le mot du refus le dit.
+static BORNE_STANDARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn effectif() -> Palier {
     #[cfg(test)]
@@ -196,11 +210,21 @@ pub fn verrou_max() -> Option<Palier> {
 
 /// Le mot dit au joueur quand `quoi` lui est fermé (il faut le palier `besoin`).
 pub fn refus(quoi: &str, besoin: Palier) -> String {
-    refus_avec(quoi, besoin, verrou_max())
+    refus_avec(
+        quoi,
+        besoin,
+        verrou_max(),
+        BORNE_STANDARD.load(Ordering::Relaxed),
+    )
 }
 
-fn refus_avec(quoi: &str, besoin: Palier, verrou: Option<Palier>) -> String {
-    if verrou.is_some_and(|m| m < besoin) {
+fn refus_avec(quoi: &str, besoin: Palier, verrou: Option<Palier>, standard: bool) -> String {
+    if verrou.is_some_and(|m| m < besoin) && standard {
+        format!(
+            "{quoi} : {} ans et plus. Sur ce compte Windows standard, un administrateur de ce PC doit le permettre (Paramètres → Paramètres avancés → Contenu du jeu).",
+            besoin.age()
+        )
+    } else if verrou.is_some_and(|m| m < besoin) {
         format!("{quoi} : bloqué par le contrôle parental de ce PC.")
     } else {
         format!(
@@ -225,20 +249,37 @@ pub struct Verrou {
 pub struct Verrous {
     pub compte: Option<Verrou>,
     pub machine: Option<Verrou>,
+    /// (v382) Le compte Windows qui fait tourner le jeu n'est pas administrateur : sans rien
+    /// pour lui dans le registre de la machine, 12 ans au plus (18 ans demande un
+    /// administrateur).
+    pub standard: bool,
 }
 
 impl Verrous {
+    /// Les paramètres avancés sont verrouillés : un code sur ce compte, ou le verrou de la
+    /// machine (une école ; sans code, seul un administrateur les ouvre). (v382) Ce qu'un
+    /// administrateur a permis à un compte standard, sans code, borne le palier sans
+    /// verrouiller la page.
     pub fn actif(&self) -> bool {
-        self.compte.is_some() || self.machine.is_some()
+        self.compte.as_ref().is_some_and(|v| v.code.is_some()) || self.machine.is_some()
     }
 
-    /// Le palier le plus haut permis (le plus strict des deux).
+    /// (v382) Compte standard sans rien permis par un administrateur : 12 ans au plus.
+    pub fn borne_standard(&self) -> bool {
+        self.standard && self.compte.is_none()
+    }
+
+    /// Le palier le plus haut permis (le plus strict des verrous ; 12 ans sur un compte
+    /// standard sans rien de permis).
     pub fn max(&self) -> Option<Palier> {
-        [&self.compte, &self.machine]
-            .into_iter()
-            .flatten()
-            .map(|v| v.max)
-            .min()
+        [
+            self.compte.as_ref().map(|v| v.max),
+            self.machine.as_ref().map(|v| v.max),
+            self.borne_standard().then_some(Palier::Douze),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Ce code ouvre-t-il les paramètres (le code d'un des verrous) ?
@@ -261,6 +302,7 @@ pub fn appliquer(choisi: Palier, v: &Verrous) -> Palier {
     let p = borne(choisi, v);
     EFFECTIF.store(p as u8, Ordering::Relaxed);
     VERROU_MAX.store(v.max().map_or(u8::MAX, |m| m as u8), Ordering::Relaxed);
+    BORNE_STANDARD.store(v.borne_standard(), Ordering::Relaxed);
     p
 }
 
@@ -399,6 +441,9 @@ pub enum Demande {
     Enlever,
     /// Seulement prouver qu'un administrateur est là (code oublié).
     Preuve,
+    /// (v382) Un administrateur permet ce palier à ce compte Windows (standard), sans code :
+    /// la valeur `Palier` de son verrou, le code gardé s'il y en a un.
+    Autoriser { max: Palier },
 }
 
 /// Demande à Windows ce qu'il faut (la fenêtre administrateur), dans un fil à part : le jeu
@@ -427,6 +472,7 @@ fn executer(d: &Demande) -> Result<(), String> {
             Demande::Poser { max, garde } => format!("{ARG} poser {sid} {} {garde}", max.nom()),
             Demande::Enlever => format!("{ARG} enlever {sid}"),
             Demande::Preuve => format!("{ARG} preuve"),
+            Demande::Autoriser { max } => format!("{ARG} autoriser {sid} {}", max.nom()),
         };
         match win::lancer_eleve(&params)? {
             0 => Ok(()),
@@ -465,6 +511,9 @@ fn aide_action(a: &[String]) -> i32 {
                 &[("Code", garde.as_str()), ("Palier", max.nom())],
             ),
             (Demande::Enlever, Some(sid)) => win::effacer(&win::cle_compte(sid)),
+            (Demande::Autoriser { max }, Some(sid)) => {
+                win::ecrire(&win::cle_compte(sid), &[("Palier", max.nom())])
+            }
             (Demande::Preuve, _) => Ok(()),
             _ => return 3,
         };
@@ -491,6 +540,10 @@ fn demande_lue(a: &[String]) -> Option<(Demande, Option<String>)> {
         }
         [action, sid] if action == "enlever" && sid_valide(sid) => {
             Some((Demande::Enlever, Some(sid.clone())))
+        }
+        [action, sid, max] if action == "autoriser" && sid_valide(sid) => {
+            let max = Palier::from_nom(max)?;
+            Some((Demande::Autoriser { max }, Some(sid.clone())))
         }
         [action] if action == "preuve" => Some((Demande::Preuve, None)),
         _ => None,
@@ -550,7 +603,51 @@ mod win {
         Verrous {
             compte: sid_du_compte().and_then(|sid| verrou(&cle_compte(&sid))),
             machine: verrou(RACINE),
+            standard: !compte_admin(),
         }
+    }
+
+    /// (v382) Le compte Windows qui fait tourner le jeu est-il administrateur de ce PC (même
+    /// sans être élevé : avec l'UAC, son jeton est « limité ») ? Sinon, un compte standard.
+    /// Dans le doute, standard (le contenu le plus sûr).
+    pub fn compte_admin() -> bool {
+        use windows::Win32::Security::{
+            CheckTokenMembership, CreateWellKnownSid, TokenElevationType,
+            TokenElevationTypeFull, TokenElevationTypeLimited, WinBuiltinAdministratorsSid, PSID,
+            TOKEN_ELEVATION_TYPE,
+        };
+        let kind = avec_jeton(|jeton| {
+            let mut t = TOKEN_ELEVATION_TYPE::default();
+            let mut taille = 0u32;
+            // SAFETY : `t` a la taille donnée.
+            unsafe {
+                GetTokenInformation(
+                    jeton,
+                    TokenElevationType,
+                    Some((&mut t as *mut TOKEN_ELEVATION_TYPE).cast()),
+                    std::mem::size_of::<TOKEN_ELEVATION_TYPE>() as u32,
+                    &mut taille,
+                )
+            }
+            .ok()?;
+            Some(t)
+        });
+        if kind.is_some_and(|t| t == TokenElevationTypeLimited || t == TokenElevationTypeFull) {
+            return true;
+        }
+        // Sans UAC (ou un compte standard) : membre du groupe Administrateurs ?
+        let mut buf = [0u64; 12];
+        let mut taille = std::mem::size_of_val(&buf) as u32;
+        let sid = PSID(buf.as_mut_ptr().cast());
+        // SAFETY : `buf` (96 octets) tient le plus grand SID connu (68).
+        if unsafe { CreateWellKnownSid(WinBuiltinAdministratorsSid, None, Some(sid), &mut taille) }
+            .is_err()
+        {
+            return false;
+        }
+        let mut membre = windows::core::BOOL(0);
+        // SAFETY : SID valide dans `buf`, jeton de ce fil.
+        unsafe { CheckTokenMembership(None, sid, &mut membre) }.is_ok() && membre.as_bool()
     }
 
     fn lire_valeur(cle: &str, nom: &str) -> Option<String> {
@@ -764,7 +861,10 @@ mod fichier {
 
     pub fn lire() -> Verrous {
         let Ok(texte) = std::fs::read_to_string(chemin()) else {
-            return Verrous::default();
+            return Verrous {
+                standard: compte_standard_essai(),
+                ..Verrous::default()
+            };
         };
         let kv = minelib_assets::parse_kv(&texte);
         let code = kv.get("code").filter(|g| super::garde_valide(g)).cloned();
@@ -775,7 +875,14 @@ mod fichier {
                 code,
             }),
             machine: None,
+            standard: compte_standard_essai(),
         }
+    }
+
+    /// (v382) Hors de Windows, un compte « standard » pour les essais de l'interface
+    /// (`MINELIB_COMPTE_STANDARD=1`).
+    fn compte_standard_essai() -> bool {
+        std::env::var("MINELIB_COMPTE_STANDARD").is_ok_and(|v| v == "1")
     }
 
     pub fn appliquer(d: &Demande) -> Result<(), String> {
@@ -787,6 +894,12 @@ mod fichier {
             // (Le dossier du jeu peut refuser d'effacer : un fichier vide ne verrouille rien.)
             Demande::Enlever => std::fs::write(chemin(), "").map_err(|e| e.to_string()),
             Demande::Preuve => Ok(()),
+            Demande::Autoriser { max } => {
+                let code = lire().compte.and_then(|v| v.code);
+                let ligne = code.map(|c| format!("code={c}\n")).unwrap_or_default();
+                std::fs::write(chemin(), format!("{ligne}palier={}\n", max.nom()))
+                    .map_err(|e| e.to_string())
+            }
         }
     }
 }
@@ -848,6 +961,7 @@ mod tests {
                 max: Palier::Douze,
             }),
             machine: None,
+            standard: false,
         };
         assert_eq!(borne(Palier::DixHuit, &parent), Palier::Douze);
         assert_eq!(borne(Palier::ToutPublic, &parent), Palier::ToutPublic);
@@ -860,6 +974,30 @@ mod tests {
             }),
             ..parent.clone()
         };
+        // (v382) Un compte standard : 12 ans au plus sans rien de permis (18 ans demande un
+        // administrateur) ; ce qu'un administrateur a permis (sans code) borne sans verrouiller
+        // la page.
+        let standard = Verrous {
+            standard: true,
+            ..Verrous::default()
+        };
+        assert_eq!(standard.max(), Some(Palier::Douze));
+        assert_eq!(borne(Palier::Douze, &standard), Palier::Douze);
+        assert_eq!(borne(Palier::DixHuit, &standard), Palier::Douze);
+        assert_eq!(borne(Palier::ToutPublic, &standard), Palier::ToutPublic);
+        assert!(!standard.actif() && standard.borne_standard());
+        let permis = Verrous {
+            compte: Some(Verrou {
+                code: None,
+                max: Palier::DixHuit,
+            }),
+            standard: true,
+            ..Verrous::default()
+        };
+        assert_eq!(borne(Palier::DixHuit, &permis), Palier::DixHuit);
+        assert!(!permis.actif() && !permis.borne_standard());
+        assert!(refus_avec("L'Évidé", Palier::DixHuit, Some(Palier::Douze), true)
+            .contains("compte Windows standard"));
         assert_eq!(ecole.max(), Some(Palier::ToutPublic));
         assert!(ecole.accepte("2468"));
         let seule = Verrous {
@@ -875,10 +1013,10 @@ mod tests {
         assert!(!fps() && !gore() && !compte());
         essai(None);
         assert!(fps() && gore() && web_ouvert());
-        assert!(refus_avec("Le mode FPS", Palier::Douze, None).contains("12 ans et plus"));
-        assert!(refus_avec("L'Évidé", Palier::DixHuit, Some(Palier::Douze))
+        assert!(refus_avec("Le mode FPS", Palier::Douze, None, false).contains("12 ans et plus"));
+        assert!(refus_avec("L'Évidé", Palier::DixHuit, Some(Palier::Douze), false)
             .contains("contrôle parental"));
-        assert!(!refus_avec("L'Évidé", Palier::DixHuit, Some(Palier::DixHuit))
+        assert!(!refus_avec("L'Évidé", Palier::DixHuit, Some(Palier::DixHuit), false)
             .contains("contrôle parental"));
     }
 
@@ -915,6 +1053,12 @@ mod tests {
         ));
         assert!(demande_lue(&a(&["enlever", sid])).is_some());
         assert!(demande_lue(&a(&["preuve"])).is_some());
+        assert!(matches!(
+            demande_lue(&a(&["autoriser", sid, "18"])),
+            Some((Demande::Autoriser { max: Palier::DixHuit }, Some(_)))
+        ));
+        assert!(demande_lue(&a(&["autoriser", sid, "21"])).is_none());
+        assert!(demande_lue(&a(&["autoriser", "HKLM", "18"])).is_none());
         // Rien d'autre : ni une autre clé, ni un faux code, ni un palier inconnu.
         assert!(demande_lue(&a(&["poser", r"SOFTWARE\Microsoft", "12", &garde])).is_none());
         assert!(demande_lue(&a(&["poser", sid, "12", "1234"])).is_none());

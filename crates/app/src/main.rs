@@ -612,9 +612,11 @@ impl Game {
             &verrous,
         );
         log::info!(
-            "contenu du jeu : {}{}",
+            "contenu du jeu : {}{}{}",
             palier.libelle(),
-            if verrous.actif() { " (contrôle parental de ce PC)" } else { "" }
+            if verrous.actif() { " (contrôle parental de ce PC)" } else { "" },
+            // (v382) Un compte Windows standard : 18 ans demande un administrateur.
+            if verrous.standard { " ; compte Windows standard" } else { "" }
         );
         minelib_p2p::set_hosts_direct(options.host_direct);
         // (v329) Les nœuds du jeu prennent une adresse chez un serveur TURN
@@ -4847,7 +4849,25 @@ impl Game {
         p.verrous = parental::lire();
         p.code.clear();
         p.code2.clear();
+        // (v382) Le palier qu'un administrateur vient de permettre : choisi tout de suite.
+        let mut allowed = None;
         p.mot = Some(match (ask, answer) {
+            (parental::Demande::Autoriser { max }, Ok(()))
+                if p.verrous.max().is_none_or(|m| m >= max) =>
+            {
+                allowed = Some(max);
+                (
+                    format!(
+                        "Administrateur reconnu : {} permis sur ce compte Windows.",
+                        max.libelle()
+                    ),
+                    false,
+                )
+            }
+            (parental::Demande::Autoriser { .. }, Ok(())) => (
+                "Windows a accepté, mais le jeu ne retrouve pas ce palier dans le registre.".into(),
+                true,
+            ),
             (parental::Demande::Preuve, Ok(())) => {
                 p.ouvert = true;
                 p.page = true;
@@ -4859,7 +4879,9 @@ impl Game {
                     false,
                 )
             }
-            (parental::Demande::Poser { .. }, Ok(())) if p.verrous.compte.is_some() => {
+            (parental::Demande::Poser { .. }, Ok(()))
+                if p.verrous.compte.as_ref().is_some_and(|v| v.code.is_some()) =>
+            {
                 p.formulaire = false;
                 (
                     "Code posé : le contenu est borné, et ces paramètres verrouillés.".into(),
@@ -4880,7 +4902,10 @@ impl Game {
             "contrôle parental : {}",
             self.parental.mot.as_ref().map_or("", |m| m.0.as_str())
         );
-        self.apply_palier();
+        match allowed {
+            Some(t) => self.set_palier(t),
+            None => self.apply_palier(),
+        }
     }
 
     /// (v370) Paramètres avancés verrouillés par un code de contrôle parental ou scolaire :
@@ -4998,27 +5023,47 @@ impl Game {
         let shown = parental::borne(choisi, &p.verrous);
         let waiting = p.demande.is_some();
         // (v379) Une liste des trois paliers, plus un bouton à cliquer trois fois (« une liste
-        // plutôt qu'un bouton à cliquer 3 fois ») : celui en vigueur en surbrillance ; ceux que
-        // le contrôle parental de ce PC ne permet pas, dits bloqués.
+        // plutôt qu'un bouton à cliquer 3 fois ») : celui en vigueur en surbrillance. (v382)
+        // Au-dessus de ce qui est permis : la fenêtre administrateur de Windows le permet à ce
+        // compte (`Demande::Autoriser`) ; au-dessus du verrou de la machine (une école) : bloqué.
         let row_w = 340.0 * s;
         let x = cx - row_w / 2.0;
         let mut picked = None;
+        let mut ask_admin = None;
+        let machine_max = p.verrous.machine.as_ref().map(|v| v.max);
         for tier in Palier::TOUS {
-            let allowed = max.is_none_or(|m| tier <= m);
-            let title = if !allowed {
-                format!("{} (bloqué par le contrôle parental)", tier.libelle())
+            let school = machine_max.is_some_and(|m| tier > m);
+            let above = max.is_some_and(|m| tier > m);
+            let title = if school {
+                format!("{} (bloqué sur ce PC)", tier.libelle())
+            } else if above {
+                format!("{} (administrateur)", tier.libelle())
             } else if tier == Palier::default() {
                 format!("{} (par défaut)", tier.libelle())
             } else {
                 tier.libelle().to_string()
             };
             if c.list_row(x, y, row_w, 23.0 * s, &title, tier.detail(), tier == shown)
-                && allowed
+                && !school
                 && !waiting
             {
-                picked = Some(tier);
+                if above {
+                    ask_admin = Some(tier);
+                } else {
+                    picked = Some(tier);
+                }
             }
             y += 24.0 * s;
+        }
+        if p.verrous.standard {
+            y += 3.0 * s;
+            c.text_center(
+                "Compte Windows standard : 18 ans et plus demande un administrateur de ce PC.",
+                y,
+                ds,
+                GREY,
+            );
+            y += 7.0 * ds;
         }
         y += 12.0 * s;
         c.text_center("Contrôle parental ou scolaire", y, s, WHITE);
@@ -5125,10 +5170,41 @@ impl Game {
             c.text_center(m, y, ds, if *bad { RED } else { GOLD });
         }
         y += 14.0 * s;
-        let back = c.button("Retour", cx, (c.h * 0.88).max(y), 200.0, !waiting);
-        if let Some(next) = picked.filter(|&t| t != shown) {
-            // Monter se confirme (son âge) ; descendre, non.
-            if next > shown && next.age() > 0 {
+        // (v382, 29/11, 4 h 09) « État du contrôle parental : activé (en vert) / désactivé (en
+        // rouge) », centré dans la place libre au-dessus de « Retour ». Activé : un code sur ce
+        // compte Windows ou le verrou de ce PC (`Verrous::actif`) ; ce qu'un administrateur a
+        // seulement permis à un compte standard, sans code, ne l'active pas. Quand le formulaire
+        // du code remplit la page (petit écran), la ligne attend qu'il se ferme.
+        let back_y = (c.h * 0.88).max(y);
+        if back_y - y >= 14.0 * s {
+            // Un vrai vert et un vrai rouge à l'écran (les couleurs de l'interface sont
+            // linéaires : `RED` y paraît rose).
+            const VERT: [f32; 4] = [0.05, 0.9, 0.06, 1.0];
+            const ROUGE: [f32; 4] = [1.0, 0.04, 0.035, 1.0];
+            let (word, color) = if p.verrous.actif() {
+                ("activé", VERT)
+            } else {
+                ("désactivé", ROUGE)
+            };
+            let label = "État du contrôle parental : ";
+            let lw = Ui::text_width(label, s);
+            let x0 = ((c.w - lw - Ui::text_width(word, s)) / 2.0).floor();
+            let state_y = ((y + back_y) / 2.0 - 4.0 * s).floor();
+            c.ui.text(x0, state_y, s, WHITE, label);
+            c.ui.text(x0 + lw, state_y, s, color, word);
+        }
+        let back = c.button("Retour", cx, back_y, 200.0, !waiting);
+        if let Some(next) = ask_admin {
+            // (v382) L'administrateur de Windows permet ce palier à ce compte : sa fenêtre est la
+            // vérification (pas de question d'âge en plus).
+            let ask = parental::Demande::Autoriser { max: next };
+            p.demande = Some((ask.clone(), parental::demander(ask)));
+            p.mot = None;
+        } else if let Some(next) = picked.filter(|&t| t != shown) {
+            // (v382) Tout public ⇄ 12 ans : tout de suite, dans les deux sens (« sans privilège
+            // tant que le code n'a pas été défini » ; avec un code, cette page le demande déjà).
+            // Monter à 18 ans se confirme (son âge).
+            if next > shown && next >= Palier::DixHuit {
                 p.age = Some(next);
             } else {
                 self.set_palier(next);
