@@ -323,6 +323,14 @@ const DARK_AFTER: f32 = 0.1;
 /// bandes noires autour d'une image, ne la font pas noire).
 const BLACK_L: f32 = 0.2;
 const BLACK_SHARE: f32 = 0.98;
+/// (v405) « L'intensité des lumières par rapport à si la scène de la vidéo est sombre ou pas » :
+/// la clarté moyenne de la vidéo (Oklab) d'où les lyres sont au plus faible (`SCENE_MIN`) et
+/// à partir de laquelle elles sont à pleine intensité ; et en combien de temps elles suivent un
+/// changement (secondes : vite, sans papilloter).
+const SCENE_DARK_L: f32 = 0.12;
+const SCENE_BRIGHT_L: f32 = 0.55;
+const SCENE_MIN: f32 = 0.15;
+const SCENE_FOLLOW: f32 = 0.12;
 
 /// Le blanc des machines quand on ne connaît pas (encore) les couleurs de la vidéo, ou quand
 /// elle est en noir et blanc.
@@ -446,6 +454,8 @@ struct Picture {
     grey: bool,
     /// (v404) Toute noire (`BLACK_SHARE` de ses points sous `BLACK_L`).
     black: bool,
+    /// (v405) Sa clarté moyenne (Oklab, 0 … 1).
+    level: f32,
 }
 
 /// (v398) Ce que montre la vidéo de l'image `pixels` (BGRA, `w` × `h`) : dans son rectangle
@@ -470,7 +480,7 @@ fn picture(pixels: &[u8], w: u32, h: u32, video: Option<[f32; 4]>, seeds: &[[f32
     let ny = (SAMPLES / nx).clamp(8, 128);
     let lut = linear_lut();
     let mut points: Vec<([f32; 3], f32)> = Vec::with_capacity(nx * ny);
-    let (mut colored, mut grey, mut black) = (0.0f32, 0usize, 0usize);
+    let (mut colored, mut grey, mut black, mut level) = (0.0f32, 0usize, 0usize, 0.0f32);
     for j in 0..ny {
         for i in 0..nx {
             let x = ((x0 + (i as f32 + 0.5) * cw / nx as f32) as usize).min(w - 1);
@@ -484,6 +494,7 @@ fn picture(pixels: &[u8], w: u32, h: u32, video: Option<[f32; 4]>, seeds: &[[f32
             if lab[0] < BLACK_L {
                 black += 1;
             }
+            level += lab[0];
             let weight = smoothstep(0.035, 0.09, chroma) * smoothstep(0.12, 0.28, lab[0]);
             if weight > 0.0 {
                 colored += weight;
@@ -493,18 +504,21 @@ fn picture(pixels: &[u8], w: u32, h: u32, video: Option<[f32; 4]>, seeds: &[[f32
     }
     let n = (nx * ny) as f32;
     let black = black as f32 >= BLACK_SHARE * n;
+    let level = level / n;
     // Presque rien de coloré (moins de 2 % de la vidéo en couleur franche).
     if colored < 0.02 * n {
         return Some(Picture {
             patches: Vec::new(),
             grey: grey as f32 > 0.15 * n,
             black,
+            level,
         });
     }
     Some(Picture {
         patches: cluster(&points, seeds),
         grey: false,
         black,
+        level,
     })
 }
 
@@ -678,6 +692,9 @@ pub struct VideoColors {
     /// reste tant qu'aucune autre n'arrive : une image noire fixe).
     black: bool,
     black_for: f32,
+    /// (v405) L'intensité des lyres d'après la clarté de la scène (`SCENE_MIN` … 1), suivie de
+    /// près ; `None` : pas encore vue.
+    scene: Option<f32>,
     palette: Option<Palette>,
 }
 
@@ -691,6 +708,12 @@ impl VideoColors {
     /// lumière.
     pub fn dark(&self) -> bool {
         self.black && self.black_for >= DARK_AFTER - 1e-4
+    }
+
+    /// (v405) L'intensité des lyres d'après la clarté de la scène de la vidéo : `SCENE_MIN` dans
+    /// une scène sombre, pleine dans une scène claire ; 1 tant qu'elle n'est pas vue.
+    pub fn scene(&self) -> f32 {
+        self.scene.unwrap_or(1.0)
     }
 
     /// (v404) Le temps passe (`dt`, chaque image du jeu).
@@ -724,6 +747,13 @@ impl VideoColors {
             self.black = seen.black;
             self.black_for = 0.0;
         }
+        // (v405) La clarté de la scène : l'intensité des lyres la suit de près.
+        let t = ((seen.level - SCENE_DARK_L) / (SCENE_BRIGHT_L - SCENE_DARK_L)).clamp(0.0, 1.0);
+        let target = SCENE_MIN + (1.0 - SCENE_MIN) * t;
+        self.scene = Some(match self.scene {
+            Some(now) => now + (target - now) * (1.0 - (-dt / SCENE_FOLLOW).exp()),
+            None => target,
+        });
         if seen.patches.is_empty() {
             self.grey_for = if seen.grey { self.grey_for + dt } else { 0.0 };
             if self.grey_for >= GREY_AFTER - 1e-4 {
@@ -1175,6 +1205,9 @@ pub struct Heard {
     /// (v404) Son image est toute noire (`VideoColors::dark`) : les lyres coupent leur lumière
     /// (leur tête continue sa figure).
     pub dark: bool,
+    /// (v405) L'intensité des lyres d'après la clarté de la scène (`VideoColors::scene`, de
+    /// `SCENE_MIN` à 1) ; `None` : pleine.
+    pub scene: Option<f32>,
     /// (v387) Une vidéo joue sur un écran à `HEAR` blocs au plus (hors publicité). « Quand la
     /// vidéo s'arrête (pendant les pubs aussi), les machines rotatives reprennent leur position
     /// initiale (normalement par animation) et toutes les machines s'arrêtent ; et aussi, elles
@@ -1392,8 +1425,9 @@ impl Rig {
                     let k = (seed as usize + sound.beats as usize) % pal.count.max(1);
                     // (v401) Nuancée par sa saturation et sa valeur (sa page).
                     let color = ll.tint(pal.colors[k]);
-                    // (v404) Écran tout noir : sa lumière coupée, sa tête continue.
-                    let dim = if lights && !h.dark { dim } else { 0.0 };
+                    // (v404) Écran tout noir : sa lumière coupée, sa tête continue. (v405) Sinon,
+                    // plus faible dans une scène sombre, pleine dans une scène claire.
+                    let dim = if lights && !h.dark { dim * h.scene.unwrap_or(1.0) } else { 0.0 };
                     if model {
                         emit(&mut self.show.model, base, &lyre_base(), light);
                         emit(&mut self.show.model, yoke, &LYRE_YOKE, light);
@@ -1703,7 +1737,14 @@ pub enum Pick {
     Preset(u8),
     Color(u8),
     Close,
+    /// (v405) « Tester » : la machine marche `TEST_S` secondes avec ses réglages, même sans
+    /// vidéo.
+    Test,
 }
+
+/// (v405) « Ajoute un bouton test aux machines de scène pour les voir bouger et s'allumer même
+/// sans vidéo pendant 20 secondes avec leurs réglages » (Viendax, 29 novembre, 19 h 04).
+pub const TEST_S: f32 = 20.0;
 
 /// La page d'une machine : une seule page, ses programmes sur une rangée, ses couleurs sur
 /// une autre. Rectangles (x, y, largeur, hauteur) en pixels.
@@ -1713,13 +1754,15 @@ pub struct Page {
     pub presets: [(f32, f32, f32, f32); 6],
     pub colors: [(f32, f32, f32, f32); 9],
     pub close: (f32, f32, f32, f32),
+    /// (v405) Le bouton « Tester », à gauche de « Fermer ».
+    pub test: (f32, f32, f32, f32),
     /// (v401) Une lyre : la place des réglages de sa lumière, sous ce qu'elle entend
     /// (`light_editor::Editor::lyre_panel`).
     pub light: Option<(f32, f32, f32, f32)>,
 }
 
 /// (v401) Hauteur ajoutée à la page d'une lyre pour les réglages de sa lumière (pixels à
-/// l'échelle 1) : quinze lignes, la page tient toujours dans la fenêtre (332 sur 360).
+/// l'échelle 1) : quinze lignes, la page tient toujours dans la fenêtre ((v405) 346 sur 360).
 const LYRE_PANEL_H: f32 = 196.0;
 
 impl Page {
@@ -1728,21 +1771,25 @@ impl Page {
         let s = (size.1 / 360.0).floor().max(1.0);
         let extra = if kind == MachineKind::Lyre { LYRE_PANEL_H * s } else { 0.0 };
         // (Un nom de programme fait neuf lettres au plus, de 8 pixels : 72 par bouton.)
-        let (w, h) = (484.0 * s, 136.0 * s + extra);
+        // (v405) 150 de haut (136 avant) : ce qu'elle entend tient sur deux lignes, au-dessus des
+        // boutons « Tester » et « Fermer ».
+        let (w, h) = (484.0 * s, 150.0 * s + extra);
         let (x, y) = (((size.0 - w) / 2.0).round(), ((size.1 - h) / 2.0).round());
         let (pad, gap) = (10.0 * s, 4.0 * s);
         let bw = (w - 2.0 * pad - 5.0 * gap) / 6.0;
         let presets = std::array::from_fn(|i| (x + pad + i as f32 * (bw + gap), y + 40.0 * s, bw, 18.0 * s));
         let cw = (w - 2.0 * pad - 8.0 * gap) / 9.0;
         let colors = std::array::from_fn(|i| (x + pad + i as f32 * (cw + gap), y + 78.0 * s, cw, 18.0 * s));
-        let close = (x + w - pad - 64.0 * s, y + h - 26.0 * s, 64.0 * s, 16.0 * s);
-        let light = (extra > 0.0).then_some((x + pad, y + 120.0 * s, w - 2.0 * pad, h - 150.0 * s));
+        let close = (x + w - pad - 64.0 * s, y + h - 22.0 * s, 64.0 * s, 16.0 * s);
+        let test = (close.0 - gap - 96.0 * s, close.1, 96.0 * s, close.3);
+        let light = (extra > 0.0).then_some((x + pad, y + 130.0 * s, w - 2.0 * pad, h - 160.0 * s));
         Self {
             s,
             panel: (x, y, w, h),
             presets,
             colors,
             close,
+            test,
             light,
         }
     }
@@ -1758,6 +1805,9 @@ impl Page {
         if let Some(i) = self.colors.iter().position(inside) {
             return Some(Pick::Color(i as u8));
         }
+        if inside(&self.test) {
+            return Some(Pick::Test);
+        }
         inside(&self.close).then_some(Pick::Close)
     }
 
@@ -1768,8 +1818,16 @@ impl Page {
     }
 
     /// Dessine la page de la machine `m` ; `note` : ce qu'elle entend (une ligne) ; `auto` :
-    /// les couleurs automatiques du moment.
-    pub fn draw(&self, ui: &mut Ui, m: Machine, cursor: Option<(f32, f32)>, note: &str, auto: Palette) {
+    /// les couleurs automatiques du moment ; `test` : (v405) les secondes de test qui restent.
+    pub fn draw(
+        &self,
+        ui: &mut Ui,
+        m: Machine,
+        cursor: Option<(f32, f32)>,
+        note: &str,
+        auto: Palette,
+        test: Option<f32>,
+    ) {
         let s = self.s;
         let (x, y, w, h) = self.panel;
         const INK: [f32; 4] = [0.92, 0.93, 0.96, 1.0];
@@ -1829,7 +1887,24 @@ impl Page {
                 ui.text(tx, ty, s, INK, "Auto");
             }
         }
-        ui.text(x + 10.0 * s, y + 106.0 * s, s, DIM, note);
+        // Ce qu'elle entend : (v405) sur deux lignes au plus (une phrase longue ne passe plus
+        // sous les boutons ni hors de la page).
+        let most = ((w - 20.0 * s) / (8.0 * s)).floor().max(8.0) as usize;
+        let mut lines: Vec<String> = vec![String::new()];
+        for word in minelib_render::tr(note).split(' ') {
+            let line = lines.last_mut().expect("une ligne");
+            if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > most {
+                lines.push(word.to_string());
+            } else {
+                if !line.is_empty() {
+                    line.push(' ');
+                }
+                line.push_str(word);
+            }
+        }
+        for (k, line) in lines.into_iter().take(2).enumerate() {
+            ui.text(x + 10.0 * s, y + (104.0 + 10.0 * k as f32) * s, s, DIM, line);
+        }
         // (v401) Une lyre : un filet au-dessus des réglages de sa lumière (dessinés ensuite,
         // `Session::machine_page_ui`).
         if let Some(r) = self.light {
@@ -1839,6 +1914,20 @@ impl Page {
         ui.rect(r.0, r.1, r.2, r.3, if hot(&r) { [0.2, 0.21, 0.27, 1.0] } else { [0.11, 0.115, 0.15, 1.0] });
         let tw = Ui::text_width("Fermer", s);
         ui.text(r.0 + (r.2 - tw) / 2.0, r.1 + (r.3 - 8.0 * s) / 2.0, s, INK, "Fermer");
+        // (v405) « Tester » ; pendant le test, les secondes qui restent (un clic l'arrête).
+        let r = self.test;
+        let back = match (test.is_some(), hot(&r)) {
+            (true, _) => [0.16, 0.34, 0.75, 1.0],
+            (false, true) => [0.2, 0.21, 0.27, 1.0],
+            (false, false) => [0.11, 0.115, 0.15, 1.0],
+        };
+        ui.rect(r.0, r.1, r.2, r.3, back);
+        let label = match test {
+            Some(t) => format!("Test : {} s", t.ceil().max(1.0) as u32),
+            None => "Tester".to_string(),
+        };
+        let tw = Ui::text_width(&label, s);
+        ui.text(r.0 + (r.2 - tw) / 2.0, r.1 + (r.3 - 8.0 * s) / 2.0, s, INK, label);
     }
 }
 
@@ -2292,6 +2381,70 @@ mod tests {
         }
     }
 
+    /// (v405) « L'intensité des lumières par rapport à si la scène de la vidéo est sombre ou
+    /// pas » : une scène sombre, des lyres faibles (`SCENE_MIN` au plus bas, jamais éteintes :
+    /// seul le noir complet les coupe) ; une scène claire, pleine intensité ; un changement de
+    /// scène suivi en quelques dixièmes de seconde, sans saut d'une image à l'autre.
+    #[test]
+    fn the_lyres_are_as_bright_as_the_scene() {
+        let night = image(96, 54, |x, _| if x < 50 { [25, 30, 70] } else { [10, 12, 30] });
+        let day = image(96, 54, |x, _| if x < 50 { [240, 220, 160] } else { [140, 200, 250] });
+        let mut seen = VideoColors::default();
+        assert_eq!(seen.scene(), 1.0, "pas encore vue : pleine");
+        seen.tick(1.0 / 30.0);
+        seen.look(1, &night, (96, 54), None);
+        let low = seen.scene();
+        assert!((SCENE_MIN..0.4).contains(&low), "{low}");
+        assert!(!seen.dark(), "sombre n'est pas noir");
+        // Le jour revient : elle monte vite, sans sauter d'un coup.
+        let mut last = low;
+        for v in 2..20 {
+            seen.tick(1.0 / 30.0);
+            seen.look(v, &day, (96, 54), None);
+            assert!(seen.scene() >= last && seen.scene() - last < 0.5, "{last} → {}", seen.scene());
+            last = seen.scene();
+        }
+        assert!(last > 0.97, "{last}");
+        // Et la lyre : sa lumière, à la mesure de la scène.
+        let w = world();
+        let cam = Vec3::new(4.5, 12.0, 0.0);
+        let light = |scene: Option<f32>| {
+            let heard = move |_: &Found| Heard { playing: true, scene, ..Default::default() };
+            let mut rig = Rig { found: vec![found(MachineKind::Lyre, 5, 1, 0)], rays: true, ..Default::default() };
+            rig.update(&w, cam, 1.0 / 60.0, 5.0, &heard, &|_: Vec3| [1.0; 3], true);
+            rig.show.lights[0].intensity
+        };
+        let (full, dim) = (light(None), light(Some(0.3)));
+        assert!(full > 0.0 && (dim - 0.3 * full).abs() < 1e-4, "{full} {dim}");
+    }
+
+    /// (v405) « Tester » : sans vidéo, une machine en test (que la partie fait entendre comme
+    /// une vidéo qui joue, sans son ni couleurs) bouge au tempo tranquille et s'allume avec ses
+    /// réglages ; « si la couleur est sur Auto sans vidéo lancée, alors c'est blanc ».
+    #[test]
+    fn a_machine_under_test_runs_without_video_and_auto_is_white() {
+        let w = world();
+        let cam = Vec3::new(4.5, 12.0, 0.0);
+        let day = |_: Vec3| [1.0; 3];
+        let test = |_: &Found| Heard { playing: true, ..Default::default() };
+        // Une lyre en Auto (couleur 0), au balayage : elle bouge, blanche.
+        let f = found(MachineKind::Lyre, 1, 0, 0);
+        let mut rig = Rig { found: vec![f], ..Default::default() };
+        let mut heads = Vec::new();
+        for i in 0..60 {
+            rig.update(&w, cam, 1.0 / 60.0, 30.0 + i as f64 / 60.0, &test, &day, true);
+            heads.push(rig.heads.get(&f.pos).copied());
+        }
+        assert!(heads.windows(2).any(|h| h[0] != h[1]), "elle bouge");
+        let l = rig.show.lights[0];
+        assert!((l.color[0] - l.color[1]).abs() < 1e-4 && (l.color[1] - l.color[2]).abs() < 1e-4, "blanche : {:?}", l.color);
+        // Rouge (couleur 2) : rouge.
+        let mut rig = Rig { found: vec![found(MachineKind::Lyre, 1, 2, 0)], ..Default::default() };
+        rig.update(&w, cam, 1.0 / 60.0, 30.0, &test, &day, true);
+        assert!(rig.show.lights[0].color[0] > 0.9 && rig.show.lights[0].color[1] < 0.02);
+        assert_eq!(TEST_S, 20.0);
+    }
+
     /// (v404) Écran tout noir : les lyres coupent leur lumière (ni rayon, ni trait, ni éclat,
     /// ni lumière ; leur tête continue sa figure) ; les lasers et les stroboscopes continuent.
     #[test]
@@ -2547,7 +2700,7 @@ mod tests {
     fn the_laser_fans_thin_rays_from_its_window_towards_its_front() {
         let w = world();
         let video = Palette { colors: [[1.0, 0.0, 0.0], [0.0, 1.0, 1.0], [1.0, 0.0, 0.0]], count: 2 };
-        let seen = move |_: &Found| Heard { sound: None, palette: Some(video), playing: true, dark: false };
+        let seen = move |_: &Found| Heard { sound: None, palette: Some(video), playing: true, dark: false, scene: None };
         let day = |_: Vec3| [1.0; 3];
         let mut all_spots = 0;
         for (yaw, front) in [(0u8, Vec3::Z), (1, Vec3::X), (2, Vec3::NEG_Z), (3, Vec3::NEG_X)] {
@@ -2627,6 +2780,7 @@ mod tests {
                 palette: None,
                 playing: true,
                 dark: false,
+                scene: None,
             };
             let mut rig = Rig { found: vec![f], ..Default::default() };
             rig.update(&w, cam, 0.0, 50.0, &music, &day, true);
@@ -2650,6 +2804,7 @@ mod tests {
                 palette: None,
                 playing: true,
                 dark: false,
+                scene: None,
             };
             rig.update(&w, cam, 1.0 / 60.0, 50.0 + i as f64 / 60.0, &music, &day, true);
             let p = rig.spin[&f.pos];
@@ -2674,6 +2829,7 @@ mod tests {
                 palette: None,
                 playing: true,
                 dark: false,
+                scene: None,
             }
         };
         rig.update(&w, cam, 1.0 / 60.0, 7.3, &heard(1.0), &day, true);
@@ -2698,6 +2854,7 @@ mod tests {
             palette: None,
             playing: true,
             dark: false,
+            scene: None,
         };
         let stopped = |_: &Found| Heard::default();
         // La lyre « Fixe », posée sans vidéo : arrêtée, la tête à sa place de départ.
@@ -2915,6 +3072,7 @@ mod tests {
             let mut rects: Vec<(f32, f32, f32, f32)> = p.presets.to_vec();
             rects.extend(p.colors);
             rects.push(p.close);
+            rects.push(p.test);
             // (v401) Une lyre, et elle seule : la place des réglages de sa lumière, sur sa
             // page, sous ce qu'elle entend, au-dessus de « Fermer », d'au moins douze lignes.
             assert_eq!(p.light.is_some(), kind == MachineKind::Lyre);
@@ -2943,6 +3101,10 @@ mod tests {
             }
             let r = p.close;
             assert_eq!(p.pick((r.0 + 2.0, r.1 + 2.0)), Some(Pick::Close));
+            // (v405) « Tester », à côté.
+            let r = p.test;
+            assert_eq!(p.pick((r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)), Some(Pick::Test));
+            assert!(Ui::text_width("Test : 20 s", p.s) <= r.2 && Ui::text_width("Tester", p.s) <= r.2);
             assert_eq!(p.pick((p.panel.0 + 3.0, p.panel.1 + 3.0)), None);
             assert!(p.over((p.panel.0 + 3.0, p.panel.1 + 3.0)) && !p.over((1.0, 1.0)));
             // Les noms des programmes tiennent dans leurs boutons.

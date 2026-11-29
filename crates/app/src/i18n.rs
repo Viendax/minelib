@@ -2455,6 +2455,34 @@ const TABLE: &[[&str; 7]] = &[
         "Ecrã próximo: à espera do som.",
         "Scherm in de buurt: wacht op geluid.",
     ],
+    // (v405) Le bouton « Tester » des machines de soirée.
+    [
+        "Tester",
+        "Test",
+        "Probar",
+        "Testen",
+        "Prova",
+        "Testar",
+        "Testen",
+    ],
+    [
+        "Test",
+        "Test",
+        "Prueba",
+        "Test",
+        "Prova",
+        "Teste",
+        "Test",
+    ],
+    [
+        "Test : la machine marche avec ses réglages, même sans vidéo.",
+        "Test: the machine runs with its settings, even without a video.",
+        "Prueba: la máquina funciona con sus ajustes, incluso sin vídeo.",
+        "Test: das Gerät läuft mit seinen Einstellungen, auch ohne Video.",
+        "Prova: la macchina funziona con le sue impostazioni, anche senza video.",
+        "Teste: a máquina funciona com as suas definições, mesmo sem vídeo.",
+        "Test: de machine draait met zijn instellingen, ook zonder video.",
+    ],
     [
         "Aucun écran à 32 blocs : machine arrêtée.",
         "No screen within 32 blocks: machine stopped.",
@@ -2601,6 +2629,9 @@ mod tests {
             Some("Fullscreen: yes (F11)")
         );
         assert_eq!(translate("texte inconnu"), None);
+        // (v405) Le bouton « Tester » des machines, et ses secondes.
+        assert_eq!(translate("Test : 14 s").as_deref(), Some("Test: 14 s"));
+        assert_eq!(translate("Tester").as_deref(), Some("Test"));
         // Éditeur de lumières : libellés, valeurs « Libellé : nombre », préréglages.
         assert_eq!(
             translate("Lumières automatiques : 3").as_deref(),

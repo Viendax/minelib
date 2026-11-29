@@ -1126,6 +1126,9 @@ pub struct Session {
     /// (v377) La page de la machine qu'on règle (son bloc) : ouverte par le bouton pour poser
     /// sur elle ; la souris est libre tant qu'elle est là.
     machine_page: Option<[i32; 3]>,
+    /// (v405) Les machines en test (bouton « Tester » de leur page) : les secondes qui restent.
+    /// Elles marchent avec leurs réglages, même sans vidéo ; chez ce joueur seulement.
+    machine_tests: HashMap<[i32; 3], f32>,
     /// (v377) La souris est libre pour cette page (à reprendre quand elle se referme) ; le
     /// clic qui l'a refermée est encore tenu.
     machine_cursor: bool,
@@ -1736,6 +1739,7 @@ impl Session {
             displays: crate::screen::Displays::new(),
             machines: Default::default(),
             machine_page: None,
+            machine_tests: HashMap::new(),
             machine_cursor: false,
             machine_latch: false,
             ears: HashMap::new(),
@@ -13684,6 +13688,14 @@ impl Session {
                 self.machine_page = None;
                 None
             }
+            // (v405) « Tester » : 20 secondes avec ses réglages, même sans vidéo ; un clic
+            // pendant le test l'arrête.
+            Some(crate::machines::Pick::Test) => {
+                if self.machine_tests.remove(&at).is_none() {
+                    self.machine_tests.insert(at, crate::machines::TEST_S);
+                }
+                None
+            }
             None => {
                 if !page.over(cursor) {
                     self.machine_page = None;
@@ -14299,7 +14311,8 @@ impl Session {
             minelib_world::registry::machine_of(self.world.get(at[0], at[1], at[2])).map(|m| (at, m))
         }) {
             let (note, auto) = self.machine_note(at);
-            crate::machines::Page::new(size, m.kind).draw(ui, m, input.cursor, note, auto);
+            let test = self.machine_tests.get(&at).copied();
+            crate::machines::Page::new(size, m.kind).draw(ui, m, input.cursor, note, auto, test);
         }
         self.chat.draw(ui, size);
     }
@@ -14361,10 +14374,14 @@ impl Session {
     /// automatiques du moment.
     fn machine_note(&self, at: [i32; 3]) -> (&'static str, crate::machines::Palette) {
         let center = Vec3::new(at[0] as f32 + 0.5, at[1] as f32 + 0.5, at[2] as f32 + 0.5);
+        // (v405) En test : elle marche, même sans vidéo.
+        const TESTING: &str = "Test : la machine marche avec ses réglages, même sans vidéo.";
+        let testing = self.machine_tests.contains_key(&at);
         // (v387) « Elles sont arrêtées par défaut » : sans écran, la machine est arrêtée (avant :
         // tempo libre).
         let Some((id, on)) = self.machine_screen(center) else {
-            return ("Aucun écran à 32 blocs : machine arrêtée.", crate::machines::DEFAULT_PALETTE);
+            let note = if testing { TESTING } else { "Aucun écran à 32 blocs : machine arrêtée." };
+            return (note, crate::machines::DEFAULT_PALETTE);
         };
         let auto = self
             .palettes
@@ -14372,7 +14389,9 @@ impl Session {
             .and_then(|p| p.palette())
             .unwrap_or(crate::machines::DEFAULT_PALETTE);
         // (v387) Vidéo arrêtée, en pause ou en publicité : la machine s'arrête.
-        let note = if !on {
+        let note = if testing {
+            TESTING
+        } else if !on {
             "Écran voisin à l'arrêt, en pause ou en publicité : machine arrêtée."
         } else if self.ears.get(&id).is_some_and(|e| e.0.sound().is_some()) {
             "Suit le son de l'écran voisin."
@@ -14412,6 +14431,12 @@ impl Session {
     /// là où les lumières ne sont pas permises (`lights_allowed` : partie classée).
     fn update_machines(&mut self, dt: f32) {
         let cam = self.camera_pos();
+        // (v405) Les tests en cours : le temps passe ; une machine retirée n'est plus en test.
+        let world = &self.world;
+        self.machine_tests.retain(|p, t| {
+            *t -= dt;
+            *t > 0.0 && minelib_world::registry::machine_of(world.get(p[0], p[1], p[2])).is_some()
+        });
         self.machines.scan(&self.world, cam, dt);
         for (ear, _) in self.ears.values_mut() {
             ear.tick(dt);
@@ -14483,17 +14508,28 @@ impl Session {
         let (ears, palettes, displays, world) = (&self.ears, &self.palettes, &self.displays, &self.world);
         // (v387) La machine suit l'écran le plus proche à 32 blocs (v388) dont la vidéo joue
         // (hors publicité) ; sans lui, elle est arrêtée (« elles sont arrêtées par défaut »).
+        let tests = &self.machine_tests;
         let heard = |f: &crate::machines::Found| {
-            match machine_hears(&near, f.center(), |id| displays.show_on(id)) {
+            let mut h = match machine_hears(&near, f.center(), |id| displays.show_on(id)) {
                 Some(id) => crate::machines::Heard {
                     sound: ears.get(&id).and_then(|e| e.0.sound()),
                     palette: palettes.get(&id).and_then(|p| p.palette()),
                     // (v404) Écran tout noir : les lyres coupent leur lumière.
                     dark: palettes.get(&id).is_some_and(|p| p.dark()),
+                    // (v405) Leur intensité suit la clarté de la scène.
+                    scene: palettes.get(&id).map(|p| p.scene()),
                     playing: true,
                 },
                 None => Default::default(),
+            };
+            // (v405) En test : elle marche et s'allume avec ses réglages, à pleine intensité,
+            // même sans vidéo (le tempo tranquille, ses couleurs ; en Auto sans vidéo, du blanc).
+            if tests.contains_key(&f.pos) {
+                h.playing = true;
+                h.dark = false;
+                h.scene = None;
             }
+            h
         };
         let daylight = self.daylight_shown;
         let ambient = |p: Vec3| sky_light(world, p, daylight);
