@@ -26,6 +26,9 @@ use crate::save::{self, GameMode, GameState, PlayerState, SaveData, WorldMeta, M
 use crate::streaming::Streamer;
 
 pub const REACH: f32 = 6.0;
+/// (v377) La page d'une machine de soirée se referme quand on s'éloigne à plus de tant de
+/// blocs de la machine.
+const MACHINE_PAGE_REACH: f32 = 9.0;
 /// (v226) Portée d'un coup à un PNJ de la foule d'essai (blocs, depuis les yeux).
 const NPC_REACH: f32 = 4.5;
 /// (v227) Foule d'essai partagée en ligne : on entend crier un PNJ frappé par un autre à
@@ -1107,6 +1110,25 @@ pub struct Session {
     party: crate::watch::Party,
     /// Ce qu'affichent les écrans (une page chacun).
     displays: crate::screen::Displays,
+    /// (v377) Machines de soirée (lyre, laser, stroboscope) autour de la caméra, et ce qu'elles
+    /// ajoutent à l'image (`machines::Rig`).
+    machines: crate::machines::Rig,
+    /// (v377) La page de la machine qu'on règle (son bloc) : ouverte par le bouton pour poser
+    /// sur elle ; la souris est libre tant qu'elle est là.
+    machine_page: Option<[i32; 3]>,
+    /// (v377) La souris est libre pour cette page (à reprendre quand elle se referme) ; le
+    /// clic qui l'a refermée est encore tenu.
+    machine_cursor: bool,
+    machine_latch: bool,
+    /// (v377) L'oreille de chaque écran près d'une machine (le son de sa vidéo, tel que sa
+    /// page le dit) et l'heure du dernier niveau reçu ; les couleurs de son image (et la
+    /// version de l'image d'où elles viennent).
+    ears: HashMap<u32, (crate::machines::Ear, std::time::Instant)>,
+    palettes: HashMap<u32, (u64, Option<crate::machines::Palette>)>,
+    /// (v377) Temps avant de redire aux pages d'écouter leur vidéo, et de relire leurs
+    /// couleurs.
+    machine_listen: f32,
+    machine_look: f32,
     /// Dernier écran regardé ou touché (cible de `/yt`).
     screen_last: Option<u32>,
     /// Touche répétée dans le champ de texte d'un écran (effacer, flèches…).
@@ -1687,6 +1709,14 @@ impl Session {
             shown: Vec::new(),
             party: crate::watch::Party::new(),
             displays: crate::screen::Displays::new(),
+            machines: Default::default(),
+            machine_page: None,
+            machine_cursor: false,
+            machine_latch: false,
+            ears: HashMap::new(),
+            palettes: HashMap::new(),
+            machine_listen: 0.0,
+            machine_look: 0.0,
             screen_last: None,
             screen_repeat: None,
             screen_aim: None,
@@ -2413,7 +2443,7 @@ impl Session {
         if active {
             // Tchat : saisie, puis ouverture par `t` ou `/` (jamais par-dessus l'inventaire).
             // Clavier dans la page d'un écran (champ de texte visé) : ni tchat ni commandes.
-            let screen_keys = self.keyboard_on_screen();
+            let screen_keys = self.typing_on_screen();
             let was_open = self.chat.open;
             // (v273) Tab au tchat : les pseudos des joueurs présents, pris quand il sert.
             if self.chat.open && input.pressed(KeyCode::Tab) {
@@ -3541,6 +3571,10 @@ impl Session {
             }
             self.apply_net(net_locals);
             self.update_voice(input, dt, typing);
+            // (v377) La page d'une machine de soirée : ses clics, et la souris libre tant qu'elle
+            // est ouverte (après les curseurs de volume de `update_voice` : ils ne sont pas pour
+            // elle).
+            self.update_machine_page(input);
             let held = self.held_item();
             let speed = if self.player.on_ground && !self.player.flying {
                 Vec3::new(self.player.vel.x, 0.0, self.player.vel.z).length()
@@ -3717,6 +3751,12 @@ impl Session {
             self.streamer
                 .remesh_now(&self.world, &mut self.workers, pos);
         }
+        // (v377) Machines de soirée : avant la foudre (leurs faisceaux partent avec les éclairs)
+        // et les lumières (les leurs s'y ajoutent).
+        {
+            let _s = perf::scope("machines de soirée");
+            self.update_machines(dt);
+        }
         // (v216) Météo, foudre, pluie, Foudre de Zeus tenue.
         {
             let _s = perf::scope("météo et foudre");
@@ -3766,6 +3806,9 @@ impl Session {
                 // (v372) L'éclair des explosions sur ce qui les entoure.
                 self.fps.blast_lights(&mut list);
             }
+            // (v377) Ce qu'éclairent les machines de soirée (rien si elles sont éteintes : pas
+            // de lumières en partie classée, voir `update_machines`).
+            list.extend(self.machines.show.lights.iter().cloned());
             list.truncate(minelib_render::MAX_DYN_LIGHTS);
             // (v247) « Augmente la distance à laquelle on voit les rayons de lumière, à distance
             // égale avec celle où elle éclaire » : une lumière éclaire tant que son chunk est
@@ -4183,6 +4226,13 @@ impl Session {
         }
         self.displays.hover(aimed);
         self.displays.update(dt);
+        // (v377) Le son des vidéos, pour les machines de soirée.
+        for (id, bands) in self.displays.take_sounds() {
+            let now = std::time::Instant::now();
+            let (ear, at) = self.ears.entry(id).or_insert_with(|| (Default::default(), now));
+            ear.hear(bands, now.duration_since(*at).as_secs_f32());
+            *at = now;
+        }
         // (v247) L'installation du navigateur des écrans : un mot au joueur.
         for mot in crate::navigateur::mots() {
             self.chat.say(format!("Écrans : {mot}"), chat::YELLOW);
@@ -4402,6 +4452,13 @@ impl Session {
     /// Le clavier va-t-il dans la page d'un écran (un champ de texte de l'écran visé a le
     /// focus) ? Le jeu ne lit alors plus ses touches.
     pub fn keyboard_on_screen(&self) -> bool {
+        // (v377) La page d'une machine de soirée ouverte : Échap est pour elle
+        // (`screen_escape`).
+        self.machine_page.is_some() || self.typing_on_screen()
+    }
+
+    /// Le clavier est-il à la page d'un écran (on écrit dans un de ses champs de texte) ?
+    fn typing_on_screen(&self) -> bool {
         self.screen_aim
             .filter(|a| a.2[0] >= 0.0)
             .and_then(|a| self.shown.get(a.0))
@@ -4411,6 +4468,10 @@ impl Session {
     /// Échap pendant qu'on écrit dans la page d'un écran : le champ de texte perd le focus
     /// et le clavier revient au jeu.
     pub fn screen_escape(&mut self) {
+        // (v377) Échap ferme d'abord la page d'une machine de soirée.
+        if self.machine_page.take().is_some() {
+            return;
+        }
         let id = self
             .screen_aim
             .and_then(|a| self.shown.get(a.0))
@@ -5385,10 +5446,11 @@ impl Session {
         if let Some(Item::Bucket(content)) = self.inventory.selected_item() {
             // (Une porte, une trappe ou un coffre visés s'ouvrent, comme avec autre chose en
             // main ; accroupi, le seau sert quand même.)
-            let opens = hit
-                .as_ref()
-                .is_some_and(|h| hinged(h.id).is_some() || h.id.def().key == "chest")
-                && !keys.held(input, Action::Sneak);
+            let opens = hit.as_ref().is_some_and(|h| {
+                hinged(h.id).is_some()
+                    || h.id.def().key == "chest"
+                    || minelib_world::registry::is_machine(h.id)
+            }) && !keys.held(input, Action::Sneak);
             if keys.pressed(input, Action::Use) && !opens {
                 self.use_bucket(content);
                 self.place_cooldown = 0.22;
@@ -5455,6 +5517,17 @@ impl Session {
             for (p, b) in changes {
                 self.dirty.extend(self.world.set(p[0], p[1], p[2], b));
             }
+            self.place_cooldown = 0.22;
+            return;
+        }
+        // (v377) « Quand on clique sur le bouton pour poser sur la machine » : la page d'une
+        // machine de soirée s'ouvre (accroupi : on pose le bloc tenu contre elle).
+        if keys.pressed(input, Action::Use)
+            && minelib_world::registry::is_machine(hit.id)
+            && !keys.held(input, Action::Sneak)
+            && self.game.mode != GameMode::Fps
+        {
+            self.machine_page = Some(hit.block);
             self.place_cooldown = 0.22;
             return;
         }
@@ -5584,7 +5657,10 @@ impl Session {
             let item = if hit.id.is_torch() {
                 Item::Torch(None)
             } else {
-                head.unwrap_or(Item::Block(minelib_world::registry::standing_wall(hit.id)))
+                head.unwrap_or(Item::Block(machine_item(
+                    minelib_world::registry::standing_wall(hit.id),
+                    false,
+                )))
             };
             // (v283) Neige fine, tapis : la pile part entière et rend chacune de ses couches.
             let drops = layer_drops(&self.world, hit.block, hit.id).unwrap_or_else(|| vec![(item, 1)]);
@@ -5734,6 +5810,28 @@ impl Session {
                     return;
                 }
             }
+            // (v377) Machine de soirée : fixée sur la face visée.
+            if let Some(Item::Block(b)) = self.inventory.selected_item() {
+                if let Some(m) = minelib_world::registry::machine_of(b) {
+                    // « Contre le mur, allongées, collées contre la poutre de scène, peu importe
+                    // le sens » : fixée sur la face visée (sol, plafond, mur), tournée d'après
+                    // le regard ou l'endroit visé de la face (`machines::placed`).
+                    let look = self.player.look_dir();
+                    let point = self.player.eye() + look * hit.distance;
+                    let (mount, yaw) = crate::machines::placed(hit.normal, look, point, hit.block);
+                    let id = minelib_world::registry::machine_block(minelib_world::registry::Machine {
+                        mount,
+                        yaw,
+                        ..m
+                    });
+                    if free && !self.player.overlaps_block([x, y, z]) {
+                        self.dirty.extend(self.world.set(x, y, z, id));
+                        self.use_selected();
+                    }
+                    self.place_cooldown = 0.22;
+                    return;
+                }
+            }
             // Bûche contre un mur : couchée, dans l'axe de la face visée (comme Minecraft).
             if let Some(Item::Block(b)) = self.inventory.selected_item() {
                 let key = &b.def().key;
@@ -5866,7 +5964,8 @@ impl Session {
             } else {
                 // (v281) Une dalle ou un escalier retiré (déjà posé) : son bloc plein. (v368) Un
                 // muret couché : le muret.
-                let id = minelib_world::registry::standing_wall(hit.id);
+                // (v377) Une machine de soirée : la même, avec son programme et sa couleur.
+                let id = machine_item(minelib_world::registry::standing_wall(hit.id), true);
                 Item::Block(minelib_world::registry::retired_shape_base(id).unwrap_or(id))
             };
             self.give_picked(wanted);
@@ -7112,6 +7211,9 @@ impl Session {
             let bulbs = self.lamp_bulbs(cam);
             self.storm.bolts.extend(bulbs);
         }
+        // (v377) Les faisceaux des machines de soirée (lyres, lasers) et l'éclat des
+        // stroboscopes.
+        self.storm.bolts.extend_from_slice(&self.machines.show.beams);
         // Lumière du jour montrée : moins sous un ciel couvert, plus l'éclat des éclairs.
         // (v235) L'éclat d'un éclair compte d'autant moins qu'il fait déjà clair : en plein
         // soleil, la foudre tombée tout près doublait la lumière du jour, et le sol clair
@@ -13023,7 +13125,11 @@ impl Session {
     /// écrans (« quand je fais Tab et clic droit, je ne dois pas pouvoir poser ou casser un
     /// bloc »).
     fn clics_pour_tab(&self, input: &Input) -> bool {
-        (!self.chat.open && input.held(KeyCode::Tab)) || self.cursor_free || self.clic_apres_tab
+        (!self.chat.open && input.held(KeyCode::Tab))
+            || self.cursor_free
+            || self.clic_apres_tab
+            // (v377) Le clic qui a refermé la page d'une machine de soirée, encore tenu.
+            || self.machine_latch
     }
 
     /// (v356) À quel point `pseudo` parle fort en ce moment (0..1 ; 0 s'il ne parle pas).
@@ -13224,6 +13330,60 @@ impl Session {
         }
     }
 
+    /// (v377) La page de la machine qu'on règle (`machine_page`) : un clic sur un programme
+    /// ou une couleur change le bloc de la machine (son réglage est son bloc : enregistré et
+    /// partagé comme tout bloc) ; « Fermer », un clic à côté, Échap, la machine cassée ou
+    /// trop loin la referment. Tant qu'elle est ouverte, la souris est libre (`cursor_free`),
+    /// et les clics ne posent ni ne cassent rien (`clics_pour_tab`).
+    fn update_machine_page(&mut self, input: &Input) {
+        let held = input.mouse_held(Mouse::Left) || input.mouse_held(Mouse::Right);
+        let Some(at) = self.machine_page else {
+            // Refermée : la souris est reprise ; le clic qui l'a refermée, encore tenu, ne
+            // casse ni ne pose rien (`clics_pour_tab`).
+            if std::mem::take(&mut self.machine_cursor) {
+                self.cursor_free = false;
+                self.machine_latch = held;
+            }
+            self.machine_latch &= held;
+            return;
+        };
+        let id = self.world.get(at[0], at[1], at[2]);
+        let center = Vec3::new(at[0] as f32 + 0.5, at[1] as f32 + 0.5, at[2] as f32 + 0.5);
+        let Some(m) = minelib_world::registry::machine_of(id)
+            .filter(|_| center.distance(self.player.eye()) <= MACHINE_PAGE_REACH)
+            .filter(|_| !self.inventory.open && !self.chat.open)
+        else {
+            self.machine_page = None;
+            return;
+        };
+        self.cursor_free = true;
+        self.machine_cursor = true;
+        if !input.mouse_pressed(Mouse::Left) {
+            return;
+        }
+        let Some(cursor) = input.cursor else {
+            return;
+        };
+        let page = crate::machines::Page::new(self.screen_size);
+        let change = match page.pick(cursor) {
+            Some(crate::machines::Pick::Preset(preset)) => Some(minelib_world::registry::Machine { preset, ..m }),
+            Some(crate::machines::Pick::Color(color)) => Some(minelib_world::registry::Machine { color, ..m }),
+            Some(crate::machines::Pick::Close) => {
+                self.machine_page = None;
+                None
+            }
+            None => {
+                if !page.over(cursor) {
+                    self.machine_page = None;
+                }
+                None
+            }
+        };
+        if let Some(to) = change.map(minelib_world::registry::machine_block).filter(|b| *b != id) {
+            self.dirty.extend(self.world.set(at[0], at[1], at[2], to));
+        }
+    }
+
     /// Curseurs de volume : (pseudo, x, y, largeur, hauteur), à droite du tableau des
     /// scores (FPS) ou dans la liste des joueurs proches (construction).
     fn volume_sliders(&self, size: (f32, f32)) -> Vec<(String, f32, f32, f32, f32)> {
@@ -13267,7 +13427,7 @@ impl Session {
     /// En FPS, au-dessus de la vie.
     fn draw_talk_icon(&self, ui: &mut Ui, size: (f32, f32), input: &Input, s: f32) {
         let held = !self.chat.open
-            && !self.keyboard_on_screen()
+            && !self.typing_on_screen()
             && self.keys.held(input, self.talk_action());
         let (color, note) = match &self.voice {
             Some(v) if v.talking => ([1.0, 1.0, 1.0, 1.0], None),
@@ -13822,7 +13982,138 @@ impl Session {
             ui.rect(x - 3.0 * s, y - 2.0 * s, tw + 6.0 * s, 12.0 * s, [0.0, 0.0, 0.0, 0.45 * a]);
             ui.text(x, y, s, [1.0, 1.0, 1.0, a], t.clone());
         }
+        // (v377) La page de la machine de soirée qu'on règle.
+        if let Some((at, m)) = self.machine_page.and_then(|at| {
+            minelib_world::registry::machine_of(self.world.get(at[0], at[1], at[2])).map(|m| (at, m))
+        }) {
+            let (note, auto) = self.machine_note(at);
+            crate::machines::Page::new(size).draw(ui, m, input.cursor, note, auto);
+        }
         self.chat.draw(ui, size);
+    }
+
+    /// (v377) Pour la page d'une machine : ce qu'elle entend (une ligne) et ses couleurs
+    /// automatiques du moment.
+    fn machine_note(&self, at: [i32; 3]) -> (&'static str, crate::machines::Palette) {
+        let center = Vec3::new(at[0] as f32 + 0.5, at[1] as f32 + 0.5, at[2] as f32 + 0.5);
+        let Some((id, on)) = self.machine_screen(center) else {
+            return ("Aucun écran à 16 blocs : tempo libre.", crate::machines::DEFAULT_PALETTE);
+        };
+        let auto = self
+            .palettes
+            .get(&id)
+            .and_then(|p| p.1)
+            .unwrap_or(crate::machines::DEFAULT_PALETTE);
+        let note = if !on {
+            "Écran voisin en pause ou en publicité : tempo libre."
+        } else if self.ears.get(&id).is_some_and(|e| e.0.sound().is_some()) {
+            "Suit le son de l'écran voisin."
+        } else {
+            "Écran voisin : en attente du son."
+        };
+        (note, auto)
+    }
+
+    /// (v377) « Se synchronisent avec le son des télés jusqu'à 16 blocs » : l'écran le plus
+    /// proche de `at`, à 16 blocs au plus (`machines::HEAR`), et s'il est à suivre (sa vidéo
+    /// joue, hors publicité : « pas pendant les pubs »).
+    fn machine_screen(&self, at: Vec3) -> Option<(u32, bool)> {
+        self.shown
+            .iter()
+            .map(|s| {
+                let (lo, hi) = s.0.hitbox();
+                (s.0.id(), ((lo + hi) / 2.0).distance(at))
+            })
+            .filter(|s| s.1 <= crate::machines::HEAR)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(id, _)| (id, self.displays.show_on(id)))
+    }
+
+    /// (v377) Les machines de soirée de l'image : on les cherche autour de la caméra, on dit
+    /// aux pages des écrans voisins d'écouter leur vidéo (chaque seconde), on relève les
+    /// couleurs de leur image (deux fois par seconde), et chaque machine fait son spectacle
+    /// (`machines::Rig::update`) d'après ce qu'elle entend. Éteintes (leur modèle seulement)
+    /// là où les lumières ne sont pas permises (`lights_allowed` : partie classée).
+    fn update_machines(&mut self, dt: f32) {
+        let cam = self.camera_pos();
+        self.machines.scan(&self.world, cam, dt);
+        for (ear, _) in self.ears.values_mut() {
+            ear.tick(dt);
+        }
+        if self.machines.found.is_empty() {
+            self.machines.show = Default::default();
+            self.ears.clear();
+            self.palettes.clear();
+            return;
+        }
+        // Les écrans à portée d'une machine.
+        let near: Vec<(u32, Vec3)> = self
+            .shown
+            .iter()
+            .map(|s| {
+                let (lo, hi) = s.0.hitbox();
+                (s.0.id(), (lo + hi) / 2.0)
+            })
+            .filter(|(_, c)| {
+                self.machines
+                    .found
+                    .iter()
+                    .any(|f| f.center().distance(*c) <= crate::machines::HEAR)
+            })
+            .collect();
+        self.ears.retain(|id, _| near.iter().any(|n| n.0 == *id));
+        self.palettes.retain(|id, _| near.iter().any(|n| n.0 == *id));
+        self.machine_listen -= dt;
+        if self.machine_listen <= 0.0 {
+            self.machine_listen = 1.0;
+            for (id, _) in &near {
+                self.displays.listen(*id);
+            }
+        }
+        self.machine_look -= dt;
+        if self.machine_look <= 0.0 {
+            self.machine_look = 0.5;
+            for (id, _) in &near {
+                let Some((version, w, h, pixels)) = self.displays.frame(*id) else {
+                    continue;
+                };
+                if self.palettes.get(id).is_some_and(|p| p.0 == version) {
+                    continue;
+                }
+                let new = crate::machines::palette_of(pixels, w, h);
+                // Une image sans couleur (un fondu au noir) : on garde les dernières.
+                let kept = new.or_else(|| self.palettes.get(id).and_then(|p| p.1));
+                self.palettes.insert(*id, (version, kept));
+            }
+        }
+        // L'heure commune : la même chez tous les joueurs (leurs machines font les mêmes
+        // gestes au même moment, à l'écart de leurs horloges près).
+        let clock = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |d| d.as_secs_f64() % 86_400.0);
+        let lights = self.lights_allowed();
+        let (ears, palettes, displays, world) = (&self.ears, &self.palettes, &self.displays, &self.world);
+        let heard = |f: &crate::machines::Found| {
+            let at = f.center();
+            let screen = near
+                .iter()
+                .map(|(id, c)| (*id, c.distance(at)))
+                .filter(|s| s.1 <= crate::machines::HEAR)
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            match screen {
+                Some((id, _)) => crate::machines::Heard {
+                    sound: ears
+                        .get(&id)
+                        .filter(|_| displays.show_on(id))
+                        .and_then(|e| e.0.sound()),
+                    palette: palettes.get(&id).and_then(|p| p.1),
+                },
+                None => Default::default(),
+            }
+        };
+        let daylight = self.daylight_shown;
+        let ambient = |p: Vec3| sky_light(world, p, daylight);
+        self.machines.update(world, cam, dt, clock, &heard, &ambient, lights);
     }
 
     /// Pings : losange jaune et distance, sur le bord de l'écran s'ils sont hors champ.
@@ -14920,6 +15211,8 @@ impl Session {
         // chargé.
         let far_ground =
             crate::storm::far_ground(&self.world, cam, fog_end, &|layer| renderer.layer_mean(layer));
+        // (v377) Les machines de soirée, en volume (leur tête tournée).
+        model.extend_from_slice(&self.machines.show.model);
         // (v290) Ce qui dit son mouvement : à la fin des entités.
         model.extend_from_slice(&moved);
         let params = FrameParams {
@@ -15698,6 +15991,29 @@ fn wall_placement(
         return Some(wall);
     }
     lying_wall(wall, if normal[0] != 0 { 1 } else { 2 }).or(Some(wall))
+}
+
+/// (v377) Le bloc d'inventaire d'une machine de soirée posée : cassée, la machine neuve (son
+/// premier programme, sa couleur automatique) ; copiée (`keep`, le clic molette), la même avec
+/// son programme et sa couleur. Toujours posée au sol dans son premier sens (sa face et son
+/// sens se choisissent à la pose). Un autre bloc : lui-même.
+fn machine_item(id: BlockId, keep: bool) -> BlockId {
+    use minelib_world::registry::{machine_block, machine_of, Machine};
+    match machine_of(id) {
+        Some(m) if keep => machine_block(Machine {
+            mount: 0,
+            yaw: 0,
+            ..m
+        }),
+        Some(m) => machine_block(Machine {
+            kind: m.kind,
+            preset: 0,
+            color: 0,
+            mount: 0,
+            yaw: 0,
+        }),
+        None => id,
+    }
 }
 
 fn stairs_placement(hit: &Hit, item: BlockId, look: Vec3, point: Vec3) -> Option<BlockId> {

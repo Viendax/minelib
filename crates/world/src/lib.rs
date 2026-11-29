@@ -75,8 +75,16 @@ pub struct Chunk {
     /// Plus basse couche contenant un bloc non-air (`CHUNK_HEIGHT` si aucune). Comme `top`,
     /// borne prudente : ne remonte pas quand un bloc est retiré. Sous elle, que du vide.
     bottom: usize,
-    /// Index des blocs qui émettent de la lumière (pierre lumineuse, lanternes…).
+    /// Index des blocs qui émettent de la lumière (pierre lumineuse, lanternes…). (v377) Et
+    /// des machines de soirée (`registry::is_machine`) : le jeu les retrouve sans parcourir
+    /// le chunk ; elles n'émettent rien par elles-mêmes (`BlockDef::light` vide).
     emitters: Vec<u32>,
+}
+
+/// (v377) Un bloc tenu dans la liste `Chunk::emitters` : lumineux, ou machine de soirée.
+#[inline]
+fn listed(id: BlockId) -> bool {
+    id.def().light.is_some() || registry::is_machine(id)
 }
 
 impl Chunk {
@@ -103,10 +111,10 @@ impl Chunk {
     pub fn set(&mut self, x: usize, y: usize, z: usize, id: BlockId) {
         let i = Self::index(x, y, z);
         let old = self.blocks[i];
-        if old.def().light.is_some() {
+        if listed(old) {
             self.emitters.retain(|&e| e as usize != i);
         }
-        if id.def().light.is_some() {
+        if listed(id) {
             self.emitters.push(i as u32);
         }
         self.blocks[i] = id;
@@ -116,7 +124,8 @@ impl Chunk {
         }
     }
 
-    /// Blocs lumineux : (x, y, z) locaux et bloc.
+    /// Blocs lumineux : (x, y, z) locaux et bloc. (v377) Et les machines de soirée (sans
+    /// lumière propre : qui cherche des blocs lumineux regarde `BlockDef::light`).
     pub fn emitters(&self) -> impl Iterator<Item = ([usize; 3], BlockId)> + '_ {
         self.emitters.iter().map(|&i| {
             let i = i as usize;
@@ -170,7 +179,7 @@ impl Chunk {
                 return None;
             }
             c.blocks[i..i + run].fill(id);
-            if id.def().light.is_some() {
+            if listed(id) {
                 c.emitters.extend((i..i + run).map(|k| k as u32));
             }
             if id != BlockId::AIR {

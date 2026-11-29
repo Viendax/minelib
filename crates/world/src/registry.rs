@@ -39,6 +39,11 @@ pub enum TexSrc {
     /// (v376) Treillis de la poutre de scène, dessiné par le jeu (pas d'image dans le pack) :
     /// des tubes d'aluminium, du vide entre eux (`truss_pixel`).
     Truss,
+    /// (v377) Carter d'une machine de soirée, dessiné par le jeu : la sorte de machine
+    /// (`MachineKind` : 0 lyre, 1 laser, 2 stroboscope) et la face (0 dessus, 1 côtés,
+    /// 2 dessous). C'est l'image du bloc tenu en main et dans l'inventaire ; posée, la machine
+    /// est dessinée en volume par le jeu (`machines.rs`).
+    Machine(u8, u8),
 }
 
 /// (v376) Le treillis de la poutre de scène, pixel par pixel (16 × 16) : `None` pour le vide,
@@ -2015,7 +2020,183 @@ fn build() -> Registry {
     lying_walls(&mut b);
     // (v376) Poutre de scène : après tout le reste (les numéros d'avant ne changent pas).
     stage_truss(&mut b);
+    // (v377) Machines de soirée : après tout le reste aussi.
+    party_machines(&mut b);
     b.r
+}
+
+/// (v377) Les machines de soirée (Viendax, 28 novembre : « des projecteurs de soirée, laser,
+/// stroboscope […] une machine tient dans un bloc ») : la lyre (projecteur à tête mobile), le
+/// laser et le stroboscope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MachineKind {
+    Lyre,
+    Laser,
+    Strobe,
+}
+
+impl MachineKind {
+    pub const ALL: [MachineKind; 3] = [MachineKind::Lyre, MachineKind::Laser, MachineKind::Strobe];
+
+    /// Clé du bloc (`/give lyre`, `laser`, `strobe`) et nom affiché.
+    pub fn key(self) -> &'static str {
+        match self {
+            MachineKind::Lyre => "lyre",
+            MachineKind::Laser => "laser",
+            MachineKind::Strobe => "strobe",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            MachineKind::Lyre => "lyre",
+            MachineKind::Laser => "laser",
+            MachineKind::Strobe => "stroboscope",
+        }
+    }
+}
+
+/// (v377) Préconfigurations d'une machine (son programme), couleurs au choix (la première :
+/// automatique, d'après la vidéo de l'écran voisin), faces où elle se fixe et sens où elle est
+/// tournée sur cette face : les 24 façons de poser un cube (« contre le mur, allongées, collées
+/// contre la poutre de scène, peu importe le sens »).
+pub const MACHINE_PRESETS: u8 = 6;
+pub const MACHINE_COLORS: u8 = 9;
+pub const MACHINE_MOUNTS: u8 = 6;
+pub const MACHINE_YAWS: u8 = 4;
+/// Blocs d'une sorte de machine : un par réglage.
+const MACHINE_STATES: u16 = MACHINE_PRESETS as u16
+    * MACHINE_COLORS as u16
+    * MACHINE_MOUNTS as u16
+    * MACHINE_YAWS as u16;
+
+/// (v377) Une machine de soirée posée : tout son réglage tient dans le numéro de son bloc (il
+/// est enregistré avec le monde et partagé en ligne comme n'importe quel bloc ; le changer,
+/// c'est changer le bloc). `mount` : la face où elle est fixée, par le sens où regarde son
+/// dessus (`machine_normal` : 0 posée au sol, 1 suspendue, 2 à 5 contre un mur) ; `yaw` : vers
+/// où est tourné son devant sur cette face (`machine_front`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Machine {
+    pub kind: MachineKind,
+    pub preset: u8,
+    pub color: u8,
+    pub mount: u8,
+    pub yaw: u8,
+}
+
+/// (v377) Vers où regarde le dessus d'une machine fixée par `mount` (à l'opposé de ce qui la
+/// porte) : +Y (posée au sol), −Y (suspendue), +X, −X, +Z, −Z (contre un mur).
+pub fn machine_normal(mount: u8) -> [i32; 3] {
+    match mount {
+        0 => [0, 1, 0],
+        1 => [0, -1, 0],
+        2 => [1, 0, 0],
+        3 => [-1, 0, 0],
+        4 => [0, 0, 1],
+        _ => [0, 0, -1],
+    }
+}
+
+/// (v377) La face (`Machine::mount`) d'une machine dont le dessus regarde vers `normal`.
+pub fn machine_mount(normal: [i32; 3]) -> u8 {
+    (0..MACHINE_MOUNTS).find(|m| machine_normal(*m) == normal).unwrap_or(0)
+}
+
+/// (v377) Vers où regarde le devant d'une machine : au sol ou suspendue, +Z puis d'un quart
+/// de tour à chaque cran de `yaw` autour de son dessus ; contre un mur, vers le haut (elle
+/// est « allongée » le long du mur), puis de même.
+pub fn machine_front(mount: u8, yaw: u8) -> [i32; 3] {
+    let n = machine_normal(mount);
+    let mut f = if n[1] != 0 { [0, 0, 1] } else { [0, 1, 0] };
+    for _ in 0..yaw % MACHINE_YAWS {
+        f = [
+            n[1] * f[2] - n[2] * f[1],
+            n[2] * f[0] - n[0] * f[2],
+            n[0] * f[1] - n[1] * f[0],
+        ];
+    }
+    f
+}
+
+/// Premier bloc des machines (elles se suivent : lyres, lasers, stroboscopes).
+fn machine_base() -> u16 {
+    static B: OnceLock<u16> = OnceLock::new();
+    *B.get_or_init(|| registry().by_key("lyre").map_or(u16::MAX, |b| b.0))
+}
+
+/// (v377) Le réglage numéro `state` d'une machine de la sorte `kind`.
+fn machine_state(kind: MachineKind, state: u16) -> Machine {
+    let (yaws, mounts, colors) = (
+        u16::from(MACHINE_YAWS),
+        u16::from(MACHINE_MOUNTS),
+        u16::from(MACHINE_COLORS),
+    );
+    Machine {
+        kind,
+        preset: (state / (yaws * mounts * colors)) as u8,
+        color: (state / (yaws * mounts) % colors) as u8,
+        mount: (state / yaws % mounts) as u8,
+        yaw: (state % yaws) as u8,
+    }
+}
+
+/// (v377) La machine qu'est ce bloc, s'il en est une.
+pub fn machine_of(id: BlockId) -> Option<Machine> {
+    let i = id.0.checked_sub(machine_base())?;
+    let kind = *MachineKind::ALL.get(usize::from(i / MACHINE_STATES))?;
+    Some(machine_state(kind, i % MACHINE_STATES))
+}
+
+/// (v377) Le bloc de cette machine (réglages ramenés dans leurs bornes).
+pub fn machine_block(m: Machine) -> BlockId {
+    let kind = MachineKind::ALL.iter().position(|k| *k == m.kind).unwrap_or(0) as u16;
+    let state = ((u16::from(m.preset.min(MACHINE_PRESETS - 1)) * u16::from(MACHINE_COLORS)
+        + u16::from(m.color.min(MACHINE_COLORS - 1)))
+        * u16::from(MACHINE_MOUNTS)
+        + u16::from(m.mount.min(MACHINE_MOUNTS - 1)))
+        * u16::from(MACHINE_YAWS)
+        + u16::from(m.yaw % MACHINE_YAWS);
+    BlockId(machine_base() + kind * MACHINE_STATES + state)
+}
+
+/// (v377) Une machine de soirée ?
+pub fn is_machine(id: BlockId) -> bool {
+    machine_of(id).is_some()
+}
+
+/// (v377) La boîte d'une machine (seizièmes) fixée par `mount` : ce qu'on vise et ce qui
+/// arrête. De la face qui la porte à la face d'en face, au milieu de sa case (elle « tient
+/// dans un bloc »).
+pub fn machine_box(mount: u8) -> ([u8; 3], [u8; 3]) {
+    let n = machine_normal(mount);
+    let (mut min, mut max) = ([2u8; 3], [14u8; 3]);
+    for (a, along) in n.iter().enumerate() {
+        if *along != 0 {
+            (min[a], max[a]) = (0, 16);
+        }
+    }
+    (min, max)
+}
+
+fn party_machines(b: &mut Builder) {
+    for (k, kind) in MachineKind::ALL.into_iter().enumerate() {
+        let k = k as u8;
+        let tex = [TexSrc::Machine(k, 0), TexSrc::Machine(k, 1), TexSrc::Machine(k, 2)];
+        for state in 0..MACHINE_STATES {
+            let m = machine_state(kind, state);
+            // Le premier porte la clé nue (`lyre`) : celui de l'inventaire.
+            let key = if state == 0 {
+                kind.key().to_string()
+            } else {
+                format!("{}:{}:{}:{}:{}", kind.key(), m.preset, m.color, m.mount, m.yaw)
+            };
+            let (min, max) = machine_box(m.mount);
+            let id = b.add(key, kind.name().into(), Shape::Box { min, max }, &tex, PART);
+            // Pas dessinée par le maillage du monde : le jeu la dessine en volume, sa tête
+            // tournée (comme les têtes des cartes).
+            b.r.defs[id as usize].hidden = true;
+        }
+    }
 }
 
 /// (v376) « Ajoute une poutre structurelle de scène avec les mêmes propriétés que les murets,
@@ -2295,6 +2476,10 @@ pub fn rt_stand_in(id: BlockId) -> BlockId {
     if (id.0 as usize) < RT_IDS {
         return id;
     }
+    // (v377) Une machine de soirée (dessinée à part, sa tête tourne) : rien dans la grille.
+    if is_machine(id) {
+        return BlockId::AIR;
+    }
     // (v368) Muret couché : la case de la palette réservée à sa forme.
     if let Some(axis) = lying_wall_axis(id) {
         let key = LYING_WALL_RT[usize::from(axis - 1)];
@@ -2306,8 +2491,13 @@ pub fn rt_stand_in(id: BlockId) -> BlockId {
         let low = &reg.defs[..RT_IDS.min(reg.defs.len())];
         reg.defs
             .iter()
+            .enumerate()
             .skip(RT_IDS)
-            .map(|d| {
+            .map(|(i, d)| {
+                // (v377) Les machines de soirée (des milliers de blocs) : rien à chercher.
+                if is_machine(BlockId(i as u16)) {
+                    return BlockId::AIR;
+                }
                 let boxes = d.boxes();
                 let same = |c: &&BlockDef| {
                     c.solid == d.solid
@@ -4498,7 +4688,10 @@ mod tests {
         assert_eq!(r.by_key("wool_white"), Some(BlockId::WOOL));
         assert_eq!(r.by_key("barrier"), Some(BlockId(30)));
         println!("{} blocs, {} textures", r.len(), r.textures.len());
-        assert!(r.len() > 500 && r.len() < 4400, "{} blocs", r.len());
+        // (v377) 3 888 de plus : les machines de soirée (un bloc par réglage : programme,
+        // couleur, face, sens). Rien ne limite ce nombre sous 65 536 (au-delà de 4 096, le
+        // raytracing prend un remplaçant : `rt_stand_in`).
+        assert!(r.len() > 500 && r.len() < 8400, "{} blocs", r.len());
         assert!(r.textures.len() < 1024);
     }
 
@@ -4646,9 +4839,10 @@ mod lying_wall_tests {
     #[test]
     fn the_stage_truss_is_a_wall_one_sees_through() {
         let reg = registry();
-        let n = reg.defs.len();
         let truss = reg.by_key("truss").unwrap();
         let (tx, tz) = (reg.by_key("truss:x").unwrap(), reg.by_key("truss:z").unwrap());
+        // (v377) Juste avant les machines de soirée, ajoutées après elle.
+        let n = usize::from(reg.by_key("lyre").unwrap().0);
         assert_eq!([truss.0, tx.0, tz.0].map(usize::from), [n - 3, n - 2, n - 1]);
         // Les murets couchés d'avant (v368) sont juste avant elle : rien n'a bougé.
         assert!(lying_wall_axis(BlockId((n - 4) as u16)).is_some());
@@ -4697,6 +4891,91 @@ mod lying_wall_tests {
             .sum();
         assert!(seen >= 40, "{seen} pixels vides sur une face du poteau");
     }
+
+    /// (v377) Les machines de soirée (« une machine tient dans un bloc ») : tout à la fin du
+    /// registre (les numéros d'avant ne changent pas), un bloc par réglage (programme,
+    /// couleur, face où elle est fixée, sens) ; le réglage se lit dans le numéro du bloc et s'y écrit. Le maillage du
+    /// monde ne les dessine pas (le jeu les dessine en volume) ; chaque chunk tient la liste
+    /// des siennes.
+    #[test]
+    fn party_machines_keep_their_settings_in_their_block() {
+        let reg = registry();
+        let lyre = reg.by_key("lyre").unwrap();
+        assert_eq!(
+            usize::from(lyre.0) + 3 * usize::from(MACHINE_STATES),
+            reg.defs.len(),
+            "à la fin du registre"
+        );
+        assert_eq!(reg.by_key("truss:z").unwrap().0 + 1, lyre.0, "juste après la poutre");
+        let mut seen = std::collections::HashSet::new();
+        for kind in MachineKind::ALL {
+            let base = reg.by_key(kind.key()).unwrap();
+            let plain = Machine { kind, preset: 0, color: 0, mount: 0, yaw: 0 };
+            assert_eq!(machine_of(base), Some(plain));
+            assert_eq!(machine_block(plain), base);
+            for preset in 0..MACHINE_PRESETS {
+                for color in 0..MACHINE_COLORS {
+                    for mount in 0..MACHINE_MOUNTS {
+                        for yaw in 0..MACHINE_YAWS {
+                            let m = Machine { kind, preset, color, mount, yaw };
+                            let id = machine_block(m);
+                            assert!(seen.insert(id), "{m:?}");
+                            assert_eq!(machine_of(id), Some(m));
+                            let d = id.def();
+                            assert_eq!(d.name, kind.name());
+                            assert!(d.key == kind.key() || d.key.starts_with(&format!("{}:", kind.key())));
+                            assert!(d.hidden && d.solid && d.target && !d.full && d.light.is_none());
+                            assert_eq!(d.boxes(), vec![machine_box(mount)]);
+                            // Rien dans la grille des reflets tracés.
+                            assert_eq!(rt_stand_in(id), BlockId::AIR);
+                        }
+                    }
+                }
+            }
+            // Un réglage hors bornes est ramené dedans.
+            let wild = Machine { kind, preset: 200, color: 200, mount: 99, yaw: 7 };
+            let got = machine_of(machine_block(wild)).unwrap();
+            assert_eq!((got.kind, got.preset, got.color, got.mount, got.yaw), (kind, 5, 8, 5, 3));
+        }
+        assert_eq!(seen.len(), 3 * usize::from(MACHINE_STATES));
+        for other in [BlockId::AIR, BlockId::STONE, reg.by_key("truss").unwrap()] {
+            assert!(!is_machine(other));
+        }
+        // « Peu importe le sens » : les 24 façons de poser un cube, toutes différentes ; le
+        // devant est toujours à angle droit du dessus ; la boîte va de la face qui porte la
+        // machine à la face d'en face.
+        let mut ways = std::collections::HashSet::new();
+        for mount in 0..MACHINE_MOUNTS {
+            let n = machine_normal(mount);
+            assert_eq!(machine_mount(n), mount);
+            let (min, max) = machine_box(mount);
+            for (a, along) in n.iter().enumerate() {
+                assert_eq!((min[a], max[a]), if *along != 0 { (0, 16) } else { (2, 14) });
+            }
+            for yaw in 0..MACHINE_YAWS {
+                let f = machine_front(mount, yaw);
+                assert_eq!(n[0] * f[0] + n[1] * f[1] + n[2] * f[2], 0);
+                assert_eq!(f.iter().map(|v| v.abs()).sum::<i32>(), 1);
+                assert!(ways.insert((n, f)));
+            }
+        }
+        assert_eq!(ways.len(), 24);
+        // Au sol : son devant vers +Z d'abord ; contre un mur : vers le haut d'abord.
+        assert_eq!((machine_normal(0), machine_front(0, 0)), ([0, 1, 0], [0, 0, 1]));
+        assert_eq!(machine_front(0, 1), [1, 0, 0]);
+        assert_eq!((machine_normal(2), machine_front(2, 0)), ([1, 0, 0], [0, 1, 0]));
+        assert_eq!(machine_front(2, 2), [0, -1, 0]);
+        // La liste du chunk : une machine posée y est, retirée n'y est plus ; relue aussi.
+        let laser = machine_block(Machine { kind: MachineKind::Laser, preset: 2, color: 3, mount: 4, yaw: 1 });
+        let mut c = crate::Chunk::new(crate::ChunkPos { x: 0, z: 0 });
+        c.set(3, 20, 5, laser);
+        c.set(4, 20, 5, BlockId::STONE);
+        assert_eq!(c.emitters().collect::<Vec<_>>(), vec![([3, 20, 5], laser)]);
+        let back = crate::Chunk::from_rle(c.pos, &c.to_rle()).unwrap();
+        assert_eq!(back.emitters().collect::<Vec<_>>(), vec![([3, 20, 5], laser)]);
+        c.set(3, 20, 5, BlockId::AIR);
+        assert_eq!(c.emitters().count(), 0);
+    }
 }
 
 #[cfg(test)]
@@ -4711,6 +4990,11 @@ mod count_tests {
         for i in super::RT_IDS..n {
             let id = crate::BlockId(i as u16);
             let s = super::rt_stand_in(id);
+            // (v377) Les machines de soirée : dessinées à part, rien dans la grille.
+            if super::is_machine(id) {
+                assert_eq!(s, crate::BlockId::AIR);
+                continue;
+            }
             assert!(
                 s != crate::BlockId::AIR && (s.0 as usize) < super::RT_IDS,
                 "{} sans bloc pour le raytracing",

@@ -27,6 +27,14 @@
 /// rebours « À suivre ») est annulée, comme d'un clic sur son bouton « Annuler » : la vidéo
 /// suivante vient de la playlist de l'écran, jamais des recommandations de chacun (le réglage
 /// de lecture automatique du compte n'est pas touché).
+/// (v377) Le son de la vidéo, pour les machines de soirée : tant que le jeu le demande (il
+/// pose `window.__mlb_son = Date.now()` chaque seconde, pour les écrans près d'une machine),
+/// la page écoute la vidéo qui joue (`captureStream`, un analyseur ; le son qu'on entend n'est
+/// pas touché) et dit 25 fois par seconde le niveau de trois bandes, de 0 à 255 : les graves
+/// (40 à 150 Hz), les médiums (300 à 2 000 Hz), les aigus (4 à 12 kHz) : `__minelib_son__`.
+/// Rien quand la vidéo est en pause, finie ou absente (un seul « 0,0,0 » pour le dire). La
+/// piste suivie est refaite quand la vidéo change (une autre vidéo dans le même lecteur). Pas
+/// sur la page du lecteur (la vidéo y est dans un cadre).
 pub const PAGE_JS: &str = r#"(()=>{if(window.top!==window||window.__minelib)return;window.__minelib=1;
 const dit=s=>{try{window.chrome.webview.postMessage(s);}catch(e){}};
 
@@ -107,7 +115,21 @@ if(!v&&dmS&&Date.now()-dmQ<2000){o.t=Math.round((dmS.videoTime||0)*1000)/1000;o.
 o.a=!!dmS.adIsPlaying;o.e=dmFin||!!dmS.playerIsReplayScreen;o.i=dmS.videoId&&/^[A-Za-z0-9]{5,12}$/.test(dmS.videoId)?'dm:'+dmS.videoId:'';
 o.d=dmS.videoDuration>0?Math.round(dmS.videoDuration*1000)/1000:-1;o.t=Math.round((o.t+(o.p?0:(Date.now()-dmQ)/1000))*1000)/1000;}
 const st=JSON.stringify(o);
-if(st!==s){s=st;o.n=Date.now();dit('__minelib_state__'+JSON.stringify(o));}},500);})();"#;
+if(st!==s){s=st;o.n=Date.now();dit('__minelib_state__'+JSON.stringify(o));}},500);
+let AC=null,AN=null,AV=null,AT=null,ST=null,AB=null,AS=0;const tait=()=>{if(AS){AS=0;dit('__minelib_son__0,0,0');}};
+setInterval(()=>{if(!window.__mlb_son||Date.now()-window.__mlb_son>2500||window.__mlb_lecteur){tait();return;}
+const mp=document.getElementById(SH()?'shorts-player':'movie_player');
+const v=(mp&&mp.querySelector('video'))||document.querySelector('video');
+if(!v||v.paused||v.ended||v.readyState<3||!v.captureStream){tait();return;}
+try{if(v!==AV){AV=v;ST=v.captureStream();AT=null;}
+const tr=ST.getAudioTracks().find(t=>t.readyState==='live');if(!tr){tait();return;}
+if(tr!==AT){if(!AC)AC=new (window.AudioContext||window.webkitAudioContext)();
+AN=AC.createAnalyser();AN.fftSize=1024;AN.smoothingTimeConstant=0.35;
+AC.createMediaStreamSource(new MediaStream([tr])).connect(AN);AB=new Uint8Array(AN.frequencyBinCount);AT=tr;}
+if(AC.state==='suspended')AC.resume();
+AN.getByteFrequencyData(AB);const hz=AC.sampleRate/AN.fftSize;
+const moy=(a,b)=>{const i0=Math.max(1,Math.round(a/hz)),i1=Math.min(AB.length-1,Math.round(b/hz));let x=0;for(let i=i0;i<=i1;i++)x+=AB[i];return Math.round(x/Math.max(1,i1-i0+1));};
+AS=1;dit('__minelib_son__'+moy(40,150)+','+moy(300,2000)+','+moy(4000,12000));}catch(e){tait();}},40);})();"#;
 
 /// Dit si la page peut défiler sous la souris (la molette ne va à l'écran que si elle y
 /// sert).

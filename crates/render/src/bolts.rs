@@ -100,6 +100,11 @@ pub const BOLT_BALL: f32 = 3.0;
 /// et, en `b[3]`, la distance du centre au verre en rayons (0 : le centre sur le verre, la
 /// moitié de la boule dépasse ; près de 1 : presque rien). `force_b` = 0.
 pub const BOLT_BULB: f32 = 4.0;
+/// (v377) Faisceau d'une machine de soirée (lyre, laser) : un trait droit de `a` à `b`, de la
+/// couleur `color` jusqu'au cœur (éclairci, pas blanc comme un éclair), d'une demi-largeur
+/// `width_a` (blocs ; jamais moins de quelques pixels à l'écran : il se voit de loin), de la
+/// force `force_a` en `a` à `force_b` en `b`. Les nuages ne le cachent pas.
+pub const BOLT_BEAM: f32 = 5.0;
 
 /// Le shader des éclairs, avec le ciel de world.wgsl : il y lit les nuages qui cachent un
 /// éclair entré dans leur couche.
@@ -321,7 +326,7 @@ impl Bolts {
         self.world.set(device, queue, "éclairs (monde)", world);
         self.balls = world[..world.len().min(MAX_SEGS)]
             .iter()
-            .filter(|s| s.screen <= 0.5 && s.a[3] > 2.5)
+            .filter(|s| s.screen <= 0.5 && s.a[3] > 2.5 && s.a[3] < 4.5)
             .count() as u32;
         self.hand.set(device, queue, "éclairs (main)", hand);
         self.ui.set(device, queue, "éclairs (interface)", ui);

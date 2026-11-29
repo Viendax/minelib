@@ -312,6 +312,17 @@ fn etat_volet(t: &Tab) -> String {
     .to_string()
 }
 
+/// (v377) Une publicité joue-t-elle dans la page (`a` dans son état) ?
+fn page_ad(json: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(json)
+        .ok()
+        .and_then(|v| v.get("a").and_then(|a| a.as_bool()))
+        .unwrap_or(false)
+}
+
+/// (v377) Dit à la page d'écouter sa vidéo (`scripts::PAGE_JS` : `__mlb_son`).
+const LISTEN_JS: &str = "window.__mlb_son=Date.now()";
+
 fn page_playing(json: &str) -> bool {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
         return false;
@@ -689,6 +700,8 @@ pub struct Displays {
     tabs: std::collections::HashMap<u32, Tab>,
     /// États rapportés par les pages depuis le dernier `take_states` (regarder ensemble).
     states: Vec<(u32, String)>,
+    /// (v377) Le son des vidéos depuis le dernier `take_sounds` (machines de soirée).
+    sounds: Vec<(u32, [u8; 3])>,
     /// Volume du son des écrans (Paramètres → Son), donné au navigateur.
     volume: f32,
     /// (v205) Filtrage des pages : `blanche` (YouTube, Google et les sites pour enfants),
@@ -720,6 +733,7 @@ impl Displays {
             idle: 0.0,
             tabs: std::collections::HashMap::new(),
             states: Vec::new(),
+            sounds: Vec::new(),
             volume: 0.5,
             filtre: "blanche",
             blocked: Vec::new(),
@@ -1515,6 +1529,25 @@ impl Displays {
         std::mem::take(&mut self.states)
     }
 
+    /// (v377) Le son des vidéos des écrans depuis le dernier appel, dans l'ordre : (écran,
+    /// graves, médiums, aigus de 0 à 255), environ 25 fois par seconde pour chaque écran
+    /// écouté (`listen`) dont la vidéo joue.
+    pub fn take_sounds(&mut self) -> Vec<(u32, [u8; 3])> {
+        std::mem::take(&mut self.sounds)
+    }
+
+    /// (v377) Demande à la page de l'écran `id` d'écouter sa vidéo (à redire chaque seconde :
+    /// la page s'arrête d'elle-même 2,5 s après la dernière demande).
+    pub fn listen(&mut self, id: u32) {
+        self.eval(id, LISTEN_JS);
+    }
+
+    /// (v377) La vidéo de l'écran `id` joue-t-elle, hors publicité ? (« Pas pendant les
+    /// pubs » : les machines de soirée ne suivent alors pas son son.)
+    pub fn show_on(&self, id: u32) -> bool {
+        self.tabs.get(&id).is_some_and(|t| t.opened && t.playing && !t.ad)
+    }
+
     /// Image actuelle de l'écran `id` : version, largeur, hauteur, pixels BGRA.
     pub fn frame(&self, id: u32) -> Option<(u64, u32, u32, &[u8])> {
         let t = self.tabs.get(&id)?;
@@ -1751,7 +1784,10 @@ impl Displays {
                                 (None, Some(nav)) => navs.push((*sid, nav)),
                                 (None, None) => self.orders.push((*sid, o, false)),
                             },
-                            Event::Editing(_) | Event::State(_) | Event::History(_) => {}
+                            Event::Editing(_)
+                            | Event::State(_)
+                            | Event::History(_)
+                            | Event::Sound(_) => {}
                         }
                         continue;
                     }
@@ -1781,7 +1817,7 @@ impl Displays {
                                 }
                             }
                             Event::Scroll(f) => c.scroll = f,
-                            Event::History(_) => {}
+                            Event::History(_) | Event::Sound(_) => {}
                             Event::Blocked(raison) => self.blocked.push((*sid, raison)),
                             Event::Ordre(o) => self.orders.push((*sid, o, true)),
                         }
@@ -1795,6 +1831,7 @@ impl Displays {
                                 tab.addr = u;
                             }
                             tab.playing = page_playing(&s);
+                            tab.ad = page_ad(&s);
                             tab.panel_page = page_panel(&s);
                             // (v353) Une page qui s'ouvre (vidéo suivante, autre site) : le
                             // volume de l'écran lui est redonné, s'il n'est pas à fond.
@@ -1816,6 +1853,8 @@ impl Displays {
                         }
                         Event::Scroll(f) => tab.scroll = f,
                         Event::History(h) => tab.history = h,
+                        // (v377) Le son de sa vidéo (machines de soirée).
+                        Event::Sound(bands) => self.sounds.push((id, bands)),
                         Event::Blocked(raison) => self.blocked.push((id, raison)),
                         // (v257) Le bouton de la file : la recherche à côté, ici même.
                         Event::Ordre(o) => match ordre_recherche(&o) {
@@ -2216,6 +2255,9 @@ struct Tab {
     want_fps: i32,
     /// (v243) Une vidéo joue dans la page (d'après son état) : vue, elle garde 60 images/s.
     playing: bool,
+    /// (v377) Une publicité y joue (d'après son état) : les machines de soirée ne la suivent
+    /// pas.
+    ad: bool,
     /// (v243) Depuis combien de temps l'onglet voudrait moins d'images par seconde : une
     /// baisse n'est appliquée qu'au bout de `LOWER_AFTER` (un coup d'œil ailleurs ne fait
     /// pas chuter l'image d'une vidéo).
@@ -2272,6 +2314,7 @@ impl Tab {
             want_awake: true,
             want_fps: FPS_DEFAULT,
             playing: false,
+            ad: false,
             lower_for: 0.0,
             opened: false,
             fps_sent: 0,
@@ -2562,6 +2605,8 @@ enum Event {
     Blocked(u8),
     /// (v213) Il y a une page précédente (1), une page suivante (2).
     History(u8),
+    /// (v377) Le son de la vidéo de la page : graves, médiums, aigus (0 … 255).
+    Sound([u8; 3]),
     /// (v253) Un ordre de la page pour le jeu (JSON : vidéo cliquée, vidéo retirée de la
     /// file d'attente).
     Ordre(String),
@@ -2891,6 +2936,13 @@ fn read_records(mut out: impl std::io::Read, inbox: std::sync::Arc<std::sync::Mu
             b"MLBX" => {
                 if let Ok(mut i) = inbox.lock() {
                     i.events.push((id, Event::Blocked((a & 0xff) as u8)));
+                }
+            }
+            // (v377) Le son de la vidéo : `a` porte ses trois bandes, un octet chacune.
+            b"MLBA" => {
+                if let Ok(mut i) = inbox.lock() {
+                    let b = a.to_le_bytes();
+                    i.events.push((id, Event::Sound([b[0], b[1], b[2]])));
                 }
             }
             b"MLBO" => {
@@ -3623,6 +3675,8 @@ mod tests {
         data.extend(rec(b"MLBS", 7, 2, 0, b"{}"));
         data.extend(rec(b"MLBW", 7, 2, 0, &[]));
         data.extend(rec(b"MLBH", 7, 3, 0, &[]));
+        // (v377) Le son d'une vidéo : trois bandes dans `a`.
+        data.extend(rec(b"MLBA", 7, 200 | 120 << 8 | 7 << 16, 0, &[]));
         let inbox = std::sync::Arc::new(std::sync::Mutex::new(Inbox::default()));
         read_records(&data[..], inbox.clone());
         let i = inbox.lock().unwrap();
@@ -3633,9 +3687,12 @@ mod tests {
                 (7, Event::Editing(true)),
                 (7, Event::State("{}".into())),
                 (7, Event::Scroll(2)),
-                (7, Event::History(3))
+                (7, Event::History(3)),
+                (7, Event::Sound([200, 120, 7]))
             ]
         );
+        assert!(page_ad(r#"{"u":"x","t":3,"p":false,"a":true}"#));
+        assert!(!page_ad(r#"{"u":"x","t":3,"p":false,"a":false}"#) && !page_ad("{}"));
     }
 
     #[test]

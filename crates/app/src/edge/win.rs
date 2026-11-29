@@ -1356,6 +1356,8 @@ fn message(id: u32, texte: &str, source: &str, out: &Shared, etat: &Partage) {
                 etat.borrow_mut().pubs.insert(id, on);
             }
         }
+        // (v377) Le son de la vidéo (machines de soirée) : tel quel au jeu.
+        Message::Son(bandes) => proto::push_event(out, *b"MLBA", id, bandes, Vec::new()),
         Message::State(s) => {
             // (v210) Une pub dans le cadre du lecteur : la page le dit au jeu.
             let s = if etat.borrow().pubs.get(&id).copied().unwrap_or(false) {

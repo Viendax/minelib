@@ -43,7 +43,9 @@ mod water_mirror;
 
 pub use capture::Screenshot;
 
-pub use bolts::{BoltSeg, BOLT, BOLT_BALL, BOLT_BULB, BOLT_CLOUD_GLOW, BOLT_LIGHT, BOLT_TINT};
+pub use bolts::{
+    BoltSeg, BOLT, BOLT_BALL, BOLT_BEAM, BOLT_BULB, BOLT_CLOUD_GLOW, BOLT_LIGHT, BOLT_TINT,
+};
 #[doc(hidden)]
 pub use entity::draw_offscreen;
 pub use entity::{

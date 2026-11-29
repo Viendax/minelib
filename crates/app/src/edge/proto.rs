@@ -10,7 +10,8 @@
 //! **Sortie** : des enregistrements de 16 octets (étiquette, `id`, `a`, `b`) suivis de
 //! leurs données : `MLBF` image BGRA `a` × `b`, `MLBK` champ de texte actif, `MLBS` état
 //! de la page, `MLBW` défilement possible, `MLBH` pages précédente et suivante, `MLBX` page
-//! refusée, `MLBO` ordre de la page.
+//! refusée, `MLBO` ordre de la page, (v377) `MLBA` son de la vidéo (`a` : graves, médiums,
+//! aigus, un octet chacun).
 
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
@@ -384,6 +385,9 @@ pub enum Message {
     Ordre(String),
     Pub(bool),
     State(String),
+    /// (v377) Le son de la vidéo : graves, médiums, aigus (0 … 255 chacun), rangés dans un
+    /// nombre (octets 0, 1, 2).
+    Son(u32),
 }
 
 pub fn parse_message(text: &str) -> Option<Message> {
@@ -399,6 +403,14 @@ pub fn parse_message(text: &str) -> Option<Message> {
         Some(Message::Pub(v.trim() == "1"))
     } else if let Some(s) = text.strip_prefix("__minelib_state__") {
         (s.len() <= 1 << 16).then(|| Message::State(s.to_string()))
+    } else if let Some(s) = text.strip_prefix("__minelib_son__") {
+        let mut bands = s.split(',').map(|v| v.trim().parse::<u32>().ok().filter(|v| *v <= 255));
+        match (bands.next(), bands.next(), bands.next(), bands.next()) {
+            (Some(Some(b)), Some(Some(m)), Some(Some(t)), None) => {
+                Some(Message::Son(b | m << 8 | t << 16))
+            }
+            _ => None,
+        }
     } else {
         None
     }
@@ -480,6 +492,12 @@ mod tests {
     #[test]
     fn lit_les_messages_des_pages() {
         assert_eq!(parse_message("__minelib_focus__1"), Some(Message::Focus(true)));
+        // (v377) Le son d'une vidéo : trois bandes de 0 à 255, rien d'autre.
+        assert_eq!(parse_message("__minelib_son__200,120,7"), Some(Message::Son(200 | 120 << 8 | 7 << 16)));
+        assert_eq!(parse_message("__minelib_son__0,0,0"), Some(Message::Son(0)));
+        for bad in ["__minelib_son__", "__minelib_son__1,2", "__minelib_son__1,2,3,4", "__minelib_son__1,256,3", "__minelib_son__a,b,c"] {
+            assert_eq!(parse_message(bad), None, "{bad}");
+        }
         assert_eq!(parse_message("__minelib_scroll__7"), Some(Message::Scroll(3)));
         assert_eq!(
             parse_message(r#"__minelib_ordre__{"clic":"abc"}"#),

@@ -1,0 +1,1848 @@
+//! (v377) Machines de soirée : la lyre (projecteur à tête mobile), le laser et le stroboscope.
+//!
+//! Demande de Viendax (28 novembre) : « des projecteurs de soirée, laser, stroboscope […] des
+//! modèles 3D de machine, au mieux dans la direction artistique du jeu […] les lasers qui se
+//! voient de loin et qui se synchronisent avec le son des télés jusqu'à 16 blocs […] les
+//! différentes préconfigs et le choix couleur de ces machines, les contrôler depuis une
+//! interface (une seule page) quand on clique sur le bouton pour poser sur la machine (pas
+//! pendant les pubs). Pour les couleurs, ça récupère les deux couleurs complémentaires qui
+//! ressortent principalement de la vidéo en cours de lecture, voire une troisième […] une
+//! machine tient dans un bloc ; la tête des machines est rotative comme le prévoit la
+//! machine. »
+//!
+//! **Une machine est un bloc** (`registry::Machine`) : sa sorte, son programme, sa couleur et
+//! son sens sont dans le numéro du bloc, enregistré avec le monde et partagé en ligne comme
+//! tout bloc. Le maillage du monde ne la dessine pas (`BlockDef::hidden`) : ce module la
+//! dessine en volume, en pavés de couleur (comme la lampe torche), avec ce qui tourne sur la
+//! vraie machine : la lyre pivote sur sa base (pan, 540°) et bascule dans sa fourche (tilt,
+//! 270°) ; le laser et le stroboscope sont fixes dans leur étrier, comme les vrais. Elle se
+//! fixe sur la face où on la pose (sol, plafond, mur : « contre le mur, allongées, collées
+//! contre la poutre de scène, peu importe le sens »), son pied contre ce qui la porte : contre
+//! une poutre de scène ou un muret, plus étroits que leur case, elle avance jusqu'à les
+//! toucher.
+//!
+//! **Ce qu'elle fait** (`Rig::update`) : la lyre jette un faisceau droit (`BOLT_BEAM`) et
+//! éclaire là où il tombe (un projecteur sans carte d'ombre, dont la portée s'arrête au mur
+//! touché) ; le laser tire un éventail de rayons fins, visibles de loin (un trait garde
+//! quelques pixels de large à toute distance) ; le stroboscope éclaire par éclats.
+//!
+//! **Le son** (`Ear`) : la page de l'écran dit 25 fois par seconde le niveau des graves, des
+//! médiums et des aigus de sa vidéo (`edge::scripts::PAGE_JS`). Les machines à 16 blocs au
+//! plus d'un écran dont la vidéo joue, hors publicité, le suivent : les temps forts des graves
+//! (`Sound::beat`) rythment les éclats, les sauts et les changements de figure. Sans écran,
+//! en pause ou pendant une publicité : un tempo tranquille à elles (`Sound::idle`).
+//!
+//! **Les couleurs automatiques** (`palette_of`) : les teintes vives de l'image de l'écran,
+//! la plus présente et sa complémentaire la mieux représentée, une troisième si elle compte.
+//!
+//! Les ordres de grandeur (pan 540°, tilt 270°, vitesses de la tête, faisceau de 4°, éclats
+//! jusqu'à une dizaine par seconde) sont ceux des machines du commerce, tels que les décrivent
+//! leurs notices et les bibliothèques libres d'appareils (Open Fixture Library, QLC+) ; rien
+//! n'en est copié : les modèles, les programmes et le code sont écrits ici.
+
+use std::collections::{HashMap, VecDeque};
+use std::f32::consts::{FRAC_PI_2, TAU};
+
+use glam::{Mat4, Vec3};
+use minelib_render::{BoltSeg, DynKind, DynLight, EntityVertex, RayBoxKind, Ui};
+use minelib_world::registry::{self, Machine, MachineKind};
+use minelib_world::{BlockId, ChunkPos, World, CHUNK_SIZE};
+
+/// « Se synchronisent avec le son des télés jusqu'à 16 blocs. »
+pub const HEAR: f32 = 16.0;
+/// On cherche les machines jusqu'à tant de blocs de la caméra (les rayons des lasers se voient
+/// de loin), et on les dessine en volume, on les laisse éclairer, jusqu'à tant.
+pub const SEEN_FAR: f32 = 192.0;
+pub const MODEL_FAR: f32 = 64.0;
+pub const LIGHT_FAR: f32 = 56.0;
+/// Longueur au plus d'un rayon de laser, du faisceau d'une lyre (blocs).
+pub const LASER_REACH: f32 = 64.0;
+pub const LYRE_REACH: f32 = 40.0;
+/// Demi-largeur (blocs) du faisceau d'une lyre, d'un rayon de laser (un trait fin : de loin,
+/// le rendu lui garde quelques pixels).
+const LYRE_HALF: f32 = 0.2;
+const LASER_HALF: f32 = 0.014;
+/// Lumières au plus que les machines ajoutent à une image (les plus proches).
+const MAX_LIGHTS: usize = 24;
+/// Tempo des machines sans musique (temps par minute).
+const IDLE_BPM: f32 = 96.0;
+/// Le temps fort s'éteint à cette vitesse (par seconde).
+const BEAT_FADE: f32 = 7.0;
+/// Vitesses de la tête d'une lyre (rad/s) : un demi-tour de pan en 0,75 s, de tilt en 0,65 s.
+const PAN_SPEED: f32 = 4.2;
+const TILT_SPEED: f32 = 4.8;
+
+/// Noms des programmes de chaque machine (`Machine::preset`), dans l'ordre.
+pub fn preset_names(kind: MachineKind) -> [&'static str; 6] {
+    match kind {
+        MachineKind::Lyre => ["Auto", "Balayage", "Cercles", "Huit", "Saccades", "Fixe"],
+        MachineKind::Laser => ["Auto", "Éventail", "Tunnel", "Vagues", "Grille", "Rideau"],
+        MachineKind::Strobe => ["Au rythme", "Lent", "Moyen", "Rapide", "Rafales", "Fixe"],
+    }
+}
+
+/// Noms des couleurs (`Machine::color`), dans l'ordre : la première est automatique (les
+/// couleurs de la vidéo de l'écran voisin), la dernière fait défiler l'arc-en-ciel.
+pub const COLOR_NAMES: [&str; 9] = [
+    "Auto",
+    "Blanc",
+    "Rouge",
+    "Vert",
+    "Bleu",
+    "Cyan",
+    "Magenta",
+    "Ambre",
+    "Arc-en-ciel",
+];
+
+/// Les couleurs fixes (sRGB), de « Blanc » à « Ambre ».
+const FIXED: [[f32; 3]; 7] = [
+    [1.0, 1.0, 1.0],
+    [1.0, 0.08, 0.06],
+    [0.1, 1.0, 0.15],
+    [0.12, 0.25, 1.0],
+    [0.1, 0.9, 1.0],
+    [1.0, 0.1, 0.85],
+    [1.0, 0.6, 0.08],
+];
+
+/// Ce qu'on entend de la musique à un instant (tout de 0 à 1, sauf le tempo).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sound {
+    pub bass: f32,
+    pub mid: f32,
+    pub treble: f32,
+    /// 1 sur un temps fort, puis s'éteint (`BEAT_FADE`).
+    pub beat: f32,
+    /// Nombre de temps forts entendus depuis le début (les figures avancent avec lui).
+    pub beats: u32,
+    /// Temps par minute.
+    pub bpm: f32,
+}
+
+impl Sound {
+    /// Sans musique : un tempo tranquille (`IDLE_BPM`), le même pour tous à la même heure.
+    pub fn idle(clock: f64) -> Self {
+        let b = clock * f64::from(IDLE_BPM) / 60.0;
+        let since = b.fract() as f32 * 60.0 / IDLE_BPM;
+        let beat = (-since * BEAT_FADE).exp();
+        Sound {
+            bass: 0.2 + 0.5 * beat,
+            mid: 0.4 + 0.2 * (clock * 0.7).sin() as f32,
+            treble: 0.3 + 0.2 * (clock * 1.3).sin() as f32,
+            beat,
+            beats: (b as u64 & 0xffff_ffff) as u32,
+            bpm: IDLE_BPM,
+        }
+    }
+}
+
+/// L'oreille d'un écran : fait de ses niveaux bruts (`0 … 255` par bande, une échelle de
+/// décibels, environ 25 fois par seconde) ce que les machines suivent (`Sound`).
+#[derive(Clone, Debug)]
+pub struct Ear {
+    /// Les derniers niveaux bruts des graves (1,2 s).
+    hist: VecDeque<f32>,
+    /// Le plus fort de chaque bande, qui redescend lentement : le haut de l'échelle.
+    hi: [f32; 3],
+    level: [f32; 3],
+    prev: f32,
+    since_beat: f32,
+    beats: u32,
+    gaps: VecDeque<f32>,
+    bpm: f32,
+    /// Secondes depuis le dernier niveau reçu, et depuis le dernier niveau non nul.
+    age: f32,
+    silent: f32,
+}
+
+impl Default for Ear {
+    fn default() -> Self {
+        Self {
+            hist: VecDeque::new(),
+            hi: [0.0; 3],
+            level: [0.0; 3],
+            prev: 0.0,
+            since_beat: 10.0,
+            beats: 0,
+            gaps: VecDeque::new(),
+            bpm: 120.0,
+            age: 10.0,
+            silent: 10.0,
+        }
+    }
+}
+
+impl Ear {
+    /// L'étendue de l'échelle sous le plus fort (unités brutes : une vingtaine de décibels),
+    /// et sa descente par seconde.
+    const RANGE: f32 = 72.0;
+    const SINK: f32 = 3.0;
+    /// Pas deux temps forts à moins de ça (s) : 230 par minute au plus.
+    const MIN_GAP: f32 = 0.26;
+
+    /// Un niveau vient d'arriver (`dt` : secondes depuis le précédent).
+    pub fn hear(&mut self, bands: [u8; 3], dt: f32) {
+        let dt = dt.clamp(0.0, 0.5);
+        self.age = 0.0;
+        if bands == [0; 3] {
+            self.silent += dt.max(0.04);
+            self.level = [0.0; 3];
+            self.prev = 0.0;
+            return;
+        }
+        self.silent = 0.0;
+        for ((band, hi), level) in bands.iter().zip(&mut self.hi).zip(&mut self.level) {
+            let x = f32::from(*band);
+            *hi = x.max(*hi - Self::SINK * dt);
+            let floor = *hi - Self::RANGE;
+            *level = ((x - floor) / Self::RANGE).clamp(0.0, 1.0);
+        }
+        // Un temps fort : les graves bondissent (de plus que leur écart habituel, en un
+        // cinquième de seconde au plus) jusqu'au-dessus de leur moyenne récente.
+        let x = f32::from(bands[0]);
+        let n = self.hist.len() as f32;
+        if n >= 8.0 {
+            let mean = self.hist.iter().sum::<f32>() / n;
+            let dev = self.hist.iter().map(|v| (v - mean).abs()).sum::<f32>() / n;
+            let low = self.hist.iter().rev().take(5).copied().fold(x, f32::min);
+            let loud = x - low > (1.5 * dev).max(14.0) && x > mean;
+            if loud && x >= self.prev && self.since_beat >= Self::MIN_GAP {
+                if self.since_beat < 2.0 {
+                    self.gaps.push_back(self.since_beat);
+                    if self.gaps.len() > 9 {
+                        self.gaps.pop_front();
+                    }
+                    let mut g: Vec<f32> = self.gaps.iter().copied().collect();
+                    g.sort_by(f32::total_cmp);
+                    self.bpm = (60.0 / g[g.len() / 2]).clamp(50.0, 230.0);
+                }
+                self.since_beat = 0.0;
+                self.beats = self.beats.wrapping_add(1);
+            }
+        }
+        self.prev = x;
+        self.hist.push_back(x);
+        if self.hist.len() > 30 {
+            self.hist.pop_front();
+        }
+    }
+
+    /// Une image du jeu passe.
+    pub fn tick(&mut self, dt: f32) {
+        self.since_beat += dt;
+        self.age += dt;
+    }
+
+    /// Ce qu'on entend maintenant ; `None` : rien (plus de niveaux depuis une demi-seconde,
+    /// ou le silence depuis une seconde).
+    pub fn sound(&self) -> Option<Sound> {
+        if self.age > 0.5 || self.silent > 1.0 {
+            return None;
+        }
+        Some(Sound {
+            bass: self.level[0],
+            mid: self.level[1],
+            treble: self.level[2],
+            beat: (-self.since_beat * BEAT_FADE).exp(),
+            beats: self.beats,
+            bpm: self.bpm,
+        })
+    }
+}
+
+/// Les couleurs d'une image : deux, ou trois (sRGB, vives).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Palette {
+    pub colors: [[f32; 3]; 3],
+    pub count: usize,
+}
+
+/// Sans vidéo : un bleu et son ambre complémentaire.
+pub const DEFAULT_PALETTE: Palette = Palette {
+    colors: [[0.12, 0.3, 1.0], [1.0, 0.6, 0.08], [1.0, 0.1, 0.85]],
+    count: 2,
+};
+
+/// Teinte (0 … 1), saturation, valeur d'une couleur.
+fn hsv(c: [f32; 3]) -> [f32; 3] {
+    let (max, min) = (c[0].max(c[1]).max(c[2]), c[0].min(c[1]).min(c[2]));
+    let d = max - min;
+    let h = if d < 1e-6 {
+        0.0
+    } else if max == c[0] {
+        ((c[1] - c[2]) / d).rem_euclid(6.0)
+    } else if max == c[1] {
+        (c[2] - c[0]) / d + 2.0
+    } else {
+        (c[0] - c[1]) / d + 4.0
+    };
+    [h / 6.0, if max > 0.0 { d / max } else { 0.0 }, max]
+}
+
+/// La couleur de teinte `h` (0 … 1), de saturation `s`, de valeur `v`.
+pub fn rgb_of(h: f32, s: f32, v: f32) -> [f32; 3] {
+    let h = h.rem_euclid(1.0) * 6.0;
+    let f = |n: f32| {
+        let k = (n + h).rem_euclid(6.0);
+        v - v * s * k.min(4.0 - k).clamp(0.0, 1.0)
+    };
+    [f(5.0), f(3.0), f(1.0)]
+}
+
+/// Nombre de cases du tour des teintes (15° chacune).
+const HUES: usize = 24;
+
+/// « Les deux couleurs complémentaires qui ressortent principalement de la vidéo en cours de
+/// lecture, voire une troisième couleur si besoin » : les teintes vives de l'image `pixels`
+/// (BGRA, `w` × `h`), relevées sur une grille de points. La première est la teinte la plus
+/// présente (pondérée par sa vivacité : le gris, le noir et le blanc ne comptent pas) ; la
+/// deuxième, la teinte assez éloignée d'elle la mieux représentée, d'autant mieux notée
+/// qu'elle est près de sa complémentaire ; s'il n'y en a pas (une image d'une seule couleur),
+/// sa complémentaire exacte. La troisième, une autre teinte éloignée des deux, si elle compte
+/// pour un cinquième de la première. `None` : une image sans couleur (ou trop sombre).
+pub fn palette_of(pixels: &[u8], w: u32, h: u32) -> Option<Palette> {
+    let (w, h) = (w as usize, h as usize);
+    if w == 0 || h == 0 || pixels.len() < w * h * 4 {
+        return None;
+    }
+    let (nx, ny) = (64.min(w), 36.min(h));
+    let mut bins = [0.0f32; HUES];
+    let mut sat = [0.0f32; HUES];
+    let mut total = 0.0;
+    for j in 0..ny {
+        for i in 0..nx {
+            let (x, y) = ((i * w + w / 2) / nx, (j * h + h / 2) / ny);
+            let p = &pixels[(y.min(h - 1) * w + x.min(w - 1)) * 4..][..4];
+            let c = [p[2], p[1], p[0]].map(|v| f32::from(v) / 255.0);
+            let [hue, s, v] = hsv(c);
+            if s < 0.2 || v < 0.15 {
+                continue;
+            }
+            let weight = s * s * v;
+            let b = ((hue * HUES as f32) as usize).min(HUES - 1);
+            bins[b] += weight;
+            sat[b] += weight * s;
+            total += weight;
+        }
+    }
+    // Presque rien de coloré (moins de 1 % de l'image en couleur vive).
+    if total < 0.01 * (nx * ny) as f32 {
+        return None;
+    }
+    // Lissé d'une case de part et d'autre (une teinte à cheval sur deux cases).
+    let smooth: Vec<f32> = (0..HUES)
+        .map(|b| 0.5 * bins[b] + 0.25 * (bins[(b + 1) % HUES] + bins[(b + HUES - 1) % HUES]))
+        .collect();
+    let apart = |a: usize, b: usize| {
+        let d = a.abs_diff(b);
+        d.min(HUES - d)
+    };
+    let best = |score: &dyn Fn(usize) -> f32| {
+        (0..HUES)
+            .map(|b| (b, score(b)))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .filter(|b| b.1 > 0.0)
+            .map(|b| b.0)
+    };
+    // La teinte exacte autour d'une case : la moyenne pondérée de la case et de ses voisines.
+    let hue_at = |b: usize| {
+        let (mut sum, mut at) = (0.0, 0.0);
+        for k in [-1i32, 0, 1] {
+            let i = (b as i32 + k).rem_euclid(HUES as i32) as usize;
+            sum += bins[i];
+            at += bins[i] * (b as f32 + k as f32 + 0.5);
+        }
+        (at / sum.max(1e-6) / HUES as f32).rem_euclid(1.0)
+    };
+    let vivid = |b: usize| (sat[b] / bins[b].max(1e-6)).max(0.85);
+    let first = best(&|b| smooth[b])?;
+    let second = best(&|b| {
+        let d = apart(b, first);
+        if d < 4 || smooth[b] < 0.08 * smooth[first] {
+            0.0
+        } else {
+            smooth[b] * (0.4 + 0.6 * d as f32 / (HUES / 2) as f32)
+        }
+    });
+    let c1 = rgb_of(hue_at(first), vivid(first), 1.0);
+    let (c2, second) = match second {
+        Some(b) => (rgb_of(hue_at(b), vivid(b), 1.0), b),
+        // Une seule couleur dans l'image : sa complémentaire.
+        None => (rgb_of(hue_at(first) + 0.5, vivid(first), 1.0), (first + HUES / 2) % HUES),
+    };
+    let third = best(&|b| {
+        if apart(b, first) < 3 || apart(b, second) < 3 || smooth[b] < 0.2 * smooth[first] {
+            0.0
+        } else {
+            smooth[b]
+        }
+    });
+    Some(match third {
+        Some(b) => Palette {
+            colors: [c1, c2, rgb_of(hue_at(b), vivid(b), 1.0)],
+            count: 3,
+        },
+        None => Palette {
+            colors: [c1, c2, c1],
+            count: 2,
+        },
+    })
+}
+
+/// Les couleurs d'une machine à cet instant (sRGB) et combien elle en a : sa couleur fixe ;
+/// en automatique, celles de la vidéo (`palette`, sinon `DEFAULT_PALETTE`) ; l'arc-en-ciel
+/// avance d'un cran à chaque temps fort.
+pub fn colors(m: Machine, palette: Option<Palette>, sound: &Sound) -> Palette {
+    match m.color {
+        0 => palette.unwrap_or(DEFAULT_PALETTE),
+        c @ 1..=7 => {
+            let c = FIXED[usize::from(c) - 1];
+            Palette {
+                colors: [c; 3],
+                count: 1,
+            }
+        }
+        _ => {
+            let h = sound.beats as f32 * 0.118;
+            Palette {
+                colors: [rgb_of(h, 1.0, 1.0), rgb_of(h + 1.0 / 3.0, 1.0, 1.0), rgb_of(h + 2.0 / 3.0, 1.0, 1.0)],
+                count: 3,
+            }
+        }
+    }
+}
+
+fn lin(c: [f32; 3]) -> [f32; 3] {
+    c.map(|v| v.clamp(0.0, 1.0).powf(2.2))
+}
+
+fn srgb8(c: [f32; 3]) -> [u8; 3] {
+    c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+}
+
+/// Un tirage de 0 à 1 d'après des entiers (le même partout pour les mêmes).
+fn dice(a: u32, b: u32) -> f32 {
+    let mut x = a.wrapping_mul(0x9e37_79b9) ^ b.wrapping_mul(0x85eb_ca6b) ^ 0x2545_f491;
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x2c1b_3c6d);
+    x ^= x >> 12;
+    x = x.wrapping_mul(0x297a_2d39);
+    x ^= x >> 15;
+    (x >> 8) as f32 / (1u32 << 24) as f32
+}
+
+/// Le numéro d'une machine d'après sa place (pour que deux voisines ne fassent pas le même
+/// geste au même instant).
+fn seed_of(pos: [i32; 3]) -> u32 {
+    (pos[0] as u32).wrapping_mul(73_856_093)
+        ^ (pos[1] as u32).wrapping_mul(19_349_663)
+        ^ (pos[2] as u32).wrapping_mul(83_492_791)
+}
+
+/// Le programme qui tourne : celui choisi ; « Auto » (0, lyre et laser) en change toutes les
+/// 16 temps forts, parmi les quatre figures (1 à 4).
+fn program(m: Machine, sound: &Sound, seed: u32) -> u8 {
+    if m.preset == 0 && m.kind != MachineKind::Strobe {
+        1 + ((sound.beats / 16).wrapping_add(seed % 4) % 4) as u8
+    } else {
+        m.preset
+    }
+}
+
+/// La phase d'une figure sans musique : elle avance avec l'heure commune, au tempo tranquille
+/// (un tour tous les 8 temps), décalée d'une machine à l'autre ; la même chez tous les joueurs.
+fn idle_phase(clock: f64, seed: u32) -> f32 {
+    let turns = clock * f64::from(IDLE_BPM) / 60.0 / 8.0;
+    (turns.fract() as f32 + dice(seed, 7)).fract() * TAU
+}
+
+/// De combien la phase d'une figure avance par seconde au tempo `bpm` (un tour tous les 8
+/// temps).
+fn phase_speed(bpm: f32) -> f32 {
+    bpm.clamp(50.0, 230.0) / 60.0 / 8.0 * TAU
+}
+
+/// Où la lyre veut pointer, à la phase `p` de sa figure : (pan, tilt) en radians (tilt 0 : la
+/// tête droite, vers le haut de la machine ; positif : vers son devant), et sa force (0 … 1).
+pub fn lyre_aim(m: Machine, p: f32, sound: &Sound, seed: u32) -> (f32, f32, f32) {
+    let dim = 0.55 + 0.45 * sound.beat.max(sound.bass * 0.6);
+    match program(m, sound, seed) {
+        // Balayage : de gauche à droite devant elle.
+        1 => (1.05 * p.sin(), 0.9, dim),
+        // Cercles : le faisceau décrit un rond devant elle (sa tête ne fait pas de tours
+        // sans fin : comme la vraie, elle a des butées).
+        2 => (0.8 * p.sin(), 0.85 + 0.45 * p.cos(), dim),
+        // Huit.
+        3 => (1.2 * p.sin(), 0.65 + 0.35 * (2.0 * p).sin(), dim),
+        // Saccades : à chaque temps fort, un autre endroit.
+        4 => {
+            let k = sound.beats;
+            (
+                (dice(seed, k) - 0.5) * 2.0 * 2.6,
+                0.25 + 1.3 * dice(seed ^ 0x5bd1, k),
+                0.35 + 0.65 * sound.beat,
+            )
+        }
+        // Fixe : devant elle, à 45°.
+        _ => (0.0, FRAC_PI_2 / 2.0, 0.85),
+    }
+}
+
+/// Les rayons du laser à la phase `p` de sa figure : pour chacun, sa direction dans le repère de la machine (x à sa
+/// droite, y en haut, z devant elle ; longueur 1), le rang de sa couleur et sa force.
+pub fn laser_rays(m: Machine, p: f32, sound: &Sound, seed: u32) -> Vec<(Vec3, usize, f32)> {
+    let punch = 0.6 + 0.4 * sound.beat;
+    let dir = |yaw: f32, pitch: f32| {
+        Vec3::new(yaw.sin() * pitch.cos(), pitch.sin(), yaw.cos() * pitch.cos())
+    };
+    match program(m, sound, seed) {
+        // Éventail : une nappe de rayons qui monte et descend.
+        1 => (0..9)
+            .map(|i| {
+                let yaw = (i as f32 - 4.0) * 0.17;
+                (dir(yaw, 0.42 * p.sin()), i % 2, punch)
+            })
+            .collect(),
+        // Tunnel : un cône de rayons qui tourne, plus ouvert quand les graves cognent.
+        2 => (0..12)
+            .map(|i| {
+                let a = p + i as f32 * TAU / 12.0;
+                let open = 0.2 + 0.16 * sound.bass;
+                (dir(open * a.cos(), open * a.sin()), i % 3, punch)
+            })
+            .collect(),
+        // Vagues : une nappe qui ondule.
+        3 => (0..11)
+            .map(|i| {
+                let yaw = (i as f32 - 5.0) * 0.15;
+                (dir(yaw, 0.3 * (p * 2.0 + i as f32 * 0.6).sin()), i % 2, punch)
+            })
+            .collect(),
+        // Grille : des rayons immobiles qui s'allument et s'éteignent sur les temps forts.
+        4 => (0..12)
+            .filter(|i| dice(seed ^ *i as u32, sound.beats) > 0.4)
+            .map(|i| {
+                let (cx, cy) = ((i % 4) as f32 - 1.5, (i / 4) as f32 - 1.0);
+                (dir(cx * 0.22, cy * 0.2), i % 3, punch)
+            })
+            .collect(),
+        // Rideau : une nappe debout qui balaie de gauche à droite.
+        _ => (0..8)
+            .map(|i| {
+                let pitch = (i as f32 - 3.5) * 0.13;
+                (dir(0.7 * p.sin(), pitch), i % 2, punch)
+            })
+            .collect(),
+    }
+}
+
+/// L'éclat du stroboscope à cet instant (0 éteint … 1). « Au rythme » : un éclat sur chaque
+/// temps fort de ce qu'il entend (sans musique : le tempo tranquille de `Sound::idle`).
+pub fn strobe_flash(m: Machine, clock: f64, sound: &Sound) -> f32 {
+    // Un éclat de 45 ms toutes les `1 / hz` secondes.
+    let blink = |hz: f64| if (clock * hz).fract() < 0.045 * hz { 1.0 } else { 0.0 };
+    // Secondes depuis le dernier temps fort.
+    let since = -sound.beat.max(1e-6).ln() / BEAT_FADE;
+    match m.preset {
+        0 => {
+            if since < 0.06 {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        1 => blink(2.0),
+        2 => blink(5.0),
+        3 => blink(9.0),
+        // Rafales : quatre éclats serrés après chaque temps fort.
+        4 => {
+            if since < 0.3 && (since * 13.0).fract() < 0.5 {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        // Fixe : allumé, il suit doucement les graves.
+        _ => 0.45 + 0.3 * sound.bass,
+    }
+}
+
+/// Une machine trouvée dans le monde.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Found {
+    pub pos: [i32; 3],
+    pub machine: Machine,
+    /// De combien son pied dépasse de sa case vers ce qui la porte (seizièmes) : contre une
+    /// poutre de scène ou un muret, plus étroits que leur case, elle avance jusqu'à les
+    /// toucher (« collées contre la poutre »). 0 contre un bloc plein.
+    pub gap: f32,
+}
+
+fn vec3(v: [i32; 3]) -> Vec3 {
+    Vec3::new(v[0] as f32, v[1] as f32, v[2] as f32)
+}
+
+impl Found {
+    pub fn center(&self) -> Vec3 {
+        Vec3::new(self.pos[0] as f32 + 0.5, self.pos[1] as f32 + 0.5, self.pos[2] as f32 + 0.5)
+    }
+
+    /// Vers où regardent son dessus (à l'opposé de ce qui la porte) et son devant.
+    pub fn axes(&self) -> (Vec3, Vec3) {
+        (
+            vec3(registry::machine_normal(self.machine.mount)),
+            vec3(registry::machine_front(self.machine.mount, self.machine.yaw)),
+        )
+    }
+
+    /// Son repère : des seizièmes de bloc (x à sa droite, de −8 à 8 ; y de son pied, 0, vers
+    /// son dessus ; z vers son devant, de −8 à 8) vers le monde. Son pied est au milieu de la
+    /// face qui la porte, avancé de `gap` vers ce qui la porte.
+    pub fn frame(&self) -> Mat4 {
+        let (up, front) = self.axes();
+        let right = up.cross(front);
+        let foot = self.center() - up * (0.5 + self.gap / 16.0);
+        Mat4::from_cols(right.extend(0.0), up.extend(0.0), front.extend(0.0), foot.extend(1.0))
+            * Mat4::from_scale(Vec3::splat(1.0 / 16.0))
+    }
+}
+
+/// Ce qu'une machine entend et voit de l'écran voisin.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Heard {
+    /// La musique de l'écran le plus proche à 16 blocs au plus, dont la vidéo joue hors
+    /// publicité ; `None` : aucune.
+    pub sound: Option<Sound>,
+    /// Les couleurs de son image.
+    pub palette: Option<Palette>,
+}
+
+/// Ce que les machines ajoutent à l'image.
+#[derive(Default)]
+pub struct Show {
+    pub beams: Vec<BoltSeg>,
+    pub lights: Vec<DynLight>,
+    pub model: Vec<EntityVertex>,
+}
+
+/// Les machines du monde autour de la caméra, et leur spectacle.
+#[derive(Default)]
+pub struct Rig {
+    pub found: Vec<Found>,
+    scan_in: f32,
+    /// Où pointe la tête de chaque lyre (pan, tilt) : elle rejoint sa cible à sa vitesse.
+    heads: HashMap<[i32; 3], (f32, f32)>,
+    /// La phase de la figure de chaque machine qui suit de la musique : elle avance au tempo
+    /// entendu, image après image (un tempo qui change ne la fait pas sauter).
+    spin: HashMap<[i32; 3], f32>,
+    pub show: Show,
+}
+
+/// Un pavé d'un modèle : coins (seizièmes), couleur (sRGB), lumineux par lui-même.
+type Part = ([f32; 3], [f32; 3], [u8; 3], bool);
+
+const CASE: [u8; 3] = [34, 36, 42];
+const CASE_LIGHT: [u8; 3] = [58, 62, 70];
+const CASE_DARK: [u8; 3] = [22, 23, 27];
+const STEEL: [u8; 3] = [92, 98, 110];
+
+fn emit(out: &mut Vec<EntityVertex>, xf: Mat4, parts: &[Part], light: [f32; 3]) {
+    for (a, b, c, glow) in parts {
+        let kind = if *glow {
+            RayBoxKind::Glow(*c)
+        } else {
+            RayBoxKind::Flat(*c)
+        };
+        crate::player_model::emit_item(out, xf, *a, *b, kind, light);
+    }
+}
+
+/// La hauteur (seizièmes) de l'axe de la fourche de la lyre, et celle de sa base tournante.
+const LYRE_TURNTABLE: f32 = 3.6;
+const LYRE_PIVOT: f32 = 5.2;
+/// La lentille de la lyre est à tant au-dessus de l'axe (seizièmes).
+const LYRE_LENS: f32 = 4.0;
+
+/// Le repère de la tête de la lyre (seizièmes autour de son axe de bascule), pour ce pan et
+/// ce tilt.
+fn lyre_head(base: Mat4, pan: f32, tilt: f32) -> (Mat4, Mat4) {
+    let yoke = base * Mat4::from_translation(Vec3::new(0.0, LYRE_TURNTABLE, 0.0)) * Mat4::from_rotation_y(pan);
+    let head = yoke * Mat4::from_translation(Vec3::new(0.0, LYRE_PIVOT, 0.0)) * Mat4::from_rotation_x(tilt);
+    (yoke, head)
+}
+
+/// Le laser et le stroboscope sont relevés de tant dans leur étrier (rad).
+const LASER_UP: f32 = 0.26;
+const STROBE_UP: f32 = 0.17;
+
+fn laser_body(base: Mat4) -> Mat4 {
+    base * Mat4::from_translation(Vec3::new(0.0, 5.6, 0.0)) * Mat4::from_rotation_x(-LASER_UP)
+}
+
+fn strobe_body(base: Mat4) -> Mat4 {
+    base * Mat4::from_translation(Vec3::new(0.0, 6.6, 0.0)) * Mat4::from_rotation_x(-STROBE_UP)
+}
+
+/// Un faisceau s'arrête sur ce bloc ? (Pas sur le verre ni l'eau, ni sur une autre machine,
+/// ni sur ce qui n'est pas plein : une poutre de scène, une barrière, une plante.)
+fn stops_light(id: BlockId) -> bool {
+    let d = id.def();
+    d.full && !d.translucent
+}
+
+/// Longueur d'un rayon parti de `from` vers `dir` : jusqu'au premier bloc plein et opaque,
+/// `reach` au plus.
+fn ray_len(world: &World, from: Vec3, dir: Vec3, reach: f32) -> f32 {
+    minelib_world::raycast::raycast_with(world, from.to_array(), dir.to_array(), reach, stops_light)
+        .map_or(reach, |h| h.distance.clamp(0.0, reach))
+}
+
+impl Rig {
+    /// Cherche les machines des chunks chargés autour de `cam` (toutes les demi-secondes :
+    /// chaque chunk tient la liste des siennes).
+    pub fn scan(&mut self, world: &World, cam: Vec3, dt: f32) {
+        self.scan_in -= dt;
+        if self.scan_in > 0.0 {
+            return;
+        }
+        self.scan_in = 0.5;
+        self.found.clear();
+        let r = (SEEN_FAR as i32 + CHUNK_SIZE as i32 - 1) / CHUNK_SIZE as i32;
+        let c0 = ChunkPos::containing(cam.x.floor() as i32, cam.z.floor() as i32);
+        for cz in c0.z - r..=c0.z + r {
+            for cx in c0.x - r..=c0.x + r {
+                let Some(ch) = world.chunk(ChunkPos { x: cx, z: cz }) else {
+                    continue;
+                };
+                let (ox, oz) = (cx * CHUNK_SIZE as i32, cz * CHUNK_SIZE as i32);
+                for ([x, y, z], id) in ch.emitters() {
+                    let Some(machine) = registry::machine_of(id) else {
+                        continue;
+                    };
+                    let pos = [ox + x as i32, y as i32, oz + z as i32];
+                    self.found.push(Found {
+                        pos,
+                        machine,
+                        gap: gap_to_support(world, pos, machine.mount),
+                    });
+                }
+            }
+        }
+        let near = |f: &Found| f.center().distance_squared(cam);
+        self.found.sort_by(|a, b| near(a).total_cmp(&near(b)));
+        self.heads.retain(|p, _| self.found.iter().any(|f| f.pos == *p));
+        self.spin.retain(|p, _| self.found.iter().any(|f| f.pos == *p));
+    }
+
+    /// Une image : le modèle, les faisceaux et les lumières de chaque machine, dans `show`.
+    /// `clock` : l'heure commune (secondes) ; `heard` : ce que la machine posée là entend et
+    /// voit de l'écran voisin ; `ambient` : l'éclairage du lieu ; `lights` : les machines
+    /// éclairent-elles (sinon : leur modèle seulement, éteint).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update(
+        &mut self,
+        world: &World,
+        cam: Vec3,
+        dt: f32,
+        clock: f64,
+        heard: &dyn Fn(&Found) -> Heard,
+        ambient: &dyn Fn(Vec3) -> [f32; 3],
+        lights: bool,
+    ) {
+        self.show.beams.clear();
+        self.show.lights.clear();
+        self.show.model.clear();
+        // (La liste est reprise à la fin : la boucle touche aux têtes et au spectacle.)
+        let found = std::mem::take(&mut self.found);
+        for f in found.iter().copied() {
+            let at = f.center();
+            let far = at.distance(cam);
+            if far > SEEN_FAR {
+                continue;
+            }
+            let h = heard(&f);
+            let seed = seed_of(f.pos);
+            // La phase de sa figure : en musique, elle avance au tempo entendu ; sinon, c'est
+            // celle de l'heure commune.
+            let turn = match h.sound {
+                Some(s) => {
+                    let p = self.spin.entry(f.pos).or_insert_with(|| idle_phase(clock, seed));
+                    *p = (*p + phase_speed(s.bpm) * dt).rem_euclid(TAU);
+                    *p
+                }
+                None => {
+                    self.spin.remove(&f.pos);
+                    idle_phase(clock, seed)
+                }
+            };
+            let sound = h.sound.unwrap_or_else(|| Sound::idle(clock));
+            let pal = colors(f.machine, h.palette, &sound);
+            let base = f.frame();
+            let model = far <= MODEL_FAR;
+            let lit = lights && far <= LIGHT_FAR && self.show.lights.len() < MAX_LIGHTS;
+            let light = if model { ambient(at) } else { [1.0; 3] };
+            let id = u64::from(seed) << 8 | 0x4d00_0000_0000_0000;
+            match f.machine.kind {
+                MachineKind::Lyre => {
+                    let (pan_to, tilt_to, dim) = lyre_aim(f.machine, turn, &sound, seed);
+                    let head = self.heads.entry(f.pos).or_insert((pan_to, tilt_to));
+                    head.0 += (pan_to - head.0).clamp(-PAN_SPEED * dt, PAN_SPEED * dt);
+                    head.1 += (tilt_to - head.1).clamp(-TILT_SPEED * dt, TILT_SPEED * dt);
+                    let (pan, tilt) = *head;
+                    let (yoke, head) = lyre_head(base, pan, tilt);
+                    // Sa couleur : en automatique, une machine sur deux prend la deuxième, et
+                    // elles échangent à chaque temps fort.
+                    let k = (seed as usize + sound.beats as usize) % pal.count.max(1);
+                    let color = pal.colors[k];
+                    let dim = if lights { dim } else { 0.0 };
+                    if model {
+                        emit(&mut self.show.model, base, &lyre_base(), light);
+                        emit(&mut self.show.model, yoke, &LYRE_YOKE, light);
+                        emit(&mut self.show.model, head, &lyre_head_parts(color, dim), light);
+                    }
+                    if dim <= 0.0 {
+                        continue;
+                    }
+                    let from = head.transform_point3(Vec3::new(0.0, LYRE_LENS + 0.1, 0.0));
+                    let dir = head.transform_vector3(Vec3::Y).normalize_or_zero();
+                    let len = ray_len(world, from, dir, LYRE_REACH);
+                    let c = lin(color);
+                    self.show.beams.push(beam(from, from + dir * len, c, 0.8 * dim, 0.3 * dim, LYRE_HALF));
+                    self.show.beams.push(BoltSeg {
+                        a: [from.x, from.y, from.z, minelib_render::BOLT_BULB],
+                        b: [dir.x, dir.y, dir.z, 0.25],
+                        color: c,
+                        force_a: 1.3 * dim,
+                        force_b: 0.0,
+                        width_a: 0.2,
+                        width_b: 0.2,
+                        screen: 0.0,
+                    });
+                    if lit {
+                        self.show.lights.push(DynLight {
+                            id,
+                            kind: DynKind::Spot,
+                            pos: (from + dir * 0.05).to_array(),
+                            dir: dir.to_array(),
+                            color: c,
+                            intensity: 6.0 * dim,
+                            // Elle s'arrête au mur touché : sans carte d'ombre, elle
+                            // n'éclaire pas derrière lui.
+                            range: len + 0.6,
+                            outer_deg: 11.0,
+                            inner_deg: 6.0,
+                            shadows: false,
+                            beam: 0.0,
+                            ..Default::default()
+                        });
+                    }
+                }
+                MachineKind::Laser => {
+                    let body = laser_body(base);
+                    let on = lights;
+                    let first = pal.colors[sound.beats as usize % pal.count.max(1)];
+                    if model {
+                        emit(&mut self.show.model, base, &LASER_BASE, light);
+                        emit(&mut self.show.model, body, &laser_parts(first, on), light);
+                    }
+                    if !on {
+                        continue;
+                    }
+                    let from = body.transform_point3(Vec3::new(0.0, 0.0, 6.0));
+                    for (d, k, force) in laser_rays(f.machine, turn, &sound, seed) {
+                        let dir = body.transform_vector3(d).normalize_or_zero();
+                        let len = ray_len(world, from, dir, LASER_REACH);
+                        let c = lin(pal.colors[k % pal.count.max(1)]);
+                        self.show
+                            .beams
+                            .push(beam(from, from + dir * len, c, force, 0.75 * force, LASER_HALF));
+                        // Le point qu'il fait sur ce qu'il touche (de près seulement).
+                        if len < LASER_REACH - 0.01 && far <= MODEL_FAR {
+                            let p = from + dir * (len - 0.03);
+                            self.show.beams.push(BoltSeg {
+                                a: [p.x, p.y, p.z, minelib_render::BOLT_BALL],
+                                b: [p.x, p.y, p.z, minelib_render::BOLT_BALL],
+                                color: c,
+                                force_a: 0.9 * force,
+                                force_b: 0.6,
+                                width_a: 0.14,
+                                width_b: 0.14,
+                                screen: 0.0,
+                            });
+                        }
+                    }
+                }
+                MachineKind::Strobe => {
+                    let body = strobe_body(base);
+                    let flash = if lights {
+                        strobe_flash(f.machine, clock, &sound)
+                    } else {
+                        0.0
+                    };
+                    let color = pal.colors[sound.beats as usize % pal.count.max(1)];
+                    // Un stroboscope est blanc : sa couleur le teinte seulement.
+                    let tint = color.map(|c| 0.55 + 0.45 * c);
+                    let color = if f.machine.color == 1 { [1.0; 3] } else { tint };
+                    if model {
+                        emit(&mut self.show.model, base, &STROBE_BASE, light);
+                        emit(&mut self.show.model, body, &strobe_parts(color, flash), light);
+                    }
+                    if flash <= 0.0 {
+                        continue;
+                    }
+                    let c = lin(color);
+                    let at = body.transform_point3(Vec3::new(0.0, 0.0, 2.6));
+                    self.show.beams.push(BoltSeg {
+                        a: [at.x, at.y, at.z, minelib_render::BOLT_BALL],
+                        b: [at.x, at.y, at.z, minelib_render::BOLT_BALL],
+                        color: c,
+                        force_a: 1.5 * flash,
+                        force_b: 0.5,
+                        width_a: 0.55,
+                        width_b: 0.55,
+                        screen: 0.0,
+                    });
+                    if lit {
+                        let front = body.transform_vector3(Vec3::Z).normalize_or_zero();
+                        self.show.lights.push(DynLight {
+                            id,
+                            kind: DynKind::Point,
+                            pos: (at + front * 0.25).to_array(),
+                            dir: front.to_array(),
+                            color: c,
+                            intensity: 5.0 * flash,
+                            range: 14.0,
+                            shadows: false,
+                            beam: 0.0,
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+        }
+        self.found = found;
+    }
+}
+
+/// Un faisceau droit de `from` à `to` (`BOLT_BEAM`), de demi-largeur `half` (blocs).
+fn beam(from: Vec3, to: Vec3, color: [f32; 3], force_a: f32, force_b: f32, half: f32) -> BoltSeg {
+    BoltSeg {
+        a: [from.x, from.y, from.z, minelib_render::BOLT_BEAM],
+        b: [to.x, to.y, to.z, minelib_render::BOLT_BEAM],
+        color,
+        force_a,
+        force_b,
+        width_a: half,
+        width_b: half,
+        screen: 0.0,
+    }
+}
+
+/// De combien (seizièmes) ce qui porte la machine fixée par `mount` en `p` est en retrait du
+/// bord de sa case : 0 pour un bloc plein ; 4 pour une poutre de scène ou un muret (leur
+/// poteau, leur poutre couchée, font 8 pixels au milieu de leur case). Rien derrière elle, ou
+/// une autre machine : 0. Jamais plus d'une demi-case.
+fn gap_to_support(world: &World, p: [i32; 3], mount: u8) -> f32 {
+    let n = registry::machine_normal(mount);
+    let support = world.get(p[0] - n[0], p[1] - n[1], p[2] - n[2]);
+    if registry::is_machine(support) {
+        return 0.0;
+    }
+    // La face de ce qui la porte la plus proche d'elle, le long de l'axe où elle est fixée.
+    let axis = n.iter().position(|v| *v != 0).unwrap_or(1);
+    let toward = n[axis] > 0;
+    support
+        .def()
+        .boxes()
+        .iter()
+        .map(|(min, max)| if toward { 16 - max[axis] } else { min[axis] })
+        .min()
+        .map_or(0.0, |g| f32::from(g.min(8)))
+}
+
+/// Le sens (`Machine::yaw`) d'une machine fixée par `mount` dont le devant doit regarder au
+/// plus près de `want`.
+pub fn yaw_for(mount: u8, want: Vec3) -> u8 {
+    (0..registry::MACHINE_YAWS)
+        .map(|y| (y, vec3(registry::machine_front(mount, y)).dot(want)))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map_or(0, |b| b.0)
+}
+
+/// « Les machines peuvent aussi se poser contre le mur et être allongées et collées contre la
+/// poutre de scène, peu importe le sens » : la face et le sens d'une machine posée sur la face
+/// de normale `normal` d'un bloc, par quelqu'un qui regarde vers `look` et vise le point
+/// `point` de cette face. Sur un dessus ou un dessous (au sol, suspendue) : son devant tourné
+/// vers lui. Contre un côté : allongée, son devant vers le bord de la face le plus proche du
+/// point visé (le haut, le bas, un côté) ; au milieu de la face : vers le haut.
+pub fn placed(normal: [i32; 3], look: Vec3, point: Vec3, block: [i32; 3]) -> (u8, u8) {
+    let mount = registry::machine_mount(normal);
+    let n = vec3(normal);
+    let want = if normal[1] != 0 {
+        Vec3::new(-look.x, 0.0, -look.z)
+    } else {
+        // Le point visé, compté du milieu de la face.
+        let center = vec3(block) + Vec3::splat(0.5) + n * 0.5;
+        let off = point - center;
+        let off = off - n * off.dot(n);
+        if off.abs().max_element() < 0.15 {
+            Vec3::Y
+        } else {
+            off
+        }
+    };
+    (mount, yaw_for(mount, want))
+}
+
+fn lyre_base() -> [Part; 3] {
+    [
+        // Le socle, sa platine tournante, son afficheur.
+        ([-5.0, 0.0, -5.0], [5.0, 3.0, 5.0], CASE, false),
+        ([-3.6, 3.0, -3.6], [3.6, LYRE_TURNTABLE, 3.6], CASE_LIGHT, false),
+        ([-2.0, 0.9, 5.0], [2.0, 2.1, 5.15], [70, 150, 255], true),
+    ]
+}
+
+/// La fourche (repère de la platine) : sa traverse et ses deux bras.
+const LYRE_YOKE: [Part; 3] = [
+    ([-4.7, 0.0, -1.6], [4.7, 0.9, 1.6], CASE_LIGHT, false),
+    ([-4.7, 0.9, -1.4], [-3.6, 7.0, 1.4], CASE, false),
+    ([3.6, 0.9, -1.4], [4.7, 7.0, 1.4], CASE, false),
+];
+
+/// La tête (repère de son axe) : son corps, la bague de sa lentille, sa lentille (allumée de
+/// sa couleur, d'autant plus vive qu'elle éclaire fort).
+fn lyre_head_parts(color: [f32; 3], dim: f32) -> [Part; 4] {
+    let glass = if dim > 0.0 {
+        srgb8(color.map(|c| (0.35 + 0.65 * dim) * (0.25 + 0.75 * c)))
+    } else {
+        [28, 34, 48]
+    };
+    [
+        ([-3.5, -2.8, -2.8], [3.5, 3.2, 2.8], CASE, false),
+        ([-3.5, -1.6, -3.1], [3.5, 1.6, -2.8], CASE_DARK, false),
+        ([-2.7, 3.2, -2.7], [2.7, 3.8, 2.7], STEEL, false),
+        ([-2.0, 3.8, -2.0], [2.0, LYRE_LENS, 2.0], glass, dim > 0.0),
+    ]
+}
+
+/// Le pied du laser et son étrier.
+const LASER_BASE: [Part; 3] = [
+    ([-4.0, 0.0, -3.0], [4.0, 1.2, 3.0], CASE_LIGHT, false),
+    ([-5.6, 1.2, -1.0], [-4.6, 7.4, 1.0], STEEL, false),
+    ([4.6, 1.2, -1.0], [5.6, 7.4, 1.0], STEEL, false),
+];
+
+/// Le boîtier du laser (repère de son axe) : sa façade, sa fenêtre de sortie, l'étiquette
+/// d'avertissement, son voyant, ses ailettes à l'arrière.
+fn laser_parts(color: [f32; 3], on: bool) -> [Part; 8] {
+    let window = if on { srgb8(color) } else { [40, 14, 14] };
+    [
+        ([-4.5, -2.6, -5.5], [4.5, 2.6, 5.5], CASE_DARK, false),
+        ([-4.5, -2.6, 5.5], [4.5, 2.6, 5.8], CASE_LIGHT, false),
+        ([-1.7, -0.9, 5.8], [1.7, 0.9, 6.0], window, on),
+        ([-3.9, -2.2, 5.8], [-2.3, -0.9, 5.9], [232, 196, 40], false),
+        ([2.7, 1.3, 5.8], [3.4, 2.0, 5.95], [255, 40, 30], on),
+        ([-3.6, 1.2, -6.0], [3.6, 1.8, -5.5], CASE, false),
+        ([-3.6, -0.3, -6.0], [3.6, 0.3, -5.5], CASE, false),
+        ([-3.6, -1.8, -6.0], [3.6, -1.2, -5.5], CASE, false),
+    ]
+}
+
+/// Le pied du stroboscope et son étrier.
+const STROBE_BASE: [Part; 3] = [
+    ([-3.0, 0.0, -2.0], [3.0, 1.2, 2.0], CASE_LIGHT, false),
+    ([-6.6, 1.2, -0.8], [-5.6, 8.0, 0.8], STEEL, false),
+    ([5.6, 1.2, -0.8], [6.6, 8.0, 0.8], STEEL, false),
+];
+
+/// Le caisson du stroboscope (repère de son axe) : son réflecteur et son tube, qui
+/// s'allument à l'éclat.
+fn strobe_parts(color: [f32; 3], flash: f32) -> [Part; 3] {
+    let lit = flash > 0.0;
+    let k = 0.5 + 0.5 * flash.clamp(0.0, 1.0);
+    let (mirror, tube) = if lit {
+        (srgb8(color.map(|c| c * k)), srgb8(color.map(|c| (c * k + 0.3).min(1.0))))
+    } else {
+        ([150, 156, 168], [214, 218, 228])
+    };
+    [
+        ([-5.5, -3.4, -1.8], [5.5, 3.4, 1.8], CASE, false),
+        ([-4.9, -2.8, 1.8], [4.9, 2.8, 2.0], mirror, lit),
+        ([-4.5, -0.45, 2.0], [4.5, 0.45, 2.4], tube, lit),
+    ]
+}
+
+/// Ce qu'on a cliqué sur la page d'une machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pick {
+    Preset(u8),
+    Color(u8),
+    Close,
+}
+
+/// La page d'une machine : une seule page, ses programmes sur une rangée, ses couleurs sur
+/// une autre. Rectangles (x, y, largeur, hauteur) en pixels.
+pub struct Page {
+    pub s: f32,
+    pub panel: (f32, f32, f32, f32),
+    pub presets: [(f32, f32, f32, f32); 6],
+    pub colors: [(f32, f32, f32, f32); 9],
+    pub close: (f32, f32, f32, f32),
+}
+
+impl Page {
+    pub fn new(size: (f32, f32)) -> Self {
+        let s = (size.1 / 360.0).floor().max(1.0);
+        // (Un nom de programme fait neuf lettres au plus, de 8 pixels : 72 par bouton.)
+        let (w, h) = (484.0 * s, 136.0 * s);
+        let (x, y) = (((size.0 - w) / 2.0).round(), ((size.1 - h) / 2.0).round());
+        let (pad, gap) = (10.0 * s, 4.0 * s);
+        let bw = (w - 2.0 * pad - 5.0 * gap) / 6.0;
+        let presets = std::array::from_fn(|i| (x + pad + i as f32 * (bw + gap), y + 40.0 * s, bw, 18.0 * s));
+        let cw = (w - 2.0 * pad - 8.0 * gap) / 9.0;
+        let colors = std::array::from_fn(|i| (x + pad + i as f32 * (cw + gap), y + 78.0 * s, cw, 18.0 * s));
+        let close = (x + w - pad - 64.0 * s, y + h - 26.0 * s, 64.0 * s, 16.0 * s);
+        Self {
+            s,
+            panel: (x, y, w, h),
+            presets,
+            colors,
+            close,
+        }
+    }
+
+    /// Ce qu'il y a sous le curseur.
+    pub fn pick(&self, cursor: (f32, f32)) -> Option<Pick> {
+        let inside = |r: &(f32, f32, f32, f32)| {
+            cursor.0 >= r.0 && cursor.0 < r.0 + r.2 && cursor.1 >= r.1 && cursor.1 < r.1 + r.3
+        };
+        if let Some(i) = self.presets.iter().position(inside) {
+            return Some(Pick::Preset(i as u8));
+        }
+        if let Some(i) = self.colors.iter().position(inside) {
+            return Some(Pick::Color(i as u8));
+        }
+        inside(&self.close).then_some(Pick::Close)
+    }
+
+    /// Le curseur est-il sur la page ?
+    pub fn over(&self, cursor: (f32, f32)) -> bool {
+        let r = self.panel;
+        cursor.0 >= r.0 && cursor.0 < r.0 + r.2 && cursor.1 >= r.1 && cursor.1 < r.1 + r.3
+    }
+
+    /// Dessine la page de la machine `m` ; `note` : ce qu'elle entend (une ligne) ; `auto` :
+    /// les couleurs automatiques du moment.
+    pub fn draw(&self, ui: &mut Ui, m: Machine, cursor: Option<(f32, f32)>, note: &str, auto: Palette) {
+        let s = self.s;
+        let (x, y, w, h) = self.panel;
+        const INK: [f32; 4] = [0.92, 0.93, 0.96, 1.0];
+        const DIM: [f32; 4] = [0.55, 0.58, 0.66, 1.0];
+        const GOLD: [f32; 4] = [1.0, 0.78, 0.25, 1.0];
+        ui.rect(x - s, y - s, w + 2.0 * s, h + 2.0 * s, [0.3, 0.32, 0.38, 1.0]);
+        ui.rect(x, y, w, h, [0.035, 0.037, 0.047, 0.97]);
+        let title = match m.kind {
+            MachineKind::Lyre => "Lyre",
+            MachineKind::Laser => "Laser",
+            MachineKind::Strobe => "Stroboscope",
+        };
+        ui.text(x + 10.0 * s, y + 8.0 * s, 2.0 * s, INK, title);
+        let named = format!("Programme : {}", preset_names(m.kind)[usize::from(m.preset).min(5)]);
+        ui.text(x + 10.0 * s, y + 29.0 * s, s, DIM, named);
+        let hot = |r: &(f32, f32, f32, f32)| {
+            cursor.is_some_and(|c| c.0 >= r.0 && c.0 < r.0 + r.2 && c.1 >= r.1 && c.1 < r.1 + r.3)
+        };
+        for (i, (r, name)) in self.presets.iter().zip(preset_names(m.kind)).enumerate() {
+            let on = usize::from(m.preset) == i;
+            let back = if on {
+                [0.16, 0.34, 0.75, 1.0]
+            } else if hot(r) {
+                [0.16, 0.17, 0.22, 1.0]
+            } else {
+                [0.085, 0.09, 0.115, 1.0]
+            };
+            ui.rect(r.0, r.1, r.2, r.3, back);
+            let tw = Ui::text_width(name, s);
+            ui.text(r.0 + (r.2 - tw) / 2.0, r.1 + (r.3 - 8.0 * s) / 2.0, s, if on { INK } else { DIM }, name);
+        }
+        let named = format!("Couleur : {}", COLOR_NAMES[usize::from(m.color).min(8)]);
+        ui.text(x + 10.0 * s, y + 67.0 * s, s, DIM, named);
+        for (i, r) in self.colors.iter().enumerate() {
+            let on = usize::from(m.color) == i;
+            if on || hot(r) {
+                let c = if on { GOLD } else { [0.45, 0.48, 0.56, 1.0] };
+                ui.rect(r.0 - s, r.1 - s, r.2 + 2.0 * s, r.3 + 2.0 * s, c);
+            }
+            // La pastille : la couleur ; « Auto » montre celles de la vidéo, l'arc-en-ciel
+            // ses bandes.
+            let bands: Vec<[f32; 3]> = match i {
+                0 => auto.colors[..auto.count.clamp(1, 3)].to_vec(),
+                8 => (0..6).map(|k| rgb_of(k as f32 / 6.0, 1.0, 1.0)).collect(),
+                _ => vec![FIXED[i - 1]],
+            };
+            let bw = r.2 / bands.len() as f32;
+            for (k, c) in bands.iter().enumerate() {
+                let c = lin(*c);
+                ui.rect(r.0 + k as f32 * bw, r.1, bw, r.3, [c[0], c[1], c[2], 1.0]);
+            }
+            // « Auto » : écrit sur sa pastille (les couleurs de la vidéo dessous).
+            if i == 0 {
+                let tw = Ui::text_width("Auto", s);
+                let (tx, ty) = (r.0 + (r.2 - tw) / 2.0, r.1 + (r.3 - 8.0 * s) / 2.0);
+                ui.rect(tx - 2.0 * s, ty - s, tw + 4.0 * s, 10.0 * s, [0.0, 0.0, 0.0, 0.6]);
+                ui.text(tx, ty, s, INK, "Auto");
+            }
+        }
+        ui.text(x + 10.0 * s, y + 106.0 * s, s, DIM, note);
+        let r = self.close;
+        ui.rect(r.0, r.1, r.2, r.3, if hot(&r) { [0.2, 0.21, 0.27, 1.0] } else { [0.11, 0.115, 0.15, 1.0] });
+        let tw = Ui::text_width("Fermer", s);
+        ui.text(r.0 + (r.2 - tw) / 2.0, r.1 + (r.3 - 8.0 * s) / 2.0, s, INK, "Fermer");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn found(kind: MachineKind, preset: u8, color: u8, yaw: u8) -> Found {
+        Found {
+            pos: [4, 11, 4],
+            machine: Machine { kind, preset, color, mount: 0, yaw },
+            gap: 0.0,
+        }
+    }
+
+    /// Un sol plein (son dessus à y = 11), plus large que la portée d'un laser.
+    fn world() -> World {
+        let mut w = World::new(0);
+        for cz in -6..6 {
+            for cx in -6..6 {
+                w.insert_empty(ChunkPos { x: cx, z: cz });
+            }
+        }
+        for z in -96..96 {
+            for x in -96..96 {
+                w.set(x, 10, z, BlockId::STONE);
+            }
+        }
+        w
+    }
+
+    /// Des graves qui cognent deux fois par seconde (120 temps par minute) sur un fond
+    /// régulier, comme la page les dit (une échelle de décibels, 25 fois par seconde).
+    fn kick(i: usize) -> [u8; 3] {
+        let t = i as f32 / 25.0;
+        let since = (t * 2.0).fract() / 2.0;
+        let bass = 150.0 + 70.0 * (-since * 14.0).exp() + 4.0 * (t * 9.1).sin();
+        [bass as u8, (140.0 + 10.0 * (t * 3.0).sin()) as u8, (90.0 + 20.0 * (t * 5.0).sin()) as u8]
+    }
+
+    /// « Se synchronisent avec le son des télés » : l'oreille trouve les temps forts des
+    /// graves (un par coup, ni plus ni moins), leur tempo, et rend des niveaux de 0 à 1 ; le
+    /// silence, ou plus rien de la page, et il n'y a plus de musique.
+    #[test]
+    fn the_ear_finds_the_beat_of_the_bass() {
+        let mut ear = Ear::default();
+        assert!(ear.sound().is_none());
+        let mut beats_at = Vec::new();
+        let mut last = 0;
+        for i in 0..250 {
+            ear.tick(0.04);
+            ear.hear(kick(i), 0.04);
+            let s = ear.sound().expect("on entend");
+            for v in [s.bass, s.mid, s.treble, s.beat] {
+                assert!((0.0..=1.0).contains(&v), "{s:?}");
+            }
+            if s.beats != last {
+                last = s.beats;
+                beats_at.push(i);
+                assert!(s.beat > 0.99);
+            }
+        }
+        // Dix secondes à 120 : vingt coups (les premiers, avant d'avoir une moyenne, peuvent
+        // manquer).
+        assert!((17..=20).contains(&beats_at.len()), "{beats_at:?}");
+        for w in beats_at.windows(2) {
+            assert!((12..=13).contains(&(w[1] - w[0])), "{beats_at:?}");
+        }
+        let s = ear.sound().unwrap();
+        assert!((s.bpm - 120.0).abs() < 8.0, "{}", s.bpm);
+        // Un son continu, sans coup : aucun temps fort.
+        let mut flat = Ear::default();
+        for i in 0..200 {
+            flat.tick(0.04);
+            flat.hear([160 + (i % 3) as u8, 150, 100], 0.04);
+        }
+        assert_eq!(flat.sound().unwrap().beats, 0);
+        // La page dit le silence (la vidéo en pause) : plus de musique au bout d'une seconde.
+        for _ in 0..30 {
+            ear.tick(0.04);
+            ear.hear([0; 3], 0.04);
+        }
+        assert!(ear.sound().is_none());
+        // Elle ne dit plus rien du tout (page fermée) : plus de musique en une demi-seconde.
+        let mut gone = Ear::default();
+        for i in 0..50 {
+            gone.tick(0.04);
+            gone.hear(kick(i), 0.04);
+        }
+        assert!(gone.sound().is_some());
+        for _ in 0..40 {
+            gone.tick(1.0 / 60.0);
+        }
+        assert!(gone.sound().is_none());
+        // Sans musique : un tempo tranquille, le même pour tous à la même heure.
+        let (a, b) = (Sound::idle(1234.5), Sound::idle(1234.5));
+        assert_eq!(a, b);
+        assert_eq!(a.bpm, IDLE_BPM);
+        assert_eq!(Sound::idle(10.0 * 60.0 / f64::from(IDLE_BPM) + 0.001).beats, 10);
+    }
+
+    /// Ce que la page d'un écran a dit pendant sept secondes d'un morceau à 120 temps par
+    /// minute (relevé dans Chromium, 25 niveaux par seconde : graves, médiums, aigus).
+    const HEARD: [[u8; 3]; 172] = [
+        [236, 47, 0], [237, 51, 0], [233, 51, 0], [225, 51, 0], [215, 137, 119], [204, 125, 103],
+        [193, 106, 76], [182, 85, 46], [170, 64, 15], [159, 52, 0], [156, 123, 1], [255, 96, 0],
+        [244, 71, 0], [238, 60, 0], [234, 56, 0], [228, 54, 0], [218, 140, 123], [207, 136, 116],
+        [197, 119, 92], [187, 97, 63], [176, 75, 32], [164, 55, 4], [154, 51, 0], [124, 72, 0],
+        [249, 64, 0], [244, 59, 0], [236, 56, 0], [232, 54, 0], [224, 52, 0], [211, 137, 119],
+        [202, 127, 101], [192, 106, 74], [182, 85, 45], [170, 63, 14], [159, 52, 0], [131, 189, 2],
+        [108, 179, 0], [252, 153, 0], [236, 127, 0], [231, 105, 0], [225, 86, 0], [218, 128, 109],
+        [210, 132, 111], [199, 114, 88], [187, 93, 59], [176, 72, 28], [166, 54, 2], [155, 52, 0],
+        [122, 188, 0], [103, 178, 0], [249, 153, 0], [231, 128, 0], [224, 106, 0], [223, 87, 0],
+        [218, 71, 0], [211, 127, 104], [200, 115, 89], [190, 95, 63], [179, 74, 34], [167, 55, 5],
+        [156, 52, 0], [123, 179, 0], [94, 178, 0], [246, 151, 0], [239, 126, 0], [231, 105, 0],
+        [224, 87, 0], [215, 153, 127], [206, 136, 113], [195, 117, 87], [184, 94, 57],
+        [173, 72, 26], [162, 55, 1], [157, 159, 105], [124, 184, 72], [131, 167, 39],
+        [239, 141, 13], [225, 116, 3], [223, 94, 0], [218, 80, 0], [210, 136, 106], [200, 123, 90],
+        [190, 102, 64], [178, 79, 34], [167, 59, 5], [156, 52, 0], [123, 94, 0], [91, 128, 0],
+        [211, 108, 0], [228, 90, 0], [222, 75, 0], [219, 64, 0], [213, 153, 127], [203, 141, 112],
+        [194, 120, 86], [184, 97, 57], [173, 75, 26], [161, 55, 1], [154, 152, 132],
+        [121, 194, 99], [96, 181, 66], [246, 154, 34], [232, 129, 17], [225, 106, 9], [218, 86, 4],
+        [209, 131, 105], [200, 119, 87], [189, 99, 61], [179, 78, 32], [167, 58, 4], [156, 52, 0],
+        [123, 56, 5], [90, 136, 3], [146, 125, 1], [219, 109, 0], [215, 95, 0], [216, 83, 0],
+        [210, 152, 132], [203, 139, 115], [194, 117, 88], [183, 95, 58], [173, 72, 27],
+        [162, 54, 1], [148, 142, 140], [115, 175, 107], [86, 165, 74], [234, 138, 41],
+        [208, 113, 20], [219, 94, 9], [216, 79, 3], [207, 127, 100], [199, 118, 86], [189, 97, 61],
+        [178, 76, 32], [167, 56, 4], [156, 51, 0], [123, 51, 34], [91, 159, 27], [109, 147, 21],
+        [228, 127, 15], [215, 109, 10], [215, 92, 6], [214, 145, 130], [205, 132, 114],
+        [195, 114, 88], [184, 92, 58], [173, 69, 27], [162, 53, 1], [147, 139, 153],
+        [114, 138, 120], [82, 142, 87], [214, 117, 54], [227, 91, 26], [219, 75, 12], [215, 64, 4],
+        [208, 129, 106], [199, 114, 87], [189, 94, 61], [178, 73, 31], [167, 55, 4], [156, 52, 0],
+        [123, 51, 54], [90, 176, 44], [81, 163, 35], [239, 138, 27], [221, 116, 19], [216, 97, 12],
+        [215, 148, 135], [206, 135, 118], [195, 113, 90], [184, 92, 60], [173, 70, 28],
+    ];
+
+    /// Sur ce que dit une vraie page (le script des écrans, joué dans Chromium sur un morceau
+    /// à 120 temps par minute) : un temps fort par coup de grosse caisse, à son tempo.
+    #[test]
+    fn the_ear_follows_what_a_real_page_says() {
+        let mut ear = Ear::default();
+        let mut beats_at = Vec::new();
+        let mut last = 0;
+        for (i, bands) in HEARD.iter().enumerate() {
+            ear.tick(0.04);
+            ear.hear(*bands, 0.04);
+            let s = ear.sound().expect("on entend");
+            if s.beats != last {
+                last = s.beats;
+                beats_at.push(i);
+            }
+        }
+        // Sept secondes : treize coups après le premier (qui arrive avant toute moyenne).
+        assert_eq!(beats_at.len(), 13, "{beats_at:?}");
+        for w in beats_at.windows(2) {
+            assert!((11..=14).contains(&(w[1] - w[0])), "{beats_at:?}");
+        }
+        let s = ear.sound().unwrap();
+        assert!((s.bpm - 120.0).abs() < 12.0, "{}", s.bpm);
+    }
+
+    fn image(w: u32, h: u32, color: impl Fn(u32, u32) -> [u8; 3]) -> Vec<u8> {
+        let mut px = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let [r, g, b] = color(x, y);
+                px.extend([b, g, r, 255]);
+            }
+        }
+        px
+    }
+
+    /// « Les deux couleurs complémentaires qui ressortent principalement de la vidéo, voire
+    /// une troisième » : la teinte la plus présente d'abord, puis sa complémentaire quand
+    /// elle est dans l'image (même moins présente qu'une teinte voisine), une troisième si
+    /// elle compte ; une image d'une seule couleur donne sa complémentaire exacte ; une image
+    /// grise ou noire, rien.
+    #[test]
+    fn the_colours_of_a_picture_are_its_main_hue_and_its_complement() {
+        let hue = |c: [f32; 3]| hsv(c)[0];
+        let near = |a: f32, b: f32| {
+            let d = (a - b).rem_euclid(1.0);
+            d.min(1.0 - d) < 0.045
+        };
+        // Deux tiers rouge, un tiers cyan : rouge, puis cyan.
+        let p = palette_of(&image(96, 54, |x, _| if x < 64 { [230, 20, 20] } else { [20, 220, 230] }), 96, 54)
+            .unwrap();
+        assert_eq!(p.count, 2);
+        assert!(near(hue(p.colors[0]), 0.0) && near(hue(p.colors[1]), 0.5), "{p:?}");
+        // Du bleu surtout, de l'orange (son complémentaire) et un peu plus de violet (son
+        // voisin) : bleu, puis orange (le complémentaire l'emporte sur le voisin) ; le violet,
+        // trop près du bleu, n'est pas une troisième couleur.
+        let p = palette_of(
+            &image(100, 50, |x, _| match x {
+                0..=59 => [20, 60, 240],
+                60..=77 => [240, 130, 20],
+                _ => [120, 30, 240],
+            }),
+            100,
+            50,
+        )
+        .unwrap();
+        assert!(near(hue(p.colors[0]), hue([20.0, 60.0, 240.0].map(|v| v / 255.0))), "{p:?}");
+        assert!(near(hue(p.colors[1]), hue([240.0, 130.0, 20.0].map(|v| v / 255.0))), "{p:?}");
+        // Trois couleurs bien séparées : les trois, de la plus présente à la moins présente
+        // des deux autres selon la règle.
+        let p = palette_of(
+            &image(90, 30, |x, _| match x {
+                0..=44 => [240, 20, 20],
+                45..=69 => [20, 230, 40],
+                _ => [30, 40, 240],
+            }),
+            90,
+            30,
+        )
+        .unwrap();
+        assert_eq!(p.count, 3);
+        assert!(near(hue(p.colors[0]), 0.0), "{p:?}");
+        let others = [hue(p.colors[1]), hue(p.colors[2])];
+        assert!(others.iter().any(|h| near(*h, 1.0 / 3.0)) && others.iter().any(|h| near(*h, 2.0 / 3.0)));
+        // Une seule couleur (du vert) : elle, et sa complémentaire (du magenta).
+        let p = palette_of(&image(64, 36, |_, _| [30, 220, 40]), 64, 36).unwrap();
+        assert_eq!(p.count, 2);
+        let g = hue(p.colors[0]);
+        assert!(near(g, 1.0 / 3.0) && near(hue(p.colors[1]), g + 0.5), "{p:?}");
+        // Vives : des lumières, pas le pastel de l'image.
+        let p = palette_of(&image(64, 36, |x, _| if x < 40 { [200, 120, 120] } else { [120, 190, 200] }), 64, 36)
+            .unwrap();
+        for c in &p.colors[..2] {
+            let [_, s, v] = hsv(*c);
+            assert!(s >= 0.84 && v > 0.99, "{c:?}");
+        }
+        // Gris, noir, blanc, ou un seul point de couleur : rien.
+        assert_eq!(palette_of(&image(64, 36, |x, y| [(x * 3) as u8, (x * 3) as u8, (y * 7) as u8 / 100 + (x * 3) as u8]), 64, 36), None);
+        assert_eq!(palette_of(&image(64, 36, |_, _| [0, 0, 0]), 64, 36), None);
+        assert_eq!(palette_of(&image(64, 36, |x, y| if x == 3 && y == 3 { [255, 0, 0] } else { [200, 200, 200] }), 64, 36), None);
+        assert_eq!(palette_of(&[], 0, 0), None);
+        assert_eq!(palette_of(&[0; 16], 64, 36), None);
+        // Aller et retour des couleurs.
+        for c in [[1.0, 0.0, 0.0], [0.2, 0.9, 0.4], [0.1, 0.3, 1.0], [0.9, 0.1, 0.8]] {
+            let [h, s, v] = hsv(c);
+            let back = rgb_of(h, s, v);
+            assert!((0..3).all(|i| (back[i] - c[i]).abs() < 1e-4), "{c:?} → {back:?}");
+        }
+    }
+
+    /// Les couleurs d'une machine : sa couleur fixe ; en automatique, celles de la vidéo, ou
+    /// un bleu et son ambre sans vidéo ; l'arc-en-ciel avance à chaque temps fort.
+    #[test]
+    fn a_machine_takes_its_colour_or_those_of_the_video() {
+        let s = Sound::idle(3.0);
+        let m = |color| Machine { kind: MachineKind::Laser, preset: 1, color, mount: 0, yaw: 0 };
+        let video = Palette { colors: [[1.0, 0.0, 0.0], [0.0, 1.0, 1.0], [1.0, 0.0, 0.0]], count: 2 };
+        assert_eq!(colors(m(0), Some(video), &s), video);
+        assert_eq!(colors(m(0), None, &s), DEFAULT_PALETTE);
+        let red = colors(m(2), Some(video), &s);
+        assert_eq!((red.count, red.colors[0]), (1, FIXED[1]));
+        let (a, b) = (colors(m(8), None, &s), colors(m(8), None, &Sound { beats: s.beats + 1, ..s }));
+        assert_eq!(a.count, 3);
+        assert_ne!(a.colors[0], b.colors[0]);
+        assert_eq!(COLOR_NAMES.len(), usize::from(registry::MACHINE_COLORS));
+        for kind in MachineKind::ALL {
+            assert_eq!(preset_names(kind).len(), usize::from(registry::MACHINE_PRESETS));
+        }
+    }
+
+    /// « La tête des machines est rotative comme le prévoit la machine » : la lyre pivote
+    /// (pan) et bascule (tilt) ; sa tête rejoint sa cible à sa vitesse, sans saut ; son
+    /// faisceau part de sa lentille, dans l'axe de sa tête, et s'arrête au premier bloc plein ;
+    /// elle éclaire là où il tombe, sans dépasser le mur. Tout tient dans son bloc.
+    #[test]
+    fn the_lyre_turns_its_head_and_throws_a_beam_where_it_points() {
+        let mut w = world();
+        // Un mur devant elle (vers +z), à six blocs.
+        for x in -8..16 {
+            for y in 11..24 {
+                w.set(x, y, 10, BlockId::STONE);
+            }
+        }
+        let f = found(MachineKind::Lyre, 5, 2, 0);
+        let mut rig = Rig { found: vec![f], ..Default::default() };
+        let cam = Vec3::new(4.5, 12.0, 0.0);
+        let quiet = |_: &Found| Heard::default();
+        let day = |_: Vec3| [1.0; 3];
+        for _ in 0..120 {
+            rig.update(&w, cam, 1.0 / 60.0, 5.0, &quiet, &day, true);
+        }
+        // « Fixe » : devant elle, à 45° ; un faisceau, l'éclat de sa lentille, un projecteur.
+        let beams: Vec<&BoltSeg> =
+            rig.show.beams.iter().filter(|b| b.a[3] == minelib_render::BOLT_BEAM).collect();
+        assert_eq!(beams.len(), 1);
+        let (a, b) = (Vec3::from_slice(&beams[0].a[..3]), Vec3::from_slice(&beams[0].b[..3]));
+        let dir = (b - a).normalize();
+        assert!((dir - Vec3::new(0.0, 0.5f32.sqrt(), 0.5f32.sqrt())).length() < 1e-3, "{dir}");
+        // De sa lentille, dans son bloc.
+        assert!((a - f.center()).abs().max_element() < 0.5, "{a}");
+        // Jusqu'au mur (z = 10), pas plus loin.
+        assert!((b.z - 10.0).abs() < 0.02, "{b}");
+        // Rouge.
+        assert!(beams[0].color[0] > 0.9 && beams[0].color[1] < 0.02);
+        assert_eq!(rig.show.lights.len(), 1);
+        let l = &rig.show.lights[0];
+        assert!(l.kind == DynKind::Spot && !l.shadows && l.beam == 0.0);
+        assert!((l.range - (a.distance(b) + 0.6)).abs() < 0.1, "{}", l.range);
+        assert!(rig.show.beams.iter().any(|b| b.a[3] == minelib_render::BOLT_BULB));
+        // Son modèle : dans sa case, à un cheveu près (la tête penchée).
+        assert!(!rig.show.model.is_empty());
+        for v in &rig.show.model {
+            let p = Vec3::from(v.pos) - Vec3::new(4.0, 11.0, 4.0);
+            assert!(p.min_element() > -0.01 && p.max_element() < 1.01, "{p}");
+        }
+        // « Saccades » : sa cible saute à chaque temps fort, la tête la rejoint sans saut.
+        let jumpy = found(MachineKind::Lyre, 4, 1, 0);
+        let mut rig = Rig { found: vec![jumpy], ..Default::default() };
+        let mut last: Option<Vec3> = None;
+        let mut turned = 0.0f32;
+        for i in 0..240 {
+            let clock = 20.0 + i as f64 / 60.0;
+            rig.update(&w, cam, 1.0 / 60.0, clock, &quiet, &day, true);
+            let beam = rig.show.beams.iter().find(|b| b.a[3] == minelib_render::BOLT_BEAM).unwrap();
+            let d = (Vec3::from_slice(&beam.b[..3]) - Vec3::from_slice(&beam.a[..3])).normalize();
+            if let Some(l) = last {
+                let step = l.dot(d).clamp(-1.0, 1.0).acos();
+                assert!(step <= (PAN_SPEED + TILT_SPEED) / 60.0 + 1e-3, "saut de {step} rad");
+                turned += step;
+            }
+            last = Some(d);
+        }
+        assert!(turned > 2.0, "la tête n'a presque pas bougé : {turned} rad");
+        // Loin de la caméra : plus de modèle ni de lumière, le faisceau reste.
+        let mut rig = Rig { found: vec![f], ..Default::default() };
+        rig.update(&w, cam + Vec3::X * 100.0, 1.0 / 60.0, 5.0, &quiet, &day, true);
+        assert!(rig.show.model.is_empty() && rig.show.lights.is_empty());
+        assert_eq!(rig.show.beams.iter().filter(|b| b.a[3] == minelib_render::BOLT_BEAM).count(), 1);
+        // Sans lumières permises (partie classée) : le modèle, éteint.
+        rig.update(&w, cam, 1.0 / 60.0, 5.0, &quiet, &day, false);
+        assert!(!rig.show.model.is_empty() && rig.show.beams.is_empty() && rig.show.lights.is_empty());
+    }
+
+    /// Le laser : un éventail de rayons fins partis de sa fenêtre, vers son devant (tourné
+    /// comme on l'a posé), de ses couleurs (les deux de la vidéo en alternance), chacun arrêté
+    /// par le premier bloc plein ; ils se voient de loin (toujours envoyés au rendu).
+    #[test]
+    fn the_laser_fans_thin_rays_from_its_window_towards_its_front() {
+        let w = world();
+        let video = Palette { colors: [[1.0, 0.0, 0.0], [0.0, 1.0, 1.0], [1.0, 0.0, 0.0]], count: 2 };
+        let seen = move |_: &Found| Heard { sound: None, palette: Some(video) };
+        let day = |_: Vec3| [1.0; 3];
+        for (yaw, front) in [(0u8, Vec3::Z), (1, Vec3::X), (2, Vec3::NEG_Z), (3, Vec3::NEG_X)] {
+            for preset in 1..6 {
+                let f = found(MachineKind::Laser, preset, 0, yaw);
+                let mut rig = Rig { found: vec![f], ..Default::default() };
+                let mut most = 0;
+                for i in 0..90 {
+                    rig.update(&w, Vec3::new(4.5, 12.0, 0.0), 1.0 / 60.0, 3.0 + i as f64 / 30.0, &seen, &day, true);
+                    let rays: Vec<&BoltSeg> =
+                        rig.show.beams.iter().filter(|b| b.a[3] == minelib_render::BOLT_BEAM).collect();
+                    most = most.max(rays.len());
+                    for r in &rays {
+                        let (a, b) = (Vec3::from_slice(&r.a[..3]), Vec3::from_slice(&r.b[..3]));
+                        // De sa fenêtre, dans son bloc ; vers son devant ; fin.
+                        assert!((a - f.center()).abs().max_element() < 0.5);
+                        let d = (b - a).normalize();
+                        assert!(d.dot(front) > 0.5, "programme {preset}, sens {yaw} : {d}");
+                        assert!(r.width_a <= 0.02 && r.force_a > 0.3);
+                        // Jamais sous le sol (plein, à y = 11), ni plus long que sa portée.
+                        assert!(b.y > 10.95 && a.distance(b) <= LASER_REACH + 0.01, "{b}");
+                        // Rouge ou cyan (linéaire).
+                        let red = r.color[0] > 0.9 && r.color[1] < 0.02;
+                        let cyan = r.color[0] < 0.02 && r.color[1] > 0.9;
+                        assert!(red || cyan, "{:?}", r.color);
+                    }
+                    assert!(rig.show.lights.is_empty());
+                }
+                assert!((6..=12).contains(&most), "programme {preset} : {most} rayons");
+            }
+        }
+        // De loin (150 blocs) : ses rayons sont toujours là.
+        let f = found(MachineKind::Laser, 1, 3, 0);
+        let mut rig = Rig { found: vec![f], ..Default::default() };
+        rig.update(&w, Vec3::new(150.0, 12.0, 4.0), 1.0 / 60.0, 3.0, &seen, &day, true);
+        assert_eq!(rig.show.beams.iter().filter(|b| b.a[3] == minelib_render::BOLT_BEAM).count(), 9);
+        assert!(rig.show.model.is_empty());
+    }
+
+    /// « Se synchronisent avec le son des télés » : une machine qui entend de la musique fait
+    /// avancer sa figure au tempo entendu (deux fois plus vite à 180 qu'à 90), sans saut quand
+    /// le tempo change ; le stroboscope « au rythme » éclate sur ses temps forts, et seulement
+    /// là. Sans musique, la figure est celle de l'heure commune.
+    #[test]
+    fn a_machine_that_hears_music_moves_at_its_tempo() {
+        let w = world();
+        let day = |_: Vec3| [1.0; 3];
+        let cam = Vec3::new(4.5, 12.0, 0.0);
+        let f = found(MachineKind::Laser, 1, 2, 0);
+        let run = |bpm: f32| {
+            let music = move |_: &Found| Heard {
+                sound: Some(Sound { bass: 0.5, mid: 0.5, treble: 0.5, beat: 0.0, beats: 3, bpm }),
+                palette: None,
+            };
+            let mut rig = Rig { found: vec![f], ..Default::default() };
+            rig.update(&w, cam, 0.0, 50.0, &music, &day, true);
+            let from = rig.spin[&f.pos];
+            for _ in 0..60 {
+                rig.update(&w, cam, 1.0 / 60.0, 50.0, &music, &day, true);
+            }
+            (rig.spin[&f.pos] - from).rem_euclid(TAU)
+        };
+        let (slow, fast) = (run(90.0), run(180.0));
+        // Un tour tous les 8 temps : à 90, 1,5 temps en une seconde.
+        assert!((slow - 1.5 / 8.0 * TAU).abs() < 1e-3, "{slow}");
+        assert!((fast - 2.0 * slow).abs() < 1e-3, "{fast}");
+        // Le tempo change : la figure continue d'où elle était.
+        let mut rig = Rig { found: vec![f], ..Default::default() };
+        let mut last = None;
+        for i in 0..120 {
+            let bpm = if i < 60 { 100.0 } else { 140.0 };
+            let music = move |_: &Found| Heard {
+                sound: Some(Sound { bass: 0.5, mid: 0.5, treble: 0.5, beat: 0.0, beats: 3, bpm }),
+                palette: None,
+            };
+            rig.update(&w, cam, 1.0 / 60.0, 50.0 + i as f64 / 60.0, &music, &day, true);
+            let p = rig.spin[&f.pos];
+            if let Some(l) = last {
+                let step = (p - l as f32).rem_euclid(TAU);
+                assert!(step < 0.05, "saut de {step} à l'image {i}");
+            }
+            last = Some(p);
+        }
+        // Plus de musique : la figure de l'heure commune, la même pour tous.
+        let quiet = |_: &Found| Heard::default();
+        rig.update(&w, cam, 1.0 / 60.0, 60.0, &quiet, &day, true);
+        assert!(rig.spin.is_empty());
+        assert_eq!(idle_phase(60.0, seed_of(f.pos)), idle_phase(60.0, seed_of(f.pos)));
+        assert_ne!(idle_phase(60.0, seed_of(f.pos)), idle_phase(60.0, seed_of([5, 11, 4])));
+        // Le stroboscope « au rythme » : sur le temps fort entendu, pas entre deux.
+        let strobe = found(MachineKind::Strobe, 0, 1, 0);
+        let mut rig = Rig { found: vec![strobe], ..Default::default() };
+        let heard = |beat: f32| {
+            move |_: &Found| Heard {
+                sound: Some(Sound { bass: 0.5, mid: 0.5, treble: 0.5, beat, beats: 9, bpm: 120.0 }),
+                palette: None,
+            }
+        };
+        rig.update(&w, cam, 1.0 / 60.0, 7.3, &heard(1.0), &day, true);
+        assert_eq!(rig.show.lights.len(), 1);
+        rig.update(&w, cam, 1.0 / 60.0, 7.4, &heard(0.2), &day, true);
+        assert!(rig.show.lights.is_empty());
+    }
+
+    /// Le stroboscope : des éclats brefs (allumé un instant, éteint le reste du temps) ; « au
+    /// rythme », un éclat par temps fort de la musique ; « fixe », toujours allumé. Jamais
+    /// plus d'une dizaine d'éclats par seconde.
+    #[test]
+    fn the_strobe_flashes_briefly_and_on_the_beat() {
+        let m = |preset| Machine { kind: MachineKind::Strobe, preset, color: 1, mount: 0, yaw: 0 };
+        let quiet = Sound::idle(0.5);
+        // Lent, moyen, rapide : tant d'éclats par seconde, allumé moins de 60 ms à chaque fois.
+        for (preset, hz) in [(1u8, 2usize), (2, 5), (3, 9)] {
+            let (mut flashes, mut on, mut lit) = (0, false, 0);
+            for i in 0..2000 {
+                let f = strobe_flash(m(preset), 10.0 + i as f64 / 1000.0, &quiet) > 0.0;
+                if f && !on {
+                    flashes += 1;
+                }
+                lit += usize::from(f);
+                on = f;
+            }
+            assert_eq!(flashes, 2 * hz, "programme {preset}");
+            assert!(lit <= 2 * hz * 60, "programme {preset} : allumé {lit} ms en 2 s");
+        }
+        // Au rythme : allumé juste après un temps fort, éteint entre deux.
+        let beat = |since: f32| Sound { beat: (-since * BEAT_FADE).exp(), ..quiet };
+        assert_eq!(strobe_flash(m(0), 1.0, &beat(0.01)), 1.0);
+        assert_eq!(strobe_flash(m(0), 1.0, &beat(0.2)), 0.0);
+        // Rafales : plusieurs éclats dans le tiers de seconde qui suit, puis rien.
+        let mut burst = 0;
+        let mut on = false;
+        for i in 0..500 {
+            let f = strobe_flash(m(4), 1.0, &beat(i as f32 / 1000.0)) > 0.0;
+            burst += usize::from(f && !on);
+            on = f;
+        }
+        assert!((3..=5).contains(&burst), "{burst} éclats");
+        // Fixe : toujours allumé.
+        assert!((0..50).all(|i| strobe_flash(m(5), i as f64 * 0.013, &quiet) > 0.3));
+        // Dans le monde : à l'éclat, une lumière et son éclat ; entre deux, rien.
+        let w = world();
+        let f = found(MachineKind::Strobe, 1, 1, 0);
+        let mut rig = Rig { found: vec![f], ..Default::default() };
+        let none = |_: &Found| Heard::default();
+        let day = |_: Vec3| [1.0; 3];
+        let cam = Vec3::new(4.5, 12.0, 0.0);
+        rig.update(&w, cam, 1.0 / 60.0, 10.01, &none, &day, true);
+        assert_eq!((rig.show.lights.len(), rig.show.beams.len()), (1, 1));
+        assert!(rig.show.lights[0].kind == DynKind::Point && !rig.show.lights[0].shadows);
+        rig.update(&w, cam, 1.0 / 60.0, 10.25, &none, &day, true);
+        assert!(rig.show.lights.is_empty() && rig.show.beams.is_empty() && !rig.show.model.is_empty());
+    }
+
+    /// Le jeu retrouve les machines des chunks chargés (chacun tient la liste des siennes),
+    /// de la plus proche à la plus lointaine. « Les machines peuvent aussi se poser contre le
+    /// mur et être allongées et collées contre la poutre de scène, peu importe le sens » : son
+    /// pied est au milieu de la face qui la porte (sol, plafond, mur), son dessus à l'opposé,
+    /// son devant où on l'a tourné ; contre une poutre de scène (plus étroite que sa case),
+    /// elle avance jusqu'à la toucher.
+    #[test]
+    fn machines_are_found_and_fixed_on_any_side_against_what_carries_them() {
+        let mut w = world();
+        let reg = registry::registry();
+        let block = |kind, mount, yaw| registry::machine_block(Machine { kind, preset: 2, color: 4, mount, yaw });
+        // Une lyre au sol, tournée d'un cran.
+        w.set(4, 11, 4, block(MachineKind::Lyre, 0, 1));
+        // Un laser suspendu sous une poutre couchée, en l'air.
+        w.set(20, 16, 4, reg.by_key("truss:x").unwrap());
+        w.set(20, 15, 4, block(MachineKind::Laser, 1, 0));
+        // Un stroboscope contre un mur de pierre (le mur est à −x : son dessus regarde +x).
+        w.set(-10, 13, 4, BlockId::STONE);
+        w.set(-9, 13, 4, block(MachineKind::Strobe, 2, 0));
+        // Une lyre contre le poteau d'une poutre debout (la poutre est à +z).
+        w.set(4, 14, 21, reg.by_key("truss").unwrap());
+        w.set(4, 14, 20, block(MachineKind::Lyre, 5, 2));
+        let mut rig = Rig::default();
+        rig.scan(&w, Vec3::new(5.0, 12.0, 5.0), 0.1);
+        assert_eq!(rig.found.len(), 4);
+        assert_eq!(rig.found[0].pos, [4, 11, 4], "la plus proche d'abord");
+        let at = |rig: &Rig, p: [i32; 3]| *rig.found.iter().find(|f| f.pos == p).unwrap();
+        let foot = |f: &Found| f.frame().transform_point3(Vec3::ZERO);
+        let dir = |f: &Found, v: Vec3| f.frame().transform_vector3(v).normalize();
+        // Au sol : son pied au sol, son dessus vers le haut, son devant tourné (cran 1 : +x).
+        let f = at(&rig, [4, 11, 4]);
+        assert_eq!((f.machine.preset, f.machine.color, f.gap), (2, 4, 0.0));
+        assert!((foot(&f) - Vec3::new(4.5, 11.0, 4.5)).length() < 1e-4);
+        assert!((dir(&f, Vec3::Y) - Vec3::Y).length() < 1e-4 && (dir(&f, Vec3::Z) - Vec3::X).length() < 1e-4);
+        // Suspendue : son dessus vers le bas, son pied contre le tube de la poutre (4 pixels
+        // au-dessus de sa case).
+        let f = at(&rig, [20, 15, 4]);
+        assert_eq!(f.gap, 4.0);
+        assert!((foot(&f) - Vec3::new(20.5, 16.25, 4.5)).length() < 1e-4, "{}", foot(&f));
+        assert!((dir(&f, Vec3::Y) - Vec3::NEG_Y).length() < 1e-4);
+        // Contre le mur : son pied sur le mur, son dessus vers +x, allongée vers le haut.
+        let f = at(&rig, [-9, 13, 4]);
+        assert_eq!(f.gap, 0.0);
+        assert!((foot(&f) - Vec3::new(-9.0, 13.5, 4.5)).length() < 1e-4, "{}", foot(&f));
+        assert!((dir(&f, Vec3::Y) - Vec3::X).length() < 1e-4 && (dir(&f, Vec3::Z) - Vec3::Y).length() < 1e-4);
+        // Contre la poutre debout : avancée de 4 pixels jusqu'à son poteau, allongée vers le
+        // bas (cran 2).
+        let f = at(&rig, [4, 14, 20]);
+        assert_eq!(f.gap, 4.0);
+        assert!((foot(&f) - Vec3::new(4.5, 14.5, 21.25)).length() < 1e-4, "{}", foot(&f));
+        assert!((dir(&f, Vec3::Y) - Vec3::NEG_Z).length() < 1e-4 && (dir(&f, Vec3::Z) - Vec3::NEG_Y).length() < 1e-4);
+        // Dans tous les sens, son repère reste droit (ni miroir ni étirement).
+        for f in &rig.found {
+            let (x, y, z) = (dir(f, Vec3::X), dir(f, Vec3::Y), dir(f, Vec3::Z));
+            assert!((x.cross(y) - z).length() < 1e-4, "{f:?}");
+        }
+        // Et elle fait son spectacle de là : le laser suspendu tire vers son devant, de sous
+        // la poutre.
+        let quiet = |_: &Found| Heard::default();
+        let day = |_: Vec3| [1.0; 3];
+        rig.update(&w, Vec3::new(20.0, 13.0, 8.0), 1.0 / 60.0, 3.0, &quiet, &day, true);
+        let hung = at(&rig, [20, 15, 4]);
+        let front = dir(&hung, Vec3::Z);
+        let rays: Vec<&BoltSeg> = rig
+            .show
+            .beams
+            .iter()
+            .filter(|b| b.a[3] == minelib_render::BOLT_BEAM && (Vec3::from_slice(&b.a[..3]) - hung.center()).length() < 1.0)
+            .collect();
+        assert!(!rays.is_empty());
+        for r in rays {
+            let d = (Vec3::from_slice(&r.b[..3]) - Vec3::from_slice(&r.a[..3])).normalize();
+            assert!(d.dot(front) > 0.5, "{d}");
+        }
+        // Retirée : elle n'est plus trouvée (au relevé suivant, une demi-seconde après).
+        w.set(4, 11, 4, BlockId::AIR);
+        rig.scan(&w, Vec3::new(5.0, 12.0, 5.0), 0.1);
+        assert_eq!(rig.found.len(), 4);
+        rig.scan(&w, Vec3::new(5.0, 12.0, 5.0), 0.5);
+        assert_eq!(rig.found.len(), 3);
+        // La pose. Sur le dessus d'un bloc : au sol, son devant vers celui qui la pose.
+        let b = [0, 10, 0];
+        let front_of = |(mount, yaw): (u8, u8)| vec3(registry::machine_front(mount, yaw));
+        let p = placed([0, 1, 0], Vec3::new(0.1, -0.3, -1.0), Vec3::ZERO, b);
+        assert_eq!((p.0, front_of(p)), (0, Vec3::Z));
+        let p = placed([0, 1, 0], Vec3::new(1.0, 0.0, 0.2), Vec3::ZERO, b);
+        assert_eq!((p.0, front_of(p)), (0, Vec3::NEG_X));
+        // Sous un bloc : suspendue, son devant vers lui aussi.
+        let p = placed([0, -1, 0], Vec3::new(0.0, 0.6, 1.0), Vec3::ZERO, b);
+        assert_eq!((registry::machine_normal(p.0), front_of(p)), ([0, -1, 0], Vec3::NEG_Z));
+        // Contre un côté (la face +x du bloc) : allongée vers le bord visé ; au milieu, vers le
+        // haut.
+        let face = Vec3::new(1.0, 10.5, 0.5);
+        for (aim, want) in [
+            (Vec3::ZERO, Vec3::Y),
+            (Vec3::new(0.0, 0.4, 0.1), Vec3::Y),
+            (Vec3::new(0.0, -0.4, 0.1), Vec3::NEG_Y),
+            (Vec3::new(0.0, 0.1, 0.4), Vec3::Z),
+            (Vec3::new(0.0, -0.1, -0.4), Vec3::NEG_Z),
+        ] {
+            let p = placed([1, 0, 0], Vec3::NEG_X, face + aim, b);
+            assert_eq!(registry::machine_normal(p.0), [1, 0, 0]);
+            assert_eq!(front_of(p), want, "visé en {aim}");
+        }
+    }
+
+    /// La page d'une machine : une seule page ; ses six programmes et ses neuf couleurs se
+    /// cliquent, sans se chevaucher, dans son cadre, à toutes les tailles de fenêtre.
+    #[test]
+    fn the_page_of_a_machine_has_its_programs_and_colours_on_one_page() {
+        for size in [(960.0f32, 540.0f32), (1280.0, 720.0), (1920.0, 1080.0), (2560.0, 1440.0), (800.0, 600.0)] {
+            let p = Page::new(size);
+            let mut rects: Vec<(f32, f32, f32, f32)> = p.presets.to_vec();
+            rects.extend(p.colors);
+            rects.push(p.close);
+            for (i, r) in rects.iter().enumerate() {
+                assert!(r.0 >= p.panel.0 && r.0 + r.2 <= p.panel.0 + p.panel.2, "{size:?} : {r:?}");
+                assert!(r.1 >= p.panel.1 && r.1 + r.3 <= p.panel.1 + p.panel.3);
+                for o in &rects[..i] {
+                    let apart = r.0 >= o.0 + o.2 || o.0 >= r.0 + r.2 || r.1 >= o.1 + o.3 || o.1 >= r.1 + r.3;
+                    assert!(apart, "{size:?} : {r:?} sur {o:?}");
+                }
+            }
+            assert!(p.panel.0 >= 0.0 && p.panel.0 + p.panel.2 <= size.0);
+            assert!(p.panel.1 >= 0.0 && p.panel.1 + p.panel.3 <= size.1);
+            for i in 0..6 {
+                let r = p.presets[i];
+                assert_eq!(p.pick((r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)), Some(Pick::Preset(i as u8)));
+            }
+            for i in 0..9 {
+                let r = p.colors[i];
+                assert_eq!(p.pick((r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)), Some(Pick::Color(i as u8)));
+            }
+            let r = p.close;
+            assert_eq!(p.pick((r.0 + 2.0, r.1 + 2.0)), Some(Pick::Close));
+            assert_eq!(p.pick((p.panel.0 + 3.0, p.panel.1 + 3.0)), None);
+            assert!(p.over((p.panel.0 + 3.0, p.panel.1 + 3.0)) && !p.over((1.0, 1.0)));
+            // Les noms des programmes tiennent dans leurs boutons.
+            for kind in MachineKind::ALL {
+                for name in preset_names(kind) {
+                    assert!(Ui::text_width(name, p.s) <= p.presets[0].2, "{name} à {size:?}");
+                }
+            }
+        }
+    }
+}

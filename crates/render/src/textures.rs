@@ -57,6 +57,85 @@ pub fn resolve(pack: &ResourcePack, src: &TexSrc) -> Rgba {
             .block_image(n)
             .unwrap_or_else(|| resolve(pack, fallback)),
         TexSrc::Truss => truss(),
+        TexSrc::Machine(kind, face) => machine(*kind, *face),
+    }
+}
+
+/// (v377) Le carter d'une machine de soirée (`TexSrc::Machine`) : ce que montre le bloc tenu
+/// en main et dans l'inventaire. Un boîtier anthracite au bord plus clair ; sur les côtés, ce
+/// qui fait reconnaître la machine : la lentille bleutée de la lyre, la fente rouge du laser
+/// au-dessus d'une bande jaune et noire, le réflecteur clair du stroboscope et son tube.
+fn machine(kind: u8, face: u8) -> Rgba {
+    const CASE: [u8; 3] = [36, 38, 44];
+    const EDGE: [u8; 3] = [66, 70, 78];
+    const DARK: [u8; 3] = [18, 19, 23];
+    let mut data = Vec::with_capacity(16 * 16 * 4);
+    for i in 0..256usize {
+        let (x, y) = ((i % 16) as i32, (i / 16) as i32);
+        // (Le bloc ne montre que le milieu de l'image : sa boîte va du pixel 2 au pixel 14.)
+        let border = x == 2 || x == 13 || y == 2 || y == 13 || (face == 1 && y == 15);
+        let mut c = if border { EDGE } else { CASE };
+        let (dx, dy) = (x as f32 - 7.5, y as f32 - 7.5);
+        let r = (dx * dx + dy * dy).sqrt();
+        match (kind, face) {
+            // Lyre : sa lentille, vue de dessus comme de côté.
+            (0, 0 | 1) => {
+                let r = if face == 1 { (dx * dx + (dy + 0.5) * (dy + 0.5)).sqrt() } else { r };
+                if r < 1.6 {
+                    c = [150, 205, 255];
+                } else if r < 3.4 {
+                    c = [34, 52, 84];
+                } else if r < 4.4 {
+                    c = [128, 134, 146];
+                }
+            }
+            // Laser : la fente d'où sortent les rayons, la bande d'avertissement.
+            (1, 1) => {
+                if (7..=8).contains(&y) && (5..=10).contains(&x) {
+                    c = [255, 48, 40];
+                } else if (6..=9).contains(&y) && (4..=11).contains(&x) {
+                    c = DARK;
+                } else if (11..=12).contains(&y) && (3..=12).contains(&x) {
+                    c = if (x + y) % 4 < 2 { [232, 196, 40] } else { DARK };
+                }
+            }
+            // Laser, dessus : ses ailettes.
+            (1, 0) => {
+                if (4..=11).contains(&x) && (4..=11).contains(&y) && y % 2 == 0 {
+                    c = DARK;
+                }
+            }
+            // Stroboscope : son réflecteur et son tube.
+            (2, 1) => {
+                if (7..=8).contains(&y) && (4..=11).contains(&x) {
+                    c = [250, 250, 255];
+                } else if (4..=11).contains(&y) && (3..=12).contains(&x) {
+                    c = [176, 182, 192];
+                }
+            }
+            // Stroboscope, dessus : ses ouïes.
+            (2, 0) => {
+                if (5..=10).contains(&x) && (y == 5 || y == 7 || y == 9) {
+                    c = DARK;
+                }
+            }
+            // Dessous : quatre patins.
+            (_, 2) => {
+                if (x == 4 || x == 11) && (y == 4 || y == 11) {
+                    c = DARK;
+                }
+            }
+            _ => {}
+        }
+        let h = ((i as u32).wrapping_mul(2654435761) >> 24) as f32 / 255.0;
+        let k = 0.96 + 0.07 * h;
+        data.extend(c.map(|v| (v as f32 * k).min(255.0) as u8));
+        data.push(255);
+    }
+    Rgba {
+        width: 16,
+        height: 16,
+        data,
     }
 }
 

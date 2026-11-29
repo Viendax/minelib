@@ -124,6 +124,7 @@ mod light_editor;
 mod lightnet;
 mod lightning;
 mod lights;
+mod machines;
 mod mcimport;
 mod menu;
 mod multiplayer;

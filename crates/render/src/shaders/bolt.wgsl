@@ -68,6 +68,9 @@ const NEAR_W: f32 = 0.02;
 const NEAR_R: f32 = 0.16;
 /// Demi-largeur minimale à l'écran (px) : un éclair lointain reste un trait visible.
 const MIN_PX: f32 = 1.3;
+/// (v377) Demi-largeur à l'écran que le bout d'un faisceau (`BOLT_BEAM`) ne dépasse pas, tout
+/// près de l'œil.
+const BEAM_R: f32 = 2.0;
 /// Le rectangle dépasse d'autant les deux bouts du segment (en demi-largeurs) : le halo
 /// d'un bout de segment s'arrondit au-delà de lui.
 const CAP: f32 = 1.0;
@@ -115,9 +118,10 @@ fn vs_ball(@builtin(vertex_index) vi: u32, s: Seg) -> VOut {
     return place(vi, s, g.view_proj);
 }
 
-/// (v268) Une boule de lumière (`BOLT_BALL`, dans le monde) ?
+/// (v268) Une boule de lumière (`BOLT_BALL`, dans le monde) ? (v373) Ou l'ampoule d'une lampe
+/// (`BOLT_BULB`). (v377) Pas le faisceau d'une machine de soirée (`BOLT_BEAM`, 5).
 fn is_ball(s: Seg) -> bool {
-    return s.misc.w <= 0.5 && s.a.w > 2.5;
+    return s.misc.w <= 0.5 && s.a.w > 2.5 && s.a.w < 4.5;
 }
 
 /// (v268) Rien à dessiner : hors de l'écran.
@@ -144,7 +148,7 @@ fn place(vi: u32, s: Seg, view_proj: mat4x4<f32>) -> VOut {
     o.cap = vec4<f32>(0.0, 0.0, 0.0, -2.0);
     let screen = s.misc.w > 0.5;
     // (v373) Ampoule d'une lampe torche : `b` n'est pas un bout de segment (voir `BOLT_BULB`).
-    let bulb = !screen && s.a.w > 3.5;
+    let bulb = !screen && s.a.w > 3.5 && s.a.w < 4.5;
     var a = s.a;
     var b = s.b;
     var wa = s.misc.y;
@@ -164,8 +168,9 @@ fn place(vi: u32, s: Seg, view_proj: mat4x4<f32>) -> VOut {
         o.cloud = vec3<f32>(
             va.y + dot(va.xz, va.xz) / (2.0 * SHELL),
             vb.y + dot(vb.xz, vb.xz) / (2.0 * SHELL),
-            // (v251) 3 : boule de lumière (`BOLT_BALL`).
-            select(select(1.0, 2.0, s.a.w > 1.5), 3.0, s.a.w > 2.5),
+            // (v251) 3 : boule de lumière (`BOLT_BALL`). (v377) 4 : faisceau d'une machine de
+            // soirée (`BOLT_BEAM`).
+            select(select(select(1.0, 2.0, s.a.w > 1.5), 3.0, s.a.w > 2.5), 4.0, s.a.w > 4.5),
         );
     }
     // Derrière l'œil : rien, ou le bout qui dépasse ramené devant.
@@ -202,7 +207,19 @@ fn place(vi: u32, s: Seg, view_proj: mat4x4<f32>) -> VOut {
             rb = min(rb, NEAR_R);
         }
     }
-    let r = max(0.5 * (ra + rb), MIN_PX * 2.0 / max(g.screen.y, 1.0));
+    let thin = MIN_PX * 2.0 / max(g.screen.y, 1.0);
+    var r = max(0.5 * (ra + rb), thin);
+    // (v377) Le faisceau d'une machine de soirée (`BOLT_BEAM`) passe souvent tout près de
+    // l'œil : il garde à chaque bout sa largeur à cette distance (un trapèze, exact : la
+    // largeur à l'écran d'un trait de largeur constante varie droit d'un bout à l'autre), au
+    // lieu de la moyenne des deux (un bout près de l'œil élargissait tout le trait, jusqu'au
+    // mur d'en face). Le long du trait, tout se compte à sa largeur la plus fine.
+    let beam_kind = !screen && s.a.w > 4.5;
+    if beam_kind {
+        ra = clamp(ra, thin, BEAM_R);
+        rb = clamp(rb, thin, BEAM_R);
+        r = min(ra, rb);
+    }
     // Le segment à l'écran, en pixels carrés (x multiplié par le rapport de l'écran).
     let aspect = g.screen.x / max(g.screen.y, 1.0);
     let k = vec2<f32>(aspect, 1.0);
@@ -220,7 +237,8 @@ fn place(vi: u32, s: Seg, view_proj: mat4x4<f32>) -> VOut {
     let at_b = vi == 2u || vi == 3u || vi == 5u;
     let side = select(-1.0, 1.0, vi == 1u || vi == 4u || vi == 5u);
     let along = select(-CAP, len / r + CAP, at_b);
-    let p = (pa + d * (along * r) + n * (side * r)) / k;
+    let across = select(r, select(ra, rb, at_b), beam_kind);
+    let p = (pa + d * (along * r) + n * (side * across)) / k;
     // (Déjà divisé par w : les valeurs varient droit à l'écran.)
     o.clip = vec4<f32>(p, select(a.z / a.w, b.z / b.w, at_b), 1.0);
     o.at = vec2<f32>(along, side);
@@ -266,6 +284,20 @@ fn glow(i: VOut) -> vec3<f32> {
     let halo = line_light(x, y, len, 0.47);
     let edge = (1.0 - y * y) * (1.0 - y * y);
     let c = vec3<f32>(1.0) * (core * 2.6 + near * 0.3) + i.color * (near * 0.55 + halo * 0.3);
+    return c * edge * force;
+}
+
+/// (v377) Faisceau d'une machine de soirée (`BOLT_BEAM`) : un trait de lumière de sa couleur,
+/// le cœur plus clair (pas le blanc d'un éclair), le bord qui s'éteint en douceur.
+fn beam(i: VOut) -> vec3<f32> {
+    let x = i.at.x;
+    let y = i.at.y;
+    let len = i.seg.x;
+    let force = mix(i.seg.y, i.seg.z, clamp(x / max(len, 1e-5), 0.0, 1.0));
+    let core = line_light(x, y, len, 0.2);
+    let body = line_light(x, y, len, 0.55);
+    let edge = (1.0 - y * y) * (1.0 - y * y);
+    let c = mix(i.color, vec3<f32>(1.0), 0.5) * (core * 1.3) + i.color * (body * 0.7);
     return c * edge * force;
 }
 
@@ -325,6 +357,9 @@ fn bolt_light(i: VOut, m: mat4x4<f32>) -> vec3<f32> {
     let mode = i.cloud.z;
     if mode < 0.5 {
         return glow(i);
+    }
+    if mode > 3.5 {
+        return beam(i);
     }
     if mode > 2.5 {
         return ball(i);
