@@ -1485,13 +1485,11 @@ impl Game {
         );
         let cx = (c.w / 2.0).min(px - 112.0 * s);
         let logo = s * 4.0;
-        for (t, y, scale, color) in [
-            ("MINELIB", c.h * 0.18, logo, GOLD),
-            ("moteur voxel en Rust", c.h * 0.18 + 36.0 * s, s, GREY),
-        ] {
-            let tw = Ui::text_width(t, scale);
-            c.ui.text(cx - tw / 2.0, y, scale, color, t);
-        }
+        // (v414) Le nom aux couleurs du logo, comme dans le lanceur.
+        c.logo_title("MINELIB", cx, c.h * 0.18, logo);
+        let sub = "moteur voxel en Rust";
+        let tw = Ui::text_width(sub, s);
+        c.ui.text(cx - tw / 2.0, c.h * 0.18 + 36.0 * s, s, GREY, sub);
         let mut y = c.h * 0.42;
         let step = 24.0 * s;
         let solo = c.button("Solo", cx, y, 200.0, true);

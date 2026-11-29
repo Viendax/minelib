@@ -2569,7 +2569,8 @@ impl Accounts {
 
     fn welcome(&mut self, c: &mut Ctx) -> Outcome {
         let s = c.s;
-        c.text_center("MINELIB", c.h * 0.16, s * 4.0, GOLD);
+        // (v414) Le nom aux couleurs du logo, comme dans le lanceur.
+        c.logo_title("MINELIB", c.w / 2.0, c.h * 0.16, s * 4.0);
         c.text_center("Compte", c.h * 0.16 + 36.0 * s, s, GREY);
         let cx = c.w / 2.0;
         let mut y = c.h * 0.42;

@@ -9,6 +9,27 @@ pub const GREY: [f32; 4] = [0.62, 0.64, 0.70, 1.0];
 pub const GOLD: [f32; 4] = [1.0, 0.78, 0.25, 1.0];
 pub const RED: [f32; 4] = [1.0, 0.45, 0.40, 1.0];
 
+/// (v414) Couleurs du logo, comme le nom du jeu dans le lanceur : cyan (0x46e1ff) pour la
+/// première lettre, magenta (0xeb46ff) pour la dernière, en sRGB.
+const LOGO_CYAN: [f32; 3] = [70.0, 225.0, 255.0];
+const LOGO_MAGENTA: [f32; 3] = [235.0, 70.0, 255.0];
+
+/// Couleur de la lettre `i` sur `n` du nom du jeu. Mélangée en sRGB comme dans le lanceur,
+/// puis passée en lumière linéaire : l'interface est dessinée sur un écran sRGB, qui
+/// encode lui-même ce qu'il reçoit (sans cela, les couleurs seraient délavées).
+pub fn logo_color(i: usize, n: usize) -> [f32; 4] {
+    let t = i as f32 / (n.max(2) - 1) as f32;
+    let c = |k: usize| {
+        let v = (LOGO_CYAN[k] + (LOGO_MAGENTA[k] - LOGO_CYAN[k]) * t).round() / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    [c(0), c(1), c(2), 1.0]
+}
+
 pub struct Ctx<'a> {
     pub ui: &'a mut Ui,
     pub cursor: Option<(f32, f32)>,
@@ -55,6 +76,17 @@ impl<'a> Ctx<'a> {
     pub fn text_center(&mut self, text: &str, y: f32, scale: f32, color: [f32; 4]) {
         let tw = Ui::text_width(text, scale);
         self.ui.text((self.w - tw) / 2.0, y, scale, color, text);
+    }
+
+    /// (v414) Le nom du jeu aux couleurs du logo (`logo_color`), lettre par lettre, centré
+    /// sur `cx`.
+    pub fn logo_title(&mut self, text: &str, cx: f32, y: f32, scale: f32) {
+        let n = text.chars().count();
+        let x = cx - n as f32 * 8.0 * scale / 2.0;
+        for (i, ch) in text.chars().enumerate() {
+            let at = x + i as f32 * 8.0 * scale;
+            self.ui.text(at, y, scale, logo_color(i, n), ch.to_string());
+        }
     }
 
     /// Largeur de la barre de défilement des listes.
@@ -315,5 +347,26 @@ pub fn edit_text(value: &mut String, input: &Input, max_len: usize) {
     }
     if input.pressed(minelib_platform::KeyCode::Backspace) {
         value.pop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_title_has_the_colours_of_the_logo() {
+        // Comme dans le lanceur : cyan à la première lettre, magenta à la dernière, en sRGB.
+        let srgb = |c: [f32; 4]| -> [u8; 3] {
+            let e = |v: f32| {
+                let v = if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+                (v * 255.0).round() as u8
+            };
+            [e(c[0]), e(c[1]), e(c[2])]
+        };
+        assert_eq!(srgb(logo_color(0, 7)), [70, 225, 255]);
+        assert_eq!(srgb(logo_color(6, 7)), [235, 70, 255]);
+        assert_eq!(srgb(logo_color(3, 7)), [153, 148, 255]);
+        assert_eq!(logo_color(0, 7)[3], 1.0);
     }
 }
