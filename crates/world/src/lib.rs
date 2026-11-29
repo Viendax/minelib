@@ -90,9 +90,10 @@ fn next_rev() -> u64 {
 }
 
 /// (v377) Un bloc tenu dans la liste `Chunk::emitters` : lumineux, ou machine de soirée.
+/// (v388) Ou haut-parleur.
 #[inline]
 fn listed(id: BlockId) -> bool {
-    id.def().light.is_some() || registry::is_machine(id)
+    id.def().light.is_some() || registry::is_machine(id) || registry::is_speaker(id)
 }
 
 impl Chunk {

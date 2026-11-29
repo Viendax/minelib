@@ -42,7 +42,15 @@ pub enum VoiceMsg {
     /// perdu en route (je reçois tes paquets sans pouvoir les lire, ou je dois te parler sans
     /// avoir ta clé publique).
     Ask,
+    /// (v388) Mon micro (l'objet, en construction) : en main ou non, allumé ou non, et son
+    /// volume (0 à `MIC_STEPS`). Allumé, les haut-parleurs proches de moi diffusent ma voix ;
+    /// les autres voient le micro dans ma main, son voyant vert ou rouge. Redit tant que je le
+    /// tiens (un jeu d'avant ne lit pas ce message : il l'ignore, et m'entend comme avant).
+    Mic { held: bool, on: bool, step: u8 },
 }
+
+/// (v388) Crans du volume d'un micro (`VoiceMsg::Mic::step`) : 10 % chacun.
+pub const MIC_STEPS: u8 = 10;
 
 fn hello_bytes(room: u64, pubkey: &[u8; 32]) -> Vec<u8> {
     let mut m = b"minelib/voix/bonjour/v1".to_vec();

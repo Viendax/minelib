@@ -1097,6 +1097,13 @@ pub struct Session {
     /// (v215) Réglage du faisceau de la lampe (0 : large, 1 : serré ; molette, lampe
     /// allumée), gardé d'une partie à l'autre (`flashlight::saved_focus`).
     flashlight_focus: f32,
+    /// (v388) Micro tenu allumé (clic molette ; éteint quand on arrive dessus dans la barre),
+    /// et son volume (cran de 0 à `mic::STEPS` : la molette, micro allumé ; 50 % au départ,
+    /// gardé d'une partie à l'autre : `mic::saved_step`).
+    mic_on: bool,
+    mic_step: u8,
+    /// (v388) Les haut-parleurs autour de la caméra (`pa::Speakers`).
+    speakers: crate::pa::Speakers,
     /// Vue (F5) : 0 première personne, 1 troisième personne de dos, 2 de face.
     perspective: u8,
     /// Écrans vidéo posés dans le monde (objet « Écran vidéo »), chargés à la première
@@ -1699,6 +1706,9 @@ impl Session {
             hand_light: [1.0; 3],
             flashlight_on: false,
             flashlight_focus: crate::flashlight::saved_focus(),
+            mic_on: false,
+            mic_step: crate::mic::saved_step(),
+            speakers: Default::default(),
             // Essais : MINELIB_F5=1 (vu de derrière) ou 2 (de face).
             perspective: std::env::var("MINELIB_F5")
                 .ok()
@@ -3571,6 +3581,8 @@ impl Session {
             }
             self.apply_net(net_locals);
             self.update_voice(input, dt, typing);
+            // (v388) Haut-parleurs, micro, son des écrans selon la distance.
+            self.update_pa(dt);
             // (v377) La page d'une machine de soirée : ses clics, et la souris libre tant qu'elle
             // est ouverte (après les curseurs de volume de `update_voice` : ils ne sont pas pour
             // elle).
@@ -3984,14 +3996,31 @@ impl Session {
                     self.flashlight_focus = f;
                     crate::flashlight::save_focus(f);
                 }
+            } else if self.mic_on && before == Some(Item::Mic) {
+                // (v388) « Son du micro par défaut à 50 % ; si je scroll vers le bas avec le
+                // micro allumé, ça baisse le son, vers le haut ça l'augmente ; s'il est éteint,
+                // je scroll normalement dans ma barre d'inventaire. »
+                let s = crate::mic::stepped(self.mic_step, input.scroll);
+                if s != self.mic_step {
+                    self.mic_step = s;
+                    crate::mic::save_step(s);
+                }
+                self.screen_note = Some((
+                    format!("Micro : {:.0} %", crate::mic::volume(self.mic_step) * 100.0),
+                    1.5,
+                ));
             } else {
                 self.inventory.scroll(-input.scroll.signum() as i32);
             }
         }
-        // (v215) On arrive sur la lampe torche (molette, chiffre) : elle est éteinte.
+        // (v215) On arrive sur la lampe torche (molette, chiffre) : elle est éteinte. (v388) Le
+        // micro aussi : il ne diffuse rien sans un clic molette.
         let now = self.inventory.selected_item();
         if now != before && now == Some(Item::Flashlight) {
             self.flashlight_on = false;
+        }
+        if now != before && now == Some(Item::Mic) {
+            self.mic_on = false;
         }
     }
 
@@ -5383,6 +5412,21 @@ impl Session {
             self.flashlight_on = !self.flashlight_on;
             // (v238) Son de l'interrupteur deux fois moins fort (0,6 avant).
             self.fps.sounds.push((crate::audio::Sfx::Dry, 0.0, FLASHLIGHT_CLICK));
+            return;
+        }
+        // (v388) Micro tenu : le clic molette l'allume ou l'éteint (son voyant passe du rouge
+        // au vert), même sans bloc visé.
+        if pick && self.inventory.selected_item() == Some(Item::Mic) {
+            self.mic_on = !self.mic_on;
+            self.fps.sounds.push((crate::audio::Sfx::Dry, 0.0, FLASHLIGHT_CLICK));
+            self.screen_note = Some((
+                if self.mic_on {
+                    format!("Micro allumé : {:.0} %", crate::mic::volume(self.mic_step) * 100.0)
+                } else {
+                    "Micro éteint".to_string()
+                },
+                1.5,
+            ));
             return;
         }
         // « Copier le bloc » sur une tête portée par une entité de la carte (porte-armure,
@@ -7769,6 +7813,8 @@ impl Session {
                 Some(Item::Bucket(_)) => Some(Held::Wand(crate::bucket::RGB)),
                 // (v201) Lampe torche, verre allumé ou non.
                 Some(Item::Flashlight) => Some(Held::Flashlight(self.flashlight_on)),
+                // (v388) Le micro, voyant vert allumé, rouge éteint.
+                Some(Item::Mic) => Some(Held::Mic(self.mic_on)),
                 Some(Item::Zeus) => Some(Held::Zeus),
                 // Tête tenue (vue en 3e personne) : comme le bloc « tête ».
                 Some(Item::Head(_)) => {
@@ -12476,6 +12522,12 @@ impl Session {
                         self.chat
                             .say(format!("{n} lampe(s) torche(s) donnée(s)."), chat::YELLOW);
                     }
+                    // (v388) Micro : un seul, sauf nombre donné.
+                    _ if matches!(want.as_str(), "micro" | "mic" | "microphone") => {
+                        let n: u32 = next.and_then(|n| n.parse().ok()).unwrap_or(1).clamp(1, 64);
+                        self.inventory.add(Item::Mic, n);
+                        self.chat.say(format!("{n} micro(s) donné(s)."), chat::YELLOW);
+                    }
                     Some(b) if b != BlockId::AIR => {
                         self.inventory.add(Item::Block(b), count);
                         self.chat.say(
@@ -12705,6 +12757,7 @@ impl Session {
                     "/give petit_ecran | grand_ecran | ecran_geant : les autres tailles d'écran",
                     "/give tête <pseudo> [nombre] : la tête d'un joueur, avec son skin",
                     "/give lampe : une lampe torche (clic droit : l'allumer ou l'éteindre)",
+                    "/give micro : un micro (clic molette : l'allumer ; les haut-parleurs à 16 blocs diffusent ta voix) ; /give speaker : un haut-parleur",
                     "/yt [recherche | adresse] : YouTube sur les écrans vidéo",
                     "/lumieres : éditeur de lumières (touche L) ; /lumieres effacer : les retire",
                     "/npc reflets [on|off] : les joueurs reflétés dans l'eau (essai, allumé)",
@@ -13318,15 +13371,81 @@ impl Session {
                 .find(|o| o.pseudo.eq_ignore_ascii_case(from))
                 .map(|o| (o.pos - self.player.pos).length())
         });
-        let mut gain = self.volume.max(0.05) * 1.6 * self.voice_volume;
-        gain *= self
-            .voice_volumes
-            .get(&from.to_lowercase())
-            .copied()
-            .unwrap_or(1.0);
+        let mut gain = self.voice_gain_of(from);
         gain *= (1.0 - dist.unwrap_or(VOICE_RANGE) / VOICE_RANGE).clamp(0.0, 1.0);
         if let Some(v) = &mut self.voice {
             v.receive(key, Some((from, relayed)), data, gain);
+        }
+    }
+
+    /// (v388) Le volume de la voix de `pseudo` chez soi, sans la distance : le volume du jeu,
+    /// celui des voix, celui choisi pour ce joueur (Tab). Le même par les haut-parleurs.
+    fn voice_gain_of(&self, pseudo: &str) -> f32 {
+        self.volume.max(0.05)
+            * 1.6
+            * self.voice_volume
+            * self
+                .voice_volumes
+                .get(&pseudo.to_lowercase())
+                .copied()
+                .unwrap_or(1.0)
+    }
+
+    /// (v388) Le micro est-il en main et allumé (sa voix part aux haut-parleurs) ?
+    fn mic_live(&self) -> bool {
+        self.mic_on
+            && self.game.mode.has_inventory()
+            && self.inventory.selected_item() == Some(Item::Mic)
+    }
+
+    /// (v388) Sonorisation, à chaque image : les haut-parleurs autour de soi (relevés deux fois
+    /// par seconde) ; le son des écrans selon la distance (« 48 blocs, comme la voix », deux
+    /// fois plus loin par un haut-parleur à 16 blocs d'eux : `pa::tv_gain`) ; le micro qu'on
+    /// tient (dit aux autres par la voix) ; la voix des joueurs au micro allumé, que diffusent
+    /// les haut-parleurs à 16 blocs d'eux, entendue d'ici comme en vrai (`pa::taps` : retard,
+    /// direction, force, air, réverbération). Pas sa propre voix (pas de retour).
+    fn update_pa(&mut self, dt: f32) {
+        let cam = self.camera_pos();
+        self.speakers.scan(&self.world, cam, dt);
+        let eye = self.player.eye();
+        for sh in &self.shown {
+            let (lo, hi) = sh.0.hitbox();
+            let reach = crate::pa::tv_gain(eye, (lo + hi) / 2.0, &self.speakers.found);
+            self.displays.set_reach(sh.0.id(), reach);
+        }
+        let held = self.game.mode.has_inventory() && self.inventory.selected_item() == Some(Item::Mic);
+        let mine = held.then_some(crate::voice::MicState { on: self.mic_on, step: self.mic_step });
+        // Ceux qui parlent au micro allumé (construction en ligne : leur position est connue).
+        let mut wanted = Vec::new();
+        if let (Some(b), Some(v)) = (&self.build, &self.voice) {
+            for o in b.others.values() {
+                let key = crate::voice::key_of(&o.pseudo);
+                if let Some(m) = v.mic_of(key).filter(|m| m.on) {
+                    wanted.push((key, eye_of(o.pos, 0.0), m.step, o.pseudo.clone()));
+                }
+            }
+        }
+        let (sy, cy) = self.player.yaw.sin_cos();
+        let right = Vec3::new(cy, 0.0, sy);
+        let mut live = HashSet::new();
+        for (key, mouth, step, pseudo) in wanted {
+            let taps = crate::pa::taps(
+                mouth,
+                eye,
+                right,
+                &self.speakers.found,
+                crate::mic::volume(step),
+            );
+            if taps.is_empty() {
+                continue;
+            }
+            crate::audio::pa_set(key, taps, self.voice_gain_of(&pseudo));
+            live.insert(key);
+        }
+        crate::pa::keep_only(&live);
+        if let Some(v) = &mut self.voice {
+            v.set_mic(mine);
+            v.set_pa(live);
         }
     }
 
@@ -13380,19 +13499,31 @@ impl Session {
             // sert pas plus par message), et les clés ne s'échangent qu'avec ceux qui
             // sont à portée ou près de l'être.
             let me = self.player.pos;
-            let mut by_dist: Vec<(f32, u64)> = b
+            // (v388) Micro allumé en main : les haut-parleurs à 16 blocs de moi diffusent ma
+            // voix jusqu'à 96 blocs d'eux. Ceux qui sont à leur portée m'entendent aussi (et
+            // ont ma clé avant d'y arriver, comme pour la voix).
+            let pa = if self.mic_live() {
+                self.speakers.near(self.player.eye())
+            } else {
+                Vec::new()
+            };
+            let mut by_dist: Vec<(f32, f32, u64)> = b
                 .others
                 .values()
-                .map(|o| ((o.pos - me).length(), crate::voice::key_of(&o.pseudo)))
-                .filter(|(d, _)| *d < VOICE_RANGE * 1.5)
+                .map(|o| {
+                    let d = (o.pos - me).length();
+                    let s = pa.iter().map(|s| s.distance(o.pos)).fold(f32::INFINITY, f32::min);
+                    (d, s, crate::voice::key_of(&o.pseudo))
+                })
+                .filter(|(d, s, _)| *d < VOICE_RANGE * 1.5 || *s < crate::pa::RANGE + VOICE_RANGE * 0.5)
                 .collect();
-            by_dist.sort_by(|x, y| x.0.total_cmp(&y.0));
+            by_dist.sort_by(|x, y| x.0.min(x.1).total_cmp(&y.0.min(y.1)));
             by_dist.truncate(VOICE_LISTENERS);
-            let all: Vec<u64> = by_dist.iter().map(|x| x.1).collect();
+            let all: Vec<u64> = by_dist.iter().map(|x| x.2).collect();
             let near = by_dist
                 .iter()
-                .filter(|x| x.0 < VOICE_RANGE)
-                .map(|x| x.1)
+                .filter(|x| x.0 < VOICE_RANGE || x.1 < crate::pa::RANGE)
+                .map(|x| x.2)
                 .collect();
             return (all, near);
         }
@@ -14126,7 +14257,7 @@ impl Session {
         // (v387) « Elles sont arrêtées par défaut » : sans écran, la machine est arrêtée (avant :
         // tempo libre).
         let Some((id, on)) = self.machine_screen(center) else {
-            return ("Aucun écran à 16 blocs : machine arrêtée.", crate::machines::DEFAULT_PALETTE);
+            return ("Aucun écran à 32 blocs : machine arrêtée.", crate::machines::DEFAULT_PALETTE);
         };
         let auto = self
             .palettes
@@ -14145,9 +14276,9 @@ impl Session {
     }
 
     /// (v377) « Se synchronisent avec le son des télés jusqu'à 16 blocs » : l'écran le plus
-    /// proche de `at`, à 16 blocs au plus (`machines::HEAR`), et s'il est à suivre (sa vidéo
-    /// joue, hors publicité : « pas pendant les pubs »). (v387) Celui dont la vidéo joue d'abord
-    /// (comme la machine : `machine_hears`), sinon le plus proche.
+    /// proche de `at`, à `machines::HEAR` blocs au plus (32 depuis la v388), et s'il est à
+    /// suivre (sa vidéo joue, hors publicité : « pas pendant les pubs »). (v387) Celui dont la
+    /// vidéo joue d'abord (comme la machine : `machine_hears`), sinon le plus proche.
     fn machine_screen(&self, at: Vec3) -> Option<(u32, bool)> {
         let near: Vec<(u32, Vec3)> = self
             .shown
@@ -14231,8 +14362,8 @@ impl Session {
             .map_or(0.0, |d| d.as_secs_f64() % 86_400.0);
         let lights = self.lights_allowed();
         let (ears, palettes, displays, world) = (&self.ears, &self.palettes, &self.displays, &self.world);
-        // (v387) La machine suit l'écran le plus proche à 16 blocs dont la vidéo joue (hors
-        // publicité) ; sans lui, elle est arrêtée (« elles sont arrêtées par défaut »).
+        // (v387) La machine suit l'écran le plus proche à 32 blocs (v388) dont la vidéo joue
+        // (hors publicité) ; sans lui, elle est arrêtée (« elles sont arrêtées par défaut »).
         let heard = |f: &crate::machines::Found| {
             match machine_hears(&near, f.center(), |id| displays.show_on(id)) {
                 Some(id) => crate::machines::Heard {
@@ -14956,6 +15087,13 @@ impl Session {
                     held: o.held.map(|h| match h {
                         minelib_net::poses::Held::Lamp(l) => Held::Flashlight(l.on),
                         minelib_net::poses::Held::Zeus => Held::Zeus,
+                    }).or_else(|| {
+                        // (v388) Son micro, dit par sa voix (`VoiceMsg::Mic` : la pose des
+                        // jeux d'avant n'a pas de place pour lui).
+                        self.voice
+                            .as_ref()
+                            .and_then(|v| v.mic_of(crate::voice::key_of(o.pseudo)))
+                            .map(|m| Held::Mic(m.on))
                     }),
                     skin: o.skin.clone(),
                     bow: 0.0,
@@ -15127,6 +15265,7 @@ impl Session {
                 | Held::Block(_)
                 | Held::Torch(_)
                 | Held::Wand(_)
+                | Held::Mic(_)
                 | Held::Zeus),
             ) => Some((h, true)),
             None if empty_hand && self.hand_raise > 0.0 => {
@@ -15196,7 +15335,12 @@ impl Session {
                     self.held_item(),
                     world_proj * view * item,
                     self.hand_light,
-                    self.flashlight_on,
+                    // (v388) Allumé : la lampe torche, ou le voyant du micro.
+                    if self.held_item() == Some(Item::Mic) {
+                        self.mic_on
+                    } else {
+                        self.flashlight_on
+                    },
                 )
             } else {
                 // (La Foudre de Zeus est dessinée avec l'orage ; la main vide n'a que le bras.)
@@ -18148,20 +18292,24 @@ mod stairs_tests {
         assert!(stairs_placement(&hit([0, 1, 0]), BlockId::STONE, Vec3::X, Vec3::ZERO).is_none());
     }
 
-    /// (v387) Une machine suit l'écran le plus proche à 16 blocs dont la vidéo joue : un écran
-    /// plus proche à l'arrêt (en pause, en publicité) ne compte pas ; sans vidéo qui joue à
-    /// portée (ou sans écran), elle est arrêtée.
+    /// (v387) Une machine suit l'écran le plus proche à 32 blocs (v388) dont la vidéo joue :
+    /// un écran plus proche à l'arrêt (en pause, en publicité) ne compte pas ; sans vidéo qui
+    /// joue à portée (ou sans écran), elle est arrêtée.
     #[test]
     fn a_machine_follows_the_nearest_playing_screen() {
         let at = Vec3::new(0.5, 10.5, 0.5);
         let near = [
             (1, Vec3::new(3.0, 10.5, 0.5)),
             (2, Vec3::new(10.0, 10.5, 0.5)),
-            (3, Vec3::new(0.5, 10.5, 20.0)),
+            (3, Vec3::new(0.5, 10.5, 40.0)),
         ];
         assert_eq!(machine_hears(&near, at, |_| true), Some(1));
         assert_eq!(machine_hears(&near, at, |id| id != 1), Some(2));
-        assert_eq!(machine_hears(&near, at, |id| id == 3), None, "à 19,5 blocs");
+        assert_eq!(machine_hears(&near, at, |id| id == 3), None, "à 39,5 blocs");
+        // (v388) À 32 blocs, la télé dessert encore la machine ; un peu plus, plus.
+        let edge = [(4, at + Vec3::new(31.9, 0.0, 0.0)), (5, at + Vec3::new(32.2, 0.0, 0.0))];
+        assert_eq!(machine_hears(&edge, at, |_| true), Some(4));
+        assert_eq!(machine_hears(&edge, at, |id| id == 5), None);
         assert_eq!(machine_hears(&near, at, |_| false), None);
         assert_eq!(machine_hears(&[], at, |_| true), None);
     }
@@ -18756,7 +18904,7 @@ fn bomb_beep_gap(left: f32) -> f32 {
     0.15 + 0.85 * (left / 40.0).clamp(0.0, 1.0).powf(0.6)
 }
 
-/// (v387) L'écran que suit une machine en `at` : le plus proche à 16 blocs au plus
+/// (v387) L'écran que suit une machine en `at` : le plus proche à 32 blocs au plus (v388)
 /// (`machines::HEAR`) dont la vidéo joue (`playing` : hors publicité). `None` : pas de vidéo qui
 /// joue à portée, la machine est arrêtée (« quand la vidéo s'arrête, pendant les pubs aussi,
 /// toutes les machines s'arrêtent ; et aussi, elles sont arrêtées par défaut »).

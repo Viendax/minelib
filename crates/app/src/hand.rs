@@ -718,6 +718,8 @@ pub fn item_mesh(
     match item {
         Item::Torch(chem) => torch_model(&mut out, clip, chem, light),
         Item::Flashlight => crate::flashlight::model(&mut out, clip, light, flashlight_on),
+        // (v388) Le micro : `flashlight_on` dit alors s'il est allumé (son voyant).
+        Item::Mic => crate::mic::model(&mut out, clip, light, flashlight_on),
         Item::Wand => crate::wand::model(&mut out, clip, light),
         Item::Egg => crate::wand::pixel_model(&mut out, clip, light, crate::evide::egg_pixels()),
         Item::Bucket(content) => {
@@ -795,6 +797,8 @@ mod tests {
                 (Item::Torch(Some(2)), Held::Torch([255, 200, 100])),
                 (Item::Wand, Held::Wand([70, 60, 90])),
                 (Item::Flashlight, Held::Flashlight(true)),
+                // (v388) Le micro, debout dans le poing.
+                (Item::Mic, Held::Mic(true)),
             ] {
                 let pose = Pose {
                     feet: Vec3::new(4.0, 70.0, -3.0),

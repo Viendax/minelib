@@ -879,6 +879,9 @@ pub enum Held {
     Flashlight(bool),
     /// (v216) Foudre de Zeus : rien de solide (l'éclair est dessiné à part, voir `storm`).
     Zeus,
+    /// (v388) Micro (allumé ou non : son voyant), debout dans le poing, la grille en haut,
+    /// penché vers la bouche (`mic_frame`).
+    Mic(bool),
 }
 
 /// (v177) Arme à feu en main : les deux bras se tendent vers le regard (`aims`).
@@ -896,6 +899,8 @@ fn aims_right(pose: &Pose) -> Option<f32> {
     match pose.held {
         Some(Held::Flashlight(_)) => Some(0.0),
         Some(Held::Block(_) | Held::Wand(_) | Held::Torch(_)) => Some(ITEM_AIM_DROP),
+        // (v388) Le micro, un peu plus bas : sa grille reste sous le viseur.
+        Some(Held::Mic(_)) => Some(ITEM_AIM_DROP + MIC_AIM_LOWER),
         _ => None,
     }
 }
@@ -1839,8 +1844,40 @@ pub fn held_item_matrix(pose: &Pose) -> Option<Mat4> {
                 * Mat4::from_scale(Vec3::splat(FLAT_ITEM)),
         ),
         Held::Flashlight(_) => flashlight_matrix(pose),
+        // (v388) Le micro debout (`mic::parts`, en seizièmes) : de son bloc 0..1 au monde.
+        Held::Mic(_) => Some(
+            mic_frame(pose, hand)
+                * Mat4::from_scale(Vec3::splat(16.0 * HELD_MIC))
+                * Mat4::from_translation(Vec3::new(-0.5, -MIC_GRIP / 16.0, -0.5)),
+        ),
         Held::Gear(_) | Held::Zeus => None,
     }
+}
+
+/// (v388) Micro tenu : pixels du modèle par seizième de bloc (à 0,4 fois sa taille en bloc :
+/// un peu plus petit que la lampe torche, il tient sous le viseur à la première personne).
+const HELD_MIC: f32 = 0.4 / 16.0 / PX;
+/// (v388) Hauteur (seizièmes) du manche du micro serrée dans le poing : sous l'interrupteur et
+/// son voyant, qu'on voit au-dessus de la main.
+const MIC_GRIP: f32 = 2.5;
+/// (v388) De combien le bras qui tient le micro pointe plus bas qu'avec un autre objet
+/// (radians).
+const MIC_AIM_LOWER: f32 = 0.2;
+
+/// (v388) Repère d'un micro tenu (pixels) : au bout du poing, debout, penché vers la bouche
+/// (son haut vers soi) et tourné un peu vers le milieu de l'écran, comme une torche.
+fn mic_frame(pose: &Pose, hand: Mat4) -> Mat4 {
+    item_frame(pose, hand, crate::hand::torch_rotation(), 1.0)
+}
+
+/// (v388) Point du micro debout (`mic::parts`, seizièmes de bloc) dans son repère tenu
+/// (pixels) : le poing à la hauteur `MIC_GRIP` du manche.
+fn mic_lay(p: [f32; 3]) -> [f32; 3] {
+    [
+        (p[0] - 8.0) * HELD_MIC,
+        (p[1] - MIC_GRIP) * HELD_MIC,
+        (p[2] - 8.0) * HELD_MIC,
+    ]
 }
 
 /// (v177) Équipement du mode FPS (`Held::Gear`) : son modèle en triangles (mètres, canon
@@ -2114,6 +2151,21 @@ fn held_parts(pose: &Pose) -> Vec<(Mat4, [f32; 3], [f32; 3], RayBoxKind)> {
         )],
         // (v177) En triangles : `emit_gear`. (v216) Foudre de Zeus : pas de pavés.
         Held::Gear(_) | Held::Zeus => Vec::new(),
+        // (v388) Micro : debout dans le poing, ses pavés là où les met `held_item_matrix`.
+        Held::Mic(on) => {
+            let frame = mic_frame(pose, hand);
+            crate::mic::parts(on)
+                .into_iter()
+                .map(|(a, b, c, glow)| {
+                    let kind = if glow {
+                        RayBoxKind::Glow(c)
+                    } else {
+                        RayBoxKind::Flat(c)
+                    };
+                    (frame, mic_lay(a), mic_lay(b), kind)
+                })
+                .collect()
+        }
         // (v201) Lampe torche : dans le poing, pointée droit devant (−z), verre au bout.
         Held::Flashlight(on) => {
             let frame = flashlight_frame(pose, hand);
@@ -2312,8 +2364,19 @@ pub fn emit_block_item(out: &mut Vec<EntityVertex>, xf: Mat4, block: BlockId, li
 /// (v201) Lampe torche (objet au sol) : `xf` place le repère du bloc (0..1, lampe debout sur
 /// +y), comme celui de la vue à la première personne.
 pub fn emit_flashlight_item(out: &mut Vec<EntityVertex>, xf: Mat4, on: bool, light: [f32; 3]) {
+    emit_parts(out, xf, &crate::flashlight::parts(on), light);
+}
+
+/// (v388) Le micro posé au sol comme objet : ses pavés (`mic::parts`) dans le cube 0..1 que
+/// place `xf`.
+pub fn emit_mic_item(out: &mut Vec<EntityVertex>, xf: Mat4, on: bool, light: [f32; 3]) {
+    emit_parts(out, xf, &crate::mic::parts(on), light);
+}
+
+/// Des pavés (seizièmes de bloc, comme `flashlight::parts`) dans le cube 0..1 que place `xf`.
+fn emit_parts(out: &mut Vec<EntityVertex>, xf: Mat4, parts: &[crate::flashlight::Part], light: [f32; 3]) {
     let px = xf * Mat4::from_scale(Vec3::splat(1.0 / 16.0));
-    for (a, b, c, glow) in crate::flashlight::parts(on) {
+    for &(a, b, c, glow) in parts {
         let kind = if glow {
             RayBoxKind::Glow(c)
         } else {

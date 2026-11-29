@@ -125,6 +125,8 @@ mod lightnet;
 mod lightning;
 mod lights;
 mod machines;
+mod mic;
+mod pa;
 mod mcimport;
 mod menu;
 mod multiplayer;

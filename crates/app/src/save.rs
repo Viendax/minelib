@@ -382,6 +382,7 @@ fn item_code(item: Item) -> String {
         Item::Block(b) => format!("block;{}", b.0),
         Item::Wand => "wand;-".into(),
         Item::Flashlight => "flashlight;-".into(),
+        Item::Mic => "micro;-".into(),
         Item::Zeus => "zeus;-".into(),
         Item::Egg => "egg;-".into(),
         Item::Bucket(None) => "bucket;-".into(),
@@ -401,6 +402,7 @@ fn parse_item(kind: &str, arg: &str) -> Option<Item> {
         "torch" => Some(Item::Torch(arg.parse().ok())),
         "wand" => Some(Item::Wand),
         "flashlight" => Some(Item::Flashlight),
+        "micro" => Some(Item::Mic),
         "zeus" => Some(Item::Zeus),
         "egg" => Some(Item::Egg),
         "bucket" => Some(Item::Bucket(match arg {

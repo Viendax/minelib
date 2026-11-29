@@ -42,6 +42,9 @@ pub enum TexSrc {
     /// (v387) Le même treillis peint en noir (« une version noire à 90 % ») : la poutre de
     /// scène noire.
     BlackTruss,
+    /// (v388) Le haut-parleur, dessiné par le jeu : 0 dessus et dessous (le caisson), 1 côtés
+    /// (la grille, le boomer et le tweeter).
+    Speaker(u8),
     /// (v377) Carter d'une machine de soirée, dessiné par le jeu : la sorte de machine
     /// (`MachineKind` : 0 lyre, 1 laser, 2 stroboscope) et la face (0 dessus, 1 côtés,
     /// 2 dessous). C'est l'image du bloc tenu en main et dans l'inventaire ; posée, la machine
@@ -2029,7 +2032,24 @@ fn build() -> Registry {
     trapdoors_from_the_ceiling(&mut b);
     // (v387) Poutre de scène noire : à la fin aussi.
     black_truss(&mut b);
+    // (v388) Haut-parleur : à la fin aussi.
+    speaker(&mut b);
     b.r
+}
+
+/// (v388) « Un micro et un bloc de haut-parleur » (Viendax, 29 novembre, 6 h 10) : un bloc
+/// plein, une enceinte (sa grille, son boomer et son tweeter sur les quatre côtés). Il diffuse
+/// la voix des joueurs à 16 blocs de lui dont le micro est allumé, et le son de la télé la
+/// plus proche à 16 blocs, deux fois plus loin (voir `pa.rs` du jeu). À la fin du registre.
+fn speaker(b: &mut Builder) {
+    let tex = [TexSrc::Speaker(0), TexSrc::Speaker(1), TexSrc::Speaker(0)];
+    b.add("speaker".into(), "haut-parleur".into(), Shape::Cube, &tex, SOLID);
+}
+
+/// (v388) Le haut-parleur ?
+pub fn is_speaker(id: BlockId) -> bool {
+    static S: OnceLock<u16> = OnceLock::new();
+    id.0 == *S.get_or_init(|| registry().by_key("speaker").map_or(u16::MAX, |b| b.0))
 }
 
 /// (v381) Trappe ouverte rabattue depuis le plafond : `trapdoor:{côté}:top` (et
@@ -4994,6 +5014,24 @@ mod lying_wall_tests {
         assert!(seen >= 40, "{seen} pixels vides sur une face du poteau");
     }
 
+    /// (v388) Le haut-parleur : un bloc plein à la fin du registre (après la poutre noire),
+    /// tenu dans la liste des blocs de son chunk (on les retrouve sans parcourir le monde).
+    #[test]
+    fn the_speaker_is_a_full_block_at_the_end() {
+        let reg = registry();
+        let sp = reg.by_key("speaker").unwrap();
+        assert_eq!(usize::from(sp.0), reg.defs.len() - 1);
+        assert_eq!(sp.0, reg.by_key("truss_black:z").unwrap().0 + 1);
+        let d = sp.def();
+        assert_eq!(d.name, "haut-parleur");
+        assert!(d.full && d.solid && d.target && d.light.is_none() && !d.hidden);
+        assert!(is_speaker(sp) && !is_speaker(BlockId::STONE));
+        assert!(matches!(reg.textures[d.tex[1] as usize], TexSrc::Speaker(1)));
+        assert!(matches!(reg.textures[d.tex[0] as usize], TexSrc::Speaker(0)));
+        let s = rt_stand_in(sp);
+        assert!(s != BlockId::AIR && (s.0 as usize) < RT_IDS);
+    }
+
     /// (v387) La poutre de scène noire : à la fin du registre (rien d'avant ne bouge), la même
     /// poutre que l'autre (forme, propriétés, variantes couchées, raccords, vue au travers), son
     /// treillis peint en noir.
@@ -5003,7 +5041,8 @@ mod lying_wall_tests {
         let key = |k: &str| reg.by_key(k).unwrap_or_else(|| panic!("{k}"));
         let (alu, ax, az) = (key("truss"), key("truss:x"), key("truss:z"));
         let (black, bx, bz) = (key("truss_black"), key("truss_black:x"), key("truss_black:z"));
-        let n = reg.defs.len();
+        // (Juste avant le haut-parleur.)
+        let n = usize::from(reg.by_key("speaker").unwrap().0);
         assert_eq!([black.0, bx.0, bz.0].map(usize::from), [n - 3, n - 2, n - 1]);
         assert!(black.0 > key("iron_trapdoor:5:top").0, "après les trappes du plafond");
         assert_eq!(key("truss_black").def().name, "poutre de scène noire");

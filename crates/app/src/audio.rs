@@ -667,6 +667,7 @@ pub fn crackles(list: Vec<CrackleAt>) {
                 rain: None,
                 crackle: Some(list),
                 weather: false,
+                pa: None,
             });
         }
     }
@@ -702,6 +703,7 @@ pub fn pickup() {
                 rain: None,
                 crackle: None,
                 weather: false,
+                pa: None,
             });
         }
     }
@@ -729,6 +731,7 @@ pub fn found() {
                 rain: None,
                 crackle: None,
                 weather: false,
+                pa: None,
             });
         }
     }
@@ -761,6 +764,7 @@ fn play_pcm_after(pcm: Vec<i16>, rate: u32, volume: f32, speed: f32, delay: f32)
                 rain: None,
                 crackle: None,
                 weather: false,
+                pa: None,
             });
         }
     }
@@ -946,6 +950,8 @@ struct Cmd {
     /// Zeus, L'Évidé, seau…) sont au seul volume du jeu (avant, le curseur de la météo les
     /// baissait aussi).
     weather: bool,
+    /// (v388) Une voix par des haut-parleurs (`pa::Source`) : à lancer sur la sortie.
+    pa: Option<std::sync::Arc<Mutex<crate::pa::Shared>>>,
 }
 
 /// (v220) Un éclair tenu qui crépite : son numéro (une boucle par éclair), sa direction
@@ -1066,6 +1072,7 @@ fn refresh_volumes() {
                 rain: None,
                 crackle: None,
                 weather: false,
+                pa: None,
             });
         }
     }
@@ -1110,6 +1117,7 @@ pub fn set_output(name: &str) {
                 rain: None,
                 crackle: None,
                 weather: false,
+                pa: None,
             });
         }
     }
@@ -1305,6 +1313,9 @@ fn sender() -> Option<&'static Mutex<Sender<Cmd>>> {
                 let mut thunders: Vec<(Sink, f32)> = Vec::new();
                 // (v220) Crépitements des éclairs tenus : une boucle par éclair.
                 let mut crackling: HashMap<u64, rodio::SpatialSink> = HashMap::new();
+                // (v388) Les voix par des haut-parleurs (`pa::Source`) : à leur volume, déjà dans
+                // leurs échantillons (comme la voix directe, celui choisi pour ce joueur).
+                let mut pa: Vec<Sink> = Vec::new();
                 // (v281) Essais de suite sans aucune sortie son.
                 let mut silent_tries = 0u32;
                 loop {
@@ -1334,6 +1345,8 @@ fn sender() -> Option<&'static Mutex<Sender<Cmd>>> {
                         voices.clear();
                         rain = None;
                         crackling.clear();
+                        pa.clear();
+                        crate::pa::forget_all();
                         watch.probe = None;
                         // (L'ancienne fermée d'abord : un périphérique peut ne s'ouvrir
                         // qu'une fois.)
@@ -1440,6 +1453,15 @@ fn sender() -> Option<&'static Mutex<Sender<Cmd>>> {
                     }
                     // (v215) Volume du jeu changé : tout de suite pour les sons en cours.
                     // (v234) Pareil pour celui de la météo (curseur, menu ouvert).
+                    // (v388) Une voix par des haut-parleurs : sa source.
+                    if let Some(shared) = cmd.pa {
+                        pa.retain(|s| !s.empty());
+                        if let Ok(sink) = Sink::try_new(handle) {
+                            sink.append(crate::pa::Source::new(shared));
+                            pa.push(sink);
+                        }
+                        continue;
+                    }
                     if cmd.file.is_empty() && cmd.voice.is_none() {
                         let m = master();
                         for (sink, base) in &sinks {
@@ -1553,6 +1575,7 @@ pub fn play(sfx: Sfx, delay: f32, gain: f32) {
                 rain: None,
                 crackle: None,
                 weather: false,
+                pa: None,
             });
         }
     }
@@ -1590,6 +1613,7 @@ fn send_rain(volume: f32) {
                 rain: Some(volume),
                 crackle: None,
                 weather: false,
+                pa: None,
             });
         }
     }
@@ -1631,11 +1655,41 @@ pub fn thunder(distance: f32, seed: u32, gain: f32) {
                 rain: None,
                 crackle: None,
                 weather: true,
+                pa: None,
             });
         });
 }
 
 /// Joue un paquet de voix d'un joueur (`volume` : réglage du joueur × distance).
+/// (v388) Un paquet de la voix de `who`, pour les haut-parleurs qui la diffusent (voir `pa`).
+pub fn pa_feed(who: u64, pcm: &[i16]) {
+    crate::pa::feed(who, pcm);
+}
+
+/// (v388) La voix de `who` passe par ces haut-parleurs, entendus d'ici (`taps`), à ce volume
+/// (`master` : celui de sa voix directe, sans la distance) ; sa source est lancée au besoin.
+pub fn pa_set(who: u64, taps: Vec<crate::pa::Tap>, master: f32) {
+    crate::pa::set(who, taps, master, |shared| {
+        if let Some(tx) = sender() {
+            if let Ok(tx) = tx.lock() {
+                let _ = tx.send(Cmd {
+                    file: "",
+                    volume: 0.0,
+                    delay: 0.0,
+                    speed: 1.0,
+                    voice: None,
+                    reopen: false,
+                    pcm: None,
+                    rain: None,
+                    crackle: None,
+                    weather: false,
+                    pa: Some(shared),
+                });
+            }
+        }
+    });
+}
+
 pub fn voice(who: u64, samples: Vec<i16>, volume: f32) {
     if let Some(tx) = sender() {
         if let Ok(tx) = tx.lock() {
@@ -1650,6 +1704,7 @@ pub fn voice(who: u64, samples: Vec<i16>, volume: f32) {
                 rain: None,
                 crackle: None,
                 weather: false,
+                pa: None,
             });
         }
     }

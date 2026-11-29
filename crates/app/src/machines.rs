@@ -27,10 +27,12 @@
 //! quelques pixels de large à toute distance) ; le stroboscope éclaire par éclats.
 //!
 //! **Le son** (`Ear`) : la page de l'écran dit 25 fois par seconde le niveau des graves, des
-//! médiums et des aigus de sa vidéo (`edge::scripts::PAGE_JS`). Les machines à 16 blocs au
-//! plus d'un écran dont la vidéo joue, hors publicité, le suivent : les temps forts des graves
-//! (`Sound::beat`) rythment les éclats, les sauts et les changements de figure. Sans écran,
-//! en pause ou pendant une publicité : un tempo tranquille à elles (`Sound::idle`).
+//! médiums et des aigus de sa vidéo (`edge::scripts::PAGE_JS`). Les machines à 32 blocs au
+//! plus (v388 ; 16 avant) d'un écran dont la vidéo joue, hors publicité, le suivent : les temps
+//! forts des graves (`Sound::beat`) rythment les éclats, les sauts et les changements de
+//! figure. Une vidéo qui joue sans qu'on entende encore son son : un tempo tranquille à elles
+//! (`Sound::idle`). Sans vidéo qui joue à portée (pas d'écran, pause, publicité) : arrêtées
+//! (v387).
 //!
 //! **Les couleurs automatiques** (`palette_of`) : les teintes vives de l'image de l'écran,
 //! la plus présente et sa complémentaire la mieux représentée, une troisième si elle compte.
@@ -48,8 +50,9 @@ use minelib_render::{BoltSeg, DynKind, DynLight, EntityVertex, RayBoxKind, Ui};
 use minelib_world::registry::{self, Machine, MachineKind};
 use minelib_world::{BlockId, ChunkPos, World, CHUNK_SIZE};
 
-/// « Se synchronisent avec le son des télés jusqu'à 16 blocs. »
-pub const HEAR: f32 = 16.0;
+/// « Se synchronisent avec le son des télés jusqu'à 16 blocs. » (v388) « La télé dessert tous
+/// les blocs machine jusqu'à 32 blocs, finalement » (Viendax, 29 novembre, 13 h 59).
+pub const HEAR: f32 = 32.0;
 /// On cherche les machines jusqu'à tant de blocs de la caméra (les rayons des lasers se voient
 /// de loin), et on les dessine en volume, on les laisse éclairer, jusqu'à tant.
 pub const SEEN_FAR: f32 = 192.0;
@@ -625,12 +628,12 @@ impl Found {
 /// Ce qu'une machine entend et voit de l'écran voisin.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Heard {
-    /// La musique de l'écran le plus proche à 16 blocs au plus, dont la vidéo joue hors
+    /// La musique de l'écran le plus proche à `HEAR` blocs au plus, dont la vidéo joue hors
     /// publicité ; `None` : aucune.
     pub sound: Option<Sound>,
     /// Les couleurs de son image.
     pub palette: Option<Palette>,
-    /// (v387) Une vidéo joue sur un écran à 16 blocs au plus (hors publicité). « Quand la
+    /// (v387) Une vidéo joue sur un écran à `HEAR` blocs au plus (hors publicité). « Quand la
     /// vidéo s'arrête (pendant les pubs aussi), les machines rotatives reprennent leur position
     /// initiale (normalement par animation) et toutes les machines s'arrêtent ; et aussi, elles
     /// sont arrêtées par défaut » (Viendax, 29 novembre) : sans elle (vidéo arrêtée, en pause,

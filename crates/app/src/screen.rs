@@ -1505,8 +1505,19 @@ impl Displays {
         tab.vol = ((tab.vol + dv) * 20.0).round().clamp(0.0, 20.0) / 20.0;
         let v = tab.vol;
         tab.vol_pour.clone_from(&tab.addr);
-        self.eval(id, &volume_js(v));
+        // (v388) Fois la distance (`reach`).
+        let heard = tab.heard_vol();
+        tab.vol_sent = heard;
+        self.eval(id, &volume_js(heard));
         v
+    }
+
+    /// (v388) Le son de l'écran `id` selon la distance de celui qui écoute (0 à 1 :
+    /// `pa::tv_gain`), redonné à sa page dans `update` quand il change d'un pas.
+    pub fn set_reach(&mut self, id: u32, reach: f32) {
+        if let Some(t) = self.tabs.get_mut(&id) {
+            t.reach = reach.clamp(0.0, 1.0);
+        }
     }
 
     /// Met en pause les vidéos et les sons en cours sur tous les écrans (sans rien
@@ -1575,6 +1586,21 @@ impl Displays {
                     blur.push(*id);
                 }
             }
+        }
+        // (v388) Le volume entendu de chaque page (son volume fois la distance), redonné quand
+        // il a changé d'un pas, au plus toutes les `VOL_EVERY` secondes.
+        let mut vols = Vec::new();
+        for (id, tab) in self.tabs.iter_mut() {
+            tab.vol_wait = (tab.vol_wait - dt).max(0.0);
+            let heard = tab.heard_vol();
+            if tab.opened && tab.vol_wait <= 0.0 && (heard - tab.vol_sent).abs() > 0.01 {
+                tab.vol_sent = heard;
+                tab.vol_wait = VOL_EVERY;
+                vols.push((*id, heard));
+            }
+        }
+        for (id, v) in vols {
+            self.eval(id, &volume_js(v));
         }
         // (v257) La recherche à côté : saisie, perte du focus après Entrée, et fermeture
         // (son onglet se ferme une fois qu'elle est rentrée sous la file).
@@ -1835,9 +1861,15 @@ impl Displays {
                             tab.panel_page = page_panel(&s);
                             // (v353) Une page qui s'ouvre (vidéo suivante, autre site) : le
                             // volume de l'écran lui est redonné, s'il n'est pas à fond.
-                            if tab.vol < 0.999 && tab.vol_pour != tab.addr {
+                            // (v388) Le volume entendu : le sien fois la distance.
+                            if tab.vol_pour != tab.addr {
                                 tab.vol_pour.clone_from(&tab.addr);
-                                b.send(&format!("eval {id} {}", volume_js(tab.vol)));
+                                tab.vol_sent = 1.0;
+                                let heard = tab.heard_vol();
+                                if heard < 0.999 {
+                                    tab.vol_sent = heard;
+                                    b.send(&format!("eval {id} {}", volume_js(heard)));
+                                }
                             }
                             // (v354) Une vidéo de YouTube sur son site qui joue : « F » à la
                             // place du joueur, pour la mettre en plein écran dans l'écran (une
@@ -2167,6 +2199,24 @@ fn on_screen(p: [f32; 2]) -> bool {
     (0.0..=1.0).contains(&p[0]) && (0.0..=1.0).contains(&p[1])
 }
 
+/// (v388) Le volume entendu d'un écran est redonné à sa page au plus tant de fois par seconde,
+/// et seulement s'il a changé d'un pas (5 %) : un script de volume trop souvent fait de petites
+/// coupures (v213).
+const VOL_EVERY: f32 = 0.3;
+
+impl Tab {
+    /// (v388) Le volume que sa page doit jouer : le sien (les flèches), fois la distance
+    /// (`reach`), par pas ronds de 5 % (jamais zéro tant qu'on l'entend un peu).
+    fn heard_vol(&self) -> f32 {
+        let v = (self.vol * self.reach).clamp(0.0, 1.0);
+        if v <= 0.0 {
+            0.0
+        } else {
+            ((v * 20.0).round() / 20.0).max(0.05)
+        }
+    }
+}
+
 /// Ce qu'affiche un écran.
 struct Tab {
     /// Adresse ouverte (rouverte si le navigateur est relancé).
@@ -2178,6 +2228,12 @@ struct Tab {
     /// l'adresse à laquelle il l'a été.
     vol: f32,
     vol_pour: String,
+    /// (v388) Le son de l'écran selon la distance (0 à 1, `pa::tv_gain` : à 48 blocs, deux
+    /// fois plus loin par un haut-parleur voisin) ; le volume donné en dernier à sa page
+    /// (`heard_vol`), et le temps avant de pouvoir le redonner (`VOL_EVERY`).
+    reach: f32,
+    vol_sent: f32,
+    vol_wait: f32,
     /// (v354) La vidéo de YouTube mise en plein écran (touche F) sur cette page.
     plein_pour: Option<String>,
     /// Image affichée (BGRA), de taille `size`.
@@ -2277,6 +2333,9 @@ impl Tab {
             addr: url.to_string(),
             vol: 1.0,
             vol_pour: String::new(),
+            reach: 1.0,
+            vol_sent: 1.0,
+            vol_wait: 0.0,
             plein_pour: None,
             pixels: Vec::new(),
             size: (W, H),

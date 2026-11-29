@@ -681,6 +681,15 @@ fn emit_ground_item(out: &mut Vec<EntityVertex>, xf: Mat4, item: Item, light: [f
                 * Mat4::from_translation(Vec3::new(-0.5, -6.7 / 16.0, -0.5));
             crate::player_model::emit_flashlight_item(out, lying, false, light);
         }
+        // (v388) Micro : couché sur le flanc, éteint (comme la lampe torche).
+        Item::Mic => {
+            let lying = xf
+                * Mat4::from_scale(Vec3::splat(FLASHLIGHT_SIZE))
+                * Mat4::from_translation(Vec3::new(0.0, 5.0 / 16.0, 0.0))
+                * Mat4::from_rotation_z(-std::f32::consts::FRAC_PI_2)
+                * Mat4::from_translation(Vec3::new(-0.5, -6.7 / 16.0, -0.5));
+            crate::player_model::emit_mic_item(out, lying, false, light);
+        }
         // (v216) Foudre de Zeus. (v217) Rien de solide : c'est le vrai éclair, dessiné à part
         // (voir `Items::bolts`).
         Item::Zeus => {}
@@ -731,6 +740,7 @@ fn icon_kind(item: Item) -> RayBoxKind {
         }
         Item::Wand => RayBoxKind::Flat([120, 80, 200]),
         Item::Flashlight => RayBoxKind::Flat(crate::flashlight::BODY),
+        Item::Mic => RayBoxKind::Flat(crate::mic::BODY),
         Item::Zeus => RayBoxKind::Glow(ZEUS_GLOW),
         Item::Screen(_) => RayBoxKind::Flat([30, 30, 36]),
         Item::Egg => RayBoxKind::Flat(crate::evide::EGG_RGB),

@@ -41,6 +41,9 @@ pub enum Item {
     /// (v281) Seau : vide (`None`), d'eau ou de lave. Clic droit : le vide prend la source
     /// visée, le plein la repose (voir `bucket`).
     Bucket(Option<Fluid>),
+    /// (v388) Micro : clic molette l'allume ou l'éteint (son voyant passe du rouge au vert) ;
+    /// allumé, les haut-parleurs à 16 blocs diffusent la voix (voir `mic`, `pa`).
+    Mic,
 }
 
 impl Item {
@@ -63,6 +66,7 @@ impl Item {
             Item::Bucket(None) => 0x7_0000,
             Item::Bucket(Some(Fluid::Water)) => 0x7_0001,
             Item::Bucket(Some(Fluid::Lava)) => 0x7_0002,
+            Item::Mic => 0x8_0000,
         }
     }
 
@@ -88,6 +92,7 @@ impl Item {
             Item::Bucket(None) => "seau".into(),
             Item::Bucket(Some(Fluid::Water)) => "seau_eau".into(),
             Item::Bucket(Some(Fluid::Lava)) => "seau_lave".into(),
+            Item::Mic => "micro".into(),
         }
     }
 
@@ -112,6 +117,7 @@ impl Item {
             0x7_0000 => Some(Item::Bucket(None)),
             0x7_0001 => Some(Item::Bucket(Some(Fluid::Water))),
             0x7_0002 => Some(Item::Bucket(Some(Fluid::Lava))),
+            0x8_0000 => Some(Item::Mic),
             0x3_0000 => Some(Item::Screen(crate::screen::NORMAL)),
             0x3_0001 => Some(Item::Screen(0)),
             0x3_0002 => Some(Item::Screen(2)),
@@ -136,6 +142,7 @@ impl Item {
             Item::Bucket(None) => "Seau".into(),
             Item::Bucket(Some(Fluid::Water)) => "Seau d'eau".into(),
             Item::Bucket(Some(Fluid::Lava)) => "Seau de lave".into(),
+            Item::Mic => "Micro".into(),
             Item::Screen(n) => crate::screen::size_name(n).into(),
             Item::Head(n) => crate::heads::skin_of(n).item_name(),
             Item::Torch(None) => "Torche".into(),
@@ -164,7 +171,8 @@ impl Item {
             | Item::Flashlight
             | Item::Zeus
             | Item::Egg
-            | Item::Bucket(_) => None,
+            | Item::Bucket(_)
+            | Item::Mic => None,
         }
     }
 
@@ -270,6 +278,11 @@ impl Item {
                 lines.push(("Éclaire comme un projecteur, où tu regardes".into(), WHITE));
                 lines.push(("Clic droit : l'allumer ou l'éteindre".into(), WHITE));
                 lines.push(("Ses rayons : réglages des lumières (touche L)".into(), GREY));
+            }
+            Item::Mic => {
+                lines.push(("Clic molette : l'allumer ou l'éteindre (voyant vert ou rouge)".into(), WHITE));
+                lines.push(("Allumé : les haut-parleurs à 16 blocs diffusent ta voix".into(), WHITE));
+                lines.push(("Allumé, la molette règle son volume (50 % au départ)".into(), GREY));
             }
             Item::Torch(None) => {
                 lines.push(("Flamme orange (bois)".into(), WHITE));
@@ -548,6 +561,8 @@ fn place_of(key: &str, index: usize) -> (usize, SortKey) {
         | "cauldron" | "ladder" | "sign" | "wall_sign" | "flower_pot" | "skull" | "bed"
         | "jukebox" | "cake" | "glowstone" | "sea_lantern" | "end_rod" | "mirror"
         | "jack_o_lantern" | "bookshelf" | "iron_bars" => 4,
+        // (v388) Le haut-parleur, avec les blocs à fonction.
+        "speaker" => 4,
         "grass" | "dirt" | "coarse_dirt" | "podzol" | "mycelium" | "farmland" | "grass_path"
         | "sand" | "red_sand" | "gravel" | "clay" | "snow" | "snow_layer" | "ice"
         | "packed_ice" | "plant" | "vine" | "lily_pad" | "cactus" | "pumpkin" | "melon"
@@ -627,6 +642,8 @@ pub fn catalogue() -> &'static [(Item, usize)] {
         let mut items: Vec<(Item, usize)> = blocks.into_iter().map(|(t, _, it)| (it, t)).collect();
         items.push((Item::Wand, 6));
         items.push((Item::Flashlight, 6));
+        // (v388) Le micro, avec les objets.
+        items.push((Item::Mic, 6));
         items.push((Item::Zeus, 6));
         items.push((Item::Egg, 6));
         // (v281) Les seaux.
@@ -1060,6 +1077,7 @@ impl Inventory {
                         }
                         Item::Egg => "oeuf evide spawn egg monstre mob gelee".contains(&q),
                         Item::Bucket(_) => "seau bucket eau lave water lava source".contains(&q),
+                        Item::Mic => "micro microphone mic voix scene sono".contains(&q),
                     }
                 }
             })
@@ -2015,6 +2033,8 @@ fn draw_icon(ui: &mut Ui, x: f32, y: f32, slot: f32, s: f32, st: Stack) {
             y + slot / 2.0,
             15.0 * s,
         )),
+        // (v388) Micro : son modèle en 3D.
+        Item::Mic => ui.model(crate::mic::icon(x + slot / 2.0, y + slot / 2.0, 15.0 * s)),
         // (v216) Foudre de Zeus. (v217) Le vrai éclair, celui qu'on tient en main : il vit
         // dans sa case (chaque case à son rythme).
         Item::Zeus => ui.bolts(crate::lightning::icon(
@@ -2106,6 +2126,17 @@ fn draw_icon(ui: &mut Ui, x: f32, y: f32, slot: f32, s: f32, st: Stack) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (v388) Le micro et le haut-parleur sont dans l'inventaire créatif (« j'ai pas leurs
+    /// items en créatif », 29 novembre) : le micro avec les objets, le haut-parleur dans les
+    /// blocs utiles.
+    #[test]
+    fn the_mic_and_the_speaker_are_in_the_creative_inventory() {
+        let cat = catalogue();
+        assert!(cat.iter().any(|(it, tab)| *it == Item::Mic && *tab == 6));
+        let sp = minelib_world::registry::registry().by_key("speaker").unwrap();
+        assert!(cat.iter().any(|(it, tab)| *it == Item::Block(sp) && *tab == 4));
+    }
 
     #[test]
     fn starter_has_all_torches_and_fits() {

@@ -47,6 +47,18 @@ const ASK_EVERY: f32 = 2.0;
 /// `TALK_RECENT`) au plus toutes les…
 const ANSWER_EVERY: f32 = 1.0;
 const TALK_RECENT: f32 = 5.0;
+/// (v388) Mon micro (l'objet) est redit aux voisins toutes les… tant que je le tiens (et tout
+/// de suite quand il change) ; celui d'un autre est oublié sans nouvelles depuis…
+const MIC_EVERY: f32 = 2.0;
+const MIC_FORGET: f32 = 6.0;
+
+/// (v388) Le micro (l'objet) d'un joueur : allumé ou non, et son volume (0 à
+/// `voice::MIC_STEPS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MicState {
+    pub on: bool,
+    pub step: u8,
+}
 
 /// Micro ouvert (échantillons mono, à la fréquence du périphérique).
 struct Mic {
@@ -260,6 +272,16 @@ pub struct Voice {
     /// (v356) À quel point chacun parle fort (0..1, d'après ce qu'on reçoit de lui, avant le
     /// volume qu'on lui a choisi) : monte tout de suite, redescend doucement.
     pub levels: HashMap<u64, f32>,
+    /// (v388) Mon micro en main (`None` : pas en main), ce que les voisins en savent déjà, et
+    /// le temps avant de le leur redire.
+    my_mic: Option<MicState>,
+    mic_said: Option<Option<MicState>>,
+    mic_in: f32,
+    /// (v388) Le micro des autres (en main), et depuis quand on n'en a pas de nouvelles.
+    mics: HashMap<u64, (MicState, f32)>,
+    /// (v388) Ceux dont la voix passe aussi par des haut-parleurs (micro allumé, haut-parleurs
+    /// près d'eux) : leurs paquets partent aussi vers `audio::pa_feed`.
+    pa: HashSet<u64>,
     /// Essais : paquets de voix reçus et déchiffrés, et de qui (depuis le début).
     #[cfg(test)]
     pub frames: usize,
@@ -309,6 +331,11 @@ impl Voice {
             talking: false,
             speaking: HashMap::new(),
             levels: HashMap::new(),
+            my_mic: None,
+            mic_said: None,
+            mic_in: 0.0,
+            mics: HashMap::new(),
+            pa: HashSet::new(),
             #[cfg(test)]
             frames: 0,
             #[cfg(test)]
@@ -386,9 +413,51 @@ impl Voice {
         }
     }
 
+    /// (v388) Mon micro (l'objet) : en main (`Some`), allumé ou non, son volume ; dit aux
+    /// voisins (voir `MIC_EVERY`).
+    pub fn set_mic(&mut self, mic: Option<MicState>) {
+        self.my_mic = mic;
+    }
+
+    /// (v388) Le micro que tient `who` (`None` : pas de micro en main, ou pas de nouvelles).
+    pub fn mic_of(&self, who: u64) -> Option<MicState> {
+        self.mics.get(&who).map(|m| m.0)
+    }
+
+    /// (v388) Ceux dont la voix passe aussi par des haut-parleurs (voir `audio::pa_feed`).
+    pub fn set_pa(&mut self, who: HashSet<u64>) {
+        self.pa = who;
+    }
+
+    /// (v388) Mon micro dit aux voisins `everyone` : quand il change (pris, posé, allumé,
+    /// éteint, son volume), et toutes les `MIC_EVERY` secondes tant que je le tiens (les
+    /// nouveaux venus l'apprennent ainsi) ; posé, une fois.
+    fn say_mic(&mut self, dt: f32, everyone: &[u64]) {
+        self.mic_in -= dt;
+        // (Jamais tenu : rien à dire.)
+        let said = self.mic_said.unwrap_or(None);
+        let changed = said != self.my_mic;
+        if !changed && (self.my_mic.is_none() || self.mic_in > 0.0) {
+            return;
+        }
+        self.mic_in = MIC_EVERY;
+        self.mic_said = Some(self.my_mic);
+        let msg = match self.my_mic {
+            Some(m) => VoiceMsg::Mic { held: true, on: m.on, step: m.step },
+            None => VoiceMsg::Mic { held: false, on: false, step: 0 },
+        };
+        self.send(everyone.to_vec(), &msg);
+    }
+
     /// À chaque image. `everyone` : tous les joueurs de la partie (clé publique) ;
     /// `listeners` : ceux qui doivent m'entendre ; `ptt` : touche Micro maintenue.
     pub fn update(&mut self, dt: f32, everyone: &[u64], listeners: &[u64], ptt: bool) {
+        // (v388) Les micros des autres : oubliés sans nouvelles ; le mien, dit aux voisins.
+        for m in self.mics.values_mut() {
+            m.1 += dt;
+        }
+        self.mics.retain(|_, m| m.1 < MIC_FORGET);
+        self.say_mic(dt, everyone);
         for t in self.speaking.values_mut() {
             *t += dt;
         }
@@ -578,6 +647,15 @@ impl Voice {
             }
             // (Déjà vérifié et changé en bonjour plus haut.)
             VoiceMsg::Signed { .. } => {}
+            // (v388) Son micro : en main ou non, allumé ou non, son volume.
+            VoiceMsg::Mic { held, on, step } => {
+                if held {
+                    let step = step.min(voice::MIC_STEPS);
+                    self.mics.insert(from, (MicState { on, step }, 0.0));
+                } else {
+                    self.mics.remove(&from);
+                }
+            }
             VoiceMsg::Key { epoch, sealed } => {
                 if let Some(k) = self.id.open(&sealed) {
                     self.theirs.insert(from, (epoch, k));
@@ -607,6 +685,10 @@ impl Voice {
                 {
                     self.frames += 1;
                     self.heard.insert(from);
+                }
+                // (v388) Sa voix passe aussi par les haut-parleurs près de lui.
+                if self.pa.contains(&from) {
+                    crate::audio::pa_feed(from, &pcm);
                 }
                 if gain > 0.0 {
                     crate::audio::voice(from, pcm, gain.min(2.0));

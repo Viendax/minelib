@@ -59,6 +59,53 @@ pub fn resolve(pack: &ResourcePack, src: &TexSrc) -> Rgba {
         TexSrc::Truss => truss(&ALUMINIUM),
         TexSrc::BlackTruss => truss(&BLACK_90),
         TexSrc::Machine(kind, face) => machine(*kind, *face),
+        TexSrc::Speaker(face) => speaker(*face),
+    }
+}
+
+/// (v388) Le haut-parleur (`TexSrc::Speaker`) : un caisson noir ; sur les côtés (`face` 1),
+/// derrière une grille, un boomer en bas (sa suspension, son cône, son cache-noyau) et un
+/// tweeter en haut ; dessus et dessous (0), le caisson et sa poignée.
+fn speaker(face: u8) -> Rgba {
+    const CASE: [u8; 3] = [24, 24, 27];
+    const EDGE: [u8; 3] = [46, 46, 52];
+    const GRILLE: [u8; 3] = [34, 35, 39];
+    const DOT: [u8; 3] = [52, 54, 60];
+    let mut data = Vec::with_capacity(16 * 16 * 4);
+    for i in 0..256usize {
+        let (x, y) = ((i % 16) as f32, (i / 16) as f32);
+        let edge = !(1.0..=14.0).contains(&x) || !(1.0..=14.0).contains(&y);
+        let mut c = if edge { EDGE } else { CASE };
+        if face == 1 && !edge {
+            // La grille, ses trous un pixel sur deux.
+            c = if (i % 16 + i / 16) % 2 == 0 { DOT } else { GRILLE };
+            let r = |cx: f32, cy: f32| ((x - cx) * (x - cx) + (y - cy) * (y - cy)).sqrt();
+            let woofer = r(7.5, 9.5);
+            let tweeter = r(7.5, 3.5);
+            if woofer < 1.3 {
+                c = [70, 72, 80];
+            } else if woofer < 3.6 {
+                c = [16, 16, 18];
+            } else if woofer < 4.6 {
+                c = [58, 60, 66];
+            } else if woofer < 5.3 {
+                c = [12, 12, 14];
+            } else if tweeter < 1.1 {
+                c = [150, 154, 164];
+            } else if tweeter < 2.0 {
+                c = [12, 12, 14];
+            }
+        } else if face == 0 && !edge && (4.0..12.0).contains(&x) && (6.0..10.0).contains(&y) {
+            // La poignée, creusée dans le caisson.
+            c = if y < 7.0 { [10, 10, 12] } else { [36, 36, 40] };
+        }
+        data.extend(c);
+        data.push(255);
+    }
+    Rgba {
+        width: 16,
+        height: 16,
+        data,
     }
 }
 
