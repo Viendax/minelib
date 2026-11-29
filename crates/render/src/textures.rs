@@ -120,10 +120,8 @@ fn machine(kind: u8, face: u8) -> Rgba {
                 }
             }
             // Dessous : quatre patins.
-            (_, 2) => {
-                if (x == 4 || x == 11) && (y == 4 || y == 11) {
-                    c = DARK;
-                }
+            (_, 2) if (x == 4 || x == 11) && (y == 4 || y == 11) => {
+                c = DARK;
             }
             _ => {}
         }

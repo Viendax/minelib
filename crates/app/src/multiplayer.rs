@@ -50,6 +50,23 @@ pub struct ServerInfo {
     pub can_wake: bool,
 }
 
+/// Le bouton pour entrer dans la partie ou le monde choisi (`None` : rien de choisi) : son
+/// texte, et si on peut cliquer dessus (un monde endormi : si l'on peut le réveiller).
+///
+/// (v381) Toujours « Rejoindre » : avant d'avoir choisi, pour un monde où il y a déjà du
+/// monde comme pour un monde endormi qu'on réveille (Viendax : « si le texte c'est Rejoindre
+/// pour un monde en multi build, mets bien Rejoindre pour que ce soit pareil quand on réveille
+/// un monde […] le texte par défaut avant de cliquer sur un monde n'est pas le même »). De la
+/// v363 à la v380, un monde endormi choisi changeait le texte en « Jouer ».
+pub fn join_button(pick: Option<&ServerInfo>) -> (&'static str, bool) {
+    let can = match pick {
+        Some(sv) if sv.asleep => sv.can_wake,
+        Some(_) => true,
+        None => false,
+    };
+    ("Rejoindre", can)
+}
+
 /// (v311) « à l'instant », « il y a 5 min », « il y a 3 h », « il y a 12 j ».
 pub fn ago(now: u64, then: u64) -> String {
     let d = now.saturating_sub(then);
@@ -350,8 +367,8 @@ pub fn list_screen(
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     // (v372) « Un double clic sur un monde, comme normalement ; endormi, il doit aussi lancer
-    // la partie » : comme le bouton (« Rejoindre », ou « Jouer » pour un monde endormi que
-    // l'on peut réveiller).
+    // la partie » : comme le bouton « Rejoindre » (un monde endormi, si l'on peut le
+    // réveiller).
     let mut double = None;
     for (row, &i) in shown.iter().take(visible).enumerate() {
         let sv = &servers[i];
@@ -401,13 +418,7 @@ pub fn list_screen(
     let half = (bw / 2.0 + 3.0) * s;
     // (v325) Un monde endormi se réveille d'ici, par son créateur ou celui qui en garde le
     // dernier état (« Ouvrir un monde » en fait un autre serveur).
-    let pick = selected.and_then(|i| servers.get(i));
-    let (label, can) = match pick {
-        // (v363) « Pas besoin d'écrire Réveiller quand on réveille un monde : Jouer. »
-        Some(sv) if sv.asleep => ("Jouer", sv.can_wake),
-        Some(_) => ("Rejoindre", true),
-        None => ("Rejoindre", false),
-    };
+    let (label, can) = join_button(selected.and_then(|i| servers.get(i)));
     let join = c.button(label, cx - half, by, bw, can);
     let label = if kind == Kind::Build {
         "Ouvrir un monde"
@@ -1745,6 +1756,33 @@ mod tests {
         sv.peak = 0;
         sv.keeper.clear();
         assert_eq!(detail(&sv, 5), "ile - endormi");
+    }
+
+    /// (v381) Le bouton pour entrer garde son texte, « Rejoindre », avant d'avoir choisi, pour
+    /// un monde où il y a du monde, pour un monde endormi qu'on réveille ; un monde endormi
+    /// ne s'ouvre que si l'on peut le réveiller.
+    #[test]
+    fn the_join_button_says_the_same_thing_for_every_world() {
+        let mut sv = ServerInfo {
+            name: "L'île".into(),
+            map: "ile".into(),
+            players: 3,
+            max_players: 0,
+            ping: 0,
+            region: "Relais".into(),
+            peak: 9,
+            active: 10_000,
+            asleep: false,
+            keeper: String::new(),
+            can_wake: false,
+        };
+        assert_eq!(join_button(None), ("Rejoindre", false));
+        assert_eq!(join_button(Some(&sv)), ("Rejoindre", true));
+        sv.asleep = true;
+        sv.players = 0;
+        assert_eq!(join_button(Some(&sv)), ("Rejoindre", false));
+        sv.can_wake = true;
+        assert_eq!(join_button(Some(&sv)), ("Rejoindre", true));
     }
 
     #[test]

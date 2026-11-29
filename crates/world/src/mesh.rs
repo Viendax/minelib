@@ -882,6 +882,83 @@ const UV_WORLD: u8 = 0;
 const UV_LOCAL: u8 = 1;
 /// Comme `UV_LOCAL`, la texture du dessus et du dessous tournée d'un quart de tour.
 const UV_TOPSWAP: u8 = 3;
+/// (v381) Comme `UV_LOCAL`, la texture des deux grandes faces d'une trappe tournée selon sa
+/// charnière (`PanelUv::mode`) ; ses tranches gardent celle tirée de la position.
+const UV_PANEL: u8 = 4;
+
+/// (v381) Sens de la texture des deux grandes faces d'une trappe (`trapdoor_uv`), depuis les
+/// coordonnées que le shader tire de la position (`block_uv`) : u et v échangés, puis v
+/// retourné.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PanelUv {
+    /// Axe des grandes faces (0 X, 1 Y, 2 Z).
+    pub axis: usize,
+    pub swap: bool,
+    pub flip_v: bool,
+}
+
+impl PanelUv {
+    fn mode(self) -> u8 {
+        UV_PANEL | (self.axis as u8) << 3 | u8::from(self.swap) << 5 | u8::from(self.flip_v) << 6
+    }
+
+    fn of_mode(mode: u8) -> Option<PanelUv> {
+        (mode & UV_PANEL != 0).then_some(PanelUv {
+            axis: usize::from(mode >> 3 & 3),
+            swap: mode & 1 << 5 != 0,
+            flip_v: mode & 1 << 6 != 0,
+        })
+    }
+
+    /// Coordonnées de texture d'un point d'une grande face, depuis celles tirées de sa
+    /// position.
+    fn apply(self, uv: [f32; 2]) -> [f32; 2] {
+        let [u, v] = if self.swap { [uv[1], uv[0]] } else { uv };
+        [u, if self.flip_v { 1.0 - v } else { v }]
+    }
+
+    /// L'inverse d'`apply`.
+    fn unapply(self, uv: [f32; 2]) -> [f32; 2] {
+        let uv = [uv[0], if self.flip_v { 1.0 - uv[1] } else { uv[1] }];
+        if self.swap {
+            [uv[1], uv[0]]
+        } else {
+            uv
+        }
+    }
+}
+
+/// (v381) « Quand j'ouvre ou je ferme une trappe en général, elle doit rester tournée dans le
+/// même sens de texture ; là elle change de sens à l'ouverture » (Viendax, 29 novembre). La
+/// texture d'une trappe était tirée de sa position, comme celle d'un bloc plein : fermée, ses
+/// fentes allaient toujours le long de X ; ouverte, à l'horizontale. Une trappe dont la
+/// charnière est le long de Z tournait donc d'un quart de tour en s'ouvrant.
+///
+/// Maintenant, pour celui qui l'ouvre (devant son bout libre, tourné vers sa charnière), la
+/// texture garde son sens : le long de la charnière, elle ne bouge pas (u, la même coordonnée
+/// du monde, ouverte comme fermée : les fentes restent parallèles à la charnière) ; et il la
+/// voit droite, le haut de la texture en haut de sa vue, fermée (vue d'en haut au sol, d'en bas
+/// au plafond) comme ouverte (de face). Ouverte, une trappe garde la texture tirée de sa
+/// position (déjà droite de face) ; fermée, celle-ci est tournée selon sa charnière. `None` :
+/// pas une trappe, ou une trappe fermée sans charnière (d'avant, ou d'une carte importée : elle
+/// se relève à l'opposé de celui qui l'ouvre), qui garde la texture tirée de sa position.
+pub fn trapdoor_uv(id: BlockId) -> Option<PanelUv> {
+    let t = crate::registry::trapdoor_of(id).filter(|t| t.closed())?;
+    // Tirée de la position, la texture du dessus et du dessous va en u le long de X, en v le
+    // long de Z (de −Z vers +Z). Charnière le long de X (côtés ±Z) : u garde X ; le long de Z
+    // (côtés ±X) : u et v échangés, u le long de Z. Puis v : au sol, il part de la charnière
+    // (en haut de la vue de celui qui ouvre) ; au plafond, du bout libre (vu d'en bas, le bout
+    // le plus loin est le plus bas dans la vue).
+    let hinge = t.hinge?;
+    // v tiré de la position vaut 0 du côté de la charnière (côtés −Z, −X) ?
+    let zero_at_hinge = matches!(hinge, 5 | 1);
+    let ceiling = t.side == 2;
+    Some(PanelUv {
+        axis: 1,
+        swap: hinge < 2,
+        flip_v: zero_at_hinge == ceiling,
+    })
+}
 
 /// Comme `emit_box_xf`, avec la texture de chaque face donnée par `tex_of`.
 #[allow(clippy::too_many_arguments)]
@@ -930,12 +1007,16 @@ fn emit_box_t(
             if local_uv != UV_WORLD {
                 // Mêmes coordonnées que le shader tire de la position d'un bloc droit.
                 let l: [f32; 3] = std::array::from_fn(|i| p[i] - cell[i]);
-                let uv = match axis(n) {
+                let mut uv = match axis(n) {
                     0 => [l[2], 1.0 - l[1]],
                     1 if local_uv == UV_TOPSWAP => [l[2], l[0]],
                     1 => [l[0], l[2]],
                     _ => [l[0], 1.0 - l[1]],
                 };
+                // (v381) Grande face d'une trappe : tournée selon sa charnière.
+                if let Some(panel) = PanelUv::of_mode(local_uv).filter(|q| q.axis == axis(n)) {
+                    uv = panel.apply(uv);
+                }
                 let q = uv.map(|t| (t.clamp(0.0, 1.99) * 128.0).round() as u32);
                 tex |= TEX_LOCAL_UV | q[0] << 16 | q[1] << 24;
             }
@@ -991,7 +1072,8 @@ fn emit_box_inside(
 
 /// Bords des trous d'un bloc fin (pavé plein sur deux axes, mince sur le troisième) : pour
 /// chaque pixel transparent de sa grande face voisin d'un pixel plein, une petite face sur
-/// toute l'épaisseur, tournée vers le trou, de la couleur de ce pixel plein.
+/// toute l'épaisseur, tournée vers le trou, de la couleur de ce pixel plein. `panel` : la
+/// texture des grandes faces tournée (trappe, `trapdoor_uv`) ; les bords suivent ses trous.
 #[allow(clippy::too_many_arguments)]
 fn emit_hole_walls(
     out: &mut MeshData,
@@ -1001,6 +1083,7 @@ fn emit_hole_walls(
     mx: [u8; 3],
     id: BlockId,
     light: [u8; 4],
+    panel: Option<PanelUv>,
 ) {
     // Axe mince : le seul qui ne fait pas tout le bloc.
     let thin: Vec<usize> = (0..3).filter(|&i| mn[i] != 0 || mx[i] != 16).collect();
@@ -1022,8 +1105,10 @@ fn emit_hole_walls(
         (0..16).contains(&u) && (0..16).contains(&v) && mask[v as usize] >> u & 1 == 1
     };
     let cell = min.map(|v| v.floor());
+    let panel = panel.filter(|p| p.axis == k);
     // Point du bloc pour (u, v) de la texture (0..1) et t le long de l'épaisseur.
     let at = |u: f32, v: f32, t: f32| -> [f32; 3] {
+        let [u, v] = panel.map_or([u, v], |p| p.unapply([u, v]));
         let l = match k {
             0 => [t, 1.0 - v, u],
             1 => [u, t, v],
@@ -1031,11 +1116,15 @@ fn emit_hole_walls(
         };
         std::array::from_fn(|i| cell[i] + l[i])
     };
-    // Faces du bloc qui vont vers +u et +v de la texture.
-    let (face_u, face_v) = match k {
-        0 => (4usize, 3usize),
-        1 => (0, 4),
-        _ => (0, 3),
+    // Face du bloc qui va du pixel (u, v) de la texture vers son voisin (u + du, v + dv).
+    let toward = |u: i32, v: i32, du: i32, dv: i32| -> usize {
+        let c = |u: i32, v: i32| at((u as f32 + 0.5) / 16.0, (v as f32 + 0.5) / 16.0, 0.0);
+        let (a, b) = (c(u, v), c(u + du, v + dv));
+        let d: [f32; 3] = std::array::from_fn(|i| b[i] - a[i]);
+        let i = (0..3)
+            .max_by(|&i, &j| d[i].abs().total_cmp(&d[j].abs()))
+            .unwrap_or(0);
+        i * 2 + usize::from(d[i] < 0.0)
     };
     let (t0, t1) = (min[k] - cell[k], max[k] - cell[k]);
     let tex = layer as u32 | TEX_SHARP | TEX_LOCAL_UV;
@@ -1053,12 +1142,7 @@ fn emit_hole_walls(
                 if !(0..16).contains(&nu) || !(0..16).contains(&nv) || solid(nu, nv) {
                     continue;
                 }
-                let face = match (du, dv) {
-                    (1, _) => face_u,
-                    (-1, _) => face_u ^ 1,
-                    (_, 1) => face_v,
-                    _ => face_v ^ 1,
-                };
+                let face = toward(u, v, du, dv);
                 // Les quatre coins : le bord du pixel, sur l'épaisseur.
                 let (u0, u1, v0, v1) = if du != 0 {
                     let e = (u + du.max(0)) as f32 * px;
@@ -2075,6 +2159,8 @@ fn mesh_block(
                                 );
                                 continue;
                             }
+                            // (v381) Trappe fermée : sa texture tournée selon sa charnière.
+                            let panel = trapdoor_uv(id);
                             // (v376) Poutre de scène : son treillis est troué de part en
                             // part ; par les trous d'une face, on voit le dedans de celle du
                             // fond.
@@ -2099,7 +2185,9 @@ fn mesh_block(
                                 0,
                                 skip,
                                 &|p| p,
-                                if pane && mx[0] - mn[0] > mx[2] - mn[2] {
+                                if let Some(p) = panel {
+                                    p.mode()
+                                } else if pane && mx[0] - mn[0] > mx[2] - mn[2] {
                                     // Vitre le long de X : la tranche (dessus, dessous)
                                     // est tournée dans son sens.
                                     UV_TOPSWAP
@@ -2116,6 +2204,7 @@ fn mesh_block(
                                     mx,
                                     id,
                                     lit,
+                                    panel,
                                 );
                             }
                         }
@@ -2790,6 +2879,166 @@ mod tests {
                 dot > 0.0,
                 "face {f} au centre {c:?} pas tournée vers le trou"
             );
+        }
+    }
+
+    /// (v381) « Quand j'ouvre ou je ferme une trappe en général, elle doit rester tournée dans
+    /// le même sens de texture » (Viendax). Pour celui qui l'ouvre (devant son bout libre,
+    /// tourné vers sa charnière) : u de la texture va le long de la charnière, du même côté,
+    /// fermée comme ouverte (les fentes restent parallèles à la charnière), et il la voit droite
+    /// (v vers le bas de sa vue) ; au sol, au plafond, pour les quatre charnières. Les bords des
+    /// trous de la face tournée sont autour de ses trous.
+    #[test]
+    fn a_trapdoor_keeps_its_texture_the_same_way_when_it_opens() {
+        let reg = crate::registry::registry();
+        let _guard = CUTOUT_TEST.lock().unwrap();
+        let alone = |id: BlockId| {
+            let mut w = World::new(0);
+            for dz in -1..=1 {
+                for dx in -1..=1 {
+                    w.insert_empty(ChunkPos { x: dx, z: dz });
+                }
+            }
+            w.set(3, 40, 3, id);
+            mesh_chunk(&w, ChunkPos { x: 0, z: 0 })
+        };
+        // Coordonnées de texture d'un sommet : les siennes, ou celles que le shader tire de
+        // sa position (`block_uv`).
+        let uv_of = |v: &Vertex| -> [f32; 2] {
+            if v.tex & TEX_LOCAL_UV != 0 {
+                return [(v.tex >> 16 & 0xFF) as f32 / 128.0, (v.tex >> 24) as f32 / 128.0];
+            }
+            let l: [f32; 3] = std::array::from_fn(|i| v.pos[i] - [3.0, 40.0, 3.0][i]);
+            match v.face() / 2 {
+                0 => [l[2], 1.0 - l[1]],
+                1 => [l[0], l[2]],
+                _ => [l[0], 1.0 - l[1]],
+            }
+        };
+        // La face `face` (sa plus grande) et le sens, dans le monde, où croissent u et v sur
+        // elle ; avec un de ses sommets et ses coordonnées.
+        let face_of = |m: &MeshData, face: u32| {
+            let q = m
+                .vertices
+                .chunks_exact(4)
+                .filter(|q| q[0].face() == face && q[0].tex & TEX_SHARP == 0)
+                .max_by(|a, b| {
+                    let area = |q: &[Vertex]| {
+                        let d = |i: usize| -> [f32; 3] {
+                            std::array::from_fn(|k| q[i].pos[k] - q[0].pos[k])
+                        };
+                        let (a, b) = (d(1), d(3));
+                        let c = [
+                            a[1] * b[2] - a[2] * b[1],
+                            a[2] * b[0] - a[0] * b[2],
+                            a[0] * b[1] - a[1] * b[0],
+                        ];
+                        c.iter().map(|x| x * x).sum::<f32>()
+                    };
+                    area(a).total_cmp(&area(b))
+                })
+                .unwrap_or_else(|| panic!("face {face}"));
+            let mut du = [0.0f32; 3];
+            let mut dv = [0.0f32; 3];
+            for a in q {
+                for b in q {
+                    let (ua, ub) = (uv_of(a), uv_of(b));
+                    let d: [f32; 3] = std::array::from_fn(|k| b.pos[k] - a.pos[k]);
+                    if (ua[1] - ub[1]).abs() < 1e-4 && (ub[0] - ua[0]).abs() > 1e-4 {
+                        du = d.map(|x| x / (ub[0] - ua[0]));
+                    }
+                    if (ua[0] - ub[0]).abs() < 1e-4 && (ub[1] - ua[1]).abs() > 1e-4 {
+                        dv = d.map(|x| x / (ub[1] - ua[1]));
+                    }
+                }
+            }
+            (du, dv, q[0].pos, uv_of(&q[0]))
+        };
+        let dot = |a: [f32; 3], b: [f32; 3]| (0..3).map(|i| a[i] * b[i]).sum::<f32>();
+        let len = |a: [f32; 3]| dot(a, a).sqrt();
+        for kind in ["trapdoor", "iron_trapdoor"] {
+            for half in [3u8, 2] {
+                for hinge in [0u8, 1, 4, 5] {
+                    let closed = reg.by_key(&format!("{kind}:{half}:{hinge}")).unwrap();
+                    let top = if half == 2 { ":top" } else { "" };
+                    let open = reg.by_key(&format!("{kind}:{hinge}{top}")).unwrap();
+                    // Vers la charnière, sa droite (le long de la charnière), vers le bas de
+                    // sa vue : fermée, au sol, vers lui ; au plafond, vers la charnière (vu
+                    // d'en bas, le plus loin est le plus bas) ; ouverte, vers le bas.
+                    let f: [f32; 3] = match hinge {
+                        0 => [1.0, 0.0, 0.0],
+                        1 => [-1.0, 0.0, 0.0],
+                        4 => [0.0, 0.0, 1.0],
+                        _ => [0.0, 0.0, -1.0],
+                    };
+                    let right = [-f[2], 0.0, f[0]];
+                    let (seen, down) = if half == 3 {
+                        (2, f.map(|x| -x))
+                    } else {
+                        (3, f)
+                    };
+                    let name = format!("{kind}:{half}:{hinge}");
+                    set_cutouts(Vec::new());
+                    let (cu, cv, _, _) = face_of(&alone(closed), seen);
+                    let facing = match hinge {
+                        0 => 1,
+                        1 => 0,
+                        4 => 5,
+                        _ => 4,
+                    };
+                    let (ou, ov, _, _) = face_of(&alone(open), facing);
+                    for (what, u, v, down) in
+                        [("fermée", cu, cv, down), ("ouverte", ou, ov, [0.0, -1.0, 0.0])]
+                    {
+                        assert!(
+                            (dot(u, right).abs() - len(u)).abs() < 1e-3 && len(u) > 0.5,
+                            "{name} {what} : u {u:?} pas le long de la charnière"
+                        );
+                        assert!(dot(v, down) > 0.5, "{name} {what} : v {v:?} à l'envers");
+                    }
+                    assert!(
+                        dot(cu, right) * dot(ou, right) > 0.0,
+                        "{name} : u retourné à l'ouverture ({cu:?} → {ou:?})"
+                    );
+                    // Un trou au pixel (5, 6) : ses bords sont autour de lui, là où la face
+                    // tournée le montre.
+                    let layer = face_tex(closed, 2) as usize;
+                    let mut masks = vec![[u16::MAX; 16]; layer + 1];
+                    masks[layer][6] &= !(1 << 5);
+                    set_cutouts(masks);
+                    let m = alone(closed);
+                    set_cutouts(Vec::new());
+                    let (du, dv, p0, uv0) = face_of(&m, seen);
+                    let (hu, hv) = (5.5 / 16.0 - uv0[0], 6.5 / 16.0 - uv0[1]);
+                    let hole: [f32; 3] = std::array::from_fn(|k| p0[k] + hu * du[k] + hv * dv[k]);
+                    let walls: Vec<_> = m
+                        .vertices
+                        .chunks_exact(4)
+                        .filter(|q| q[0].tex & TEX_SHARP != 0 && q[0].tex & TEX_LOCAL_UV != 0)
+                        .collect();
+                    assert_eq!(walls.len(), 4, "{name} : un bord par côté du trou");
+                    let mut mean = [0.0f32; 3];
+                    for q in &walls {
+                        let c: [f32; 3] =
+                            std::array::from_fn(|i| q.iter().map(|v| v.pos[i]).sum::<f32>() / 4.0);
+                        let (n, _, _) = FACES[q[0].face() as usize];
+                        let to: [f32; 3] = std::array::from_fn(|i| hole[i] - c[i]);
+                        assert!(
+                            dot(to, n.map(|x| x as f32)) > 0.0,
+                            "{name} : bord en {c:?} pas tourné vers le trou {hole:?}"
+                        );
+                        for i in 0..3 {
+                            mean[i] += c[i] / 4.0;
+                        }
+                    }
+                    for i in [0, 2] {
+                        assert!(
+                            (mean[i] - hole[i]).abs() < 1e-3,
+                            "{name} : bords autour de {mean:?}, trou en {hole:?}"
+                        );
+                    }
+                }
+            }
         }
     }
 

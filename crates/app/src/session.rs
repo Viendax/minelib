@@ -15367,11 +15367,13 @@ pub(crate) enum Hinged {
     },
     /// `side` : 2 plafond, 3 dessous (fermée), sinon côté contre lequel elle est relevée ;
     /// `hinge` : fermée, côté où elle se relève (choisi à la pose), `None` : trappe
-    /// d'avant (se relève à l'opposé du joueur).
+    /// d'avant (se relève à l'opposé du joueur) ; `top` : (v381) au plafond, ou ouverte
+    /// depuis le plafond (elle s'y referme). Voir `registry::trapdoor_of`.
     Trapdoor {
         kind: &'static str,
         side: u8,
         hinge: Option<u8>,
+        top: bool,
     },
 }
 
@@ -15388,15 +15390,15 @@ pub(crate) fn hinged(id: BlockId) -> Option<Hinged> {
             side,
         });
     }
-    let mut it = key.split(':');
-    let kind = it.next()?;
+    let kind = key.split(':').next()?;
     if kind == "trapdoor" || kind == "iron_trapdoor" {
-        let side = it.next()?.parse().ok()?;
-        let hinge = match it.next() {
-            Some(h) => Some(h.parse().ok()?),
-            None => None,
-        };
-        return Some(Hinged::Trapdoor { kind, side, hinge });
+        let t = minelib_world::registry::trapdoor_of(id)?;
+        return Some(Hinged::Trapdoor {
+            kind,
+            side: t.side,
+            hinge: t.hinge,
+            top: t.top,
+        });
     }
     None
 }
@@ -15412,7 +15414,15 @@ fn hinged_block(h: Hinged) -> Option<BlockId> {
             kind,
             side,
             hinge: Some(h),
+            ..
         } if side == 2 || side == 3 => reg.by_key(&format!("{kind}:{side}:{h}")),
+        // (v381) Ouverte depuis le plafond.
+        Hinged::Trapdoor {
+            kind,
+            side,
+            top: true,
+            ..
+        } if side != 2 && side != 3 => reg.by_key(&format!("{kind}:{side}:top")),
         Hinged::Trapdoor { kind, side, .. } => reg.by_key(&format!("{kind}:{side}")),
     }
 }
@@ -15762,22 +15772,30 @@ pub(crate) fn toggle_hinged_with(
             }
             out
         }
-        Hinged::Trapdoor { kind, side, hinge } => {
+        Hinged::Trapdoor {
+            kind,
+            side,
+            hinge,
+            top,
+        } => {
             if let Some(closed) = opened.remove(&p).filter(|&b| same_family(b, id)) {
                 return vec![(p, closed)];
             }
             let closed = side == 2 || side == 3;
             // Fermée : se relève du côté choisi à la pose (trappe d'avant : à l'opposé du
-            // joueur) ; ouverte : se rabat en dessous, en gardant ce côté.
+            // joueur) ; ouverte : se rabat là d'où elle vient (v381 : au plafond si elle en
+            // vient, même sans souvenir : monde rechargé, ouverte par un autre joueur), en
+            // gardant ce côté.
             let (new_side, new_hinge) = if closed {
                 (hinge.unwrap_or_else(|| side_toward(look)), None)
             } else {
-                (3, Some(side))
+                (if top { 2 } else { 3 }, Some(side))
             };
             match hinged_block(Hinged::Trapdoor {
                 kind,
                 side: new_side,
                 hinge: new_hinge,
+                top,
             }) {
                 Some(b) => {
                     if side == 2 || side == 3 {
@@ -15823,10 +15841,11 @@ fn hinged_placement(
                 _ if point.y - point.y.floor() > 0.5 => 2,
                 _ => 3,
             };
-            // Côté où elle se relèvera, comme dans Minecraft : contre le mur visé, sinon
-            // le bord le plus proche du joueur.
+            // Côté où elle se relèvera : contre le mur visé ; (v381) au sol ou au plafond,
+            // le bord d'en face (avant : le plus proche du joueur) : « si je pose une trappe
+            // au sol ou au plafond, elle doit s'ouvrir vers l'avant » (Viendax).
             let hinge = match hit.normal {
-                [0, _, 0] => side_toward(-look),
+                [0, _, 0] => side_toward(look),
                 [x, _, z] => side_toward(-Vec3::new(x as f32, 0.0, z as f32)),
             };
             Some(vec![(
@@ -15835,6 +15854,7 @@ fn hinged_placement(
                     kind,
                     side,
                     hinge: Some(hinge),
+                    top: side == 2,
                 })?,
             )])
         }
@@ -18300,6 +18320,102 @@ mod slab_tests {
             w.set(p[0], p[1], p[2], b);
         }
         assert_eq!(key(w.get(6, 10, 6)), "trapdoor:3:1");
+    }
+
+    /// (v381) « Si je pose une trappe au sol ou au plafond, elle doit s'ouvrir vers l'avant »
+    /// (Viendax) : sa charnière est au bord d'en face, elle se relève contre lui ; contre un
+    /// mur, toujours contre le mur. Une trappe du plafond ouverte se referme au plafond, même
+    /// quand le jeu ne se souvient plus d'où elle vient (monde rechargé, autre joueur).
+    #[test]
+    fn trapdoors_open_forward_and_close_where_they_come_from() {
+        let reg = minelib_world::registry::registry();
+        let key = |id: BlockId| id.def().key.clone();
+        let item = reg.by_key("trapdoor:3").unwrap();
+        let iron = reg.by_key("iron_trapdoor:3").unwrap();
+        let hit = |normal: [i32; 3]| Hit {
+            block: [4, 10, 4],
+            normal,
+            id: BlockId::STONE,
+            distance: 2.0,
+        };
+        let center = Vec3::new(4.5, 10.5, 4.5);
+        for (look, hinge) in [
+            (Vec3::new(0.0, -0.6, -1.0), 5u8),
+            (Vec3::new(0.0, 0.6, 1.0), 4),
+            (Vec3::new(1.0, -0.2, 0.3), 0),
+            (Vec3::new(-1.0, 0.7, -0.4), 1),
+        ] {
+            let look = look.normalize();
+            // Sur le dessus d'un bloc (au sol) et sous un bloc (au plafond).
+            for (normal, half, open) in [
+                ([0, 1, 0], 3u8, format!("trapdoor:{hinge}")),
+                ([0, -1, 0], 2, format!("trapdoor:{hinge}:top")),
+            ] {
+                let cells = hinged_placement(&hit(normal), item, look, center).unwrap();
+                assert_eq!(cells.len(), 1);
+                let (p, b) = cells[0];
+                assert_eq!(p, [4, 10 + normal[1], 4]);
+                assert_eq!(key(b), format!("trapdoor:{half}:{hinge}"), "{look:?}");
+                // Elle s'ouvre vers l'avant, d'où qu'on l'ouvre, et se referme là d'où elle
+                // vient, avec ou sans souvenir.
+                for remember in [true, false] {
+                    for opener in [look, -look, Vec3::X] {
+                        let mut w = World::new(0);
+                        w.insert_empty(ChunkPos { x: 0, z: 0 });
+                        w.set(p[0], p[1], p[2], b);
+                        let mut opened = HashMap::new();
+                        for (c, nb) in toggle_hinged(&w, &mut opened, p, opener) {
+                            w.set(c[0], c[1], c[2], nb);
+                        }
+                        let now = w.get(p[0], p[1], p[2]);
+                        assert_eq!(key(now), open);
+                        // Relevée contre le bord d'en face : sa planche de ce côté-là.
+                        let (mn, mx) = now.def().boxes()[0];
+                        let toward = match hinge {
+                            0 => mn[0] > 8,
+                            1 => mx[0] < 8,
+                            4 => mn[2] > 8,
+                            _ => mx[2] < 8,
+                        };
+                        assert!(toward, "{open} : {mn:?}..{mx:?}");
+                        if !remember {
+                            opened.clear();
+                        }
+                        for (c, nb) in toggle_hinged(&w, &mut opened, p, opener) {
+                            w.set(c[0], c[1], c[2], nb);
+                        }
+                        assert_eq!(w.get(p[0], p[1], p[2]), b, "{open} refermée");
+                    }
+                }
+            }
+            // Contre le côté d'un bloc : contre lui, quel que soit le regard.
+            let walls = [([1, 0, 0], 1u8), ([-1, 0, 0], 0), ([0, 0, 1], 5), ([0, 0, -1], 4)];
+            for (normal, wall) in walls {
+                let (nx, nz) = (normal[0] as f32, normal[2] as f32);
+                let low = Vec3::new(4.5 + nx * 0.5, 10.3, 4.5 + nz * 0.5);
+                let cells = hinged_placement(&hit(normal), iron, look, low).unwrap();
+                assert_eq!(key(cells[0].1), format!("iron_trapdoor:3:{wall}"));
+                let high = low + Vec3::Y * 0.4;
+                let cells = hinged_placement(&hit(normal), iron, look, high).unwrap();
+                assert_eq!(key(cells[0].1), format!("iron_trapdoor:2:{wall}"));
+            }
+        }
+        // Une trappe du plafond d'avant (sans charnière) se relève à l'opposé de celui qui
+        // l'ouvre, et se referme au plafond.
+        let old = reg.by_key("trapdoor:2").unwrap();
+        let mut w = World::new(0);
+        w.insert_empty(ChunkPos { x: 0, z: 0 });
+        w.set(6, 10, 6, old);
+        let mut opened = HashMap::new();
+        for (c, b) in toggle_hinged(&w, &mut opened, [6, 10, 6], -Vec3::Z) {
+            w.set(c[0], c[1], c[2], b);
+        }
+        assert_eq!(key(w.get(6, 10, 6)), "trapdoor:5:top");
+        opened.clear();
+        for (c, b) in toggle_hinged(&w, &mut opened, [6, 10, 6], Vec3::X) {
+            w.set(c[0], c[1], c[2], b);
+        }
+        assert_eq!(key(w.get(6, 10, 6)), "trapdoor:2:5");
     }
 
     #[test]

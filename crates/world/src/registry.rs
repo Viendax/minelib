@@ -2022,7 +2022,89 @@ fn build() -> Registry {
     stage_truss(&mut b);
     // (v377) Machines de soirée : après tout le reste aussi.
     party_machines(&mut b);
+    // (v381) Trappes ouvertes depuis le plafond : à la fin aussi.
+    trapdoors_from_the_ceiling(&mut b);
     b.r
+}
+
+/// (v381) Trappe ouverte rabattue depuis le plafond : `trapdoor:{côté}:top` (et
+/// `iron_trapdoor:…`), le même bloc que `trapdoor:{côté}` (même forme, même texture), qui sait
+/// qu'il se referme au plafond. Avant, une trappe du plafond ouverte se refermait au sol dès
+/// que le jeu ne se souvenait plus d'où elle venait (monde rechargé, refermée par un autre
+/// joueur).
+fn trapdoors_from_the_ceiling(b: &mut Builder) {
+    for kind in ["trapdoor", "iron_trapdoor"] {
+        for side in [0u8, 1, 4, 5] {
+            let key = format!("{kind}:{side}:top");
+            let Some(&base) = b.r.keys.get(&format!("{kind}:{side}")) else {
+                continue;
+            };
+            if b.r.keys.contains_key(&key) {
+                continue;
+            }
+            let def = b.r.defs[base as usize].clone();
+            let id = b.r.defs.len() as u16;
+            b.r.defs.push(BlockDef {
+                key: key.clone(),
+                ..def
+            });
+            b.r.keys.insert(key, id);
+        }
+    }
+}
+
+/// (v381) Une trappe : où elle est, d'où elle se relève.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Trapdoor {
+    /// Fermée : 2 au plafond, 3 au sol ; ouverte : le côté contre lequel elle est relevée
+    /// (0 +X, 1 −X, 4 +Z, 5 −Z).
+    pub side: u8,
+    /// Fermée : le côté de sa charnière, choisi à la pose (`None` : trappe d'avant ou d'une
+    /// carte importée, qui se relève à l'opposé de celui qui l'ouvre).
+    pub hinge: Option<u8>,
+    /// Ouverte : rabattue depuis le plafond (elle s'y referme) ; fermée : au plafond.
+    pub top: bool,
+}
+
+impl Trapdoor {
+    pub fn closed(self) -> bool {
+        self.side == 2 || self.side == 3
+    }
+}
+
+/// (v381) La trappe `id` (`trapdoor:{côté}`, `trapdoor:{2|3}:{charnière}`,
+/// `trapdoor:{côté}:top`, de même `iron_trapdoor:…`), `None` sinon.
+pub fn trapdoor_of(id: BlockId) -> Option<Trapdoor> {
+    static T: OnceLock<HashMap<u16, Trapdoor>> = OnceLock::new();
+    T.get_or_init(|| {
+        let mut t = HashMap::new();
+        for (i, d) in registry().defs.iter().enumerate() {
+            let mut it = d.key.split(':');
+            if !matches!(it.next(), Some("trapdoor" | "iron_trapdoor")) {
+                continue;
+            }
+            let Some(side) = it.next().and_then(|s| s.parse::<u8>().ok()) else {
+                continue;
+            };
+            let closed = side == 2 || side == 3;
+            let (hinge, top) = match it.next() {
+                None => (None, side == 2),
+                Some("top") if !closed => (None, true),
+                Some(h) if closed => match h.parse::<u8>() {
+                    Ok(h @ (0 | 1 | 4 | 5)) => (Some(h), side == 2),
+                    _ => continue,
+                },
+                Some(_) => continue,
+            };
+            if side > 5 || it.next().is_some() {
+                continue;
+            }
+            t.insert(i as u16, Trapdoor { side, hinge, top });
+        }
+        t
+    })
+    .get(&id.0)
+    .copied()
 }
 
 /// (v377) Les machines de soirée (Viendax, 28 novembre : « des projecteurs de soirée, laser,
@@ -4890,6 +4972,37 @@ mod lying_wall_tests {
             .map(|y| (5..11).filter(|x| truss_pixel(*x, y).is_none()).count())
             .sum();
         assert!(seen >= 40, "{seen} pixels vides sur une face du poteau");
+    }
+
+    /// (v381) Chaque trappe sait où elle est et d'où elle se relève ; une trappe ouverte
+    /// depuis le plafond (`…:top`) est la même que celle ouverte depuis le sol (forme,
+    /// texture, nom), ajoutée à la fin du registre, et a son remplaçant dans les reflets.
+    #[test]
+    fn trapdoors_know_where_they_close() {
+        let r = registry();
+        let of = |k: &str| trapdoor_of(r.by_key(k).unwrap_or_else(|| panic!("{k}")));
+        let t = |side, hinge, top| Some(Trapdoor { side, hinge, top });
+        for kind in ["trapdoor", "iron_trapdoor"] {
+            assert_eq!(of(&format!("{kind}:3")), t(3, None, false));
+            assert_eq!(of(&format!("{kind}:2")), t(2, None, true));
+            for side in [0u8, 1, 4, 5] {
+                assert_eq!(of(&format!("{kind}:2:{side}")), t(2, Some(side), true));
+                assert_eq!(of(&format!("{kind}:3:{side}")), t(3, Some(side), false));
+                assert_eq!(of(&format!("{kind}:{side}")), t(side, None, false));
+                let up = r.by_key(&format!("{kind}:{side}:top")).unwrap();
+                assert_eq!(trapdoor_of(up), t(side, None, true));
+                let down = r.get(r.by_key(&format!("{kind}:{side}")).unwrap());
+                let d = r.get(up);
+                assert_eq!((d.tex, d.boxes(), &d.name), (down.tex, down.boxes(), &down.name));
+                assert!(up.0 > r.by_key("lyre").unwrap().0, "à la fin du registre");
+                let stand = rt_stand_in(up);
+                assert!((stand.0 as usize) < RT_IDS);
+                assert_eq!(r.get(stand).boxes(), down.boxes());
+            }
+        }
+        for k in ["stone", "door_wood:lower:1", "lyre", "slab:stone:top"] {
+            assert_eq!(of(k), None, "{k}");
+        }
     }
 
     /// (v377) Les machines de soirée (« une machine tient dans un bloc ») : tout à la fin du

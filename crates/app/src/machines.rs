@@ -1614,7 +1614,7 @@ mod tests {
         assert!((fast - 2.0 * slow).abs() < 1e-3, "{fast}");
         // Le tempo change : la figure continue d'où elle était.
         let mut rig = Rig { found: vec![f], ..Default::default() };
-        let mut last = None;
+        let mut last: Option<f32> = None;
         for i in 0..120 {
             let bpm = if i < 60 { 100.0 } else { 140.0 };
             let music = move |_: &Found| Heard {
@@ -1624,7 +1624,7 @@ mod tests {
             rig.update(&w, cam, 1.0 / 60.0, 50.0 + i as f64 / 60.0, &music, &day, true);
             let p = rig.spin[&f.pos];
             if let Some(l) = last {
-                let step = (p - l as f32).rem_euclid(TAU);
+                let step = (p - l).rem_euclid(TAU);
                 assert!(step < 0.05, "saut de {step} à l'image {i}");
             }
             last = Some(p);
