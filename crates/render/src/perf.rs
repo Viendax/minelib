@@ -103,6 +103,8 @@ impl GpuTimes {
 #[derive(Default)]
 struct Frame {
     phases: Vec<(&'static str, Duration)>,
+    /// (v408) Parties de phases déjà mesurées (`detail`) : au journal, pas dans le total.
+    details: Vec<(&'static str, Duration)>,
     events: Vec<String>,
 }
 
@@ -168,12 +170,17 @@ thread_local! {
 pub struct Scope {
     name: &'static str,
     start: Instant,
+    detail: bool,
 }
 
 impl Drop for Scope {
     fn drop(&mut self) {
         let d = self.start.elapsed();
-        add_phase(self.name, d);
+        if self.detail {
+            add_detail(self.name, d);
+        } else {
+            add_phase(self.name, d);
+        }
     }
 }
 
@@ -181,7 +188,30 @@ pub fn scope(name: &'static str) -> Scope {
     Scope {
         name,
         start: Instant::now(),
+        detail: false,
     }
+}
+
+/// (v408) Mesure une partie d'une phase déjà mesurée (dans la portée d'un `scope`) : écrite
+/// au journal avec les phases, mais pas comptée deux fois dans le temps de l'image (sinon le
+/// temps « hors mesure », ce qui reste, serait trop petit d'autant). Son nom dit de quelle
+/// phase elle fait partie (« jeu : dont … »).
+pub fn detail(name: &'static str) -> Scope {
+    Scope {
+        name,
+        start: Instant::now(),
+        detail: true,
+    }
+}
+
+fn add_detail(name: &'static str, d: Duration) {
+    PERF.with(|p| {
+        let mut p = p.borrow_mut();
+        match p.frame.details.iter_mut().find(|(n, _)| *n == name) {
+            Some((_, t)) => *t += d,
+            None => p.frame.details.push((name, d)),
+        }
+    });
 }
 
 pub fn add_phase(name: &'static str, d: Duration) {
@@ -346,6 +376,8 @@ pub fn frame_end() {
         let other = Duration::from_secs_f32(dt).saturating_sub(measured);
         p.last_other_ms = other.as_secs_f32() * 1000.0;
         frame.phases.push(("hors mesure (fenêtre, système)", other));
+        // (v408) Les parties de phases (`detail`) : écrites avec elles, hors du total.
+        frame.phases.append(&mut frame.details);
 
         // Durée moyenne d'une image sur les ~2 dernières secondes (avant celle-ci).
         let avg = if p.recent.is_empty() { dt } else { p.recent_sum / p.recent.len() as f32 };
@@ -453,4 +485,31 @@ pub fn frame_end() {
             p.window_slow = 0;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// (v408) Une partie de phase (`detail`) est écrite au journal avec les phases, mais pas
+    /// comptée une seconde fois dans le temps de l'image : le temps « hors mesure » reste celui
+    /// passé hors des phases (une phase, elle, le réduit d'autant).
+    #[test]
+    fn a_detail_is_not_counted_twice() {
+        frame_end();
+        {
+            let _d = detail("essai : dont attente");
+            std::thread::sleep(Duration::from_millis(6));
+        }
+        frame_end();
+        assert!(last_unmeasured_ms() >= 5.0, "{} ms", last_unmeasured_ms());
+        let t = Instant::now();
+        {
+            let _p = scope("essai : attente");
+            std::thread::sleep(Duration::from_millis(6));
+        }
+        frame_end();
+        let total = t.elapsed().as_secs_f32() * 1000.0;
+        assert!(last_unmeasured_ms() < total - 5.0, "{} ms sur {total} ms", last_unmeasured_ms());
+    }
 }

@@ -212,8 +212,9 @@ fn resample(input: &[f32], from: u32, phase: &mut f64) -> Vec<f32> {
 pub fn key_of(pseudo: &str) -> u64 {
     // FNV-1a.
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in pseudo.to_ascii_lowercase().bytes() {
-        h ^= b as u64;
+    // (v408) Octet par octet, sans recopier le pseudo en minuscules (le même nombre).
+    for b in pseudo.bytes() {
+        h ^= b.to_ascii_lowercase() as u64;
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
     h

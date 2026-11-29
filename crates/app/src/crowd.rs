@@ -76,6 +76,14 @@ const RUN: f32 = 5.6;
 const HIDE_MIN: f32 = 40.0;
 /// (v226) Son nom, dit à qui le trouve.
 pub const HIDDEN_NAME: &str = "Pistache";
+/// (v408) Un PNJ mort ne laisse son corps (`corpse::Fallen`, puis son sang) qu'à cette
+/// distance du joueur au plus (blocs) ; plus loin, il repart d'ailleurs sans corps, comme
+/// avant la v299. Dans le monde de Viendax (une scène sur une colline), un à trois PNJ par
+/// seconde mouraient de leurs chutes, n'importe où dans la foule (150 blocs autour de lui) :
+/// les huit corps gardés à la fois étaient presque tous lointains, à quelques pixels, et sans
+/// cesse remplacés (ceux d'à côté, ceux des vrais joueurs aussi, chassés par eux), chacun refait
+/// à chaque image en tombant et en fondant (1,4 ms par image pour huit, plus leur sang).
+const BODY_NEAR: f32 = 64.0;
 /// (v227) Foule menée en ligne : un paquet toutes les… (s), et chaque PNJ redit au moins
 /// toutes les… (s) (pour ceux qui arrivent) ; PNJ par paquet au plus.
 pub const PACKET_EVERY: f32 = 0.05;
@@ -155,6 +163,9 @@ pub struct Crowd {
     pub fallen: Vec<(Vec3, f32, Option<std::sync::Arc<crate::skin::Skin>>, Vec3)>,
     /// (v234) PNJ partis trop loin qu'on peut encore essayer de ramener à cette image.
     respawns: usize,
+    /// (v408) Morts depuis la dernière ligne du journal, et parmi elles celles près du joueur
+    /// (`BODY_NEAR` : leur corps reste).
+    deaths: (u32, u32),
     /// (v234) Essais : recherches de sol faites (`spawn`).
     #[cfg(test)]
     tries: usize,
@@ -190,6 +201,7 @@ impl Crowd {
             changed: Vec::new(),
             fallen: Vec::new(),
             respawns: 0,
+            deaths: (0, 0),
             #[cfg(test)]
             tries: 0,
         }
@@ -258,8 +270,11 @@ impl Crowd {
         self.log_in -= dt;
         if self.log_in <= 0.0 {
             self.log_in = LOG_EVERY;
+            // (v408) Et ses morts (chutes, coups, foudre) : un corps laissé coûte.
+            let (dead, bodies) = std::mem::take(&mut self.deaths);
             log::info!(
-                "foule d'essai : {} joueurs simulés autour de toi (vers {MAX} en {RAMP_S:.0} s)",
+                "foule d'essai : {} joueurs simulés autour de toi (vers {MAX} en {RAMP_S:.0} s) ; \
+                 {dead} morts en {LOG_EVERY:.0} s, dont {bodies} près de toi (leur corps reste)",
                 self.npcs.len()
             );
         }
@@ -352,7 +367,11 @@ impl Crowd {
             return false;
         }
         self.changed.push(i as u16);
-        if self.fallen.len() < 8 {
+        // (v408) Son corps reste seulement près du joueur (`BODY_NEAR`).
+        let near = self.npcs[i].pos.distance(center) <= BODY_NEAR;
+        self.deaths.0 += 1;
+        self.deaths.1 += u32::from(near);
+        if self.fallen.len() < 8 && near {
             let n = &self.npcs[i];
             self.fallen.push((n.pos, n.yaw, n.skin.clone(), from));
         }
@@ -1313,6 +1332,26 @@ mod tests {
         let (_, found) = c.struck(&w, at + Vec3::X, Vec3::new(0.5, 11.0, 0.5), true);
         assert!(found, "trouvé par notre foudre");
         assert!(c.npcs[hidden].hidden);
+    }
+
+    /// (v408) « Je vise 200 FPS en stresstest » : un PNJ tué laisse son corps (`fallen`, pour
+    /// `corpse::Fallen`) près du joueur, à `BODY_NEAR` blocs au plus ; plus loin, il repart
+    /// d'ailleurs sans corps (avant, les huit corps gardés étaient presque tous lointains,
+    /// refaits à chaque image, et chassaient ceux d'à côté).
+    #[test]
+    fn only_deaths_near_the_player_leave_a_body() {
+        let w = flat();
+        let center = Vec3::new(0.5, 11.0, 0.5);
+        for (x, body) in [(3.5, true), (60.5, true), (70.5, false), (110.5, false)] {
+            let mut c = alone(&w, Vec3::new(x, 11.0, 0.5));
+            let eye = c.npcs[0].pos - Vec3::X * 1.5 + Vec3::Y * 1.62;
+            assert_eq!(c.hit_for(&w, 0, eye, center, NPC_HP), Hit::Killed, "x = {x}");
+            assert_eq!(c.npcs[0].hp, NPC_HP, "x = {x} : reparti avec toute sa vie");
+            assert_eq!(c.fallen.len(), usize::from(body), "x = {x}");
+            if body {
+                assert_eq!(c.fallen[0].0, Vec3::new(x, 11.0, 0.5), "son corps là où il est mort");
+            }
+        }
     }
 
     /// (v238) « Les mêmes déplacements possibles » : il saute sur une marche d'un bloc, tombe

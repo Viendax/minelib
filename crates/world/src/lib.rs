@@ -30,6 +30,38 @@ pub struct ChunkPos {
     pub z: i32,
 }
 
+/// (v408) Hachage des places de chunks (`ChunkMap`) : leurs deux coordonnées l'une derrière
+/// l'autre (64 bits, sans perte), mêlées par SplitMix64. Le hachage par défaut de Rust
+/// (SipHash, fait pour résister à des clés choisies par un attaquant) coûtait autant que le
+/// reste d'une lecture de bloc (`World::get`), et le jeu en fait des dizaines de milliers par
+/// image : 4 000 joueurs simulés qui marchent, sautent et tombent, la physique, la lumière.
+/// (Les chunks gardés sont ceux autour du joueur : pas de clés à craindre.)
+#[derive(Clone, Copy, Default)]
+pub struct ChunkHasher(u64);
+
+impl std::hash::Hasher for ChunkHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(b);
+        }
+    }
+
+    #[inline]
+    fn write_i32(&mut self, v: i32) {
+        self.0 = (self.0 << 32) | u64::from(v as u32);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        gen::splitmix64(self.0)
+    }
+}
+
+/// (v408) Table par place de chunk, au hachage rapide (`ChunkHasher`).
+pub type ChunkMap<V> =
+    std::collections::HashMap<ChunkPos, V, std::hash::BuildHasherDefault<ChunkHasher>>;
+
 impl ChunkPos {
     /// Chunk qui contient la colonne monde (`wx`, `wz`).
     pub fn containing(wx: i32, wz: i32) -> Self {

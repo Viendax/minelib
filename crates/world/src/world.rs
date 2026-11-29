@@ -4,7 +4,7 @@ use std::sync::Arc;
 use crate::flame::{CHEMICALS, WOOD_FLAME};
 use crate::gen::{generate, Generator, Terrain};
 use crate::lap::{wrap_block, wrap_chunk};
-use crate::{BlockId, Chunk, ChunkPos, CHUNK_HEIGHT, CHUNK_SIZE};
+use crate::{BlockId, Chunk, ChunkMap, ChunkPos, CHUNK_HEIGHT, CHUNK_SIZE};
 
 /// Portée de la lumière d'une torche (blocs). Doit rester < 16 : le maillage d'un
 /// chunk ne voit que ses 8 voisins.
@@ -50,7 +50,8 @@ pub struct World {
     /// (v309) Origine des coordonnées locales, en chunks (voir plus haut).
     origin: ChunkPos,
     /// Chunks chargés, à leur place locale.
-    chunks: HashMap<ChunkPos, Arc<Chunk>>,
+    /// (v408) Au hachage rapide (`ChunkMap`) : chaque lecture de bloc y cherche son chunk.
+    chunks: ChunkMap<Arc<Chunk>>,
     /// Torches posées, à leur place absolue.
     torches: HashMap<[i32; 3], Torch>,
     /// Blocs modifiés par le joueur, par chunk absolu (index local → bloc). Réappliqués à
@@ -98,7 +99,7 @@ impl World {
             seed,
             terrain: Terrain::v1(seed),
             origin: ChunkPos { x: 0, z: 0 },
-            chunks: HashMap::new(),
+            chunks: ChunkMap::default(),
             torches: HashMap::new(),
             edits: HashMap::new(),
             bases: HashMap::new(),

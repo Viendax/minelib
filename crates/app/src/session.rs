@@ -2587,6 +2587,8 @@ impl Session {
             if !self.round_running() {
                 self.fps.expire_traces();
             }
+            // (v408) Au journal à part (« jeu : dont effets, corps et sang »).
+            let dead_scope = perf::detail("jeu : dont effets, corps et sang");
             if self.game.mode != GameMode::Fps {
                 // (v372) Hors du mode FPS, ce qui est dans le monde continue (fumigènes, feu,
                 // grenades en vol, gouttes de sang) : avant, tout s'y figeait.
@@ -2651,6 +2653,7 @@ impl Session {
             } else if !self.fallen.is_empty() {
                 self.fallen.clear();
             }
+            drop(dead_scope);
             // (v272) Notre bouchée : on se plie vers le morceau visé, là où il est maintenant ;
             // au bout de `EAT_IN` secondes on le mange si notre bouche le touche, sinon rien
             // (« si la bouche se décolle avant, ça ne mange pas, dans les deux sens ») ; puis
@@ -3634,6 +3637,8 @@ impl Session {
             // (v165, essai) Foule simulée en solo, hors mode FPS. (v185) Seulement si on l'a
             // demandée (`/npc stresstest true`), et sans message à l'arrivée.
             // (v227) En construction en ligne, un OP la mène aussi pour les joueurs proches.
+            // (v408) Au journal à part (« jeu : dont foule d'essai ») : ce qu'elle coûte.
+            let crowd_scope = perf::detail("jeu : dont foule d'essai");
             let solo = self.build.is_none() && self.net.is_none();
             let lead = self.build.is_some() && self.crowd_out.is_some();
             if self.crowd_on && (solo || lead) && self.game.mode != GameMode::Fps {
@@ -3643,6 +3648,7 @@ impl Session {
                 self.crowd = None;
             }
             self.update_shared_crowds(dt);
+            drop(crowd_scope);
             // (Avec leur pose : l'anticrénelage temporel a besoin de celle de l'image
             // d'avant, voir `Walk`.)
             // (v191) Des milliers de joueurs : leur pseudo n'est plus recopié à chaque
@@ -15152,6 +15158,7 @@ impl Session {
                     flesh: bitten
                         .then(|| self.flesh.get(&o.pseudo.to_lowercase()))
                         .flatten(),
+                    npc: false,
                 }
             }));
         }
@@ -15171,6 +15178,7 @@ impl Session {
                 held: None,
                 hurt: n.hurt,
                 flesh: None,
+                npc: true,
             }));
         }
         // (v227) Les foules d'essai des autres OP, dessinées pareil.
@@ -15187,6 +15195,7 @@ impl Session {
                 held: None,
                 hurt: n.hurt,
                 flesh: None,
+                npc: true,
             }));
         }
         if !others.is_empty() {
@@ -15207,6 +15216,10 @@ impl Session {
                     .map(|(i, o)| (o.pos.distance_squared(cam), i as u32)),
             );
             order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            // (v408) Hors de cette boîte, un joueur n'est près d'aucune lumière qui fait de
+            // l'ombre (`light_shadow_score` infini) : sans les passer une à une, pour chacun des
+            // 4 000 PNJ de la foule d'essai.
+            let near_lights = shadow_light_box(&self.shadow_lights);
             for (rank, &(d2, i)) in order.iter().enumerate() {
                 // (v215) Au bout de la vue, ils disparaissent dans le brouillard comme le
                 // relief (distance hauteur comprise) : plus loin, plus rien à dessiner. Vu
@@ -15220,7 +15233,10 @@ impl Session {
                 // loin (avant, elle disparaissait dès qu'on s'éloignait un peu).
                 // (v236) Les 48 plus proches (avant : 24), triés ensuite par l'axe de vue.
                 let shadow = (rank < 48 && d2 < 48.0 * 48.0)
-                    || light_shadow_score(&self.shadow_lights, o.pos) < SHADOW_LIGHT_NEAR;
+                    || (near_lights.is_some_and(|(lo, hi)| {
+                        let body = o.pos + Vec3::Y * 0.9;
+                        body.cmpge(lo).all() && body.cmple(hi).all()
+                    }) && light_shadow_score(&self.shadow_lights, o.pos) < SHADOW_LIGHT_NEAR);
                 let w = o.walk.or_else(|| self.walks.get(o.pseudo));
                 let other = crate::player_model::Pose {
                     feet: o.pos,
@@ -15248,9 +15264,10 @@ impl Session {
                         minelib_net::poses::Held::Zeus => Held::Zeus,
                     }).or_else(|| {
                         // (v388) Son micro, dit par sa voix (`VoiceMsg::Mic` : la pose des
-                        // jeux d'avant n'a pas de place pour lui).
+                        // jeux d'avant n'a pas de place pour lui). (v408) Pas pour un PNJ.
                         self.voice
                             .as_ref()
+                            .filter(|_| !o.npc)
                             .and_then(|v| v.mic_of(crate::voice::key_of(o.pseudo)))
                             .map(|m| Held::Mic(m.on))
                     }),
@@ -15264,7 +15281,8 @@ impl Session {
                     model.extend(crate::player_model::held_model(&other, true));
                 }
                 // (v222) Sa propre lampe n'est pas cachée par lui (voir `remote_lamps`).
-                let own_lamp = self.lamp_owner(o.pseudo);
+                // (v408) Un PNJ n'en a pas.
+                let own_lamp = if o.npc { None } else { self.lamp_owner(o.pseudo) };
                 let boxes_of = |other: &crate::player_model::Pose| {
                     let mut boxes = crate::player_model::shadow_boxes(other);
                     if let Some(bit) = own_lamp {
@@ -15340,6 +15358,9 @@ impl Session {
         // lumière (ombre géante, voir `light_shadow_score`). (v236) « Fais la précision des
         // ombres normalement pour les joueurs les plus proches de moi ou de mon axe de
         // vue » : la distance compte double de côté, triple derrière (`shadow_view_score`).
+        // (v408) Au journal à part (avant : dans « hors mesure ») : pour une foule d'essai au
+        // soleil, des milliers de joueurs dont on cherche si le soleil les atteint.
+        let shadows_scope = minelib_render::perf::scope("joueurs : ombres");
         let lights = &self.shadow_lights;
         let look = view
             .inverse()
@@ -15367,8 +15388,17 @@ impl Session {
         }
         // Morceau de joueur que des blocs cachent du soleil : pas d'ombre du soleil (on ne
         // voit pas son ombre à l'abri d'un toit, d'un arbre…).
-        {
+        if self.sun[1] <= 0.0 {
+            // (v408) Soleil couché : il n'atteint personne (`sun_reaches`), sans rien chercher.
+            // Avant, les milliers de PNJ d'une foule d'essai passaient quand même un à un par
+            // la table des réponses, la nuit aussi (0,5 ms par image).
+            for b in &mut shadow_boxes {
+                (b.sunlit, b.sun_cut) = (false, None);
+            }
+            sun_casters.clear();
+        } else {
             let seen = &mut *self.sun_seen.borrow_mut();
+            seen.tick(self.sun);
             for b in &mut shadow_boxes {
                 // (v369) Et le bloc qui coupe son ombre (elle ne traverse ni mur ni sol).
                 (b.sunlit, b.sun_cut) = sun_reaches_seen(seen, &self.world, b, self.sun, true);
@@ -15385,6 +15415,7 @@ impl Session {
                 lit
             });
         }
+        drop(shadows_scope);
         // Le joueur se voit dans les miroirs (et l'eau, le métal), même à la 1re personne.
         // Avec son vrai skin (envoyé à la carte quand il change). (v256) En partie FPS : la
         // tenue de son équipe.
@@ -16538,10 +16569,35 @@ struct Scratch {
 struct SunSeen {
     sun: [f32; 3],
     since: std::time::Instant,
-    /// Par demi-bloc : le soleil l'atteint, et (v369) le bloc qui coupe son ombre (`None` :
-    /// pas encore cherché).
-    seen: HashMap<[i32; 3], (bool, Option<Option<minelib_render::SunCut>>)>,
+    /// Par demi-bloc : (v408) le numéro des réponses (`epoch`) à sa réponse, le soleil
+    /// l'atteint, et (v369) le bloc qui coupe son ombre (`None` : pas encore cherché).
+    seen: HashMap<[i32; 3], (u32, bool, Option<Option<minelib_render::SunCut>>)>,
+    /// (v408) Numéro des réponses à jour : un de plus quand le soleil a tourné ou au bout de
+    /// deux secondes. Les réponses d'avant restent, et sont recherchées au fil des images
+    /// (`budget`) : avant, tout était oublié d'un coup, et les milliers de PNJ d'une foule
+    /// d'essai au soleil étaient tous recherchés à la même image (plusieurs millisecondes),
+    /// plusieurs fois par seconde quand le soleil avance, et chaque fois que la table dépassait
+    /// 8 192 réponses.
+    epoch: u32,
+    /// (v408) Réponses d'avant qu'on peut encore rechercher à cette image (`SUN_TESTS`).
+    budget: usize,
+    /// (v408) Places jamais vues qu'on peut encore chercher à cette image pour la carte du
+    /// soleil (`SUN_NEW`).
+    fresh: usize,
 }
+
+/// (v408) Réponses d'avant (soleil tourné, deux secondes passées) recherchées par image au
+/// plus : les autres gardent la leur quelques images de plus (le soleil n'a tourné que d'un
+/// dixième de degré).
+const SUN_TESTS: usize = 128;
+/// (v408) Places jamais vues cherchées par image au plus pour la carte du soleil (une foule
+/// d'essai de 4 000 qui marche en trouve une centaine par image à 200 images par seconde, des
+/// milliers à 10 ; chacune est un rayon de 64 blocs vers le soleil, quelques microsecondes) ;
+/// au-delà, le joueur fait son ombre au soleil, comme avant la v369, jusqu'à une image
+/// suivante. Les boîtes exactes, elles, sont toujours cherchées.
+const SUN_NEW: usize = 256;
+/// (v408) Réponses gardées au plus ; au-delà, seules celles à jour restent.
+const SUN_SEEN_MAX: usize = 1 << 16;
 
 impl Default for SunSeen {
     fn default() -> Self {
@@ -16549,7 +16605,34 @@ impl Default for SunSeen {
             sun: [0.0; 3],
             since: std::time::Instant::now(),
             seen: HashMap::new(),
+            epoch: 0,
+            budget: SUN_TESTS,
+            fresh: SUN_NEW,
         }
+    }
+}
+
+impl SunSeen {
+    /// (v408) Une fois par image : soleil tourné d'un dixième de degré (v369 : le soleil du
+    /// jour avance d'autant presque à chaque image), ou deux secondes passées (un bloc a pu être
+    /// posé ou retiré) : les réponses ne sont plus à jour. Avant, c'était cherché pour chaque
+    /// joueur (une lecture de l'horloge chacun).
+    fn tick(&mut self, sun: [f32; 3]) {
+        let moved = [0, 1, 2].iter().any(|&k| (self.sun[k] - sun[k]).abs() > 2e-3);
+        if moved || self.since.elapsed().as_secs_f32() > 2.0 {
+            self.sun = sun;
+            self.since = std::time::Instant::now();
+            self.epoch = self.epoch.wrapping_add(1);
+        }
+        if self.seen.len() > SUN_SEEN_MAX {
+            let epoch = self.epoch;
+            self.seen.retain(|_, e| e.0 == epoch);
+            if self.seen.len() > SUN_SEEN_MAX / 2 {
+                self.seen.clear();
+            }
+        }
+        self.budget = SUN_TESTS;
+        self.fresh = SUN_NEW;
     }
 }
 
@@ -16566,6 +16649,17 @@ fn shadow_view_score(cam: Vec3, look: Vec3, feet: Vec3) -> f32 {
 /// (v202) Distance (blocs) en deçà de laquelle un joueur près d'une lumière fait son ombre
 /// même loin de la caméra (score de `light_shadow_score`).
 const SHADOW_LIGHT_NEAR: f32 = 48.0;
+
+/// (v408) La boîte où un corps (pieds + 0,9) peut avoir un `light_shadow_score` sous
+/// `SHADOW_LIGHT_NEAR` : autour de chaque lumière, à la plus petite de sa portée et de
+/// `SHADOW_LIGHT_NEAR / 4`. `None` : aucune lumière.
+fn shadow_light_box(lights: &[(Vec3, f32)]) -> Option<(Vec3, Vec3)> {
+    lights.iter().fold(None, |acc, &(c, r)| {
+        let reach = Vec3::splat(r.min(SHADOW_LIGHT_NEAR / 4.0).max(0.0));
+        let (lo, hi) = (c - reach, c + reach);
+        Some(acc.map_or((lo, hi), |(a, b): (Vec3, Vec3)| (a.min(lo), b.max(hi))))
+    })
+}
 
 /// (v202) Importance de l'ombre d'un joueur (pieds en `feet`) aux lumières `lights` (place,
 /// portée), comparable à une distance à la caméra : plus il est près d'une lumière, plus son
@@ -16656,8 +16750,9 @@ enum Aim {
 }
 
 /// Le soleil (direction `sun`) atteint-il le milieu de la boîte, et (v369, `cut`) quel bloc
-/// coupe son ombre ? Les réponses de `sun_reaches` et `sun_cut`, gardées par demi-bloc :
-/// oubliées quand le soleil a tourné ou au bout de deux secondes (un bloc a pu être posé).
+/// coupe son ombre ? Les réponses de `sun_reaches` et `sun_cut`, gardées par demi-bloc, et
+/// recherchées quand le soleil a tourné ou au bout de deux secondes (un bloc a pu être posé) :
+/// (v408) au fil des images, `SUN_TESTS` par image au plus (voir `SunSeen::tick`).
 /// (v369) Tourné d'un dixième de degré, plus d'un dix-millième : le soleil du jour avance
 /// d'autant presque à chaque image, tout était cherché de nouveau à chaque fois.
 fn sun_reaches_seen(
@@ -16667,21 +16762,34 @@ fn sun_reaches_seen(
     sun: [f32; 3],
     cut: bool,
 ) -> (bool, Option<minelib_render::SunCut>) {
-    let moved = [0, 1, 2].iter().any(|&k| (seen.sun[k] - sun[k]).abs() > 2e-3);
-    if moved || seen.since.elapsed().as_secs_f32() > 2.0 || seen.seen.len() > 8192 {
-        seen.sun = sun;
-        seen.since = std::time::Instant::now();
-        seen.seen.clear();
-    }
     let key = [0, 1, 2].map(|k| ((b.min[k] + b.max[k]) * 1.0).round() as i32);
-    let e = seen
-        .seen
-        .entry(key)
-        .or_insert_with(|| (sun_reaches(world, b, sun), None));
-    if cut && e.0 && e.1.is_none() {
-        e.1 = Some(sun_cut(world, b, sun));
+    let SunSeen {
+        seen: map,
+        epoch,
+        budget,
+        fresh,
+        ..
+    } = seen;
+    let e = match map.entry(key) {
+        std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+        std::collections::hash_map::Entry::Vacant(v) => {
+            // (v408) Pour la carte du soleil, au-delà de `SUN_NEW` places neuves à cette image :
+            // atteint (son ombre), sans rien garder.
+            if !cut && *fresh == 0 {
+                return (true, None);
+            }
+            *fresh = fresh.saturating_sub(1);
+            v.insert((*epoch, sun_reaches(world, b, sun), None))
+        }
+    };
+    if e.0 != *epoch && *budget > 0 {
+        *budget -= 1;
+        *e = (*epoch, sun_reaches(world, b, sun), None);
     }
-    (e.0, e.1.flatten())
+    if cut && e.1 && e.2.is_none() {
+        e.2 = Some(sun_cut(world, b, sun));
+    }
+    (e.1, e.2.flatten())
 }
 
 /// (v369) Le soleil atteint-il le milieu du corps d'un joueur aux pieds en `feet` ? Pour la
@@ -16720,6 +16828,9 @@ struct Other<'a> {
     /// (v344) Ce que L'Évidé lui a mangé (construction en ligne : les morsures publiées par le
     /// relais, refaites ici comme chez lui).
     flesh: Option<&'a crate::flesh::Flesh>,
+    /// (v408) Un PNJ de la foule d'essai : ni micro ni lampe à chercher pour lui (4 000
+    /// recherches par image, et autant de pseudos recopiés en minuscules).
+    npc: bool,
 }
 
 /// (v226) Lumière d'un PNJ qui vient de recevoir un coup (`hurt` secondes de rouge qui
@@ -19240,5 +19351,63 @@ mod fly_crouch_tests {
         // Sans Accroupi en vol, ou à pied (l'accroupi du joueur suffit) : rien.
         assert_eq!(next_fly_crouch(0.0, true, false, 0.5), 0.0);
         assert_eq!(next_fly_crouch(0.0, false, true, 0.5), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod crowd_render_tests {
+    use super::*;
+
+    /// (v408) « Je vise 200 FPS en stresstest » : pour chacun des 4 000 PNJ, la boîte des
+    /// lumières qui font de l'ombre (`shadow_light_box`) écarte d'un coup ceux qui ne sont près
+    /// d'aucune. Elle n'en écarte jamais un qui l'est (`light_shadow_score` sous
+    /// `SHADOW_LIGHT_NEAR`) : son ombre reste la même.
+    #[test]
+    fn the_light_box_never_leaves_out_a_player_near_a_light() {
+        assert!(shadow_light_box(&[]).is_none());
+        let lights = [
+            (Vec3::new(0.0, 70.0, 0.0), 20.0),
+            (Vec3::new(40.0, 65.0, -10.0), 6.0),
+            (Vec3::new(-30.0, 80.0, 25.0), 3.0),
+        ];
+        let (lo, hi) = shadow_light_box(&lights).expect("trois lumières");
+        let mut seed = 0x2545_f491_u32;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as f32 / u32::MAX as f32
+        };
+        let (mut near, mut skipped) = (0, 0);
+        for _ in 0..50_000 {
+            let feet = Vec3::new(rnd() * 120.0 - 60.0, rnd() * 40.0 + 50.0, rnd() * 120.0 - 60.0);
+            let body = feet + Vec3::Y * 0.9;
+            let inside = body.cmpge(lo).all() && body.cmple(hi).all();
+            if light_shadow_score(&lights, feet) < SHADOW_LIGHT_NEAR {
+                near += 1;
+                assert!(inside, "{feet} : près d'une lumière, hors de la boîte");
+            }
+            skipped += usize::from(!inside);
+        }
+        assert!(near > 100, "{near} joueurs près d'une lumière");
+        assert!(skipped > 35_000, "{skipped} écartés sans passer les lumières");
+    }
+
+    /// (v408) Le numéro de voix d'un pseudo (`voice::key_of`), calculé sans recopier le
+    /// pseudo en minuscules : le même qu'avant, quelle que soit la casse.
+    #[test]
+    fn a_voice_key_is_the_same_without_copying_the_name() {
+        let before = |p: &str| {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for b in p.to_ascii_lowercase().bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            h
+        };
+        for p in ["Viendax", "Pnj4012", "Élodie", "deux mots", ""] {
+            assert_eq!(crate::voice::key_of(p), before(p), "{p}");
+        }
+        assert_eq!(crate::voice::key_of("ViEnDaX"), crate::voice::key_of("viendax"));
     }
 }

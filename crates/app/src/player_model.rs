@@ -85,7 +85,12 @@ impl Pose {
 }
 
 fn srgb(c: u32) -> [f32; 3] {
-    [(c >> 16) & 255, (c >> 8) & 255, c & 255].map(|v| (v as f32 / 255.0).powf(2.2))
+    // (v408) Les 256 valeurs d'un canal calculées une fois (les mêmes) : trois `powf` par
+    // face coûtaient plus que tout le reste du maillage d'un corps (plus de 2 000 faces, refait
+    // à chaque image pendant qu'il tombe, 30 fois par seconde pendant qu'il fond).
+    static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    let t = LUT.get_or_init(|| std::array::from_fn(|v| (v as f32 / 255.0).powf(2.2)));
+    [t[((c >> 16) & 255) as usize], t[((c >> 8) & 255) as usize], t[(c & 255) as usize]]
 }
 
 const SKIN: u32 = 0xd6a684;
@@ -748,6 +753,10 @@ fn emit_flesh(
     let (lo, hi) = (Vec3::from(min), Vec3::from(max));
     let step = (hi - lo) / Vec3::new(dims[0] as f32, dims[1] as f32, dims[2] as f32);
     let lit = EntityVertex::light(light, true);
+    // (v408) L'ombrage de chaque côté, une fois par repère (le pavé, le bas du membre) et non
+    // une fois par face.
+    let shades = |m: Mat4| -> [f32; 6] { std::array::from_fn(|k| cube_shade(m, k)) };
+    let (top_shade, low_shade) = (shades(xf), below.map(shades));
     for z in 0..dims[2] {
         for y in 0..dims[1] {
             for x in 0..dims[0] {
@@ -757,7 +766,9 @@ fn emit_flesh(
                 }
                 // (v290) La moitié du bas d'un membre (sous le genou, sous le coude) suit
                 // son pli.
-                let xf = below.filter(|_| y < dims[1] / 2).unwrap_or(xf);
+                let low = below.is_some() && y < dims[1] / 2;
+                let xf = below.filter(|_| low).unwrap_or(xf);
+                let shade_of = low_shade.filter(|_| low).unwrap_or(top_shade);
                 let stripped = bare > 0.0
                     && flesh.is_hard(index, dims, c)
                     && crate::flesh::melt_draw(index, dims, c) < bare;
@@ -773,7 +784,7 @@ fn emit_flesh(
                             continue;
                         }
                     }
-                    let shade = cube_shade(xf, k);
+                    let shade = shade_of[k];
                     let color = if outside && !stripped {
                         let (mut lin, g) = cube_pixel(zone, part, tex, k, c);
                         // (v272) « Fais que du sang en coule » : sur les faces du tour, les

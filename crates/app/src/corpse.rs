@@ -347,13 +347,21 @@ pub struct Fallen {
     mesh: Vec<minelib_render::EntityVertex>,
     lit: [f32; 3],
     dirty: bool,
+    /// (v408) Temps depuis le dernier pas de la fonte (voir `MELT_EVERY`).
+    melt_wait: f32,
 }
 
 pub const BONES_S: f32 = 300.0;
 const BLOOD_WAIT: f32 = 1.6;
 const BLOOD_S: f32 = 6.0;
-/// Au plus tant de gouttes par image pendant que la chair fond.
+/// Au plus tant de gouttes par pas de la fonte (`MELT_EVERY`) pendant que la chair fond.
 const BLOOD_DROPS: usize = 6;
+/// (v408) La chair fond par pas de 1/30 s au plus, pas à chaque image : chaque pas refait le
+/// maillage du corps (plus de 10 000 sommets) et l'envoie à la carte graphique. À
+/// 100 images par seconde et plus, avec des PNJ qui meurent sans cesse dans la foule d'essai,
+/// huit corps qui fondent coûtaient 1,4 ms par image. Les mêmes cubes partent, aux mêmes
+/// moments à 1/30 s près, avec autant de gouttes (moins de `BLOOD_DROPS` cubes par pas).
+const MELT_EVERY: f32 = 1.0 / 30.0;
 
 impl Fallen {
     /// Le corps dans la posture `stance` (voir `Ragdoll::new`), avec ce qu'il lui reste de
@@ -379,6 +387,7 @@ impl Fallen {
             mesh: Vec::new(),
             lit: [-1.0; 3],
             dirty: true,
+            melt_wait: MELT_EVERY,
         }
     }
 
@@ -392,6 +401,13 @@ impl Fallen {
         let mut drops = Vec::new();
         if self.melt < BLOOD_S && (self.age >= BLOOD_WAIT || self.rag.still()) {
             self.melt += dt;
+            // (v408) Un pas de la fonte par `MELT_EVERY` au plus (le dernier, à la fin, quoi
+            // qu'il arrive).
+            self.melt_wait += dt;
+            if self.melt_wait + 1e-4 < MELT_EVERY && self.melt < BLOOD_S {
+                return drops;
+            }
+            self.melt_wait = 0.0;
             let dims = crate::player_model::flesh_grids();
             let gone = self.flesh.melt(false, (self.melt / BLOOD_S).min(1.0), &dims);
             // (Ses os se montrent au même rythme, et tous à la fin.)
@@ -594,6 +610,41 @@ mod tests {
         assert!(!f.done());
         f.update(&w, BONES_S);
         assert!(f.done());
+    }
+
+    /// (v408) « Je vise 200 FPS en stresstest » : à 240 images par seconde, la chair fond par
+    /// pas de 1/30 s (`MELT_EVERY`). Le corps posé n'est refait qu'à ces pas (180 au plus pour
+    /// ses 6 s de fonte, et non 1 440) ; il saigne autant qu'à 30 images par seconde et il lui
+    /// reste les mêmes os.
+    #[test]
+    fn a_melting_body_is_rebuilt_thirty_times_a_second_at_most() {
+        let w = flat();
+        let run = |fps: f32| {
+            let s = standing(Vec3::new(4.5, 11.0, 4.5));
+            let flesh = crate::flesh::Flesh::of(crate::flesh::Hard::Bones);
+            let mut f = Fallen::new(&s, Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), 9, flesh, None, 5);
+            f.refresh([1.0; 3]);
+            let dt = 1.0 / fps;
+            let (mut drops, mut rebuilt, mut t) = (0, 0, 0.0);
+            while t < 10.0 {
+                drops += f.update(&w, dt).len();
+                let before = f.lot().2;
+                f.refresh([1.0; 3]);
+                if f.rag.still() && f.lot().2 != before {
+                    rebuilt += 1;
+                }
+                t += dt;
+            }
+            (drops, rebuilt, f.lot().1.len())
+        };
+        let (drops_30, rebuilt_30, bones_30) = run(30.0);
+        let (drops_240, rebuilt_240, bones_240) = run(240.0);
+        assert_eq!(bones_240, bones_30, "les mêmes os");
+        assert!(rebuilt_30 <= 6 * 30 + 2, "{rebuilt_30} maillages refaits pendant la fonte");
+        assert!(rebuilt_240 <= 6 * 30 + 2, "{rebuilt_240} maillages refaits pendant la fonte");
+        assert!(drops_30 > 150, "{drops_30} gouttes");
+        let diff = (drops_240 as f32 - drops_30 as f32).abs() / drops_30 as f32;
+        assert!(diff < 0.05, "{drops_240} gouttes à 240 images par seconde, {drops_30} à 30");
     }
 
     /// (v370) Sous les 18 ans, le corps s'en va dès qu'il a fini de tomber (`settled`), avant
