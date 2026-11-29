@@ -34,8 +34,10 @@
 //! (`Sound::idle`). Sans vidéo qui joue à portée (pas d'écran, pause, publicité) : arrêtées
 //! (v387).
 //!
-//! **Les couleurs automatiques** (`palette_of`) : les teintes vives de l'image de l'écran,
-//! la plus présente et sa complémentaire la mieux représentée, une troisième si elle compte.
+//! **Les couleurs automatiques** (`VideoColors`, v397) : les deux couleurs les plus présentes
+//! de la vidéo, voire une troisième, prises seulement dans l'image de la vidéo (la page dit
+//! où elle est), regroupées comme l'œil les voit (Oklab), relevées cinq fois par seconde ;
+//! jamais une couleur qui n'y est pas (avant : la complémentaire de la première).
 //!
 //! Les ordres de grandeur (pan 540°, tilt 270°, vitesses de la tête, faisceau de 4°, éclats
 //! jusqu'à une dizaine par seconde) sont ceux des machines du commerce, tels que les décrivent
@@ -275,9 +277,10 @@ pub struct Palette {
     pub count: usize,
 }
 
-/// Sans vidéo : un bleu et son ambre complémentaire.
+/// Sans couleurs de vidéo (pas encore regardée, pas d'écran, une vidéo en noir et blanc) : du
+/// blanc. (v398) Avant : un bleu et son ambre, des couleurs qui n'étaient pas dans la vidéo.
 pub const DEFAULT_PALETTE: Palette = Palette {
-    colors: [[0.12, 0.3, 1.0], [1.0, 0.6, 0.08], [1.0, 0.1, 0.85]],
+    colors: [WHITE; 3],
     count: 2,
 };
 
@@ -307,97 +310,301 @@ pub fn rgb_of(h: f32, s: f32, v: f32) -> [f32; 3] {
     [f(5.0), f(3.0), f(1.0)]
 }
 
-/// Nombre de cases du tour des teintes (15° chacune).
-const HUES: usize = 24;
+/// (v398) Les couleurs automatiques sont relevées cinq fois par seconde (deux avant) : « peut-
+/// être que ça ne regarde pas assez régulièrement si ces couleurs ont changé ».
+pub const LOOK_EVERY: f32 = 0.2;
 
-/// « Les deux couleurs complémentaires qui ressortent principalement de la vidéo en cours de
-/// lecture, voire une troisième couleur si besoin » : les teintes vives de l'image `pixels`
-/// (BGRA, `w` × `h`), relevées sur une grille de points. La première est la teinte la plus
-/// présente (pondérée par sa vivacité : le gris, le noir et le blanc ne comptent pas) ; la
-/// deuxième, la teinte assez éloignée d'elle la mieux représentée, d'autant mieux notée
-/// qu'elle est près de sa complémentaire ; s'il n'y en a pas (une image d'une seule couleur),
-/// sa complémentaire exacte. La troisième, une autre teinte éloignée des deux, si elle compte
-/// pour un cinquième de la première. `None` : une image sans couleur (ou trop sombre).
-pub fn palette_of(pixels: &[u8], w: u32, h: u32) -> Option<Palette> {
+/// Le blanc des machines quand on ne connaît pas (encore) les couleurs de la vidéo, ou quand
+/// elle est en noir et blanc.
+pub const WHITE: [f32; 3] = [1.0, 1.0, 1.0];
+
+/// Points relevés dans une image (48 × 27 sur une vidéo 16:9 : assez pour ses couleurs
+/// principales, un dixième de milliseconde).
+const SAMPLES: usize = 1296;
+/// Couleurs cherchées dans une image, avant d'en garder deux ou trois.
+const PATCHES: usize = 8;
+/// Bandes du haut et du bas de la vidéo laissées de côté : titre, boutons, barre de lecture
+/// rouge du lecteur, sous-titres.
+const TRIM_TOP: f32 = 0.08;
+const TRIM_BOTTOM: f32 = 0.14;
+/// Deux lumières plus proches que ça (écart dans Oklab) n'en font qu'une…
+const SAME: f32 = 0.05;
+/// … deux couleurs « différentes » de la vidéo sont au moins à ça l'une de l'autre…
+const DISTINCT: f32 = 0.09;
+/// … et, à défaut, une deuxième couleur est au moins une nuance de la première.
+const NUANCE: f32 = 0.035;
+/// La deuxième couleur pèse au moins tant de la première ; la troisième, tant.
+const SECOND_SHARE: f32 = 0.06;
+const THIRD_SHARE: f32 = 0.22;
+/// Une couleur déjà là à l'image d'avant compte d'autant plus : elle ne cède sa place qu'à
+/// une autre nettement plus présente (pas de va-et-vient entre deux couleurs voisines).
+const STICK: f32 = 1.3;
+/// Une couleur qui a moins changé que ça d'un regard à l'autre glisse vers la nouvelle (de
+/// moitié à chaque regard) ; au-delà (un changement de plan), elle change d'un coup.
+const JUMP: f32 = 0.1;
+/// Une image en noir et blanc depuis tant de secondes : les machines passent au blanc.
+const GREY_AFTER: f32 = 1.0;
+
+/// sRGB (0 … 255) vers linéaire.
+fn linear_lut() -> &'static [f32; 256] {
+    static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| std::array::from_fn(|i| to_linear(i as f32 / 255.0)))
+}
+
+fn to_linear(v: f32) -> f32 {
+    let v = v.clamp(0.0, 1.0);
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Oklab (clarté, vert-rouge, bleu-jaune) d'une couleur linéaire : un espace où les écarts
+/// sont ceux que voit l'œil (Björn Ottosson, 2020).
+fn oklab(c: [f32; 3]) -> [f32; 3] {
+    let l = (0.412_221_5 * c[0] + 0.536_332_5 * c[1] + 0.051_446 * c[2]).cbrt();
+    let m = (0.211_903_5 * c[0] + 0.680_699_5 * c[1] + 0.107_397 * c[2]).cbrt();
+    let s = (0.088_302_5 * c[0] + 0.281_718_8 * c[1] + 0.629_978_7 * c[2]).cbrt();
+    [
+        0.210_454_3 * l + 0.793_617_8 * m - 0.004_072_05 * s,
+        1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s,
+        0.025_904 * l + 0.782_771_8 * m - 0.808_675_8 * s,
+    ]
+}
+
+/// La couleur sRGB (0 … 1) d'un point d'Oklab, ramenée dans les couleurs d'un écran.
+fn srgb_of_lab(o: [f32; 3]) -> [f32; 3] {
+    let l = o[0] + 0.396_337_8 * o[1] + 0.215_803_8 * o[2];
+    let m = o[0] - 0.105_561_35 * o[1] - 0.063_854_17 * o[2];
+    let s = o[0] - 0.089_484_18 * o[1] - 1.291_485_5 * o[2];
+    let (l, m, s) = (l * l * l, m * m * m, s * s * s);
+    [
+        4.076_741_7 * l - 3.307_711_6 * m + 0.230_969_9 * s,
+        -1.268_438 * l + 2.609_757_4 * m - 0.341_319_4 * s,
+        -0.004_196_086 * l - 0.703_418_6 * m + 1.707_614_7 * s,
+    ]
+    .map(|v| {
+        let v = v.clamp(0.0, 1.0);
+        if v <= 0.003_130_8 {
+            12.92 * v
+        } else {
+            1.055 * v.powf(1.0 / 2.4) - 0.055
+        }
+    })
+}
+
+/// L'écart de deux couleurs sRGB (0 … 1) tel que l'œil le voit (distance dans Oklab).
+fn gap(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let (a, b) = (oklab(a.map(to_linear)), oklab(b.map(to_linear)));
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+}
+
+/// L'écart pour regrouper les couleurs d'une image : la clarté y compte deux fois moins que
+/// la teinte et la vivacité (une lumière a toujours toute sa clarté).
+fn spread(a: [f32; 3], b: [f32; 3]) -> f32 {
+    0.25 * (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)
+}
+
+fn smoothstep(lo: f32, hi: f32, x: f32) -> f32 {
+    let t = ((x - lo) / (hi - lo)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// La lumière d'une couleur de la vidéo : sa teinte, sa vivacité un peu relevée (une lumière
+/// pâle paraît blanche), à pleine valeur.
+fn light_of(lab: [f32; 3]) -> [f32; 3] {
+    let [h, s, _] = hsv(srgb_of_lab(lab));
+    rgb_of(h, 1.0 - (1.0 - s).powf(1.6), 1.0)
+}
+
+/// Une couleur de la vidéo : la moyenne de ses points dans Oklab, et son poids (sa place dans
+/// l'image, sa vivacité).
+#[derive(Clone, Copy, Debug)]
+struct Patch {
+    lab: [f32; 3],
+    weight: f32,
+}
+
+/// Ce qu'on tire d'une image (`picture`).
+#[derive(Debug)]
+struct Picture {
+    /// Ses couleurs, de la plus présente à la moins présente ; vide : pas de couleur.
+    patches: Vec<Patch>,
+    /// Sans couleur, du gris clair ou du blanc en quantité : une image en noir et blanc (pas
+    /// un fondu au noir).
+    grey: bool,
+}
+
+/// (v398) Ce que montre la vidéo de l'image `pixels` (BGRA, `w` × `h`) : dans son rectangle
+/// `video` (gauche, haut, droite, bas, de 0 à 1 ; toute l'image sans lui), moins les bandes
+/// du haut et du bas (`TRIM_TOP`, `TRIM_BOTTOM`), une grille de points. Chacun pèse selon sa
+/// vivacité, d'autant plus qu'elle ressort ; le gris, le noir et le blanc ne pèsent rien. Ils
+/// sont regroupés en `PATCHES` couleurs au plus (k-moyennes dans Oklab, en partant de celles
+/// de l'image d'avant, `seeds`). `None` : pas de vidéo à voir (hors de la page, minuscule).
+fn picture(pixels: &[u8], w: u32, h: u32, video: Option<[f32; 4]>, seeds: &[[f32; 3]]) -> Option<Picture> {
     let (w, h) = (w as usize, h as usize);
     if w == 0 || h == 0 || pixels.len() < w * h * 4 {
         return None;
     }
-    let (nx, ny) = (64.min(w), 36.min(h));
-    let mut bins = [0.0f32; HUES];
-    let mut sat = [0.0f32; HUES];
-    let mut total = 0.0;
-    for j in 0..ny {
-        for i in 0..nx {
-            let (x, y) = ((i * w + w / 2) / nx, (j * h + h / 2) / ny);
-            let p = &pixels[(y.min(h - 1) * w + x.min(w - 1)) * 4..][..4];
-            let c = [p[2], p[1], p[0]].map(|v| f32::from(v) / 255.0);
-            let [hue, s, v] = hsv(c);
-            if s < 0.2 || v < 0.15 {
-                continue;
-            }
-            let weight = s * s * v;
-            let b = ((hue * HUES as f32) as usize).min(HUES - 1);
-            bins[b] += weight;
-            sat[b] += weight * s;
-            total += weight;
-        }
-    }
-    // Presque rien de coloré (moins de 1 % de l'image en couleur vive).
-    if total < 0.01 * (nx * ny) as f32 {
+    let [x0, y0, x1, y1] = video.unwrap_or([0.0, 0.0, 1.0, 1.0]).map(|v| v.clamp(0.0, 1.0));
+    let (x0, x1, y0, y1) = (x0 * w as f32, x1 * w as f32, y0 * h as f32, y1 * h as f32);
+    if x1 - x0 < 8.0 || y1 - y0 < 8.0 {
         return None;
     }
-    // Lissé d'une case de part et d'autre (une teinte à cheval sur deux cases).
-    let smooth: Vec<f32> = (0..HUES)
-        .map(|b| 0.5 * bins[b] + 0.25 * (bins[(b + 1) % HUES] + bins[(b + HUES - 1) % HUES]))
+    let (y0, y1) = (y0 + TRIM_TOP * (y1 - y0), y1 - TRIM_BOTTOM * (y1 - y0));
+    let (cw, ch) = (x1 - x0, y1 - y0);
+    let nx = ((SAMPLES as f32 * cw / ch).sqrt().round() as usize).clamp(8, 128);
+    let ny = (SAMPLES / nx).clamp(8, 128);
+    let lut = linear_lut();
+    let mut points: Vec<([f32; 3], f32)> = Vec::with_capacity(nx * ny);
+    let (mut colored, mut grey) = (0.0f32, 0usize);
+    for j in 0..ny {
+        for i in 0..nx {
+            let x = ((x0 + (i as f32 + 0.5) * cw / nx as f32) as usize).min(w - 1);
+            let y = ((y0 + (j as f32 + 0.5) * ch / ny as f32) as usize).min(h - 1);
+            let p = &pixels[(y * w + x) * 4..][..4];
+            let lab = oklab([lut[usize::from(p[2])], lut[usize::from(p[1])], lut[usize::from(p[0])]]);
+            let chroma = lab[1].hypot(lab[2]);
+            if chroma < 0.035 && lab[0] > 0.45 {
+                grey += 1;
+            }
+            let weight = smoothstep(0.035, 0.09, chroma) * smoothstep(0.12, 0.28, lab[0]);
+            if weight > 0.0 {
+                colored += weight;
+                points.push((lab, weight * (0.4 + chroma / 0.08)));
+            }
+        }
+    }
+    let n = (nx * ny) as f32;
+    // Presque rien de coloré (moins de 2 % de la vidéo en couleur franche).
+    if colored < 0.02 * n {
+        return Some(Picture {
+            patches: Vec::new(),
+            grey: grey as f32 > 0.15 * n,
+        });
+    }
+    Some(Picture {
+        patches: cluster(&points, seeds),
+        grey: false,
+    })
+}
+
+/// Les k-moyennes pondérées de `points` : en partant de `seeds` (les couleurs de l'image
+/// d'avant : une image qui ne change pas garde les mêmes), puis des points les plus lourds et
+/// les plus loin des couleurs déjà prises (k-means++ sans hasard : la même image donne les
+/// mêmes couleurs). Les groupes, du plus lourd au plus léger.
+fn cluster(points: &[([f32; 3], f32)], seeds: &[[f32; 3]]) -> Vec<Patch> {
+    // Celles d'avant qui sont encore dans l'image (un changement de plan les laisse de côté).
+    let mut centers: Vec<[f32; 3]> = seeds
+        .iter()
+        .filter(|c| points.iter().any(|p| spread(p.0, **c) < 0.01))
+        .take(PATCHES)
+        .copied()
         .collect();
-    let apart = |a: usize, b: usize| {
-        let d = a.abs_diff(b);
-        d.min(HUES - d)
+    let mut near = vec![f32::MAX; points.len()];
+    let closer = |near: &mut [f32], c: [f32; 3]| {
+        for (d, p) in near.iter_mut().zip(points) {
+            *d = d.min(spread(p.0, c));
+        }
     };
-    let best = |score: &dyn Fn(usize) -> f32| {
-        (0..HUES)
-            .map(|b| (b, score(b)))
+    for c in &centers {
+        closer(&mut near, *c);
+    }
+    while centers.len() < PATCHES {
+        let pick = near
+            .iter()
+            .zip(points)
+            .map(|(d, p)| if centers.is_empty() { p.1 } else { d * p.1 })
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(&b.1));
+        let Some((i, _)) = pick.filter(|p| p.1 > 1e-9) else {
+            break;
+        };
+        centers.push(points[i].0);
+        closer(&mut near, points[i].0);
+    }
+    let mut sums = vec![([0.0f32; 3], 0.0f32); centers.len()];
+    for _ in 0..8 {
+        sums.fill(([0.0; 3], 0.0));
+        for (lab, w) in points {
+            let (mut k, mut best) = (0, f32::MAX);
+            for (c, center) in centers.iter().enumerate() {
+                let d = spread(*lab, *center);
+                if d < best {
+                    (k, best) = (c, d);
+                }
+            }
+            for (s, v) in sums[k].0.iter_mut().zip(lab) {
+                *s += v * w;
+            }
+            sums[k].1 += w;
+        }
+        let mut moved = false;
+        for (c, s) in centers.iter_mut().zip(&sums) {
+            if s.1 > 0.0 {
+                let mean = s.0.map(|v| v / s.1);
+                moved |= spread(mean, *c) > 1e-9;
+                *c = mean;
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+    let mut patches: Vec<Patch> = centers
+        .iter()
+        .zip(&sums)
+        .filter(|(_, s)| s.1 > 0.0)
+        .map(|(c, s)| Patch { lab: *c, weight: s.1 })
+        .collect();
+    patches.sort_by(|a, b| b.weight.total_cmp(&a.weight));
+    patches
+}
+
+/// « Les deux couleurs principales de la vidéo », voire une troisième : d'après ses couleurs
+/// `patches` (les plus lourdes d'abord), en lumières. La première, la plus présente ; la
+/// deuxième, la plus présente de celles qui en sont bien différentes, sinon une nuance d'elle,
+/// sinon elle-même (une image d'une seule couleur) : (v398) jamais une couleur qui n'est pas
+/// dans l'image (avant, une complémentaire : du jaune sur une image toute bleue) ; la
+/// troisième, une autre bien différente des deux, si elle compte. Les couleurs d'avant
+/// (`before`) comptent un peu plus (`STICK`).
+fn choose(patches: &[Patch], before: Option<&Palette>) -> Option<Palette> {
+    /// Une lumière et son poids.
+    type Light = ([f32; 3], f32);
+    // En lumières : deux trop proches n'en font qu'une (leurs poids s'ajoutent).
+    let mut lights: Vec<Light> = Vec::new();
+    for p in patches {
+        let l = light_of(p.lab);
+        match lights.iter_mut().find(|(c, _)| gap(*c, l) < SAME) {
+            Some(m) => m.1 += p.weight,
+            None => lights.push((l, p.weight)),
+        }
+    }
+    let lights: Vec<Light> = lights
+        .into_iter()
+        .map(|(c, w)| {
+            let kept = before.is_some_and(|b| b.colors[..b.count].iter().any(|x| gap(*x, c) < 1.4 * SAME));
+            (c, if kept { w * STICK } else { w })
+        })
+        .collect();
+    let best = |ok: &dyn Fn(&Light) -> bool| {
+        lights
+            .iter()
+            .filter(|l| ok(l))
             .max_by(|a, b| a.1.total_cmp(&b.1))
-            .filter(|b| b.1 > 0.0)
-            .map(|b| b.0)
+            .copied()
     };
-    // La teinte exacte autour d'une case : la moyenne pondérée de la case et de ses voisines.
-    let hue_at = |b: usize| {
-        let (mut sum, mut at) = (0.0, 0.0);
-        for k in [-1i32, 0, 1] {
-            let i = (b as i32 + k).rem_euclid(HUES as i32) as usize;
-            sum += bins[i];
-            at += bins[i] * (b as f32 + k as f32 + 0.5);
-        }
-        (at / sum.max(1e-6) / HUES as f32).rem_euclid(1.0)
-    };
-    let vivid = |b: usize| (sat[b] / bins[b].max(1e-6)).max(0.85);
-    let first = best(&|b| smooth[b])?;
-    let second = best(&|b| {
-        let d = apart(b, first);
-        if d < 4 || smooth[b] < 0.08 * smooth[first] {
-            0.0
-        } else {
-            smooth[b] * (0.4 + 0.6 * d as f32 / (HUES / 2) as f32)
-        }
-    });
-    let c1 = rgb_of(hue_at(first), vivid(first), 1.0);
-    let (c2, second) = match second {
-        Some(b) => (rgb_of(hue_at(b), vivid(b), 1.0), b),
-        // Une seule couleur dans l'image : sa complémentaire.
-        None => (rgb_of(hue_at(first) + 0.5, vivid(first), 1.0), (first + HUES / 2) % HUES),
-    };
-    let third = best(&|b| {
-        if apart(b, first) < 3 || apart(b, second) < 3 || smooth[b] < 0.2 * smooth[first] {
-            0.0
-        } else {
-            smooth[b]
-        }
+    let (c1, w1) = best(&|_| true)?;
+    let second = best(&|(c, w)| gap(*c, c1) >= DISTINCT && *w >= SECOND_SHARE * w1)
+        .or_else(|| best(&|(c, w)| gap(*c, c1) >= NUANCE && *w >= SECOND_SHARE * w1));
+    let c2 = second.map_or(c1, |l| l.0);
+    let third = second.and_then(|_| {
+        best(&|(c, w)| gap(*c, c1) >= DISTINCT && gap(*c, c2) >= DISTINCT && *w >= THIRD_SHARE * w1)
     });
     Some(match third {
-        Some(b) => Palette {
-            colors: [c1, c2, rgb_of(hue_at(b), vivid(b), 1.0)],
+        Some((c3, _)) => Palette {
+            colors: [c1, c2, c3],
             count: 3,
         },
         None => Palette {
@@ -405,6 +612,91 @@ pub fn palette_of(pixels: &[u8], w: u32, h: u32) -> Option<Palette> {
             count: 2,
         },
     })
+}
+
+/// Les couleurs `new` dans l'ordre des anciennes `old` (une lyre ne change pas de couleur
+/// parce que deux couleurs ont échangé leur rang) ; celles qui ont peu changé (moins de
+/// `JUMP`) glissent vers les nouvelles, les autres changent d'un coup.
+fn follow(old: Palette, new: Palette) -> Palette {
+    const ORDERS: [[usize; 3]; 6] = [[0, 1, 2], [1, 0, 2], [0, 2, 1], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+    let orders = if new.count == 3 { &ORDERS[..] } else { &ORDERS[..2] };
+    let shared = old.count.min(new.count);
+    let cost = |o: &[usize; 3]| (0..shared).map(|i| gap(old.colors[i], new.colors[o[i]])).sum::<f32>();
+    let order = orders
+        .iter()
+        .min_by(|a, b| cost(a).total_cmp(&cost(b)))
+        .copied()
+        .unwrap_or([0, 1, 2]);
+    let mut colors = order.map(|i| new.colors[i]);
+    for (c, was) in colors.iter_mut().zip(old.colors).take(shared) {
+        if gap(was, *c) < JUMP {
+            let mid = [0, 1, 2].map(|k| 0.5 * (was[k] + c[k]));
+            let top = mid[0].max(mid[1]).max(mid[2]).max(1e-6);
+            *c = mid.map(|v| v / top);
+        }
+    }
+    if new.count < 3 {
+        colors[2] = colors[0];
+    }
+    Palette {
+        colors,
+        count: new.count,
+    }
+}
+
+/// (v398) Les couleurs automatiques d'un écran, au fil de sa vidéo (`look` à chaque nouvelle
+/// image de sa page, `LOOK_EVERY`).
+#[derive(Clone, Debug, Default)]
+pub struct VideoColors {
+    /// La dernière image regardée (son numéro).
+    seen: Option<u64>,
+    /// Les couleurs trouvées dans l'image d'avant (le départ de la suivante).
+    seeds: Vec<[f32; 3]>,
+    /// Depuis combien de temps l'image est en noir et blanc (secondes).
+    grey_for: f32,
+    palette: Option<Palette>,
+}
+
+impl VideoColors {
+    /// Les couleurs du moment ; `None` : pas encore vues.
+    pub fn palette(&self) -> Option<Palette> {
+        self.palette
+    }
+
+    /// Regarde la nouvelle image `pixels` (BGRA, `w` × `h`, numéro `version`) de la page,
+    /// sa vidéo dans le rectangle `video` (de 0 à 1 ; `None` : toute la page) ; `dt` : le temps
+    /// depuis le dernier regard. Une image noire (un fondu) garde les couleurs d'avant ; une
+    /// image en noir et blanc donne du blanc après `GREY_AFTER`.
+    pub fn look(&mut self, version: u64, pixels: &[u8], (w, h): (u32, u32), video: Option<[f32; 4]>, dt: f32) {
+        if self.seen == Some(version) {
+            return;
+        }
+        self.seen = Some(version);
+        let Some(seen) = picture(pixels, w, h, video, &self.seeds) else {
+            return;
+        };
+        if seen.patches.is_empty() {
+            self.grey_for = if seen.grey { self.grey_for + dt } else { 0.0 };
+            if self.grey_for >= GREY_AFTER - 1e-4 {
+                self.palette = Some(DEFAULT_PALETTE);
+            }
+            return;
+        }
+        self.grey_for = 0.0;
+        self.seeds = seen.patches.iter().map(|p| p.lab).collect();
+        if let Some(new) = choose(&seen.patches, self.palette.as_ref()) {
+            self.palette = Some(match self.palette {
+                Some(old) => follow(old, new),
+                None => new,
+            });
+        }
+    }
+}
+
+/// Les couleurs d'une seule image, sans ce qui précède (pour les essais).
+#[cfg(test)]
+fn palette_of(pixels: &[u8], w: u32, h: u32) -> Option<Palette> {
+    choose(&picture(pixels, w, h, None, &[])?.patches, None)
 }
 
 /// Les couleurs d'une machine à cet instant (sRGB) et combien elle en a : sa couleur fixe ;
@@ -1421,40 +1713,59 @@ mod tests {
         px
     }
 
-    /// « Les deux couleurs complémentaires qui ressortent principalement de la vidéo, voire
-    /// une troisième » : la teinte la plus présente d'abord, puis sa complémentaire quand
-    /// elle est dans l'image (même moins présente qu'une teinte voisine), une troisième si
-    /// elle compte ; une image d'une seule couleur donne sa complémentaire exacte ; une image
-    /// grise ou noire, rien.
+    /// La teinte (0 … 1) d'une couleur, et si deux teintes sont proches (à `tol` près).
+    fn hue(c: [f32; 3]) -> f32 {
+        hsv(c)[0]
+    }
+
+    fn near_hue(a: f32, b: f32, tol: f32) -> bool {
+        let d = (a - b).rem_euclid(1.0);
+        d.min(1.0 - d) < tol
+    }
+
+    fn hue_of(c: [u8; 3]) -> f32 {
+        hue(c.map(|v| f32::from(v) / 255.0))
+    }
+
+    /// (v398) « Les deux couleurs principales de la vidéo ne correspondent pas assez à la
+    /// vidéo […] y'a du jaune alors que y'a pas de jaune sur l'image » (Viendax, 29 novembre,
+    /// 16 h 06 et 16 h 13) : les couleurs les plus présentes, et seulement elles. Sur la
+    /// pochette de sa vidéo (un fond bleu, une lueur cyan, un « 6 » violet), l'ancienne
+    /// méthode donnait le bleu et sa complémentaire, un jaune orangé : plus jamais.
     #[test]
-    fn the_colours_of_a_picture_are_its_main_hue_and_its_complement() {
-        let hue = |c: [f32; 3]| hsv(c)[0];
-        let near = |a: f32, b: f32| {
-            let d = (a - b).rem_euclid(1.0);
-            d.min(1.0 - d) < 0.045
+    fn the_colours_of_a_picture_are_its_main_colours_and_only_them() {
+        let only = |p: &Palette, hues: &[f32], tol: f32| {
+            p.colors[..p.count].iter().all(|c| hues.iter().any(|h| near_hue(hue(*c), *h, tol)))
         };
         // Deux tiers rouge, un tiers cyan : rouge, puis cyan.
         let p = palette_of(&image(96, 54, |x, _| if x < 64 { [230, 20, 20] } else { [20, 220, 230] }), 96, 54)
             .unwrap();
         assert_eq!(p.count, 2);
-        assert!(near(hue(p.colors[0]), 0.0) && near(hue(p.colors[1]), 0.5), "{p:?}");
-        // Du bleu surtout, de l'orange (son complémentaire) et un peu plus de violet (son
-        // voisin) : bleu, puis orange (le complémentaire l'emporte sur le voisin) ; le violet,
-        // trop près du bleu, n'est pas une troisième couleur.
-        let p = palette_of(
-            &image(100, 50, |x, _| match x {
-                0..=59 => [20, 60, 240],
-                60..=77 => [240, 130, 20],
-                _ => [120, 30, 240],
-            }),
-            100,
-            50,
-        )
-        .unwrap();
-        assert!(near(hue(p.colors[0]), hue([20.0, 60.0, 240.0].map(|v| v / 255.0))), "{p:?}");
-        assert!(near(hue(p.colors[1]), hue([240.0, 130.0, 20.0].map(|v| v / 255.0))), "{p:?}");
-        // Trois couleurs bien séparées : les trois, de la plus présente à la moins présente
-        // des deux autres selon la règle.
+        assert!(near_hue(hue(p.colors[0]), 0.0, 0.03) && near_hue(hue(p.colors[1]), 0.5, 0.03), "{p:?}");
+        // La pochette : un fond bleu nuit, une lueur cyan au milieu, un « 6 » violet, du
+        // blanc (le titre) ; des bandes noires sur les côtés. Le bleu et le cyan : ni jaune,
+        // ni orange (la complémentaire du bleu), ni blanc.
+        let (bleu, cyan, violet) = ([20, 40, 140], [90, 215, 255], [130, 70, 235]);
+        let cover = image(128, 72, |x, y| {
+            let (dx, dy) = (x as f32 - 64.0, y as f32 - 36.0);
+            match (x, y) {
+                (0..=27 | 100..=127, _) => [8, 8, 10],
+                _ if dx.hypot(dy) < 13.0 => cyan,
+                (84..=95, 44..=58) => violet,
+                (50..=78, 10..=13) => [250, 250, 250],
+                _ => bleu,
+            }
+        });
+        let p = palette_of(&cover, 128, 72).unwrap();
+        assert!(near_hue(hue(p.colors[0]), hue_of(bleu), 0.03), "{p:?}");
+        assert!(near_hue(hue(p.colors[1]), hue_of(cyan), 0.03), "{p:?}");
+        assert!(only(&p, &[hue_of(bleu), hue_of(cyan), hue_of(violet)], 0.03), "{p:?}");
+        // Une vidéo chaude, rouge et orange : rouge et orange, pas de cyan.
+        let p = palette_of(&image(90, 50, |x, _| if x < 55 { [210, 25, 20] } else { [245, 140, 30] }), 90, 50)
+            .unwrap();
+        assert!(near_hue(hue(p.colors[0]), hue_of([210, 25, 20]), 0.03), "{p:?}");
+        assert!(near_hue(hue(p.colors[1]), hue_of([245, 140, 30]), 0.03), "{p:?}");
+        // Trois couleurs bien séparées et assez présentes : les trois.
         let p = palette_of(
             &image(90, 30, |x, _| match x {
                 0..=44 => [240, 20, 20],
@@ -1465,38 +1776,156 @@ mod tests {
             30,
         )
         .unwrap();
-        assert_eq!(p.count, 3);
-        assert!(near(hue(p.colors[0]), 0.0), "{p:?}");
-        let others = [hue(p.colors[1]), hue(p.colors[2])];
-        assert!(others.iter().any(|h| near(*h, 1.0 / 3.0)) && others.iter().any(|h| near(*h, 2.0 / 3.0)));
-        // Une seule couleur (du vert) : elle, et sa complémentaire (du magenta).
+        assert_eq!(p.count, 3, "{p:?}");
+        assert!(near_hue(hue(p.colors[0]), 0.0, 0.03), "{p:?}");
+        assert!(only(&p, &[0.0, hue_of([20, 230, 40]), hue_of([30, 40, 240])], 0.03), "{p:?}");
+        // Une seule couleur (du vert) : du vert, rien d'autre (avant : son magenta).
         let p = palette_of(&image(64, 36, |_, _| [30, 220, 40]), 64, 36).unwrap();
-        assert_eq!(p.count, 2);
-        let g = hue(p.colors[0]);
-        assert!(near(g, 1.0 / 3.0) && near(hue(p.colors[1]), g + 0.5), "{p:?}");
-        // Vives : des lumières, pas le pastel de l'image.
+        assert!(only(&p, &[hue_of([30, 220, 40])], 0.02), "{p:?}");
+        // Leur vivacité, un peu relevée (des lumières), mais pas tout au néon : une vidéo
+        // pastel donne des lumières douces, à pleine valeur.
         let p = palette_of(&image(64, 36, |x, _| if x < 40 { [200, 120, 120] } else { [120, 190, 200] }), 64, 36)
             .unwrap();
-        for c in &p.colors[..2] {
+        for (c, s0) in p.colors[..2].iter().zip([0.4f32, 0.4]) {
             let [_, s, v] = hsv(*c);
-            assert!(s >= 0.84 && v > 0.99, "{c:?}");
+            assert!(s > s0 && s < 0.75 && v > 0.99, "{c:?}");
         }
+        assert!(only(&p, &[hue_of([200, 120, 120]), hue_of([120, 190, 200])], 0.03), "{p:?}");
         // Gris, noir, blanc, ou un seul point de couleur : rien.
         assert_eq!(palette_of(&image(64, 36, |x, y| [(x * 3) as u8, (x * 3) as u8, (y * 7) as u8 / 100 + (x * 3) as u8]), 64, 36), None);
         assert_eq!(palette_of(&image(64, 36, |_, _| [0, 0, 0]), 64, 36), None);
         assert_eq!(palette_of(&image(64, 36, |x, y| if x == 3 && y == 3 { [255, 0, 0] } else { [200, 200, 200] }), 64, 36), None);
         assert_eq!(palette_of(&[], 0, 0), None);
         assert_eq!(palette_of(&[0; 16], 64, 36), None);
-        // Aller et retour des couleurs.
+        // Aller et retour des couleurs (teinte, Oklab).
         for c in [[1.0, 0.0, 0.0], [0.2, 0.9, 0.4], [0.1, 0.3, 1.0], [0.9, 0.1, 0.8]] {
             let [h, s, v] = hsv(c);
             let back = rgb_of(h, s, v);
             assert!((0..3).all(|i| (back[i] - c[i]).abs() < 1e-4), "{c:?} → {back:?}");
+            let back = srgb_of_lab(oklab(c.map(to_linear)));
+            assert!((0..3).all(|i| (back[i] - c[i]).abs() < 2e-3), "{c:?} → {back:?}");
         }
     }
 
+    /// (v398) Seulement l'image de la vidéo : sur une page de YouTube qui n'est pas en plein
+    /// écran, les miniatures à droite (rouges et jaunes ici) ne comptent pas ; ni la barre de
+    /// lecture rouge au bas de la vidéo, ni le titre en haut.
+    #[test]
+    fn the_colours_come_from_the_video_only() {
+        let page = image(160, 90, |x, y| match (x, y) {
+            (100.., _) => if y % 30 < 15 { [230, 30, 30] } else { [250, 210, 20] },
+            (0..=99, 0..=5) => [235, 200, 30],
+            (0..=99, 54..=56) => [255, 0, 0],
+            (0..=99, 6..=56) => [30, 160, 90],
+            _ => [15, 15, 15],
+        });
+        let video = Some([0.0, 0.0, 100.0 / 160.0, 57.0 / 90.0]);
+        let mut seen = VideoColors::default();
+        seen.look(1, &page, (160, 90), video, LOOK_EVERY);
+        let p = seen.palette().unwrap();
+        assert!(
+            p.colors[..p.count].iter().all(|c| near_hue(hue(*c), hue_of([30, 160, 90]), 0.03)),
+            "{p:?}"
+        );
+        // Sans dire où est la vidéo : toute la page (les miniatures s'en mêlent).
+        let p = palette_of(&page, 160, 90).unwrap();
+        assert!(p.colors[..p.count].iter().any(|c| near_hue(hue(*c), 0.0, 0.05)), "{p:?}");
+        // La vidéo hors de la page (défilée) : rien de nouveau.
+        let mut seen = VideoColors::default();
+        seen.look(1, &page, (160, 90), Some([0.0, 0.0, 1.0, 0.0]), LOOK_EVERY);
+        assert_eq!(seen.palette(), None);
+        // L'état de la page dit où est sa vidéo.
+        let s = r#"{"u":"x","t":1,"p":false,"vr":[0.1,0.05,0.7,0.6]}"#;
+        assert_eq!(crate::screen::tests_page_video(s), Some([0.1, 0.05, 0.7, 0.6]));
+        assert_eq!(crate::screen::tests_page_video(r#"{"vr":null}"#), None);
+        assert_eq!(crate::screen::tests_page_video(r#"{"u":"x"}"#), None);
+    }
+
+    /// (v398) « Sur une vidéo avec une image fixe, ça a changé de couleur alors que l'image est
+    /// fixe » : une image qui ne bouge pas garde exactement ses couleurs, même avec les
+    /// boutons du lecteur qui vont et viennent par-dessus ; deux couleurs aussi présentes l'une
+    /// que l'autre ne font pas de va-et-vient.
+    #[test]
+    fn a_still_picture_keeps_its_colours() {
+        let still = |buttons: bool| {
+            image(128, 72, |x, y| match (x, y) {
+                (0..=27 | 100..=127, _) => [8, 8, 10],
+                (_, 66..) if buttons => [255, 20, 20],
+                (_, 0..=5) if buttons => [240, 240, 240],
+                (40..=88, 20..=52) => [90, 215, 255],
+                _ => [20, 40, 140],
+            })
+        };
+        let mut seen = VideoColors::default();
+        seen.look(1, &still(false), (128, 72), None, LOOK_EVERY);
+        let first = seen.palette().unwrap();
+        for v in 2..40 {
+            seen.look(v, &still(v % 3 == 0), (128, 72), None, LOOK_EVERY);
+            assert_eq!(seen.palette(), Some(first), "image {v}");
+        }
+        // Deux couleurs à égalité qui changent un peu de place à chaque image : la première
+        // garde la sienne (pas de va-et-vient), à peine nuancée.
+        let duel = |left: u32| image(100, 50, |x, _| if x < left { [200, 30, 160] } else { [40, 90, 230] });
+        let mut seen = VideoColors::default();
+        seen.look(1, &duel(50), (100, 50), None, LOOK_EVERY);
+        let start = seen.palette().unwrap();
+        for v in 2..30 {
+            seen.look(v, &duel(if v % 2 == 0 { 46 } else { 54 }), (100, 50), None, LOOK_EVERY);
+            let now = seen.palette().unwrap();
+            for i in 0..2 {
+                assert!(gap(now.colors[i], start.colors[i]) < 0.03, "image {v} : {now:?} / {start:?}");
+            }
+        }
+    }
+
+    /// (v398) Un changement de plan change les couleurs d'un coup (au regard suivant, cinq
+    /// fois par seconde), chacune à la place de celle qui lui ressemble le plus ; une image
+    /// noire (un fondu) garde les couleurs ; une vidéo en noir et blanc passe au blanc après
+    /// une seconde.
+    #[test]
+    fn a_new_scene_changes_the_colours_at_once() {
+        let two = |a: [u8; 3], b: [u8; 3], left: u32| image(96, 54, move |x, _| if x < left { a } else { b });
+        let mut seen = VideoColors::default();
+        seen.look(1, &two([20, 40, 200], [30, 200, 230], 64), (96, 54), None, LOOK_EVERY);
+        let p = seen.palette().unwrap();
+        assert!(near_hue(hue(p.colors[0]), hue_of([20, 40, 200]), 0.03), "{p:?}");
+        // Le cyan devient le plus présent : chacun garde sa place (la lyre ne change pas de
+        // couleur pour rien).
+        seen.look(2, &two([20, 40, 200], [30, 200, 230], 30), (96, 54), None, LOOK_EVERY);
+        let q = seen.palette().unwrap();
+        assert!(near_hue(hue(q.colors[0]), hue_of([20, 40, 200]), 0.03), "{q:?}");
+        assert!(near_hue(hue(q.colors[1]), hue_of([30, 200, 230]), 0.03), "{q:?}");
+        // Un autre plan, rouge et vert : d'un coup.
+        seen.look(3, &two([220, 30, 30], [40, 200, 60], 50), (96, 54), None, LOOK_EVERY);
+        let r = seen.palette().unwrap();
+        let hues = [hue_of([220, 30, 30]), hue_of([40, 200, 60])];
+        for c in &r.colors[..2] {
+            assert!(hues.iter().any(|h| near_hue(hue(*c), *h, 0.03)), "{r:?}");
+        }
+        // Un fondu au noir : les mêmes.
+        for v in 4..20 {
+            seen.look(v, &image(96, 54, |_, _| [3, 3, 3]), (96, 54), None, LOOK_EVERY);
+        }
+        assert_eq!(seen.palette(), Some(r));
+        // Du noir et blanc : encore les mêmes un moment, puis du blanc.
+        let grey = image(96, 54, |x, _| [(60 + x * 2) as u8; 3]);
+        for v in 20..24 {
+            seen.look(v, &grey, (96, 54), None, LOOK_EVERY);
+        }
+        assert_eq!(seen.palette(), Some(r));
+        seen.look(24, &grey, (96, 54), None, LOOK_EVERY);
+        assert_eq!(seen.palette(), Some(DEFAULT_PALETTE));
+        assert!(DEFAULT_PALETTE.colors.iter().all(|c| *c == WHITE));
+        // La même image n'est regardée qu'une fois.
+        let mut seen = VideoColors::default();
+        seen.look(7, &two([220, 30, 30], [40, 200, 60], 50), (96, 54), None, LOOK_EVERY);
+        let a = seen.palette();
+        seen.look(7, &two([20, 40, 200], [30, 200, 230], 64), (96, 54), None, LOOK_EVERY);
+        assert_eq!(seen.palette(), a);
+    }
+
     /// Les couleurs d'une machine : sa couleur fixe ; en automatique, celles de la vidéo, ou
-    /// un bleu et son ambre sans vidéo ; l'arc-en-ciel avance à chaque temps fort.
+    /// (v398) du blanc sans elles ; l'arc-en-ciel avance à chaque temps fort.
     #[test]
     fn a_machine_takes_its_colour_or_those_of_the_video() {
         let s = Sound::idle(3.0);

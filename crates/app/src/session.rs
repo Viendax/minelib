@@ -1131,11 +1131,13 @@ pub struct Session {
     /// page le dit) et l'heure du dernier niveau reçu ; les couleurs de son image (et la
     /// version de l'image d'où elles viennent).
     ears: HashMap<u32, (crate::machines::Ear, std::time::Instant)>,
-    palettes: HashMap<u32, (u64, Option<crate::machines::Palette>)>,
+    palettes: HashMap<u32, crate::machines::VideoColors>,
     /// (v377) Temps avant de redire aux pages d'écouter leur vidéo, et de relire leurs
     /// couleurs.
     machine_listen: f32,
     machine_look: f32,
+    /// (v398) L'écran dont on regarde les couleurs à ce tour (un par image du jeu).
+    machine_turn: usize,
     /// Dernier écran regardé ou touché (cible de `/yt`).
     screen_last: Option<u32>,
     /// Touche répétée dans le champ de texte d'un écran (effacer, flèches…).
@@ -1731,6 +1733,7 @@ impl Session {
             palettes: HashMap::new(),
             machine_listen: 0.0,
             machine_look: 0.0,
+            machine_turn: 0,
             screen_last: None,
             screen_repeat: None,
             screen_aim: None,
@@ -14293,7 +14296,7 @@ impl Session {
         let auto = self
             .palettes
             .get(&id)
-            .and_then(|p| p.1)
+            .and_then(|p| p.palette())
             .unwrap_or(crate::machines::DEFAULT_PALETTE);
         // (v387) Vidéo arrêtée, en pause ou en publicité : la machine s'arrête.
         let note = if !on {
@@ -14344,6 +14347,7 @@ impl Session {
             self.machines.show = Default::default();
             self.ears.clear();
             self.palettes.clear();
+            self.displays.follow(Vec::new());
             return;
         }
         // Les écrans à portée d'une machine.
@@ -14370,20 +14374,25 @@ impl Session {
                 self.displays.listen(*id);
             }
         }
+        // (v398) Les couleurs de leur vidéo, cinq fois par seconde (deux avant), prises dans
+        // l'image de la page (pas celle de l'écran, où peuvent sortir le volet et la
+        // recherche) et seulement là où est la vidéo (`machines::VideoColors`) : un écran à
+        // la fois, chacun à son tour (pas plusieurs calculs dans la même image du jeu). Ces
+        // écrans gardent assez d'images par seconde même hors de la vue du joueur (`follow`).
+        self.displays.follow(near.iter().map(|n| n.0).collect());
         self.machine_look -= dt;
-        if self.machine_look <= 0.0 {
-            self.machine_look = 0.5;
-            for (id, _) in &near {
-                let Some((version, w, h, pixels)) = self.displays.frame(*id) else {
-                    continue;
-                };
-                if self.palettes.get(id).is_some_and(|p| p.0 == version) {
-                    continue;
-                }
-                let new = crate::machines::palette_of(pixels, w, h);
-                // Une image sans couleur (un fondu au noir) : on garde les dernières.
-                let kept = new.or_else(|| self.palettes.get(id).and_then(|p| p.1));
-                self.palettes.insert(*id, (version, kept));
+        if self.machine_look <= 0.0 && !near.is_empty() {
+            self.machine_look = (self.machine_look + crate::machines::LOOK_EVERY / near.len() as f32).max(0.0);
+            self.machine_turn = (self.machine_turn + 1) % near.len();
+            let id = near[self.machine_turn].0;
+            if let Some(f) = self.displays.video_frame(id) {
+                self.palettes.entry(id).or_default().look(
+                    f.version,
+                    f.pixels,
+                    f.size,
+                    f.video,
+                    crate::machines::LOOK_EVERY,
+                );
             }
         }
         // L'heure commune : la même chez tous les joueurs (leurs machines font les mêmes
@@ -14399,7 +14408,7 @@ impl Session {
             match machine_hears(&near, f.center(), |id| displays.show_on(id)) {
                 Some(id) => crate::machines::Heard {
                     sound: ears.get(&id).and_then(|e| e.0.sound()),
-                    palette: palettes.get(&id).and_then(|p| p.1),
+                    palette: palettes.get(&id).and_then(|p| p.palette()),
                     playing: true,
                 },
                 None => Default::default(),

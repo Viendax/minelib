@@ -332,6 +332,32 @@ fn page_playing(json: &str) -> bool {
     t >= 0.0 && !p
 }
 
+/// (v398) Où est la vidéo dans la page (`vr` dans son état : gauche, haut, droite, bas, de
+/// 0 à 1, sa part visible) : les machines de soirée ne prennent leurs couleurs que là, pas
+/// dans les miniatures ni les boutons autour. `None` : la page n'en dit rien (toute la page).
+fn page_video(json: &str) -> Option<[f32; 4]> {
+    let v = serde_json::from_str::<serde_json::Value>(json).ok()?;
+    let a = v.get("vr")?.as_array()?;
+    if a.len() != 4 {
+        return None;
+    }
+    let mut r = [0.0f32; 4];
+    for (o, x) in r.iter_mut().zip(a) {
+        let x = x.as_f64()? as f32;
+        if !x.is_finite() {
+            return None;
+        }
+        *o = x.clamp(0.0, 1.0);
+    }
+    Some(r)
+}
+
+/// (v398) Pour les essais des machines de soirée.
+#[cfg(test)]
+pub fn tests_page_video(json: &str) -> Option<[f32; 4]> {
+    page_video(json)
+}
+
 /// (v354) La page est-elle en plein écran (`fs` dans son état) ?
 fn page_plein_ecran(json: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(json)
@@ -761,6 +787,9 @@ pub const FPS_LOOKED: i32 = 60;
 pub const FPS_NEAR: i32 = 30;
 pub const FPS_SEEN: i32 = 10;
 pub const FPS_HIDDEN: i32 = 2;
+/// (v398) Un écran que suivent des machines de soirée, même hors de la vue du joueur : leurs
+/// couleurs sont relevées cinq fois par seconde (`machines::LOOK_EVERY`).
+pub const FPS_FOLLOWED: i32 = 10;
 const NEAR_60: f32 = 16.0;
 /// (v243) Écrans qui jouent une vidéo et qu'on voit, gardés à 60 images/s sans être visés.
 const MAX_PLAYING_60: usize = 2;
@@ -827,6 +856,21 @@ pub struct Displays {
     regarde_in: f32,
     /// (v353) Son de tous les écrans coupé chez soi (le menu en ligne).
     muet: bool,
+    /// (v398) Les écrans que suivent des machines de soirée (`follow`) : assez d'images par
+    /// seconde même hors de la vue du joueur, pour leurs couleurs.
+    followed: Vec<u32>,
+}
+
+/// (v398) La dernière image de la page d'un écran, pour les couleurs des machines
+/// (`Displays::video_frame`).
+pub struct VideoFrame<'a> {
+    /// Change à chaque nouvelle image de la page.
+    pub version: u64,
+    pub size: (u32, u32),
+    /// BGRA, sans le volet, la recherche à côté ni la veille.
+    pub pixels: &'a [u8],
+    /// Où est sa vidéo (gauche, haut, droite, bas, de 0 à 1) ; `None` : on ne sait pas.
+    pub video: Option<[f32; 4]>,
 }
 
 impl Displays {
@@ -848,6 +892,7 @@ impl Displays {
             regarde: None,
             regarde_in: 0.0,
             muet: false,
+            followed: Vec::new(),
         }
     }
 
@@ -1156,6 +1201,12 @@ impl Displays {
                 FPS_SEEN
             } else {
                 FPS_HIDDEN
+            };
+            // (v398) Suivi par des machines : assez d'images pour leurs couleurs.
+            let fps = if self.followed.contains(&s.id) {
+                fps.max(FPS_FOLLOWED)
+            } else {
+                fps
             };
             if let Some(tab) = self.tabs.get_mut(&s.id) {
                 let awake = rank < MAX_PAGES;
@@ -1671,6 +1722,27 @@ impl Displays {
         Some((t.version, t.size.0, t.size.1, &t.pixels))
     }
 
+    /// (v398) La dernière image de la page d'un écran et où y est la vidéo (l'état de la
+    /// page : `vr`), pour les couleurs des machines de soirée : l'image de la page seule (pas
+    /// celle de l'écran, où peuvent sortir le volet et la recherche à côté, ni assombrie en
+    /// veille). `None` : pas encore d'image.
+    pub fn video_frame(&self, id: u32) -> Option<VideoFrame<'_>> {
+        let t = self.tabs.get(&id)?;
+        (!t.page.is_empty()).then_some(VideoFrame {
+            version: t.page_version,
+            size: t.page_size,
+            pixels: &t.page,
+            video: t.video,
+        })
+    }
+
+    /// (v398) Les écrans que suivent des machines de soirée : au moins `FPS_FOLLOWED` images
+    /// par seconde même hors de la vue du joueur (2 avant : leurs couleurs ne suivaient plus
+    /// la vidéo quand on regardait les machines).
+    pub fn follow(&mut self, ids: Vec<u32>) {
+        self.followed = ids;
+    }
+
     /// Avance d'une image : reçoit pages et évènements du navigateur, redessine ; arrête
     /// le navigateur après `IDLE_STOP_S` sans écran, le relance s'il s'est arrêté.
     pub fn update(&mut self, dt: f32) {
@@ -1874,6 +1946,7 @@ impl Displays {
                     if let Some(tab) = self.tabs.get_mut(&id) {
                         tab.page = px;
                         tab.page_size = (w, h);
+                        tab.page_version += 1;
                         tab.dirty = true;
                     } else if let Some(tab) = self
                         .tabs
@@ -1969,6 +2042,7 @@ impl Displays {
                             }
                             tab.playing = page_playing(&s);
                             tab.ad = page_ad(&s);
+                            tab.video = page_video(&s);
                             tab.panel_page = page_panel(&s);
                             // (v353) Une page qui s'ouvre (vidéo suivante, autre site) : le
                             // volume de l'écran lui est redonné, s'il n'est pas à fond.
@@ -2407,6 +2481,11 @@ struct Tab {
     /// Dernière image de la page (BGRA) et sa taille ; vide tant qu'il n'y en a pas.
     page: Vec<u8>,
     page_size: (u32, u32),
+    /// (v398) Change à chaque nouvelle image de la page (les couleurs des machines).
+    page_version: u64,
+    /// (v398) Où est la vidéo dans la page (`vr` dans son état : gauche, haut, droite, bas,
+    /// de 0 à 1) ; `None` : pas de vidéo dite (le lecteur du jeu, une page sans vidéo).
+    video: Option<[f32; 4]>,
     /// Mire : temps de « lecture » (n'avance pas en pause) et pause.
     time: f32,
     paused: bool,
@@ -2508,6 +2587,8 @@ impl Tab {
             size: (W, H),
             page: Vec::new(),
             page_size: (0, 0),
+            page_version: 0,
+            video: None,
             time: 0.0,
             paused: false,
             cursor: None,
@@ -3986,6 +4067,37 @@ console.log(JSON.stringify({{log,yt:vids[0].k2&&vids[0].k2.gain.v,cdn:vids[1].__
         d.tabs.get_mut(&4).unwrap().want_fps = FPS_LOOKED;
         d.update(0.1);
         assert_eq!(d.tabs[&4].lower_for, 0.0);
+    }
+
+    /// (v398) « Peut-être que ça ne regarde pas assez régulièrement si ces couleurs ont
+    /// changé » : un écran hors de vue que suivent des machines de soirée garde 10 images par
+    /// seconde (2 avant), pour que leurs couleurs suivent sa vidéo ; sans machines, 2.
+    #[test]
+    fn un_ecran_suivi_par_des_machines_garde_des_images_hors_de_vue() {
+        let mut d = Displays::new();
+        for id in 1..=2 {
+            d.tabs.insert(id, Tab::new(HOME_URL));
+        }
+        let seen: Vec<Seen> = (1..=2).map(|id| Seen { id, dist: 10.0, visible: false }).collect();
+        d.follow(vec![2]);
+        d.schedule(&seen, None);
+        assert_eq!((d.tabs[&1].want_fps, d.tabs[&2].want_fps), (FPS_HIDDEN, FPS_FOLLOWED));
+        d.follow(Vec::new());
+        d.schedule(&seen, None);
+        assert_eq!(d.tabs[&2].want_fps, FPS_HIDDEN);
+        // Regardé, il garde ses 60.
+        d.follow(vec![2]);
+        d.schedule(&[Seen { id: 2, dist: 5.0, visible: true }], Some(2));
+        assert_eq!(d.tabs[&2].want_fps, FPS_LOOKED);
+        // L'image de sa page, sans ce que le jeu colle dessus, et où est sa vidéo.
+        assert!(d.video_frame(2).is_none(), "pas encore d'image");
+        let t = d.tabs.get_mut(&2).unwrap();
+        t.page = vec![7u8; 16 * 9 * 4];
+        t.page_size = (16, 9);
+        t.page_version = 3;
+        t.video = page_video(r#"{"vr":[0,0.1,1,0.9],"fs":false}"#);
+        let f = d.video_frame(2).unwrap();
+        assert_eq!((f.version, f.size, f.pixels.len(), f.video), (3, (16, 9), 16 * 9 * 4, Some([0.0, 0.1, 1.0, 0.9])));
     }
 
     #[test]
