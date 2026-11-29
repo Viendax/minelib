@@ -349,6 +349,90 @@ fn video_youtube_du_site(url: &str) -> Option<String> {
     (ok && path.starts_with("watch?")).then(|| crate::watch::video_of(url)).flatten()
 }
 
+/// (v391) « Appuyer sur la touche F à la place de l'utilisateur pour mettre la vidéo en plein
+/// écran quand on la lance » (le propriétaire, 29/11, 15 h 12). Déjà voulu en v354, mais le
+/// jeu n'appuyait qu'une fois, sans regarder si ça avait pris : chez lui, la vidéo restait en
+/// petit. Maintenant, dès que la vidéo (pas une pub) joue : au plus tant d'appuis, à tant de
+/// secondes d'écart, jusqu'à ce que la page dise être en plein écran. Chaque appui retire
+/// d'abord le clavier d'un champ de texte (YouTube y laisse la touche F au champ), puis, si
+/// la page n'est toujours pas en plein écran, clique le bouton plein écran du lecteur de
+/// YouTube (`PLEIN_SECOURS_JS`).
+const PLEIN_ESSAIS: u8 = 3;
+const PLEIN_ATTENTE_S: f32 = 3.0;
+
+/// (v391) Le secours d'un appui sur F : 1,5 s après, si la page n'est pas en plein écran, le
+/// bouton plein écran du lecteur de YouTube (celui que le joueur cliquerait ; l'appui sur F
+/// vient de donner à la page le droit de passer en plein écran). La page dit au journal du
+/// navigateur (`navigateur-sortie.log`) ce qui a marché, ou l'erreur.
+const PLEIN_SECOURS_JS: &str = "(()=>{const D=m=>{try{window.chrome.webview.postMessage('__minelib_diag__plein écran : '+m)}catch(e){}};\
+if(!window.__mlb_fse){window.__mlb_fse=1;document.addEventListener('fullscreenerror',()=>D('refusé par le navigateur'));}\
+setTimeout(()=>{if(document.fullscreenElement){D('oui (touche F)');return;}\
+const p=document.querySelector('#movie_player');const b=p&&p.querySelector('.ytp-fullscreen-button');\
+if(!b){D('non, pas de bouton plein écran dans la page');return;}\
+if(p.classList.contains('ytp-fullscreen')){D('le lecteur se dit déjà en plein écran');return;}\
+b.click();setTimeout(()=>D(document.fullscreenElement?'oui (bouton du lecteur)':'non, même avec le bouton du lecteur'),800);},1500);})()";
+
+/// (v391) Le plein écran de la vidéo de YouTube lancée sur un onglet : où on en est.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Plein {
+    /// La vidéo (son numéro) dont on s'occupe.
+    video: Option<String>,
+    /// Appuis déjà faits (au plus `PLEIN_ESSAIS`).
+    essais: u8,
+    /// Le temps de voir si l'appui a pris (secondes) avant le suivant.
+    dans: f32,
+    /// En plein écran pour ce lancement : plus rien (le joueur peut en sortir).
+    fait: bool,
+    /// `PLEIN_ESSAIS` appuis sans plein écran : plus rien (c'est écrit au journal).
+    abandon: bool,
+}
+
+/// (v391) Ce qu'il faut faire pour le plein écran, à un état de la page.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PleinAct {
+    /// Appuyer sur F (n-ième appui).
+    Appui(u8),
+    /// La page est en plein écran (après tant d'appuis ; 0 : elle l'était déjà).
+    Fait(u8),
+    /// Toujours pas en plein écran après `PLEIN_ESSAIS` appuis.
+    Abandon,
+    Rien,
+}
+
+impl Plein {
+    /// Un état de la page qui montre la vidéo de YouTube `v` : elle joue (`joue`), une pub
+    /// joue (`pub_`), elle est en plein écran (`fs`).
+    fn etat(&mut self, v: &str, joue: bool, pub_: bool, fs: bool) -> PleinAct {
+        if self.video.as_deref() != Some(v) {
+            *self = Plein {
+                video: Some(v.to_string()),
+                ..Plein::default()
+            };
+        }
+        if self.fait || self.abandon {
+            return PleinAct::Rien;
+        }
+        if fs {
+            self.fait = true;
+            return PleinAct::Fait(self.essais);
+        }
+        if !joue || pub_ || self.dans > 0.0 {
+            return PleinAct::Rien;
+        }
+        if self.essais >= PLEIN_ESSAIS {
+            self.abandon = true;
+            return PleinAct::Abandon;
+        }
+        self.essais += 1;
+        self.dans = PLEIN_ATTENTE_S;
+        PleinAct::Appui(self.essais)
+    }
+
+    fn passe(&mut self, dt: f32) {
+        self.dans = (self.dans - dt).max(0.0);
+    }
+}
+
 /// (v210) Part de l'écran visible à l'image (0 à 1), à travers `view_proj` : la part de ses
 /// points (une grille de 9 × 9) qui tombent dans l'image, devant la caméra. Ce qui le cache
 /// (un mur, un joueur) n'est pas compté.
@@ -1212,6 +1296,8 @@ impl Displays {
             tab.url = url.to_string();
             // (La nouvelle page dira elle-même si elle défile.)
             tab.scroll = 0;
+            // (v391) Un nouveau lancement : de nouveau en plein écran.
+            tab.plein = Plein::default();
             // Page en veille : l'adresse est ouverte à son réveil.
             if let (true, Some(b)) = (tab.opened, self.browser.as_mut()) {
                 b.send(&format!("open {id} {url}"));
@@ -1576,6 +1662,7 @@ impl Displays {
                 0.0
             };
             tab.typing_ok = (tab.typing_ok - dt).max(0.0);
+            tab.plein.passe(dt);
             if let Some(t) = tab.blur_in.as_mut() {
                 *t -= dt;
                 if *t <= 0.0 {
@@ -1873,13 +1960,30 @@ impl Displays {
                                 tab.reach_sent = 1.0;
                             }
                             // (v354) Une vidéo de YouTube sur son site qui joue : « F » à la
-                            // place du joueur, pour la mettre en plein écran dans l'écran (une
-                            // fois par vidéo, et pas si elle l'est déjà : F la ferait sortir).
+                            // place du joueur, pour la mettre en plein écran dans l'écran (pas
+                            // si elle l'est déjà : F la ferait sortir). (v391) Jusqu'à ce que la
+                            // page le soit (`Plein`, `PLEIN_ESSAIS`), puis plus rien pour ce
+                            // lancement.
                             if let Some(v) = video_youtube_du_site(&tab.addr) {
-                                if tab.playing && !page_plein_ecran(&s) && tab.plein_pour.as_ref() != Some(&v) {
-                                    log::info!("écrans vidéo : écran {id}, {v} mise en plein écran (touche F)");
-                                    tab.plein_pour = Some(v);
-                                    b.send(&format!("key {id} f"));
+                                match tab.plein.etat(&v, tab.playing, tab.ad, page_plein_ecran(&s)) {
+                                    PleinAct::Appui(n) => {
+                                        log::info!(
+                                            "écrans vidéo : écran {id}, {v} mise en plein écran \
+                                             (touche F, essai {n} sur {PLEIN_ESSAIS})"
+                                        );
+                                        b.send(&format!("blur {id}"));
+                                        b.send(&format!("key {id} f"));
+                                        b.send(&format!("eval {id} {PLEIN_SECOURS_JS}"));
+                                    }
+                                    PleinAct::Fait(n) if n > 0 => {
+                                        log::info!("écrans vidéo : écran {id}, {v} en plein écran (essai {n})");
+                                    }
+                                    PleinAct::Abandon => log::warn!(
+                                        "écrans vidéo : écran {id}, {v} toujours pas en plein écran après \
+                                         {PLEIN_ESSAIS} essais (touche F, puis le bouton du lecteur) : \
+                                         voir navigateur-sortie.log"
+                                    ),
+                                    PleinAct::Fait(_) | PleinAct::Rien => {}
                                 }
                             }
                             self.states.push((id, s))
@@ -2268,8 +2372,9 @@ struct Tab {
     reach_pour: String,
     reach_wait: f32,
     reach_again: f32,
-    /// (v354) La vidéo de YouTube mise en plein écran (touche F) sur cette page.
-    plein_pour: Option<String>,
+    /// (v354) La vidéo de YouTube mise en plein écran (touche F) sur cette page ; (v391) où
+    /// on en est, jusqu'à ce que la page le soit.
+    plein: Plein,
     /// Image affichée (BGRA), de taille `size`.
     pixels: Vec<u8>,
     size: (u32, u32),
@@ -2372,7 +2477,7 @@ impl Tab {
             reach_pour: String::new(),
             reach_wait: 0.0,
             reach_again: 0.0,
-            plein_pour: None,
+            plein: Plein::default(),
             pixels: Vec::new(),
             size: (W, H),
             page: Vec::new(),
@@ -3654,6 +3759,52 @@ console.log(JSON.stringify({{log,yt:vids[0].k2&&vids[0].k2.gain.v,cdn:vids[1].__
         assert_eq!(video_youtube_du_site("https://www.youtube.com/"), None);
         assert!(page_plein_ecran(r#"{"u":"x","t":1,"p":false,"fs":true}"#));
         assert!(!page_plein_ecran(r#"{"u":"x","t":1,"p":false}"#));
+    }
+
+    /// (v391) La touche F jusqu'au plein écran : un appui dès que la vidéo joue (pas pendant
+    /// une pub), un autre `PLEIN_ATTENTE_S` plus tard si la page n'est pas en plein écran, au
+    /// plus `PLEIN_ESSAIS` ; plus rien une fois en plein écran (le joueur peut en sortir) ; tout
+    /// recommence pour une autre vidéo, ou quand le jeu relance la page (`open`).
+    #[test]
+    fn la_touche_f_jusqu_au_plein_ecran() {
+        let (x, y) = ("dQw4w9WgXcQ", "aaaaaaaaaaa");
+        let mut p = Plein::default();
+        assert_eq!(p.etat(x, true, true, false), PleinAct::Rien, "pendant la pub");
+        assert_eq!(p.etat(x, true, false, false), PleinAct::Appui(1));
+        p.passe(1.0);
+        assert_eq!(p.etat(x, true, false, false), PleinAct::Rien, "le temps de voir si ça a pris");
+        p.passe(PLEIN_ATTENTE_S);
+        assert_eq!(p.etat(x, true, false, false), PleinAct::Appui(2));
+        assert_eq!(p.etat(x, true, false, true), PleinAct::Fait(2));
+        p.passe(10.0);
+        assert_eq!(p.etat(x, true, false, false), PleinAct::Rien, "le joueur en est sorti");
+        // Une autre vidéo : on recommence (rien en pause) ; au bout des essais, abandon.
+        assert_eq!(p.etat(y, false, false, false), PleinAct::Rien);
+        assert_eq!(p.etat(y, true, false, false), PleinAct::Appui(1));
+        for n in 2..=PLEIN_ESSAIS {
+            p.passe(PLEIN_ATTENTE_S);
+            assert_eq!(p.etat(y, true, false, false), PleinAct::Appui(n));
+        }
+        p.passe(PLEIN_ATTENTE_S);
+        assert_eq!(p.etat(y, true, false, false), PleinAct::Abandon);
+        p.passe(PLEIN_ATTENTE_S);
+        assert_eq!(p.etat(y, true, false, false), PleinAct::Rien);
+        // Déjà en plein écran (la page l'était) : aucun appui.
+        let mut p = Plein::default();
+        assert_eq!(p.etat(x, true, false, true), PleinAct::Fait(0));
+        // Le jeu relance la même vidéo : de nouveau en plein écran.
+        let mut d = Displays::new();
+        let url = crate::watch::watch_url(x, 0.0);
+        let mut t = Tab::new(&url);
+        assert_eq!(t.plein.etat(x, true, false, true), PleinAct::Fait(0));
+        d.tabs.insert(1, t);
+        d.open(1, &url);
+        assert_eq!(d.tabs.get_mut(&1).unwrap().plein.etat(x, true, false, false), PleinAct::Appui(1));
+        // Le secours tient sur une ligne, ne clique que hors plein écran, et le dit.
+        assert!(!PLEIN_SECOURS_JS.contains('\n'));
+        assert!(PLEIN_SECOURS_JS.starts_with("(()=>{") && PLEIN_SECOURS_JS.ends_with("})()"));
+        assert!(PLEIN_SECOURS_JS.contains("if(document.fullscreenElement){D('oui (touche F)');return;}"));
+        assert!(PLEIN_SECOURS_JS.contains(".ytp-fullscreen-button") && PLEIN_SECOURS_JS.contains("__minelib_diag__"));
     }
 
     /// (v353) Les flèches et Entrée sur un écran visé : le volume de l'écran (pour soi, par
