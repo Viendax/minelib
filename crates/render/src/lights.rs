@@ -105,8 +105,27 @@ const VL_MARGIN_BIN: f32 = 0.09;
 /// (0,12 avant) : la caméra immobile, moins de bruit.
 const VL_NEW: f32 = 0.08;
 /// (v251) Part de la nouvelle image en plus par bloc parcouru d'une image à l'autre (0,5 avant) :
-/// à pied, 2,4 cm par image à 180 images par seconde, 0,22 en tout.
-const VL_MOVE: f32 = 6.0;
+/// à pied, 2,4 cm par image à 180 images par seconde, 0,22 en tout. (v384) 30 (6 avant), et
+/// jusqu'à toute la nouvelle image (`VL_FRESH_MAX`) : « c'est le faisceau dans l'air qui traîne
+/// derrière quand je me déplace, une trace qui reste un instant là où il était ; en tournant
+/// seulement la souris, c'est parfait ». En se déplaçant, l'image d'avant des rayons ne se
+/// reprend pas exactement (ils sont dans l'air, à des distances diverses) : à 0,26 de nouvelle
+/// image par image (à pied, 144 images par seconde), le faisceau gardait sa place d'avant aux
+/// bords, d'un côté plus clair, de l'autre plus sombre (écart de l'image à celle sans reprise,
+/// sur sa scène : une bande le long de chaque bord). Déjà lissée le long des droites
+/// épipolaires et sur 3 × 3 en se déplaçant, la nouvelle image peut tout compter : les bandes
+/// disparaissent, le grain ne grandit pas (variation d'une image à l'autre dans le faisceau :
+/// 0,43 → 0,47 sur 255), et après l'arrêt l'image se pose deux fois plus vite. La caméra qui
+/// ne fait que tourner ne change rien (`delta` : le déplacement de l'œil seulement).
+const VL_MOVE: f32 = 30.0;
+/// (v384) Part de la nouvelle image au plus (0,5 avant), voir `VL_MOVE`.
+const VL_FRESH_MAX: f32 = 1.0;
+
+/// Part de la nouvelle image des rayons quand l'œil a fait `step` blocs depuis l'image d'avant
+/// (voir `VL_NEW`, `VL_MOVE`).
+fn vl_fresh(step: f32) -> f32 {
+    (VL_NEW + step * VL_MOVE).min(VL_FRESH_MAX)
+}
 /// Caméra qui saute plus loin que ça d'une image à l'autre (téléportation) : historique oublié.
 const VL_JUMP: f32 = 8.0;
 
@@ -559,6 +578,30 @@ const F_VOLUMETRIC: u32 = 64;
 const F_BOX_SHADOWS: u32 = 128;
 /// Éclairage différé en demi-résolution, exact aux bords.
 const F_HALF_LIGHT: u32 = 256;
+/// (v384) Partie graphique intégrée : toutes les lumières du jeu prennent leur ombre et leur
+/// teinte au plus simple (voir `DynGpu::economy`, `DL_ECONOMY` de dynlights.wgsl).
+const F_ECONOMY: u32 = 512;
+
+impl crate::Renderer {
+    /// (v384) Toutes les lumières du jeu avec leur ombre et leur teinte au plus simple (voir
+    /// `DynGpu::economy`) : pour une partie graphique intégrée.
+    pub fn set_light_economy(&mut self, on: bool) {
+        self.dyn_gpu.economy = on;
+        log::info!(
+            "lumières du jeu : {}",
+            if on {
+                "ombres et teintes au plus simple"
+            } else {
+                "ombres et teintes complètes"
+            }
+        );
+    }
+
+    /// Voir `set_light_economy`.
+    pub fn light_economy(&self) -> bool {
+        self.dyn_gpu.economy
+    }
+}
 
 /// Repère d'un projecteur dirigé selon `d` : (droite, haut, avant) — le même que
 /// `dl_spot_basis` dans dynlights.wgsl. La droite est horizontale, de côté par rapport au
@@ -1760,6 +1803,13 @@ pub(crate) struct DynGpu {
     any_player_shadow: bool,
     /// Éclairage en demi-résolution à cette image (réglage coché et plus rapide ici).
     half_now: bool,
+    /// (v384) « Sur la partie graphique intégrée, avec les lumières ponctuelles, vise 30 FPS
+    /// au plus bas, 60 en moyenne » : là, toutes les lumières du jeu (torches, blocs lumineux)
+    /// prennent leur ombre en une lecture et leur teinte par le verre sans suivre le chemin
+    /// bloc par bloc, sans la première passe qui choisit lesquelles comptent (`DL_MINOR`) ;
+    /// les lumières posées dans l'éditeur gardent tout. Voulu par la répartition du travail
+    /// selon la carte (`gpu_plan` du jeu, voir `Renderer::set_light_economy`).
+    pub economy: bool,
     half_trial: HalfTrial,
     gpu_lights: Vec<GpuLight>,
     tiles: Vec<u32>,
@@ -2992,6 +3042,7 @@ impl DynGpu {
             any_soft: true,
             any_player_shadow: false,
             half_now: false,
+            economy: false,
             half_trial: HalfTrial::default(),
             gpu_lights: Vec::new(),
             tiles: vec![0; TILE_WORDS],
@@ -3589,6 +3640,9 @@ impl DynGpu {
         }
         if box_shadows {
             flags |= F_BOX_SHADOWS;
+        }
+        if self.economy {
+            flags |= F_ECONOMY;
         }
         // Demi-résolution : seulement quand elle est plus rapide que le calcul exact ici.
         if !st.half_lighting {
@@ -4350,7 +4404,7 @@ impl DynGpu {
         let margin_now = self.vl_margin_lights && (!valid || self.frame.is_multiple_of(2));
         let (jx, jy) = vl_jitter(self.frame);
         // Part de la nouvelle image (voir `jitter` plus bas).
-        let fresh = (VL_NEW + delta.length() * VL_MOVE).min(0.5);
+        let fresh = vl_fresh(delta.length());
         // (v263) « Quand je me déplace, de la neige dans les rayons » : en se déplaçant,
         // l'échantillon bouge moins dans son carré (un quart à pleine vitesse) : la nouvelle
         // image, qui compte alors plus, scintille moins d'une image à l'autre. Immobile, il
@@ -4479,7 +4533,20 @@ mod tests {
         }
     }
 
-    /// Carte faite (pour la lumière telle qu'elle est) avec une grille qui en voyait `cover`.
+    /// (v384) « Le faisceau dans l'air traîne derrière quand je me déplace (une trace qui reste
+    /// un instant là où il était) ; en tournant seulement la souris, c'est parfait » : immobile,
+    /// l'image des rayons se reprend comme avant ; à pied (144 images par seconde), la nouvelle
+    /// image compte presque seule ; plus vite, toute seule.
+    #[test]
+    fn the_rays_follow_the_camera_when_it_moves() {
+        assert_eq!(vl_fresh(0.0), VL_NEW);
+        let walk = 4.4 / 144.0;
+        assert!(vl_fresh(walk) > 0.9, "{}", vl_fresh(walk));
+        assert!(vl_fresh(walk / 2.0) > 0.5);
+        assert_eq!(vl_fresh(30.0 / 144.0), 1.0);
+        assert!(vl_fresh(0.001) < 0.15, "un léger mouvement garde l'image d'avant");
+    }
+
     /// (v380) Une lumière du jeu (`wait_for_map`) le dit au shader (`tint.w`) : là où elle
     /// n'apporte qu'une petite part de la lumière, son ombre et sa teinte au plus simple ; une
     /// lumière posée dans l'éditeur, jamais.
@@ -4494,9 +4561,12 @@ mod tests {
         assert_eq!(pk(&placed).tint[3], 0.0);
         assert_eq!(pk(&game).tint[3], 1.0);
         let src = include_str!("shaders/dynlights.wgsl");
+        // (v384) Le drapeau de la partie graphique intégrée, le même des deux côtés.
+        assert!(src.contains(&format!("const DL_ECONOMY: u32 = {F_ECONOMY}u;")));
+        assert!(src.contains("if (dh.vl_c.w & DL_ECONOMY) == 0u {"));
         assert!(src.contains("const DL_MINOR: f32 = 0.1;"));
         assert!(src.contains("L.tint.w > 0.5 && att * ndl"));
-        assert!(src.contains("let minor = DL_MINOR * total;"));
+        assert!(src.contains("minor = DL_MINOR * total;"));
     }
 
     /// (v378) « Les lumières ponctuelles, je veux qu'elles chargent de plus loin » : quand il
@@ -4553,6 +4623,7 @@ mod tests {
         assert!(!waits_for_map(&DynLight::default(), true, None));
     }
 
+    /// Carte faite (pour la lumière telle qu'elle est) avec une grille qui en voyait `cover`.
     fn baked_slot(c: &mut ShadowCache, l: &DynLight, cover: f32) {
         let s = c.request(l, 1).unwrap();
         s.baked = true;

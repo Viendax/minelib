@@ -97,6 +97,8 @@ const DL_VOLUMETRIC: u32 = 64u;
 const DL_BOX_SHADOWS: u32 = 128u;
 // Éclairage différé en demi-résolution, exact aux bords (dyn_deferred.wgsl).
 const DL_HALF_LIGHT: u32 = 256u;
+// (v384) Partie graphique intégrée : toutes les lumières du jeu au plus simple (`DL_MINOR`).
+const DL_ECONOMY: u32 = 512u;
 
 // Variante compilée à part : sans ombres douces (aucune lumière n'en a), tout le code des
 // pénombres disparaît du shader, qui tient alors dans moins de registres (plus de pixels
@@ -817,20 +819,24 @@ fn dyn_light(
     let words = dl_tile_words(count);
     let v = normalize(cam - p);
     let noise = dl_ign(frag);
-    // (v380) Toute la lumière qui arrive ici, à peu près (voir `DL_MINOR`).
-    var total = 0.0;
-    for (var w = 0u; w < words; w++) {
-        var bits = dtiles[base + w] & dtiles[zbin + w];
-        loop {
-            if bits == 0u {
-                break;
+    // (v380) Toute la lumière qui arrive ici, à peu près (voir `DL_MINOR`). (v384) Sur une
+    // partie graphique intégrée, toutes les lumières du jeu au plus simple : sans elle.
+    var minor = 3.0e38;
+    if (dh.vl_c.w & DL_ECONOMY) == 0u {
+        var total = 0.0;
+        for (var w = 0u; w < words; w++) {
+            var bits = dtiles[base + w] & dtiles[zbin + w];
+            loop {
+                if bits == 0u {
+                    break;
+                }
+                let b = firstTrailingBit(bits);
+                bits = bits & (bits - 1u);
+                total += dl_rough(min(w * 32u + b, count - 1u), p, n);
             }
-            let b = firstTrailingBit(bits);
-            bits = bits & (bits - 1u);
-            total += dl_rough(min(w * 32u + b, count - 1u), p, n);
         }
+        minor = DL_MINOR * total;
     }
-    let minor = DL_MINOR * total;
     for (var w = 0u; w < words; w++) {
         var bits = dtiles[base + w] & dtiles[zbin + w];
         loop {
