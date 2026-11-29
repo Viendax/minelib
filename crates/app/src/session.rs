@@ -9269,11 +9269,14 @@ impl Session {
     fn evide_bitten(&mut self, low: bool, at: Vec3, seed: u32) {
         let ear = self.player.eye();
         crate::audio::jelly_bite(at.distance(ear));
-        // (v357) Invincible (`/god`) ou en créatif : il a voulu mordre, rien n'est arraché.
-        if self.game.mode == GameMode::Spectator
-            || self.game.mode == GameMode::Creative
-            || self.invincible()
-        {
+        // (v357) En créatif (ou spectateur) : il a voulu mordre, rien n'est arraché.
+        // (v383) « L'Évidé doit pouvoir manger mon corps sans me faire de dégâts en /god
+        // /gm 0 » : invincible en survie, il mange comme d'habitude (le morceau, le sang, le
+        // cri) ; seuls les points de vie ne bougent pas (`damage` ne fait rien en `/god`). Le
+        // morceau repousse en cinq minutes ; quand il ne reste rien, il ne mord plus
+        // (`Prey::food`). (Avant, en `/god`, rien n'était arraché chez nous, mais les autres
+        // joueurs nous voyaient mangés en ligne.)
+        if self.game.mode == GameMode::Spectator || self.game.mode == GameMode::Creative {
             return;
         }
         // (v272) « La morsure n'est pas assez grande » : un cube de 3 ou 4 de côté
@@ -9310,6 +9313,7 @@ impl Session {
         // morsure » : le cri des coups reçus (celui des PNJ frappés, des joueurs
         // touchés en partie FPS).
         self.fps.sounds.push((crate::audio::Sfx::Pain, 0.0, 0.7));
+        // (v383) En `/god` (survie) : rien (`invincible`).
         self.damage(EVIDE_BITE);
     }
 
@@ -17420,6 +17424,32 @@ mod loading_tests {
         assert!(squeeze(src).contains(&squeeze(
             "flesh: bitten.then(|| self.flesh.get(&o.pseudo.to_lowercase())).flatten(),"
         )));
+    }
+
+    /// (v383) « L'Évidé doit pouvoir manger mon corps sans me faire de dégâts en /god /gm 0 » :
+    /// sa morsure n'est laissée qu'en créatif ou en spectateur (plus pour `/god`) ; elle arrache
+    /// le morceau puis passe par `damage`, qui ne retire rien en `/god` (en survie).
+    #[test]
+    fn god_lets_the_evide_eat_without_harm() {
+        let src = include_str!("session.rs");
+        let squeeze = |s: &str| s.split_whitespace().collect::<String>();
+        let body = |head: &str| {
+            let from = &src[src.find(head).unwrap()..];
+            squeeze(&from[..from.find("\n    }\n").unwrap()])
+        };
+        let bitten = body("    fn evide_bitten(&mut self, low: bool, at: Vec3, seed: u32) {");
+        assert!(bitten.contains(&squeeze(
+            "if self.game.mode == GameMode::Spectator || self.game.mode == GameMode::Creative {
+                return;
+            }"
+        )));
+        assert!(!bitten.contains("invincible()"), "/god ne l'empêche plus de manger");
+        assert!(bitten.contains("flesh.bite_at(part,cell,size,&grids)"));
+        assert!(bitten.ends_with("self.damage(EVIDE_BITE);"));
+        let damage = body("    fn damage(&mut self, amount: u8) {");
+        assert!(damage.contains("||self.invincible()"), "en /god, pas de dégâts");
+        let god = body("    fn invincible(&self) -> bool {");
+        assert!(god.contains("self.game.god&&self.game.mode==GameMode::Survival"));
     }
 
     /// (v343) « Quand je suis mort le monde a rechargé ; quand je me tp alors que haumax est à
