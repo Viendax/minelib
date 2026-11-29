@@ -358,34 +358,33 @@ fn video_youtube_du_site(url: &str) -> Option<String> {
 /// la page n'est toujours pas en plein écran, clique le bouton plein écran du lecteur de
 /// YouTube (`PLEIN_SECOURS_JS`).
 ///
-/// (v395) « Ça fonctionne mais pas à tous les coups » (15 h 53). Son journal : chaque plein
-/// écran réussi l'a été par le bouton du lecteur (jamais par F seule) ; les deux ratés, après
-/// un clic dans la playlist du volet, sont « refusé par le navigateur » (F comme le bouton).
-/// Le volet est un autre onglet du navigateur, qui garde le focus après un clic (il n'est pas
-/// fermé quand il rentre) ; la page de l'écran ne l'a plus, et le navigateur lui refuse le
-/// plein écran. Chaque essai rend donc d'abord le focus du navigateur à la page de l'écran
-/// (`focus`, `MoveFocus` : le jeu garde celui de Windows) et met le clavier sur le lecteur de
-/// YouTube (`PLEIN_PREPARE_JS`, pour que F lui arrive), puis appuie sur F `PLEIN_TOUCHE_S`
-/// plus tard.
+/// (v395) « Ça fonctionne mais pas à tous les coups » (15 h 53) : le focus du navigateur
+/// rendu à la page (`focus`) et le clavier au lecteur avant F. (v397) « Peut-être un double
+/// clic sur la vidéo au lieu de F, parce que là ça ne fonctionne même plus » (16 h 23) : chaque
+/// essai est maintenant un double clic de la souris au milieu du lecteur (`double` : le
+/// navigateur demande à la page où est le lecteur, `edge::scripts::LECTEUR_JS`, puis y envoie
+/// les évènements de la souris, comme le joueur), qui donne aussi le focus à la page. Plus ni F
+/// ni `focus`. Chacun des deux clics met en pause puis relance : pendant `PLEIN_MUET_S`, les
+/// états de la page ne vont pas à regarder ensemble (pas de pause ni de reprise données aux
+/// autres), et le secours relance la vidéo si elle est restée en pause.
 const PLEIN_ESSAIS: u8 = 3;
 const PLEIN_ATTENTE_S: f32 = 3.5;
-const PLEIN_TOUCHE_S: f32 = 0.3;
+const PLEIN_MUET_S: f32 = 2.5;
 
-/// (v395) Avant l'appui sur F : le clavier quitte un champ de texte, et va au lecteur de
-/// YouTube (comme après un clic sur la vidéo) : ses raccourcis, dont F, sont à lui.
-const PLEIN_PREPARE_JS: &str = "(()=>{let a=document.activeElement;\
-while(a&&a.shadowRoot&&a.shadowRoot.activeElement)a=a.shadowRoot.activeElement;\
-if(a&&(a.tagName==='INPUT'||a.tagName==='TEXTAREA'||a.isContentEditable)&&a.blur)a.blur();\
-const p=document.querySelector('#movie_player');\
-if(p&&p.focus&&!p.contains(document.activeElement))p.focus({preventScroll:true});})()";
-
-/// (v391) Le secours d'un appui sur F : 1,5 s après, si la page n'est pas en plein écran, le
-/// bouton plein écran du lecteur de YouTube (celui que le joueur cliquerait ; l'appui sur F
-/// vient de donner à la page le droit de passer en plein écran). La page dit au journal du
-/// navigateur (`navigateur-sortie.log`) ce qui a marché, ou l'erreur.
+/// (v391) Le secours : 1,5 s après le double clic, si la page n'est pas en plein écran, le
+/// bouton plein écran du lecteur de YouTube (celui que le joueur cliquerait ; le double clic
+/// vient de donner à la page le droit de passer en plein écran). (v397) Il relance la vidéo si
+/// elle jouait et que le double clic l'a laissée en pause, et dit au journal du navigateur
+/// (`navigateur-sortie.log`) quand la page sort du plein écran (et après combien de temps). La
+/// page y dit ce qui a marché, ou l'erreur.
 const PLEIN_SECOURS_JS: &str = "(()=>{const D=m=>{try{window.chrome.webview.postMessage('__minelib_diag__plein écran : '+m)}catch(e){}};\
-if(!window.__mlb_fse){window.__mlb_fse=1;document.addEventListener('fullscreenerror',()=>D('refusé par le navigateur'));}\
-setTimeout(()=>{if(document.fullscreenElement){D('oui (touche F)');return;}\
+if(!window.__mlb_fse){window.__mlb_fse=1;document.addEventListener('fullscreenerror',()=>D('refusé par le navigateur'));\
+document.addEventListener('fullscreenchange',()=>{if(document.fullscreenElement){window.__mlb_fs0=Date.now();}\
+else if(window.__mlb_fs0){D('sorti après '+((Date.now()-window.__mlb_fs0)/1000).toFixed(1)+' s');window.__mlb_fs0=0;}});}\
+if(document.fullscreenElement&&!window.__mlb_fs0)window.__mlb_fs0=Date.now();\
+setTimeout(()=>{const v=document.querySelector('video');\
+if(window.__mlb_jouait&&v&&v.paused&&!v.ended){v.play();D('vidéo relancée après le double clic');}\
+if(document.fullscreenElement){D('oui (double clic)');return;}\
 const p=document.querySelector('#movie_player');const b=p&&p.querySelector('.ytp-fullscreen-button');\
 if(!b){D('non, pas de bouton plein écran dans la page');return;}\
 if(p.classList.contains('ytp-fullscreen')){D('le lecteur se dit déjà en plein écran');return;}\
@@ -402,17 +401,17 @@ struct Plein {
     dans: f32,
     /// En plein écran pour ce lancement : plus rien (le joueur peut en sortir).
     fait: bool,
-    /// `PLEIN_ESSAIS` appuis sans plein écran : plus rien (c'est écrit au journal).
+    /// `PLEIN_ESSAIS` essais sans plein écran : plus rien (c'est écrit au journal).
     abandon: bool,
-    /// (v395) L'appui sur F de cet essai, dans tant de secondes (le focus d'abord).
-    touche_dans: Option<f32>,
+    /// (v397) Les états de la page ne vont pas à regarder ensemble pendant tant de secondes
+    /// (la pause et la reprise des deux clics du double clic ne sont pas des gestes).
+    muet: f32,
 }
 
 /// (v391) Ce qu'il faut faire pour le plein écran, à un état de la page.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum PleinAct {
-    /// N-ième essai : le focus à la page et le clavier au lecteur (`PLEIN_PREPARE_JS`) ; F
-    /// suit (`Plein::passe`).
+    /// N-ième essai : (v397) un double clic au milieu du lecteur, et son secours.
     Appui(u8),
     /// La page est en plein écran (après tant d'appuis ; 0 : elle l'était déjà).
     Fait(u8),
@@ -447,25 +446,13 @@ impl Plein {
         }
         self.essais += 1;
         self.dans = PLEIN_ATTENTE_S;
-        self.touche_dans = Some(PLEIN_TOUCHE_S);
+        self.muet = PLEIN_MUET_S;
         PleinAct::Appui(self.essais)
     }
 
-    /// Avance de `dt` ; `true` : appuyer sur F maintenant (avec son secours).
-    fn passe(&mut self, dt: f32) -> bool {
+    fn passe(&mut self, dt: f32) {
         self.dans = (self.dans - dt).max(0.0);
-        match self.touche_dans.as_mut() {
-            Some(t) => {
-                *t -= dt;
-                if *t <= 0.0 {
-                    self.touche_dans = None;
-                    true
-                } else {
-                    false
-                }
-            }
-            None => false,
-        }
+        self.muet = (self.muet - dt).max(0.0);
     }
 }
 
@@ -1691,8 +1678,6 @@ impl Displays {
         // (v243) Fenêtre de saisie après un clic, et champ qui perd le focus après Entrée ;
         // temps depuis lequel un onglet voudrait moins d'images par seconde.
         let mut blur = Vec::new();
-        // (v395) Les appuis sur F dus (plein écran), le focus déjà rendu à leur page.
-        let mut touches_f = Vec::new();
         for (id, tab) in self.tabs.iter_mut() {
             tab.lower_for = if tab.want_fps < tab.fps_sent {
                 tab.lower_for + dt
@@ -1700,9 +1685,7 @@ impl Displays {
                 0.0
             };
             tab.typing_ok = (tab.typing_ok - dt).max(0.0);
-            if tab.plein.passe(dt) {
-                touches_f.push(*id);
-            }
+            tab.plein.passe(dt);
             if let Some(t) = tab.blur_in.as_mut() {
                 *t -= dt;
                 if *t <= 0.0 {
@@ -1755,12 +1738,6 @@ impl Displays {
         for id in blur {
             if let Some(b) = self.browser.as_mut() {
                 b.send(&format!("blur {id}"));
-            }
-        }
-        for id in touches_f {
-            if let Some(b) = self.browser.as_mut() {
-                b.send(&format!("key {id} f"));
-                b.send(&format!("eval {id} {PLEIN_SECOURS_JS}"));
             }
         }
         for bid in fermees {
@@ -2007,33 +1984,35 @@ impl Displays {
                             }
                             // (v354) Une vidéo de YouTube sur son site qui joue : « F » à la
                             // place du joueur, pour la mettre en plein écran dans l'écran (pas
-                            // si elle l'est déjà : F la ferait sortir). (v391) Jusqu'à ce que la
-                            // page le soit (`Plein`, `PLEIN_ESSAIS`), puis plus rien pour ce
-                            // lancement.
+                            // si elle l'est déjà). (v391) Jusqu'à ce que la page le soit
+                            // (`Plein`, `PLEIN_ESSAIS`), puis plus rien pour ce lancement.
+                            // (v397) Un double clic sur le lecteur au lieu de F.
                             if let Some(v) = video_youtube_du_site(&tab.addr) {
                                 match tab.plein.etat(&v, tab.playing, tab.ad, page_plein_ecran(&s)) {
                                     PleinAct::Appui(n) => {
                                         log::info!(
                                             "écrans vidéo : écran {id}, {v} mise en plein écran \
-                                             (touche F, essai {n} sur {PLEIN_ESSAIS})"
+                                             (double clic sur le lecteur, essai {n} sur {PLEIN_ESSAIS})"
                                         );
-                                        // (v395) Le focus à la page et le clavier au lecteur ;
-                                        // F dans `PLEIN_TOUCHE_S` (`update`).
-                                        b.send(&format!("focus {id}"));
-                                        b.send(&format!("eval {id} {PLEIN_PREPARE_JS}"));
+                                        b.send(&format!("double {id}"));
+                                        b.send(&format!("eval {id} {PLEIN_SECOURS_JS}"));
                                     }
                                     PleinAct::Fait(n) if n > 0 => {
                                         log::info!("écrans vidéo : écran {id}, {v} en plein écran (essai {n})");
                                     }
                                     PleinAct::Abandon => log::warn!(
                                         "écrans vidéo : écran {id}, {v} toujours pas en plein écran après \
-                                         {PLEIN_ESSAIS} essais (touche F, puis le bouton du lecteur) : \
+                                         {PLEIN_ESSAIS} essais (double clic, puis le bouton du lecteur) : \
                                          voir navigateur-sortie.log"
                                     ),
                                     PleinAct::Fait(_) | PleinAct::Rien => {}
                                 }
                             }
-                            self.states.push((id, s))
+                            // (v397) Pendant le double clic (pause puis reprise), regarder
+                            // ensemble ne voit pas la page.
+                            if tab.plein.muet <= 0.0 {
+                                self.states.push((id, s))
+                            }
                         }
                         Event::Scroll(f) => tab.scroll = f,
                         Event::History(h) => tab.history = h,
@@ -3808,21 +3787,21 @@ console.log(JSON.stringify({{log,yt:vids[0].k2&&vids[0].k2.gain.v,cdn:vids[1].__
         assert!(!page_plein_ecran(r#"{"u":"x","t":1,"p":false}"#));
     }
 
-    /// (v391) La touche F jusqu'au plein écran : un appui dès que la vidéo joue (pas pendant
-    /// une pub), un autre `PLEIN_ATTENTE_S` plus tard si la page n'est pas en plein écran, au
-    /// plus `PLEIN_ESSAIS` ; plus rien une fois en plein écran (le joueur peut en sortir) ; tout
-    /// recommence pour une autre vidéo, ou quand le jeu relance la page (`open`).
+    /// (v391) Jusqu'au plein écran : un essai dès que la vidéo joue (pas pendant une pub), un
+    /// autre `PLEIN_ATTENTE_S` plus tard si la page n'est pas en plein écran, au plus
+    /// `PLEIN_ESSAIS` ; plus rien une fois en plein écran (le joueur peut en sortir) ; tout
+    /// recommence pour une autre vidéo, ou quand le jeu relance la page (`open`). (v397) Chaque
+    /// essai est un double clic sur le lecteur ; pendant `PLEIN_MUET_S`, les états de la page
+    /// ne vont pas à regarder ensemble.
     #[test]
-    fn la_touche_f_jusqu_au_plein_ecran() {
+    fn le_double_clic_jusqu_au_plein_ecran() {
         let (x, y) = ("dQw4w9WgXcQ", "aaaaaaaaaaa");
         let mut p = Plein::default();
         assert_eq!(p.etat(x, true, true, false), PleinAct::Rien, "pendant la pub");
         assert_eq!(p.etat(x, true, false, false), PleinAct::Appui(1));
-        // (v395) Le focus d'abord, F `PLEIN_TOUCHE_S` après (une seule fois par essai).
-        assert!(!p.passe(PLEIN_TOUCHE_S / 2.0));
-        assert!(p.passe(PLEIN_TOUCHE_S));
-        assert!(!p.passe(PLEIN_TOUCHE_S));
-        p.passe(1.0);
+        assert!(p.muet > 0.0, "la pause du double clic irait aux autres");
+        p.passe(PLEIN_MUET_S);
+        assert_eq!(p.muet, 0.0);
         assert_eq!(p.etat(x, true, false, false), PleinAct::Rien, "le temps de voir si ça a pris");
         p.passe(PLEIN_ATTENTE_S);
         assert_eq!(p.etat(x, true, false, false), PleinAct::Appui(2));
@@ -3840,7 +3819,7 @@ console.log(JSON.stringify({{log,yt:vids[0].k2&&vids[0].k2.gain.v,cdn:vids[1].__
         assert_eq!(p.etat(y, true, false, false), PleinAct::Abandon);
         p.passe(PLEIN_ATTENTE_S);
         assert_eq!(p.etat(y, true, false, false), PleinAct::Rien);
-        // Déjà en plein écran (la page l'était) : aucun appui.
+        // Déjà en plein écran (la page l'était) : aucun essai.
         let mut p = Plein::default();
         assert_eq!(p.etat(x, true, false, true), PleinAct::Fait(0));
         // Le jeu relance la même vidéo : de nouveau en plein écran.
@@ -3851,16 +3830,21 @@ console.log(JSON.stringify({{log,yt:vids[0].k2&&vids[0].k2.gain.v,cdn:vids[1].__
         d.tabs.insert(1, t);
         d.open(1, &url);
         assert_eq!(d.tabs.get_mut(&1).unwrap().plein.etat(x, true, false, false), PleinAct::Appui(1));
-        // Le secours tient sur une ligne, ne clique que hors plein écran, et le dit. (v395) La
-        // préparation : seulement un champ perd le clavier, le lecteur le prend.
-        for js in [PLEIN_SECOURS_JS, PLEIN_PREPARE_JS] {
-            assert!(!js.contains('\n') && js.starts_with("(()=>{") && js.ends_with("})()"), "{js}");
-        }
-        assert!(PLEIN_PREPARE_JS.contains("a.tagName==='INPUT'") && PLEIN_PREPARE_JS.contains("p.focus({preventScroll:true})"));
-        assert!(!PLEIN_SECOURS_JS.contains('\n'));
-        assert!(PLEIN_SECOURS_JS.starts_with("(()=>{") && PLEIN_SECOURS_JS.ends_with("})()"));
-        assert!(PLEIN_SECOURS_JS.contains("if(document.fullscreenElement){D('oui (touche F)');return;}"));
-        assert!(PLEIN_SECOURS_JS.contains(".ytp-fullscreen-button") && PLEIN_SECOURS_JS.contains("__minelib_diag__"));
+        // Le secours tient sur une ligne, relance la vidéo restée en pause, ne clique le bouton
+        // que hors plein écran, dit la sortie du plein écran, et le reste au journal.
+        let js = PLEIN_SECOURS_JS;
+        assert!(!js.contains('\n') && js.starts_with("(()=>{") && js.ends_with("})()"), "{js}");
+        assert!(js.contains("if(window.__mlb_jouait&&v&&v.paused&&!v.ended){v.play();"));
+        assert!(js.contains("if(document.fullscreenElement){D('oui (double clic)');return;}"));
+        assert!(js.contains(".ytp-fullscreen-button") && js.contains("__minelib_diag__"));
+        assert!(js.contains("'fullscreenchange'") && js.contains("D('sorti après '"));
+        // Le navigateur double-clique là où la page dit que le lecteur est.
+        let l = crate::edge::scripts::LECTEUR_JS;
+        assert!(!l.contains('\n') && l.contains("#movie_player") && l.contains("window.__mlb_jouait="));
+        assert_eq!(crate::edge::scripts::centre_du_lecteur("[427,307]"), Some((427, 307)));
+        assert_eq!(crate::edge::scripts::centre_du_lecteur("null"), None);
+        assert_eq!(crate::edge::scripts::centre_du_lecteur("[0,307]"), None);
+        assert_eq!(crate::edge::scripts::centre_du_lecteur("\"427,307\""), None);
     }
 
     /// (v353) Les flèches et Entrée sur un écran visé : le volume de l'écran (pour soi, par

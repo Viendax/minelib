@@ -169,6 +169,27 @@ mt=t;rt=now;
 const q=v.getVideoPlaybackQuality&&v.getVideoPlaybackQuality();if(q){const p=q.droppedVideoFrames;
 if(perdues>=0&&p-perdues>=6)D('images perdues '+(p-perdues));perdues=p;}},100);})();"#;
 
+/// (v397) Où double-cliquer pour le plein écran de la vidéo : le milieu du lecteur de YouTube
+/// (`#movie_player`, sinon la première vidéo de la page), en pixels de la page, s'il est à
+/// l'écran (sinon `null`). Retient aussi si la vidéo jouait (`__mlb_jouait`) : chacun des deux
+/// clics du double clic met en pause ou relance, et le secours du jeu la relance si elle est
+/// restée en pause.
+pub const LECTEUR_JS: &str = "(()=>{const v=document.querySelector('video');\
+window.__mlb_jouait=!!(v&&!v.paused&&!v.ended);\
+const p=document.querySelector('#movie_player')||v;if(!p)return null;\
+const r=p.getBoundingClientRect();const x=Math.round(r.left+r.width/2),y=Math.round(r.top+r.height/2);\
+if(r.width<80||r.height<60||x<1||y<1||x>=innerWidth||y>=innerHeight)return null;return [x,y];})()";
+
+/// (v397) Le résultat de `LECTEUR_JS` (rendu en JSON par le navigateur) : le point où
+/// double-cliquer.
+pub fn centre_du_lecteur(json: &str) -> Option<(i32, i32)> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let a = v.as_array()?;
+    let (x, y) = (a.first()?.as_i64()?, a.get(1)?.as_i64()?);
+    let ok = (1..=8192).contains(&x) && (1..=8192).contains(&y);
+    ok.then_some((x as i32, y as i32))
+}
+
 /// Le champ de texte actif perd le focus.
 pub const BLUR_JS: &str = "(()=>{let a=document.activeElement;\
 while(a&&a.shadowRoot&&a.shadowRoot.activeElement)a=a.shadowRoot.activeElement;\

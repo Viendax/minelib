@@ -26,7 +26,7 @@ use webview2_com::{
     BasicAuthenticationRequestedEventHandler, CallDevToolsProtocolMethodCompletedHandler,
     CoreWebView2EnvironmentOptions, CreateCoreWebView2CompositionControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler, DevToolsProtocolEventReceivedEventHandler,
-    DownloadStartingEventHandler, HistoryChangedEventHandler,
+    DownloadStartingEventHandler, ExecuteScriptCompletedHandler, HistoryChangedEventHandler,
     LaunchingExternalUriSchemeEventHandler, NavigationCompletedEventHandler,
     NavigationStartingEventHandler, NewWindowRequestedEventHandler,
     PermissionRequestedEventHandler, ProcessFailedEventHandler, WebMessageReceivedEventHandler,
@@ -957,6 +957,7 @@ impl Navigateur {
             | Cmd::Blur(id)
             | Cmd::Largeur(id, _)
             | Cmd::Focus(id)
+            | Cmd::Double(id)
             | Cmd::Eval(id, _)
             | Cmd::Back(id)
             | Cmd::Forward(id) => Some(*id),
@@ -1058,6 +1059,37 @@ impl Navigateur {
                 Cmd::Focus(id) => {
                     if let Some(o) = self.onglets.get(&id) {
                         let _ = o.ctrl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                    }
+                }
+                // (v397) Un double clic au milieu du lecteur de la page, comme le joueur à la
+                // souris (le plein écran de YouTube) : le script dit où est le lecteur, puis les
+                // évènements de la souris y arrivent (déplacement, appui, relâche, double clic,
+                // relâche, comme Windows les donne).
+                Cmd::Double(id) => {
+                    if let Some(o) = self.onglets.get(&id) {
+                        let controleur = o.controleur.clone();
+                        let fin = ExecuteScriptCompletedHandler::create(Box::new(move |_, json: String| {
+                            let Some((x, y)) = scripts::centre_du_lecteur(&json) else {
+                                eprintln!("{} onglet {id} : double clic : pas de lecteur à l'écran ({json})", heure());
+                                return Ok(());
+                            };
+                            let p = POINT { x, y };
+                            let gauche = COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS_LEFT_BUTTON;
+                            let aucune = COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS_NONE;
+                            // (Appels WebView2 documentés, sur le fil de l'interface : le bloc
+                            // `unsafe` de cette fonction couvre aussi cette fermeture.)
+                            for (genre, touches) in [
+                                (COREWEBVIEW2_MOUSE_EVENT_KIND_MOVE, aucune),
+                                (COREWEBVIEW2_MOUSE_EVENT_KIND_LEFT_BUTTON_DOWN, gauche),
+                                (COREWEBVIEW2_MOUSE_EVENT_KIND_LEFT_BUTTON_UP, aucune),
+                                (COREWEBVIEW2_MOUSE_EVENT_KIND_LEFT_BUTTON_DOUBLE_CLICK, gauche),
+                                (COREWEBVIEW2_MOUSE_EVENT_KIND_LEFT_BUTTON_UP, aucune),
+                            ] {
+                                let _ = controleur.SendMouseInput(genre, touches, 0, p);
+                            }
+                            Ok(())
+                        }));
+                        let _ = o.vue.ExecuteScript(&wstr(scripts::LECTEUR_JS), &fin);
                     }
                 }
                 Cmd::Eval(id, js) => {
