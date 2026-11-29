@@ -21,7 +21,8 @@ pub enum Item {
     Block(BlockId),
     /// Torche, éventuellement chargée de 5 g d'un sel (index dans `CHEMICALS`).
     Torch(Option<usize>),
-    /// Baguette de sélection (WorldEdit) : clic gauche coin 1, clic droit coin 2.
+    /// Baguette de sélection (WorldEdit) : clic gauche coin 1, clic droit coin 2, clic molette
+    /// efface la sélection.
     Wand,
     /// Écran vidéo de taille `n` (indice dans `crate::screen::SIZES` : petit, normal,
     /// grand, géant) : « utiliser » le pose ; posé, « utiliser » le touche (tactile) et
@@ -30,8 +31,8 @@ pub enum Item {
     /// Tête avec un skin (`heads::skin_of`) : texture d'une tête de Minecraft, ou skin d'un
     /// joueur du jeu ; posée, elle le garde.
     Head(u32),
-    /// (v201) Lampe torche : éclaire comme un projecteur, là où l'on regarde (clic droit :
-    /// l'allumer ou l'éteindre).
+    /// (v201) Lampe torche : éclaire comme un projecteur, là où l'on regarde (clic molette
+    /// depuis la v215 : l'allumer ou l'éteindre).
     Flashlight,
     /// (v216) Foudre de Zeus : un éclair tenu en main (clic gauche : la foudre tombe là où
     /// l'on vise).
@@ -47,6 +48,24 @@ pub enum Item {
 }
 
 impl Item {
+    /// (v416) L'objet a-t-il sa propre action au clic molette (touche « Copier le bloc ») ?
+    /// Lampe torche et micro : les allumer ou les éteindre ; baguette : effacer la sélection.
+    /// Ils la gardent quoi qu'on vise (`Session::held_pick_action`). Avec tout autre objet en
+    /// main, le clic molette copie ce qu'on vise (bloc, écran, tête, cadre) : en créatif, il
+    /// vient en main. Un objet ajouté doit être rangé ici d'un côté ou de l'autre.
+    pub fn has_pick_action(self) -> bool {
+        match self {
+            Item::Flashlight | Item::Mic | Item::Wand => true,
+            Item::Block(_)
+            | Item::Torch(_)
+            | Item::Screen(_)
+            | Item::Head(_)
+            | Item::Zeus
+            | Item::Egg
+            | Item::Bucket(_) => false,
+        }
+    }
+
     /// Code de l'objet sur le réseau et dans les sauvegardes (objets au sol, coffres). Une
     /// tête à skin y devient une tête simple (le skin ne voyage pas).
     pub fn code(self) -> u32 {
@@ -2126,6 +2145,31 @@ fn draw_icon(ui: &mut Ui, x: f32, y: f32, slot: f32, s: f32, st: Stack) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (v416) Seuls la lampe torche, le micro et la baguette ont leur action au clic molette ;
+    /// avec tout autre objet en main (l'œuf de L'Évidé, un écran, la foudre, un seau, une tête,
+    /// une torche, un bloc), il copie ce qu'on vise.
+    #[test]
+    fn only_the_lamp_the_mic_and_the_wand_have_a_middle_click_action() {
+        let all = [
+            Item::Block(BlockId::STONE),
+            Item::Torch(None),
+            Item::Torch(Some(0)),
+            Item::Wand,
+            Item::Screen(0),
+            Item::Screen(crate::screen::NORMAL),
+            Item::Head(0),
+            Item::Flashlight,
+            Item::Zeus,
+            Item::Egg,
+            Item::Bucket(None),
+            Item::Bucket(Some(Fluid::Water)),
+            Item::Bucket(Some(Fluid::Lava)),
+            Item::Mic,
+        ];
+        let with: Vec<Item> = all.into_iter().filter(|i| i.has_pick_action()).collect();
+        assert_eq!(with, [Item::Wand, Item::Flashlight, Item::Mic]);
+    }
 
     /// (v388) Le micro et le haut-parleur sont dans l'inventaire créatif (« j'ai pas leurs
     /// items en créatif », 29 novembre) : le micro avec les objets, le haut-parleur dans les

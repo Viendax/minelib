@@ -190,7 +190,7 @@ Les touches sont **physiques** (même place en AZERTY et en QWERTY) et se règle
 |--------|--------|-|--------|--------|
 | Z Q S D | Se déplacer | | Clic gauche | Casser |
 | Espace | Sauter / monter | | Clic droit | Poser / ouvrir |
-| Maj gauche | S'accroupir / descendre | | Clic molette | Copier le bloc visé (lampe torche en main : l'allumer ou l'éteindre) |
+| Maj gauche | S'accroupir / descendre | | Clic molette | Copier ce qu'on vise (bloc, écran, tête, cadre), quel que soit l'objet tenu ; lampe torche ou micro en main : l'allumer ou l'éteindre ; baguette : effacer la sélection |
 | Ctrl gauche | Courir | | 1 à 0, molette | Barre d'objets |
 | E | Inventaire | | T / `/` | Tchat / commande |
 | C (maintenu) | Zoom | | F5 | Vue 1re / 3e personne (de dos, puis de face ; la caméra descend jusqu'au sol ; quand elle entre dans ton personnage, ce que l'écran en coupe est plein, à la couleur de ton skin à cet endroit ; dans ce que tu tiens aussi : un bloc, à sa texture) |

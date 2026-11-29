@@ -4276,7 +4276,9 @@ impl Session {
                 }
             } else if near
                 && self.keys.pressed(input, Action::Pick)
-                && self.inventory.selected_item() != Some(Item::Flashlight)
+                // (v416) Lampe torche, micro, baguette : leur action au clic molette, aussi
+                // devant un écran (`handle_blocks`) ; les autres objets copient l'écran.
+                && !self.inventory.selected_item().is_some_and(Item::has_pick_action)
             {
                 let size = self.shown.get(i).map_or(crate::screen::NORMAL, |s| s.0.size);
                 self.give_picked(Item::Screen(size));
@@ -5363,7 +5365,19 @@ impl Session {
         if self.screen_touch.is_some() || self.screen_broke {
             return;
         }
-        if self.screen_aim.is_some_and(|a| a.1 <= REACH) {
+        // (v416) Clic molette avec un objet qui a sa propre action (`Item::has_pick_action` :
+        // lampe torche, micro, baguette) : son action, quoi qu'on vise (bloc, écran, joueur ou
+        // PNJ devant, rien), et rien n'est copié. Avec tout autre objet en main, le clic molette
+        // copie ce qu'on vise : l'écran (`update_screens`), une tête, un cadre ou le bloc (plus
+        // bas, avant ce que font les objets tenus).
+        if !matches!(self.game.mode, GameMode::Fps | GameMode::Spectator)
+            && self.keys.pressed(input, Action::Pick)
+            && self.held_pick_action()
+        {
+            return;
+        }
+        let screen_aimed = self.screen_aim.is_some_and(|a| a.1 <= REACH);
+        if screen_aimed {
             let place_through = self.game.mode != GameMode::Fps
                 && self.keys.held(input, Action::Sneak)
                 && !self.keys.held(input, Action::Attack);
@@ -5496,32 +5510,10 @@ impl Session {
                 return;
             }
         }
-        // (v215) Lampe torche tenue : la touche « Copier le bloc » (clic molette) l'allume
-        // ou l'éteint, même sans bloc visé ; elle ne copie rien tant qu'on la tient.
-        if pick && self.inventory.selected_item() == Some(Item::Flashlight) {
-            self.flashlight_on = !self.flashlight_on;
-            // (v238) Son de l'interrupteur deux fois moins fort (0,6 avant).
-            self.fps.sounds.push((crate::audio::Sfx::Dry, 0.0, FLASHLIGHT_CLICK));
-            return;
-        }
-        // (v388) Micro tenu : le clic molette l'allume ou l'éteint (son voyant passe du rouge
-        // au vert), même sans bloc visé.
-        if pick && self.inventory.selected_item() == Some(Item::Mic) {
-            self.mic_on = !self.mic_on;
-            self.fps.sounds.push((crate::audio::Sfx::Dry, 0.0, FLASHLIGHT_CLICK));
-            self.screen_note = Some((
-                if self.mic_on {
-                    format!("Micro allumé : {:.0} %", crate::mic::volume(self.mic_step) * 100.0)
-                } else {
-                    "Micro éteint".to_string()
-                },
-                1.5,
-            ));
-            return;
-        }
         // « Copier le bloc » sur une tête portée par une entité de la carte (porte-armure,
         // affichage, cadre) devant le bloc visé : la tête, avec son skin, vient en main.
-        if pick && self.inventory.selected_item() != Some(Item::Wand) {
+        // (v416) Les objets qui ont leur action au clic molette l'ont faite plus haut.
+        if pick {
             let eye = self.player.eye();
             let aimed = self
                 .heads
@@ -5534,22 +5526,27 @@ impl Session {
             }
         }
         // « Copier le bloc » sur un cadre : le bloc qu'il montre vient en main.
-        if pick && self.inventory.selected_item() != Some(Item::Wand) {
+        if pick {
             let framed = self.frame_aim.and_then(|i| self.frames.as_ref()?.block(i));
             if let Some(b) = framed {
                 self.give_picked(Item::Block(b));
                 return;
             }
         }
-        // Baguette : clic molette (touche « Copier le bloc ») efface la sélection, même
-        // sans bloc visé.
-        if self.inventory.selected_item() == Some(Item::Wand) && pick {
-            if self.we.pos1.is_some() || self.we.pos2.is_some() {
-                self.we.pos1 = None;
-                self.we.pos2 = None;
-                self.chat.say("Sélection effacée", chat::LIGHT_PURPLE);
+        // Copier le bloc visé : il passe dans la main. En créatif il est créé s'il n'est pas
+        // dans la barre ; en survie on ne fait que choisir un emplacement qui l'a déjà.
+        // (v416) « Sur les items qui n'ont pas d'action avec clic molette, comme l'œuf de
+        // L'Évidé, je devrais pas avoir de problème pour récupérer un bloc en créatif » : ici,
+        // avant tout ce que font les objets tenus (œuf, écran, seau, foudre…), aucun ne peut
+        // plus l'empêcher. Avant, l'œuf et l'écran en main renvoyaient avant la copie, faite
+        // tout en bas. Un écran visé (accroupi, on vise à travers) est déjà copié
+        // (`update_screens`) : pas aussi le bloc derrière lui.
+        if pick && !screen_aimed {
+            if let Some(h) = &hit {
+                let wanted = self.copied(h);
+                let creative = self.game.mode == GameMode::Creative;
+                give_picked_to(&mut self.inventory, wanted, creative);
             }
-            return;
         }
         // (v216) Foudre de Zeus tenue : clic gauche, la foudre tombe là où l'on vise, comme
         // avec /thor (rien n'est cassé, même en créatif). (v295) « J'ai réussi à casser un
@@ -6079,41 +6076,6 @@ impl Session {
             }
             self.place_cooldown = 0.22;
         }
-        // Copier le bloc visé : il passe dans la main. En créatif il est créé s'il n'est pas
-        // dans la barre ; en survie on ne fait que choisir un emplacement qui l'a déjà.
-        if pick {
-            let wanted = if hit.id.is_torch() {
-                Item::Torch(self.world.torch(hit.block).and_then(|t| t.chemical))
-            } else if minelib_world::registry::skull_pose(hit.id).is_some() {
-                // Tête : avec son skin (texture de Minecraft, joueur), à reposer ailleurs.
-                head_item(
-                    self.heads
-                        .as_ref()
-                        .map_or(crate::heads::HeadSkin::Default, |h| h.skin_at(hit.block)),
-                )
-            } else if let Some(l) = minelib_world::registry::Layers::of(hit.id) {
-                // (v283) Neige fine : une couche ; pile de tapis : un tapis de la sorte du dessus.
-                use minelib_world::registry::Layers;
-                // (v358) La couche visée d'une pile de tapis, de sa sorte.
-                let aimed = carpet_layer_aimed(&hit, self.aim_eye(), self.player.look_dir())
-                    .and_then(|i| self.world.carpet_layers(hit.block)?.get(usize::from(i)).copied());
-                let one = match l {
-                    Layers::Snow(_) => Layers::Snow(1),
-                    Layers::Carpet { kind, .. } => Layers::Carpet {
-                        n: 1,
-                        kind: aimed.unwrap_or(kind),
-                    },
-                };
-                Item::Block(one.block().unwrap_or(hit.id))
-            } else {
-                // (v281) Une dalle ou un escalier retiré (déjà posé) : son bloc plein. (v368) Un
-                // muret couché : le muret.
-                // (v377) Une machine de soirée : la même, avec son programme et sa couleur.
-                let id = machine_item(minelib_world::registry::standing_wall(hit.id), true);
-                Item::Block(minelib_world::registry::retired_shape_base(id).unwrap_or(id))
-            };
-            self.give_picked(wanted);
-        }
     }
 
     /// Points de mesure de la lumière (têtes d'entités, puis cadres) donnés au monde, chunk
@@ -6239,6 +6201,81 @@ impl Session {
             };
             self.items.drop_item(feet + Vec3::Y, feet, pile);
         }
+    }
+
+    /// Ce que « Copier le bloc » (clic molette) met en main pour le bloc visé `hit`.
+    fn copied(&self, hit: &Hit) -> Item {
+        if hit.id.is_torch() {
+            Item::Torch(self.world.torch(hit.block).and_then(|t| t.chemical))
+        } else if minelib_world::registry::skull_pose(hit.id).is_some() {
+            // Tête : avec son skin (texture de Minecraft, joueur), à reposer ailleurs.
+            head_item(
+                self.heads
+                    .as_ref()
+                    .map_or(crate::heads::HeadSkin::Default, |h| h.skin_at(hit.block)),
+            )
+        } else if let Some(l) = minelib_world::registry::Layers::of(hit.id) {
+            // (v283) Neige fine : une couche ; pile de tapis : un tapis de la sorte du dessus.
+            use minelib_world::registry::Layers;
+            // (v358) La couche visée d'une pile de tapis, de sa sorte.
+            let aimed = carpet_layer_aimed(hit, self.aim_eye(), self.player.look_dir())
+                .and_then(|i| self.world.carpet_layers(hit.block)?.get(usize::from(i)).copied());
+            let one = match l {
+                Layers::Snow(_) => Layers::Snow(1),
+                Layers::Carpet { kind, .. } => Layers::Carpet {
+                    n: 1,
+                    kind: aimed.unwrap_or(kind),
+                },
+            };
+            Item::Block(one.block().unwrap_or(hit.id))
+        } else {
+            // (v281) Une dalle ou un escalier retiré (déjà posé) : son bloc plein. (v368) Un
+            // muret couché : le muret.
+            // (v377) Une machine de soirée : la même, avec son programme et sa couleur.
+            let id = machine_item(minelib_world::registry::standing_wall(hit.id), true);
+            Item::Block(minelib_world::registry::retired_shape_base(id).unwrap_or(id))
+        }
+    }
+
+    /// (v416) Le clic molette (touche « Copier le bloc ») pour l'objet tenu, s'il a sa propre
+    /// action (`Item::has_pick_action`) : faite, `true`. Sinon `false` : le clic molette copie
+    /// ce qu'on vise.
+    fn held_pick_action(&mut self) -> bool {
+        let Some(item) = self.inventory.selected_item().filter(|i| i.has_pick_action()) else {
+            return false;
+        };
+        match item {
+            // (v215) Lampe torche : elle s'allume ou s'éteint, même sans bloc visé ; elle ne
+            // copie rien tant qu'on la tient. (v238) Son de l'interrupteur deux fois moins
+            // fort (0,6 avant).
+            Item::Flashlight => {
+                self.flashlight_on = !self.flashlight_on;
+                self.fps.sounds.push((crate::audio::Sfx::Dry, 0.0, FLASHLIGHT_CLICK));
+            }
+            // (v388) Micro : il s'allume ou s'éteint (son voyant passe du rouge au vert).
+            Item::Mic => {
+                self.mic_on = !self.mic_on;
+                self.fps.sounds.push((crate::audio::Sfx::Dry, 0.0, FLASHLIGHT_CLICK));
+                self.screen_note = Some((
+                    if self.mic_on {
+                        format!("Micro allumé : {:.0} %", crate::mic::volume(self.mic_step) * 100.0)
+                    } else {
+                        "Micro éteint".to_string()
+                    },
+                    1.5,
+                ));
+            }
+            // Baguette : la sélection est effacée.
+            Item::Wand if self.we.pos1.is_some() || self.we.pos2.is_some() => {
+                self.we.pos1 = None;
+                self.we.pos2 = None;
+                self.chat.say("Sélection effacée", chat::LIGHT_PURPLE);
+            }
+            // (Baguette sans sélection : rien à effacer. `has_pick_action` ne donne que ces
+            // trois-là.)
+            _ => {}
+        }
+        true
     }
 
     fn give_picked(&mut self, wanted: Item) {
@@ -18593,6 +18630,88 @@ mod name_tests {
             assert!(ts < before(d) && ts > last, "{d} blocs : {ts} (avant {})", before(d));
             assert!(ts > before(d) * 0.7, "{d} blocs : trop petit ({ts})");
             last = ts;
+        }
+    }
+}
+
+/// (v416) Le clic molette (« Copier le bloc »).
+#[cfg(test)]
+mod pick_tests {
+    use super::*;
+
+    /// Le corps d'une fonction de ce fichier.
+    fn body<'a>(src: &'a str, head: &str) -> &'a str {
+        let f = &src[src.find(head).unwrap_or_else(|| panic!("{head} introuvable"))..];
+        &f[..f.find("\n    }\n").unwrap()]
+    }
+
+    /// « Sur les items qui n'ont pas d'action avec clic molette, comme l'œuf de L'Évidé, je
+    /// devrais pas avoir de problème pour récupérer un bloc en créatif ; regarde bien si y'a
+    /// pas le problème ailleurs, sans écraser ceux qui ont une action » (Viendax, 29 novembre,
+    /// 23 h 34). Avec l'œuf ou un écran en main, `handle_blocks` renvoyait avant la copie, faite
+    /// tout en bas : le clic molette ne copiait rien. Et devant un écran, le micro et la baguette
+    /// copiaient l'écran au lieu de faire leur action, la lampe torche ne faisait rien.
+    ///
+    /// Maintenant, lu dans le code : les objets qui ont leur action au clic molette la font
+    /// d'abord, quoi qu'on vise (avant l'écran visé, le joueur ou le PNJ devant) ; la copie du
+    /// bloc se fait avant tout ce que font les objets tenus, et elle est la dernière ; l'écran
+    /// n'est copié qu'avec un objet sans action.
+    #[test]
+    fn no_held_item_stops_the_copy_and_actions_stay() {
+        let src = include_str!("session.rs");
+        let f = body(src, "fn handle_blocks(");
+        let at = |s: &str| f.find(s).unwrap_or_else(|| panic!("« {s} » introuvable dans handle_blocks"));
+        let action = at("self.held_pick_action()");
+        for later in ["if screen_aimed {", "self.corps_devant(", "self.npc_aimed()", "let Some(hit) = hit else"] {
+            assert!(action < at(later), "l'action de l'objet tenu doit passer avant « {later} »");
+        }
+        let copy = at("let wanted = self.copied(h);");
+        assert_eq!(f.matches("self.copied(").count(), 1, "une seule copie du bloc");
+        let last_give = f.rfind("give_picked").unwrap();
+        assert!(last_give > copy && last_give < copy + 300, "la copie du bloc est la dernière");
+        for item_branch in [
+            "Some(Item::Bucket(content))",
+            "== Some(Item::Egg)",
+            "Some(Item::Screen(size))",
+            "if placing {",
+            "if breaking && breakable {",
+        ] {
+            assert!(copy < at(item_branch), "« {item_branch} » passe avant la copie du bloc");
+        }
+        // Le seul endroit qui décide des objets qui ont leur action.
+        assert!(!f.contains("== Some(Item::Flashlight)") && !f.contains("== Some(Item::Mic)"));
+        let action_fn = body(src, "fn held_pick_action(");
+        assert!(action_fn.contains("has_pick_action()"));
+        for item in ["Item::Flashlight =>", "Item::Mic =>", "Item::Wand if"] {
+            assert!(action_fn.contains(item), "{item} manque");
+        }
+        // Devant un écran : copié seulement avec un objet sans action.
+        let screens = body(src, "fn update_screens(");
+        let pick = &screens[screens.find("Action::Pick)").unwrap()..];
+        assert!(pick[..pick.find('{').unwrap()].contains("has_pick_action"));
+    }
+
+    /// Avec l'œuf (ou tout autre objet sans action) dans la main et la barre pleine, le bloc
+    /// copié prend sa place, comme dans Minecraft ; une case libre de la barre d'abord.
+    #[test]
+    fn the_copied_block_goes_in_hand_whatever_is_held() {
+        use crate::inventory::{Inventory, Stack, HOTBAR};
+        let stone = Item::Block(BlockId::STONE);
+        for held in [Item::Egg, Item::Screen(1), Item::Bucket(None), Item::Head(0)] {
+            let mut inv = Inventory::empty();
+            inv.slots[0] = Some(Stack { item: held, count: 1 });
+            inv.select(0);
+            give_picked_to(&mut inv, stone, true);
+            assert_eq!(inv.slots[inv.selected].unwrap().item, stone, "{held:?}");
+            assert_eq!(inv.slots[0].unwrap().item, held, "une case libre d'abord");
+            let mut full = Inventory::empty();
+            for i in 0..HOTBAR {
+                full.slots[i] = Some(Stack { item: Item::Block(BlockId::DIRT), count: 1 });
+            }
+            full.slots[2] = Some(Stack { item: held, count: 1 });
+            full.select(2);
+            give_picked_to(&mut full, stone, true);
+            assert_eq!((full.selected, full.slots[2].unwrap().item), (2, stone), "{held:?}");
         }
     }
 }
