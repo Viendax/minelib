@@ -66,7 +66,7 @@ struct VlFrame {
     // (v251) Lissage le long des droites épipolaires (voir `fs_temporal`) : x = lumières dans
     // `lights`, y = demi-longueur la plus grande.
     epi: vec4<f32>,
-    lights: array<vec4<f32>, 16>,
+    lights: array<vec4<f32>, 32>,
 };
 @group(1) @binding(4) var<uniform> vf: VlFrame;
 

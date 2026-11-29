@@ -160,18 +160,22 @@ struct VlFrameGpu {
 
 /// (v251) Lumières posées à rayons connues de la reprise (les plus fortes vues d'ici) : chaque
 /// pixel est lissé le long de la droite qui va au point de l'écran de celle qui y compte le
-/// plus (voir `fs_temporal`).
-const VL_EPI_LIGHTS: usize = 8;
+/// plus (voir `fs_temporal`). (v406) 16 (8 avant) : une scène de soirée (neuf lyres et quatre
+/// lumières de l'éditeur chez Viendax) en a plus de 8 ; une lumière laissée de côté ne guide
+/// jamais le lissage de son propre faisceau.
+const VL_EPI_LIGHTS: usize = 16;
 /// (v251) Demi-longueur la plus grande de ce lissage (pixels des rayons) : 8, soit 32 pixels de
 /// l'image au quart de la résolution.
 const VL_EPI_HALF: f32 = 8.0;
 
 /// (v251) Les lumières posées à rayons les plus fortes vues de `eye`, pour la reprise : (position
-/// depuis la caméra et portée, force), au plus `VL_EPI_LIGHTS`. Force : luminance de la couleur
-/// × intensité × force des rayons × densité (× la part du ciel qu'éclaire un projecteur) ; les
-/// plus fortes d'abord, la distance de la caméra à leur sphère comptée.
-fn vl_epi_lights(lights: &[DynLight], eye: Vec3) -> Vec<([f32; 4], f32)> {
-    let mut out: Vec<([f32; 4], f32, f32)> = lights
+/// depuis la caméra et portée ; force, et (v406) pour un projecteur son axe plié en deux nombres
+/// (`vl_oct`) et le cosinus du demi-angle de son cône, 2 sinon), au plus `VL_EPI_LIGHTS`. Force :
+/// luminance de la couleur × intensité × force des rayons × densité (× la part du ciel
+/// qu'éclaire un projecteur) ; les plus fortes d'abord, la distance de la caméra à leur sphère
+/// comptée.
+fn vl_epi_lights(lights: &[DynLight], eye: Vec3) -> Vec<([f32; 4], [f32; 4])> {
+    let mut out: Vec<([f32; 4], [f32; 4], f32)> = lights
         .iter()
         .filter(|l| l.owner == 0 && l.beam > 0.0 && l.intensity > 0.0)
         .map(|l| {
@@ -179,19 +183,62 @@ fn vl_epi_lights(lights: &[DynLight], eye: Vec3) -> Vec<([f32; 4], f32)> {
             let [r, g, b] = l.color;
             let lum = (0.2126 * r + 0.7152 * g + 0.0722 * b).max(0.05 * r.max(g).max(b));
             let mut strength = lum * l.intensity * l.beam * l.density.max(1e-3);
+            let mut cone = [0.0, 0.0, 2.0];
             if l.kind == DynKind::Spot {
                 let half = (l.outer_deg * 0.5).to_radians().clamp(0.0, std::f32::consts::PI);
                 strength *= 0.5 * (1.0 - half.cos());
+                // (v406) Son cône, pour la part du regard qui y passe (`vl_cone_weight`) ; pas
+                // pour un cône presque aussi large qu'une demi-sphère ou plus.
+                if half < VL_CONE_MAX_HALF.to_radians() {
+                    let [ox, oy] = vl_oct(unit_dir(l.dir));
+                    cone = [ox, oy, half.cos()];
+                }
             }
             let range = l.range.max(0.1);
             let gap = (rel.length() - range).max(0.0);
             let rank = strength * range * range / (1.0 + gap * gap);
-            ([rel.x, rel.y, rel.z, range], strength, rank)
+            ([rel.x, rel.y, rel.z, range], [strength, cone[0], cone[1], cone[2]], rank)
         })
         .collect();
     out.sort_by(|a, b| b.2.total_cmp(&a.2));
     out.truncate(VL_EPI_LIGHTS);
     out.into_iter().map(|(a, s, _)| (a, s)).collect()
+}
+
+/// (v406) Pixels de l'image des rayons par radian au milieu de l'écran : `cur_rel` (projection et
+/// rotation de la caméra), hauteur de l'écran `height` (pixels), `k` pixels de l'écran par pixel
+/// des rayons. L'échelle verticale de la projection est la longueur de la deuxième ligne de
+/// `cur_rel` (la rotation n'y change rien).
+fn vl_px_per_rad(cur_rel: &Mat4, height: u32, k: u32) -> f32 {
+    let fy = Vec3::new(cur_rel.x_axis.y, cur_rel.y_axis.y, cur_rel.z_axis.y).length();
+    fy * (height as f32 / k.max(1) as f32) * 0.5
+}
+
+/// (v406) Demi-angle (degrés) au-delà duquel le cône d'un projecteur ne compte plus à part
+/// dans le choix de la lumière du lissage (il éclaire presque comme une lumière ponctuelle).
+const VL_CONE_MAX_HALF: f32 = 80.0;
+
+/// (v406) Direction unitaire pliée en deux nombres (octaèdre) ; `vl_oct_decode` de
+/// vl_composite.wgsl la déplie.
+fn vl_oct(d: Vec3) -> [f32; 2] {
+    let n = d / (d.x.abs() + d.y.abs() + d.z.abs()).max(1e-9);
+    if n.z >= 0.0 {
+        [n.x, n.y]
+    } else {
+        let sx = if n.x >= 0.0 { 1.0 } else { -1.0 };
+        let sy = if n.y >= 0.0 { 1.0 } else { -1.0 };
+        [(1.0 - n.y.abs()) * sx, (1.0 - n.x.abs()) * sy]
+    }
+}
+
+/// (v406) `vl_oct_decode` de vl_composite.wgsl.
+#[cfg(test)]
+fn vl_oct_decode(e: [f32; 2]) -> Vec3 {
+    let mut n = Vec3::new(e[0], e[1], 1.0 - e[0].abs() - e[1].abs());
+    let t = (-n.z).max(0.0);
+    n.x += if n.x >= 0.0 { -t } else { t };
+    n.y += if n.y >= 0.0 { -t } else { t };
+    n.normalize()
 }
 
 /// (v263) `smoothstep` de WGSL : 0 avant `a`, 1 après `b`, en S entre les deux.
@@ -212,11 +259,13 @@ fn vl_main_weight(strength: f32, r: f32, b: f32, a: f32, c: f32) -> f32 {
 }
 
 /// (v399) `vl_main_light` de vl_composite.wgsl, pour le ciel (rien ne s'arrête) : l'indice de
-/// la lumière (`vl_epi_lights`) qui compte le plus le long du regard `d` (unitaire).
+/// la lumière (`vl_epi_lights`) qui compte le plus le long du regard `d` (unitaire). (v406)
+/// `cones` faux : comme avant la v406 (le cône d'un projecteur ignoré), pour les essais.
 #[cfg(test)]
-fn vl_main_light(found: &[([f32; 4], f32)], d: Vec3) -> Option<usize> {
+fn vl_main_light_with(found: &[([f32; 4], [f32; 4])], d: Vec3, cones: bool) -> Option<usize> {
     let mut best = (0.0, None);
-    for (i, (a, strength)) in found.iter().enumerate() {
+    for (i, (a, l)) in found.iter().enumerate() {
+        let strength = l[0];
         let rel = Vec3::new(a[0], a[1], a[2]);
         let r = a[3].max(1e-3);
         let t0 = rel.dot(d);
@@ -229,12 +278,106 @@ fn vl_main_light(found: &[([f32; 4], f32)], d: Vec3) -> Option<usize> {
         if tb <= ta {
             continue;
         }
-        let w = vl_main_weight(*strength, r, b2.sqrt(), ta - t0, tb - t0);
+        let mut w = vl_main_weight(strength, r, b2.sqrt(), ta - t0, tb - t0);
+        if cones && l[3] < 1.5 {
+            let axis = vl_oct_decode([l[1], l[2]]);
+            let full = strength / (0.5 * (1.0 - l[3])).max(1e-6);
+            let cone = VlCone { p: rel, axis, cs: l[3], px_per_rad: VL_TEST_PX_PER_RAD, half: VL_EPI_HALF };
+            let tip = 1.0 / (1.0 + b2 / (VL_TIP * VL_TIP));
+            w = (w * tip).max(vl_cone_weight(full, r, &cone, d, ta, tb, t0, b2.sqrt()));
+        }
         if w > best.0 {
             best = (w, Some(i));
         }
     }
     best.1
+}
+
+#[cfg(test)]
+fn vl_main_light(found: &[([f32; 4], [f32; 4])], d: Vec3) -> Option<usize> {
+    vl_main_light_with(found, d, true)
+}
+
+/// (v406) Distance au sommet d'un projecteur (blocs) où, hors de son cône, il ne compte plus que
+/// pour moitié dans le choix de la lumière du lissage (`VL_TIP` de vl_composite.wgsl) : sa pointe
+/// (v399 : « jusqu'à un bloc et demi, vu de 8 blocs »).
+#[cfg(test)]
+const VL_TIP: f32 = 1.5;
+
+/// (v406) Pour les essais : pixels des rayons par radian au milieu de l'écran (1600 × 900,
+/// champ de 75°, un pixel des rayons pour 4 × 4).
+#[cfg(test)]
+const VL_TEST_PX_PER_RAD: f32 = 146.6;
+
+/// (v406) Le cône d'un projecteur vu de la caméra, pour `vl_cone_weight` : sommet depuis la
+/// caméra, axe, cosinus du demi-angle ; pixels des rayons par radian au milieu de l'écran
+/// (`VlFrame::epi` z) et demi-longueur du lissage (y).
+#[cfg(test)]
+struct VlCone {
+    p: Vec3,
+    axis: Vec3,
+    cs: f32,
+    px_per_rad: f32,
+    half: f32,
+}
+
+/// (v406) `vl_cone_weight` de vl_composite.wgsl : ce que diffuse vers l'œil, à peu près, la part
+/// du regard `d` (de `s0` à `s1` blocs de la caméra) qui passe dans le cône `k` d'un projecteur
+/// (force `st` sans la part du cône, portée `r`), d'autant moins que le faisceau y est large ou
+/// loin de son bord à l'écran (au-delà de la demi-longueur du lissage), jusqu'à sa force connue
+/// (avec la part du cône) ; le regard passe au plus près de son sommet à `t0` blocs de la caméra,
+/// à `b` blocs de lui.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn vl_cone_weight(st: f32, r: f32, k: &VlCone, d: Vec3, s0: f32, s1: f32, t0: f32, b: f32) -> f32 {
+    let (p, axis, cs) = (k.p, k.axis, k.cs);
+    // Bords du cône le long du regard, comptés depuis son point le plus proche du sommet (voir le
+    // shader) : (da t − qa)² = cs² (t² + b²).
+    let (da, qa, c2) = (d.dot(axis), (p - d * t0).dot(axis), cs * cs);
+    let al = da * da - c2;
+    let mut cut = vec![s0];
+    let mut roots = [-1e30f32, -1e30];
+    let disc = qa * qa + b * b * al;
+    if disc > 0.0 {
+        let h = da * qa + if da * qa >= 0.0 { 1.0 } else { -1.0 } * cs * disc.sqrt();
+        if al.abs() > 1e-6 && h.abs() > 1e-9 {
+            roots = [h / al, (qa * qa - c2 * b * b) / h];
+        } else if (da * qa).abs() > 1e-9 {
+            roots[0] = (qa * qa - c2 * b * b) / (2.0 * da * qa);
+        }
+    }
+    let (lo, hi) = (t0 + roots[0].min(roots[1]), t0 + roots[0].max(roots[1]));
+    if lo > s0 && lo < s1 {
+        cut.push(lo);
+    }
+    if hi > s0 && hi < s1 && hi > lo {
+        cut.push(hi);
+    }
+    cut.push(s1);
+    let bb = b.max(1e-3);
+    let mut w = 0.0;
+    for part in cut.windows(2) {
+        let (a, c) = (part[0], part[1]);
+        if c <= a {
+            continue;
+        }
+        let m = 0.5 * (a + c);
+        let v = d * m - p;
+        let along = v.dot(axis);
+        if along < cs * v.length() {
+            continue;
+        }
+        let near = t0.clamp(a, c) - t0;
+        let f = (1.0 - (b * b + near * near).sqrt() / r).max(0.0);
+        let radius = along * (1.0 - cs * cs).max(0.0).sqrt() / cs.max(1e-3);
+        let px = k.px_per_rad / m.max(0.05);
+        let half = k.half.max(1.0);
+        let near_edge = (half / ((radius - (v - axis * along).length()) * px).max(1e-3)).min(1.0);
+        let narrow = (half / (radius * px).max(1e-3)).min(1.0);
+        let part = (near_edge * near_edge * narrow * narrow).max(0.5 * (1.0 - cs));
+        w += st * f * f * (((c - t0) / bb).atan() - ((a - t0) / bb).atan()) / bb * part;
+    }
+    w
 }
 
 /// (v223) Décalage de l'échantillon de la marche dans son carré, image `n` (suite de Halton
@@ -4450,9 +4593,9 @@ impl DynGpu {
         let spread = 0.25 + 0.75 * calm;
         let mut epi_lights = [[0.0f32; 4]; 2 * VL_EPI_LIGHTS];
         let found = vl_epi_lights(&self.lights, eye);
-        for (i, (a, strength)) in found.iter().enumerate() {
+        for (i, (a, l)) in found.iter().enumerate() {
             epi_lights[2 * i] = *a;
-            epi_lights[2 * i + 1] = [*strength, 0.0, 0.0, 0.0];
+            epi_lights[2 * i + 1] = *l;
         }
         let frame = VlFrameGpu {
             cur_rel: cur_rel.to_cols_array_2d(),
@@ -4478,7 +4621,8 @@ impl DynGpu {
                 fresh,
                 (self.settings.vl_steps / 2).max(8) as f32,
             ],
-            epi: [found.len() as f32, VL_EPI_HALF, 0.0, 0.0],
+            // (v406) z : pixels des rayons par radian au milieu de l'écran (`vl_cone_weight`).
+            epi: [found.len() as f32, VL_EPI_HALF, vl_px_per_rad(&cur_rel, size.1, k), 0.0],
             lights: epi_lights,
         };
         queue.write_buffer(&self.vl_frame_buf, 0, bytemuck::bytes_of(&frame));
@@ -4623,8 +4767,233 @@ mod tests {
         assert_eq!(vl_main_light(&found, d), Some(point));
         // Le shader fait le même calcul.
         let shader = include_str!("shaders/vl_composite.wgsl");
-        assert!(shader.contains("let w = vl_main_weight(strength, r, sqrt(b2), ta - t0, tb - t0);"));
+        assert!(shader.contains("var w = vl_main_weight(strength, r, sqrt(b2), ta - t0, tb - t0);"));
         assert!(shader.contains("return strength * k * k * (atan(c / bb) - atan(a / bb)) / bb;"));
+    }
+
+    /// (v406) « La projection de lumière tout à droite : les rayons ne se suivent pas de la même
+    /// manière jusqu'au bout, c'est pas bon » (29/11, 20 h 07 ; capture : sous la poutre de sa
+    /// scène, une lyre étroite qui éclaire vers le bas, fine et nette près d'elle, puis une
+    /// colonne large et floue, étalée de côté). Ses lumières de ce soir-là : neuf lyres (11° et
+    /// 30°, intensité 6 ou 12, portée 40 ou 45, têtes figées ici) et, le cas le plus dur, les
+    /// quatre de l'éditeur allumées (deux projecteurs dans lesquels passe le regard). Avant :
+    /// jamais la lyre le long de son faisceau (une voisine de la poutre, puis ces projecteurs) :
+    /// son lissage y suivait d'autres droites, en travers de ses bords. Maintenant : la lyre, tout
+    /// du long, au milieu et près des bords ; sur sa pointe et autour, toujours elle ; là où elle
+    /// passe dans le faisceau, large et plus fort, d'une autre lyre, encore elle ; loin de tout
+    /// faisceau, comme avant.
+    #[test]
+    fn the_rays_of_a_lyre_beam_follow_it_to_the_end() {
+        let light = |pos: [f32; 3], dir: [f32; 3], color: [f32; 3], intensity, beam, density, range, outer| DynLight {
+            kind: if outer < 360.0 { DynKind::Spot } else { DynKind::Point },
+            pos,
+            dir,
+            color,
+            intensity,
+            beam,
+            density,
+            range,
+            outer_deg: outer,
+            inner_deg: outer * 0.7,
+            ..Default::default()
+        };
+        let down = [0.0, -1.0, 0.0];
+        let lyre = |x: f32, z: f32, outer: f32, intensity: f32, beam: f32, dir: [f32; 3], color: [f32; 3]| {
+            light([x + 0.5, 148.6, z + 0.5], dir, color, intensity, beam, 0.05, 40.0, outer)
+        };
+        let lights = [
+            // La lyre étroite qui éclaire vers le bas, la plus à droite.
+            lyre(-83.0, -60.0, 11.0, 6.0, 2.0, down, [1.0, 0.2, 0.5]),
+            // Ses voisines sur la poutre, tournées ailleurs.
+            lyre(-83.0, -53.0, 11.0, 6.0, 1.0, [0.3, -0.9, 0.3], [0.2, 0.4, 1.0]),
+            lyre(-83.0, -57.0, 30.0, 6.0, 5.0, [-0.6, -0.7, 0.2], [1.0, 0.7, 0.1]),
+            lyre(-83.0, -72.0, 11.0, 6.0, 2.0, [-0.4, -0.9, -0.1], [1.0, 0.3, 0.6]),
+            lyre(-83.0, -75.0, 30.0, 6.0, 5.0, [-0.7, -0.7, 0.0], [1.0, 0.7, 0.1]),
+            lyre(-83.0, -79.0, 11.0, 6.0, 1.0, [-0.3, -0.9, 0.2], [0.6, 0.3, 1.0]),
+            lyre(-87.0, -83.0, 11.0, 6.0, 1.0, [-0.2, -0.95, 0.25], [1.0, 0.4, 0.7]),
+            lyre(-93.0, -49.0, 11.0, 6.0, 2.0, [0.2, -0.9, -0.3], [0.5, 0.3, 1.0]),
+            lyre(-93.0, -83.0, 11.0, 12.0, 2.0, [0.5, -0.6, 0.6], [1.0, 0.4, 0.7]),
+            // Ses quatre lumières de l'éditeur, allumées.
+            light([-121.5, 136.58, -65.51], down, [0.724, 0.0, 0.822], 6.1, 5.0, 0.133, 12.0, 360.0),
+            light([-99.15, 145.86, -36.67], [0.157, -0.824, -0.545], [0.372, 0.0, 1.0], 20.0, 5.0, 0.101, 23.0, 64.0),
+            light([-108.53, 135.29, -57.84], [0.912, -0.308, 0.272], [1.0, 0.0, 0.0], 20.0, 1.0, 0.05, 14.25, 35.0),
+            light([-95.51, 150.14, -49.21], [-0.17, -0.805, -0.569], [1.0, 1.0, 1.0], 2.2, 1.0, 0.05, 121.6, 35.0),
+        ];
+        // Son œil, devant la scène, en dessous.
+        let eye = Vec3::new(-101.29, 133.66, -57.30);
+        let found = vl_epi_lights(&lights, eye);
+        assert_eq!(found.len(), lights.len(), "toutes connues (16 places)");
+        let index = |p: [f32; 3]| {
+            found
+                .iter()
+                .position(|(a, _)| (Vec3::new(a[0], a[1], a[2]) + eye - Vec3::from(p)).length() < 1e-3)
+                .unwrap()
+        };
+        let target = index(lights[0].pos);
+        let tip = Vec3::from(lights[0].pos);
+        let half = (11.0f32 * 0.5).to_radians().tan();
+        // Le long du faisceau, jusqu'au sol (16 blocs sous elle), au milieu et à 60 % du bord.
+        let (mut before, mut now) = (0, 0);
+        let mut first_lost = None;
+        for i in 1..=32 {
+            let depth = 0.5 * i as f32;
+            for side in [-0.6f32, 0.0, 0.6] {
+                let p = tip + Vec3::new(side * depth * half, -depth, 0.0);
+                let d = (p - eye).normalize();
+                if vl_main_light_with(&found, d, false) == Some(target) {
+                    before += 1;
+                } else if first_lost.is_none() {
+                    first_lost = Some(depth);
+                }
+                if vl_main_light(&found, d) == Some(target) {
+                    now += 1;
+                } else {
+                    let won = vl_main_light(&found, d).unwrap();
+                    let at = |i: usize| {
+                        let a = found[i].0;
+                        Vec3::new(a[0], a[1], a[2]) + eye
+                    };
+                    panic!(
+                        "{depth} blocs sous la lyre, {side} : la lumière en {} l'emporte (la lyre en {})",
+                        at(won),
+                        at(target)
+                    );
+                }
+            }
+        }
+        assert_eq!(now, 96);
+        // Avant : jamais elle le long de son faisceau (une voisine de la poutre, puis les
+        // projecteurs de l'éditeur dans lesquels le regard passe).
+        assert!(before == 0 && first_lost == Some(0.5), "avant : {before} sur 96, perdue dès {first_lost:?}");
+        // Sur sa pointe et juste à côté (hors du faisceau) : toujours elle.
+        for off in [Vec3::ZERO, Vec3::new(0.0, 0.3, 0.0), Vec3::new(0.4, -0.2, 0.0), Vec3::new(0.0, -0.3, -0.4)] {
+            let d = (tip + off - eye).normalize();
+            assert_eq!(vl_main_light(&found, d), Some(target), "{off}");
+        }
+        // Loin de tout faisceau, près de la Lumière 1 : elle, comme avant.
+        let point = index(lights[9].pos);
+        let d = (Vec3::from(lights[9].pos) + Vec3::new(0.5, 0.5, 0.0) - eye).normalize();
+        assert_eq!(vl_main_light(&found, d), Some(point));
+        assert_eq!(vl_main_light_with(&found, d, false), Some(point));
+        // Là où il passe dans le faisceau, large et plus fort, d'une autre lyre (30°, rayons 5),
+        // loin des bords de celui-ci : toujours elle ; au fond de l'autre, loin d'elle, l'autre.
+        let mut crossing = vec![lights[0].clone()];
+        crossing.push(lyre(-83.0, -66.0, 30.0, 6.0, 5.0, [0.0, -0.8, 0.6], [1.0, 0.7, 0.1]));
+        let found = vl_epi_lights(&crossing, eye);
+        let at = |p: [f32; 3]| {
+            found
+                .iter()
+                .position(|(a, _)| (Vec3::new(a[0], a[1], a[2]) + eye - Vec3::from(p)).length() < 1e-3)
+                .unwrap()
+        };
+        let (narrow, wide) = (at(crossing[0].pos), at(crossing[1].pos));
+        for depth in [7.5f32, 8.0, 8.5, 9.0] {
+            for side in [-0.6f32, 0.0, 0.6] {
+                let d = (tip + Vec3::new(side * depth * half, -depth, 0.0) - eye).normalize();
+                assert_eq!(vl_main_light(&found, d), Some(narrow), "dans l'autre faisceau, {depth} blocs sous elle, {side}");
+            }
+        }
+        let d = (Vec3::from(crossing[1].pos) + Vec3::new(0.0, -0.8, 0.6) * 5.0 - eye).normalize();
+        assert_eq!(vl_main_light(&found, d), Some(wide));
+        // Le shader fait le même calcul.
+        let shader = include_str!("shaders/vl_composite.wgsl");
+        assert!(shader.contains("let tip = 1.0 / (1.0 + b2 / (VL_TIP * VL_TIP));"));
+        assert!(shader.contains("w = max(w * tip, vl_cone_weight(full, r, a.xyz, d, vl_oct_decode(li.yz), li.w, ta, tb, t0, sqrt(b2)));"));
+        assert!(shader.contains("let part = max(near_edge * near_edge * narrow * narrow, 0.5 * (1.0 - cs));"));
+        assert!(shader.contains("w += st * f * f * (atan((c - t0) / bb) - atan((a - t0) / bb)) / bb * part;"));
+        assert!(shader.contains("let near_edge = min(1.0, half / max((radius - length(v - ax * along)) * px, 1e-3));"));
+        assert!(shader.contains("let narrow = min(1.0, half / max(radius * px, 1e-3));"));
+        assert!(shader.contains("for (var i = 0u; i < 16u; i++) {"));
+    }
+
+    /// (v406) La part d'un regard dans le cône d'un projecteur (`vl_cone_weight`) : la même que
+    /// l'intégrale faite pas à pas ; la direction pliée (`vl_oct`) revient telle quelle.
+    #[test]
+    fn the_cone_part_of_a_look_is_integrated_right() {
+        let mut seed = 7u64;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) as f32) / (1u64 << 31) as f32 * 2.0 - 1.0
+        };
+        for _ in 0..400 {
+            let v = Vec3::new(rnd(), rnd(), rnd());
+            if v.length() < 0.1 {
+                continue;
+            }
+            let v = v.normalize();
+            assert!((vl_oct_decode(vl_oct(v)) - v).length() < 1e-4, "{v}");
+        }
+        let mut checked = 0;
+        for _ in 0..1500 {
+            let p = Vec3::new(rnd() * 12.0, rnd() * 12.0, rnd() * 12.0);
+            let axis = Vec3::new(rnd(), rnd(), rnd()).normalize_or(Vec3::NEG_Y);
+            let d = Vec3::new(rnd(), rnd(), rnd()).normalize_or(Vec3::X);
+            let half = (2.0 + 40.0 * (rnd() * 0.5 + 0.5)).to_radians();
+            let (cs, r) = (half.cos(), 30.0);
+            let t0 = p.dot(d);
+            let b = (p.length_squared() - t0 * t0).max(0.0).sqrt();
+            let (s0, s1) = (0.0, t0.max(0.0) + 20.0);
+            // (Le bord compté partout comme proche : l'intégrale seule.)
+            let cone = VlCone { p, axis, cs, px_per_rad: 0.0, half: VL_EPI_HALF };
+            let w = vl_cone_weight(1.0, r, &cone, d, s0, s1, t0, b);
+            // Pas à pas : la même baisse de la portée (au point le plus proche de chaque
+            // morceau dans le cône), d'où la même valeur à mieux que 3 % près.
+            let n = 4000;
+            let (mut sum, mut inside_any) = (0.0f64, false);
+            let mut parts: Vec<(f32, f32)> = vec![];
+            let mut start: Option<f32> = None;
+            let inside = |s: f32| {
+                let v = d * s - p;
+                v.dot(axis) >= cs * v.length()
+            };
+            // Chaque entrée ou sortie, précisée par dichotomie.
+            let edge = |mut lo: f32, mut hi: f32| {
+                let want = inside(hi);
+                for _ in 0..40 {
+                    let mid = 0.5 * (lo + hi);
+                    if inside(mid) == want {
+                        hi = mid;
+                    } else {
+                        lo = mid;
+                    }
+                }
+                hi
+            };
+            let mut prev = s0;
+            for k in 0..=n {
+                let s = s0 + (s1 - s0) * k as f32 / n as f32;
+                match (inside(s), start) {
+                    (true, None) => start = Some(if k == 0 { s } else { edge(prev, s) }),
+                    (false, Some(a)) => {
+                        parts.push((a, edge(prev, s)));
+                        start = None;
+                    }
+                    _ => {}
+                }
+                prev = s;
+            }
+            if let Some(a) = start {
+                parts.push((a, s1));
+            }
+            for (a, c) in parts {
+                inside_any = true;
+                let near = t0.clamp(a, c) - t0;
+                let f = (1.0 - (b * b + near * near).sqrt() / r).max(0.0) as f64;
+                let m = 2000;
+                for k in 0..m {
+                    let s = a + (c - a) * (k as f32 + 0.5) / m as f32;
+                    let q = (s - t0) as f64;
+                    sum += f * f / ((b as f64).max(1e-3).powi(2) + q * q) * ((c - a) / m as f32) as f64;
+                }
+            }
+            if inside_any && sum > 1e-4 {
+                checked += 1;
+                assert!(((w as f64) - sum).abs() <= 0.03 * sum + 1e-4, "{w} contre {sum} ({p}, {axis}, {d}, {half})");
+            } else {
+                assert!(w < 1e-3, "{w} hors du cône");
+            }
+        }
+        assert!(checked > 50, "{checked}");
     }
 
     /// (v384) « Le faisceau dans l'air traîne derrière quand je me déplace (une trace qui reste

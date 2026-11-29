@@ -29,11 +29,13 @@ struct VlFrame {
     margin: vec4<f32>,
     size: vec4<f32>,
     jitter: vec4<f32>,
-    // (v251) x = lumières posées à rayons dans `lights` (au plus 8), y = demi-longueur la plus
-    // grande du lissage le long des droites épipolaires (pixels des rayons).
+    // (v251) x = lumières posées à rayons dans `lights` (au plus 16 ; 8 avant la v406), y =
+    // demi-longueur la plus grande du lissage le long des droites épipolaires (pixels des rayons).
     epi: vec4<f32>,
-    // (v251) Deux vec4 par lumière : position depuis la caméra et portée ; force (x).
-    lights: array<vec4<f32>, 16>,
+    // (v251) Deux vec4 par lumière : position depuis la caméra et portée ; force (x), et (v406)
+    // pour un projecteur son axe plié (yz, `vl_oct_decode`) et le cosinus du demi-angle de son
+    // cône (w ; 2 : pas de cône).
+    lights: array<vec4<f32>, 32>,
 };
 @group(0) @binding(5) var<uniform> vf: VlFrame;
 
@@ -251,12 +253,13 @@ fn vl_main_light(ray: vec3<f32>, z: f32) -> i32 {
     let t_surf = select(1e9, len * vf.cur_rel[3][2] / z, z > 0.0);
     var best = 0.0;
     var bi = -1;
-    for (var i = 0u; i < 8u; i++) {
+    for (var i = 0u; i < 16u; i++) {
         if i >= n {
             break;
         }
         let a = vf.lights[2u * i];
-        let strength = vf.lights[2u * i + 1u].x;
+        let li = vf.lights[2u * i + 1u];
+        let strength = li.x;
         let t0 = dot(a.xyz, d);
         let b2 = max(dot(a.xyz, a.xyz) - t0 * t0, 0.0);
         let r = max(a.w, 1e-3);
@@ -271,13 +274,122 @@ fn vl_main_light(ray: vec3<f32>, z: f32) -> i32 {
         if tb <= ta {
             continue;
         }
-        let w = vl_main_weight(strength, r, sqrt(b2), ta - t0, tb - t0);
+        var w = vl_main_weight(strength, r, sqrt(b2), ta - t0, tb - t0);
+        // (v406) Un projecteur : ce qu'il diffuse dans son cône (`vl_cone_weight`) ; hors de son
+        // cône, il ne compte plus que près de sa pointe (jusqu'à un bloc et demi environ, v399),
+        // plus à 10 blocs d'elle (une lyre large et forte l'emportait ainsi dans le faisceau d'une
+        // voisine). Sa force connue a été multipliée par la part du ciel qu'il éclaire.
+        if li.w < 1.5 {
+            let full = strength / max(0.5 * (1.0 - li.w), 1e-6);
+            let tip = 1.0 / (1.0 + b2 / (VL_TIP * VL_TIP));
+            w = max(w * tip, vl_cone_weight(full, r, a.xyz, d, vl_oct_decode(li.yz), li.w, ta, tb, t0, sqrt(b2)));
+        }
         if w > best {
             best = w;
             bi = i32(i);
         }
     }
     return bi;
+}
+
+/// (v406) Distance au sommet d'un projecteur (blocs) où, hors de son cône, il ne compte plus que
+/// pour moitié (`VL_TIP` de lights.rs).
+const VL_TIP: f32 = 1.5;
+
+/// (v406) Direction dépliée de ses deux nombres (octaèdre, `vl_oct` de lights.rs).
+fn vl_oct_decode(e: vec2<f32>) -> vec3<f32> {
+    var n = vec3<f32>(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+    let t = max(-n.z, 0.0);
+    n.x += select(t, -t, n.x >= 0.0);
+    n.y += select(t, -t, n.y >= 0.0);
+    return normalize(n);
+}
+
+/// (v406) Ce que diffuse vers l'œil, à peu près, un projecteur, pour le choix de la lumière le
+/// long des droites de laquelle les rayons d'un pixel sont lissés. « La projection de lumière tout
+/// à droite : les rayons ne se suivent pas de la même manière jusqu'au bout » (29/11 ; une lyre
+/// étroite qui éclaire vers le bas : près d'elle, un faisceau fin et net ; plus bas, une colonne
+/// large et floue). Chaque lumière comptait (v399) comme si elle éclairait tout autour d'elle, et
+/// la force d'un projecteur y était multipliée par la part du ciel qu'il éclaire (un cône de 11° :
+/// divisée par 400 environ) : dans son propre faisceau, une autre lumière l'emportait (une voisine
+/// de la poutre, un projecteur dans lequel le regard passe), et le faisceau y était lissé le long
+/// des droites de celle-ci, en travers de ses bords : près de la poutre, peu (le lissage s'arrête à
+/// mi-chemin du point de l'écran de cette lumière, tout proche), plus bas, sur 8 pixels des rayons
+/// de chaque côté. Maintenant, la part du regard (de `s0` à `s1` blocs de la caméra) dans le cône
+/// (sommet `p` depuis la caméra, axe `ax`, cosinus du demi-angle `cs`), avec la baisse de la portée
+/// `r` au point de cette part le plus proche de lui ; le regard passe au plus près de son sommet à
+/// `t0` blocs de la caméra, à `b` blocs de lui. Un faisceau étroit à l'écran (moins large que la
+/// demi-longueur du lissage), de toute sa force `st` : lisser le long d'autres droites y abîme ses
+/// bords et tord ses traînées. Plus large ou plus loin de son bord, d'autant moins (le carré de
+/// chaque rapport : ses bords sont plus doux, le lissage ne les atteint plus), jusqu'à sa force
+/// connue (comme avant, au fond d'un faisceau large). Ainsi une lyre étroite guide tout son
+/// faisceau, même là où il passe dans un autre, plus large et plus fort. Le même calcul que `vl_cone_weight` de
+/// lights.rs (essais).
+fn vl_cone_weight(st: f32, r: f32, p: vec3<f32>, d: vec3<f32>, ax: vec3<f32>, cs: f32, s0: f32, s1: f32, t0: f32, b: f32) -> f32 {
+    // Bords du cône le long du regard, comptés depuis son point le plus proche du sommet
+    // (s = t0 + t ; q, du point au sommet, de longueur b) : (da t − qa)² = cs² (t² + b²) —
+    // des nombres petits, sans la perte de précision d'un regard qui frôle le cône.
+    let da = dot(d, ax);
+    let qa = dot(p - d * t0, ax);
+    let c2 = cs * cs;
+    let al = da * da - c2;
+    var cut = array<f32, 4>(s0, s1, s1, s1);
+    var n = 1u;
+    var roots = array<f32, 2>(-1e30, -1e30);
+    let disc = qa * qa + b * b * al;
+    if disc > 0.0 {
+        let h = da * qa + select(-1.0, 1.0, da * qa >= 0.0) * cs * sqrt(disc);
+        if abs(al) > 1e-6 && abs(h) > 1e-9 {
+            roots[0] = h / al;
+            roots[1] = (qa * qa - c2 * b * b) / h;
+        } else if abs(da * qa) > 1e-9 {
+            // Regard parallèle au bord du cône : une seule racine.
+            roots[0] = (qa * qa - c2 * b * b) / (2.0 * da * qa);
+        }
+    }
+    let lo = t0 + min(roots[0], roots[1]);
+    let hi = t0 + max(roots[0], roots[1]);
+    if lo > s0 && lo < s1 {
+        cut[n] = lo;
+        n += 1u;
+    }
+    if hi > s0 && hi < s1 && hi > lo {
+        cut[n] = hi;
+        n += 1u;
+    }
+    cut[n] = s1;
+    let bb = max(b, 1e-3);
+    var w = 0.0;
+    for (var j = 0u; j < 3u; j++) {
+        if j >= n {
+            break;
+        }
+        let a = cut[j];
+        let c = cut[j + 1u];
+        if c <= a {
+            continue;
+        }
+        // Dans le cône : le milieu du morceau y est (dans le bon sens de l'axe).
+        let m = 0.5 * (a + c);
+        let v = d * m - p;
+        let along = dot(v, ax);
+        if along < cs * length(v) {
+            continue;
+        }
+        let near = clamp(t0, a, c) - t0;
+        let f = max(1.0 - sqrt(b * b + near * near) / r, 0.0);
+        // Vus de la caméra (pixels des rayons) : son bord le plus proche (rayon du faisceau là,
+        // moins la distance à son axe) et sa largeur (son rayon), contre la demi-longueur du
+        // lissage.
+        let radius = along * sqrt(max(1.0 - cs * cs, 0.0)) / max(cs, 1e-3);
+        let px = vf.epi.z / max(m, 0.05);
+        let half = max(vf.epi.y, 1.0);
+        let near_edge = min(1.0, half / max((radius - length(v - ax * along)) * px, 1e-3));
+        let narrow = min(1.0, half / max(radius * px, 1e-3));
+        let part = max(near_edge * near_edge * narrow * narrow, 0.5 * (1.0 - cs));
+        w += st * f * f * (atan((c - t0) / bb) - atan((a - t0) / bb)) / bb * part;
+    }
+    return w;
 }
 
 /// (v399) Ce que diffuse vers l'œil, à peu près, une lumière de force `strength` et de portée
