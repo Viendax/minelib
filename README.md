@@ -252,7 +252,7 @@ Le tchat se navigue avec ← → (Début, Fin, Suppr) ; un clic dans la saisie y
 
 ## 🚀 Installation
 
-**Windows** : télécharge **`minelib-launcher.exe`** (lien en haut de la page) et lance-le. Le lanceur ne contient pas le jeu : il demande à GitHub la dernière version publiée, la télécharge avec une barre de progression, vérifie son empreinte SHA-256, puis lance le jeu. Les fois suivantes, il ne télécharge que s'il y a une nouvelle version (et si GitHub est injoignable, il lance celle déjà installée). Le jeu est rangé dans `%APPDATA%\.minelib\bin`.
+**Windows** : télécharge **`minelib-launcher.exe`** (lien en haut de la page) et lance-le. Le lanceur ne contient pas le jeu : il demande à GitHub la dernière version publiée, la télécharge avec une barre de progression, vérifie son empreinte SHA-256, puis lance le jeu. Les fois suivantes, il ne télécharge que s'il y a une nouvelle version (et si GitHub est injoignable, il lance celle déjà installée). Le jeu est rangé dans `%APPDATA%\.minelib\bin` Pour aller au plus vite, la version installée démarre dès l'ouverture du lanceur, pendant que GitHub répond (elle n'est arrêtée que si une version plus récente est annoncée avant qu'elle soit prête), et une mise à jour arrive compressée (`minelib_vNN.exe.zst`, deux fois moins lourd), décompressée et vérifiée pendant le téléchargement. Les durées des 20 derniers lancements sont dans `bin\lanceur.txt`.
 
 Le jeu compare aussi son propre fichier à la version officielle (« fichiers vérifiés », ou « exécutable non officiel » s'il a été modifié ou abîmé : une alerte honnête, pas une protection absolue, ce sont les garants qui empêchent la triche). La ligne en bas à gauche de l'accueil indique la version, par exemple « Minelib v77 - à jour (lanceur) ».
 

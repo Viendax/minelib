@@ -538,6 +538,9 @@ struct Game {
     frames_drawn: u32,
     /// Lancement du jeu.
     started: std::time::Instant,
+    /// (v409) Moments du démarrage (secondes depuis `boot_s`) : rendu prêt, connexion
+    /// automatique au compte finie. Au journal et au lanceur quand la fenêtre apparaît.
+    boot: BootTimes,
     /// Capture automatique à ce temps (essais).
     shot_at: Option<f32>,
     /// (v251) Dernière capture (en mémoire, le PNG s'écrit en tâche de fond) et le moment où
@@ -590,6 +593,51 @@ struct Game {
     /// Vider tous les maillages GPU (changement de monde) en fin d'image.
     clear_meshes: bool,
     quit: bool,
+}
+
+/// (v409) Début du processus du jeu (tout en haut de `main`).
+static PROCESS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// Secondes depuis le début du processus du jeu.
+fn boot_s() -> f32 {
+    PROCESS_START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs_f32()
+}
+
+/// (v409) Moments du démarrage du jeu, depuis le début de son processus.
+#[derive(Default)]
+struct BootTimes {
+    /// Rendu prêt (carte graphique, shaders des menus).
+    renderer: Option<f32>,
+    /// Connexion automatique au compte finie (connecté, code demandé, refusée, ou pas de
+    /// compte gardé).
+    account: Option<f32>,
+}
+
+/// Ce que le jeu écrit pour le lanceur quand sa fenêtre apparaît (`MINELIB_READY_FILE`) :
+/// « ok », puis ses durées (le lanceur ne regarde que si le fichier existe, et recopie les
+/// lignes dans `bin\lanceur.txt`).
+fn ready_text(boot: &BootTimes, shown: f32, frames: u32, logged_in: bool) -> String {
+    let s = |t: f32| format!("{t:.2}").replace('.', ",");
+    let mut text = String::from("ok\n");
+    match boot.renderer {
+        Some(t) => text += &format!("rendu prêt à {} s\n", s(t)),
+        None => text += "rendu pas prêt\n",
+    }
+    match boot.account {
+        Some(t) => {
+            text += &format!(
+                "connexion au compte finie à {} s ({})\n",
+                s(t),
+                if logged_in { "compte connecté" } else { "pas connecté" }
+            )
+        }
+        None => text += "connexion au compte pas finie : fenêtre montrée sans l'attendre\n",
+    }
+    text += &format!("fenêtre montrée à {} s ({frames} images)\n", s(shown));
+    text
 }
 
 impl Game {
@@ -785,6 +833,7 @@ impl Game {
             last_shot: None,
             frames_drawn: 0,
             started: std::time::Instant::now(),
+            boot: BootTimes::default(),
             show_debug: env_parse::<u8>("MINELIB_DEBUG").is_some_and(|v| v != 0),
             fps_max: env_parse::<f32>("MINELIB_FPS_MAX").filter(|&f| f > 0.0),
             frame_start: Instant::now(),
@@ -6323,6 +6372,7 @@ impl GameLoop for Game {
                 gpu_report::spawn(r.adapter_name.clone());
                 self.current_pack = r.pack_name.clone();
                 self.renderer = Some(r);
+                self.boot.renderer = Some(boot_s());
             }
             Err(e) => log::error!("initialisation du rendu impossible : {e:#}"),
         }
@@ -6375,6 +6425,10 @@ impl GameLoop for Game {
         self.time += dt;
         self.frame_no += 1;
         self.frame_dt = dt;
+        // (v409) Moment où la connexion automatique au compte s'est finie.
+        if self.boot.account.is_none() && self.accounts.auto_settled() {
+            self.boot.account = Some(boot_s());
+        }
         // (v355) Fenêtre en arrière-plan : ses bruitages se taisent (réglage, oui par défaut).
         crate::audio::set_background(!input.focused());
         self.record_frame_time(dt);
@@ -6880,19 +6934,29 @@ impl GameLoop for Game {
     }
 
     fn on_shown(&mut self) {
+        let shown = boot_s();
+        let at = |t: Option<f32>| t.map_or("-".to_string(), |t| format!("{t:.2} s"));
         log::info!(
-            "fenêtre affichée après {} images, {:.1} s ({})",
+            "fenêtre affichée après {} images, {:.1} s ({}) ; depuis le début du processus : rendu prêt à {}, compte à {}, fenêtre à {shown:.2} s",
             self.frames_drawn,
             self.started.elapsed().as_secs_f32(),
             if self.accounts.logged_in() {
                 "compte connecté"
             } else {
                 "pas connecté"
-            }
+            },
+            at(self.boot.renderer),
+            at(self.boot.account),
         );
-        // Le lanceur attend ce fichier pour se fermer.
+        // Le lanceur attend ce fichier pour se fermer. (v409) Écrit à côté puis renommé : le
+        // lanceur lit tout de suite les durées qu'il contient.
         if let Some(path) = std::env::var_os("MINELIB_READY_FILE") {
-            let _ = std::fs::write(path, b"ok");
+            let path = std::path::PathBuf::from(path);
+            let text = ready_text(&self.boot, shown, self.frames_drawn, self.accounts.logged_in());
+            let tmp = path.with_extension("tmp");
+            if std::fs::write(&tmp, &text).is_err() || std::fs::rename(&tmp, &path).is_err() {
+                let _ = std::fs::write(&path, text);
+            }
         }
     }
 
@@ -7190,6 +7254,8 @@ pub static NvOptimusEnablement: u32 = 1;
 pub static AmdPowerXpressRequestHighPerformance: u32 = 1;
 
 fn main() -> anyhow::Result<()> {
+    // (v409) Début du processus : les durées du démarrage en partent.
+    let _ = boot_s();
     // (v261) Le navigateur des écrans (Edge), lancé par le jeu : rien d'autre du jeu.
     {
         let mut args = std::env::args();
@@ -7347,6 +7413,31 @@ fn save_volumes(path: &std::path::Path, v: &std::collections::HashMap<String, f3
     let mut lines: Vec<String> = v.iter().map(|(k, x)| format!("{k}={x:.2}")).collect();
     lines.sort();
     let _ = std::fs::write(path, lines.join("\n") + "\n");
+}
+
+/// (v409) Les durées du démarrage, données au lanceur.
+#[cfg(test)]
+mod boot_tests {
+    use super::*;
+
+    #[test]
+    fn the_launcher_gets_the_startup_times() {
+        let boot = BootTimes {
+            renderer: Some(1.234),
+            account: Some(4.5),
+        };
+        let text = ready_text(&boot, 4.61, 3, true);
+        assert_eq!(
+            text,
+            "ok\nrendu prêt à 1,23 s\nconnexion au compte finie à 4,50 s (compte connecté)\nfenêtre montrée à 4,61 s (3 images)\n"
+        );
+        // Le lanceur d'avant ne regarde que si le fichier existe ; celui de la v409 lit ces
+        // lignes, la première reste « ok ».
+        assert!(text.starts_with("ok\n"));
+        let text = ready_text(&BootTimes::default(), 8.0, 40, false);
+        assert!(text.contains("rendu pas prêt") && text.contains("pas finie"), "{text}");
+        assert!(boot_s() >= 0.0);
+    }
 }
 
 #[cfg(test)]

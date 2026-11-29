@@ -403,6 +403,9 @@ fn reachable_relay(
     first
 }
 
+/// (v409) Attente d'un relais sur ce PC (voir `auto_relay`).
+const LOCAL_RELAY_WAIT: Duration = Duration::from_millis(100);
+
 /// Trouve un relais sans réglage : sur ce PC, sur le réseau local, puis dans le DHT de
 /// BitTorrent (par un tunnel iroh) ; sinon ce PC devient le relais (visible du réseau
 /// local et inscrit dans le DHT). Le réseau local et le DHT sont interrogés en même
@@ -416,14 +419,19 @@ fn auto_relay(
     *CHOSEN.lock().unwrap() = None;
     let port = minelib_net::DEFAULT_PORT;
     let local = SocketAddr::from(([127, 0, 0, 1], port));
-    if TcpStream::connect_timeout(&local, Duration::from_millis(300)).is_ok() {
-        return Ok((local.to_string(), None));
-    }
-    // Réseau local et DHT en même temps.
+    // (v409) L'écoute du réseau local (elle ne fait qu'écouter les annonces) part avant
+    // l'essai sur ce PC : ses 1,2 s courent pendant ce temps.
     let (lan_tx, lan_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = lan_tx.send(minelib_net::lan::discover(Duration::from_millis(1200)));
     });
+    // Un relais qui écoute sur ce PC accepte la connexion tout de suite ; quand il n'y en a
+    // pas, Windows met une à deux secondes à le dire : 100 ms suffisent (300 avant, perdues
+    // à chaque lancement sans relais sur ce PC).
+    if TcpStream::connect_timeout(&local, LOCAL_RELAY_WAIT).is_ok() {
+        return Ok((local.to_string(), None));
+    }
+    // Réseau local et DHT en même temps.
     let (dht_tx, dht_rx) = std::sync::mpsc::channel();
     let dir2 = dir.to_path_buf();
     std::thread::spawn(move || {

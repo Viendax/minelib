@@ -89,8 +89,19 @@ jobs:
           # version officielle.
           sha256sum "minelib_v$n.exe" | cut -d' ' -f1 > "minelib_v$n.exe.sha256"
           sha256sum "minelib-relay_v$n.exe" | cut -d' ' -f1 > "minelib-relay_v$n.exe.sha256"
+          # (v409) Le jeu compressé (zstd) : le lanceur le prend à la place de l'exécutable
+          # (deux fois moins à télécharger), le décompresse en le recevant et vérifie la même
+          # empreinte. zstd est installé sur les machines de GitHub ; sans lui (ou s'il
+          # échoue), la Release part sans, et le lanceur prend l'exécutable comme avant.
+          packed=""
+          if command -v zstd >/dev/null 2>&1 \
+            && zstd -q -19 --long=27 -T0 "minelib_v$n.exe" -o "minelib_v$n.exe.zst"; then
+            packed="minelib_v$n.exe.zst"
+          else
+            rm -f "minelib_v$n.exe.zst"
+          fi
           gh release create "v$n" "minelib-launcher.exe" "minelib_v$n.exe" "minelib-relay_v$n.exe" \
-            "minelib_v$n.exe.sha256" "minelib-relay_v$n.exe.sha256" \
+            "minelib_v$n.exe.sha256" "minelib-relay_v$n.exe.sha256" $packed \
             --repo "${{ github.repository }}" \
             --title "Minelib v$n" --notes "Version $n (publiée automatiquement)." --latest
         env:

@@ -3,26 +3,56 @@
 //! elle est plus récente que celle installée, vérifie son empreinte SHA-256 publiée, puis
 //! lance le jeu et se ferme.
 //!
+//! (v409) Au plus vite :
+//! - la version installée démarre dès l'ouverture du lanceur, pendant que GitHub répond (elle
+//!   se charge fenêtre cachée) ; elle n'est arrêtée que si GitHub en annonce une plus récente
+//!   avant qu'elle soit prête ;
+//! - GitHub est demandé avant même que la fenêtre du lanceur s'ouvre, avec les certificats
+//!   intégrés (rien à demander à Windows) et des délais bornés ;
+//! - le téléchargement prend le jeu compressé (`.zst`, deux fois moins lourd) s'il est publié,
+//!   et le décompresse, en calcule l'empreinte et l'écrit au fil de la réception.
+//!
 //! Le jeu est rangé dans `%APPDATA%\.minelib\bin` (`MINELIB_HOME` pour un autre dossier),
-//! avec `version.txt`. GitHub injoignable : la version déjà installée est lancée.
+//! avec `version.txt`. GitHub injoignable : la version déjà installée est lancée. Les durées
+//! des derniers lancements sont dans `bin\lanceur.txt`.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+use std::io::{BufWriter, Read, Write};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use sha2::{Digest, Sha256};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowId};
 
 const API: &str = "https://api.github.com/repos/Viendax/minelib/releases/latest";
 const PAGE: &str = "https://github.com/Viendax/minelib/releases";
+
+/// (v409) La réponse de GitHub est attendue au plus ce temps. Au-delà : la version installée
+/// (déjà en train de se charger), ou « GitHub injoignable » s'il n'y en a pas.
+const API_WAIT: Duration = Duration::from_secs(10);
+/// Trouver l'adresse d'un serveur, s'y connecter (ses adresses se partagent ce temps) : sans
+/// limite, une adresse IPv6 qui ne répond pas faisait attendre une vingtaine de secondes.
+const CONNECT_WAIT: Duration = Duration::from_secs(5);
+/// Téléchargement : au plus ce temps sans rien recevoir.
+const STALL: Duration = Duration::from_secs(20);
+/// Taille maximale d'un jeu reçu.
+const MAX_GAME: u64 = 1 << 30;
+/// Morceaux du téléchargement passés du fil qui reçoit à celui qui écrit, et combien
+/// peuvent attendre (8 Mo au plus).
+const CHUNK: usize = 128 * 1024;
+const CHUNKS_WAITING: usize = 64;
+/// Lancements gardés dans `lanceur.txt`.
+const KEEP_RUNS: usize = 20;
 
 /// (v407) Le logo, fond transparent (`assets/logo/minelib_lanceur.png`, 512 × 512).
 const LOGO_PNG: &[u8] = include_bytes!("../../../assets/logo/minelib_lanceur.png");
@@ -37,21 +67,89 @@ struct Release {
     url: String,
     size: u64,
     sha256_url: Option<String>,
+    /// (v409) Le même exécutable compressé en zstd (`<exe>.zst`) : adresse et taille.
+    /// L'empreinte publiée est celle de l'exécutable, vérifiée après décompression.
+    packed: Option<(String, u64)>,
 }
 
-/// Client HTTPS : certificats du système (Windows), pour passer aussi derrière un
-/// antivirus ou un réseau d'entreprise qui inspecte les connexions (sinon « certificat
-/// inconnu » et le téléchargement échoue).
-fn http() -> ureq::Agent {
-    use ureq::tls::{RootCerts, TlsConfig};
-    ureq::Agent::config_builder()
-        .tls_config(
-            TlsConfig::builder()
-                .root_certs(RootCerts::PlatformVerifier)
-                .build(),
-        )
-        .build()
-        .into()
+// ---------------------------------------------------------------------------------------
+// HTTPS
+// ---------------------------------------------------------------------------------------
+
+/// (v409) Un certificat a été refusé avec les racines intégrées : celles du système servent
+/// pour tout le reste du lancement.
+static SYSTEM_ROOTS: AtomicBool = AtomicBool::new(false);
+
+/// Clients HTTPS, faits une fois : leurs connexions resservent d'une demande à l'autre.
+///
+/// D'abord les certificats racines intégrés au lanceur (ceux de Mozilla) : rien à demander à
+/// Windows, et pas de vérification de révocation par le réseau (celle de Windows peut attendre
+/// jusqu'à 10 s quand elle n'aboutit pas). Puis, si un certificat est refusé, ceux du système
+/// (`system`), pour passer aussi derrière un antivirus ou un réseau d'entreprise qui inspecte
+/// les connexions avec sa propre racine (sinon « certificat inconnu » et le téléchargement
+/// échoue).
+fn agent(system: bool) -> &'static ureq::Agent {
+    static BUILT_IN: OnceLock<ureq::Agent> = OnceLock::new();
+    static SYSTEM: OnceLock<ureq::Agent> = OnceLock::new();
+    let cell = if system { &SYSTEM } else { &BUILT_IN };
+    cell.get_or_init(|| {
+        use ureq::tls::{RootCerts, TlsConfig};
+        let roots = if system {
+            RootCerts::PlatformVerifier
+        } else {
+            RootCerts::WebPki
+        };
+        ureq::Agent::config_builder()
+            .tls_config(TlsConfig::builder().root_certs(roots).build())
+            .timeout_resolve(Some(CONNECT_WAIT))
+            .timeout_connect(Some(CONNECT_WAIT))
+            .timeout_per_read(Some(STALL))
+            .build()
+            .into()
+    })
+}
+
+/// Le refus vient-il du certificat (ou de la négociation chiffrée) ?
+fn refused_certificate(e: &ureq::Error) -> bool {
+    match e {
+        ureq::Error::Rustls(_) | ureq::Error::Tls(_) => true,
+        ureq::Error::Io(io) => {
+            let s = io.to_string().to_lowercase();
+            s.contains("certificate") || s.contains("tls") || s.contains("handshake")
+        }
+        _ => false,
+    }
+}
+
+/// Une demande GET (`json` : à l'API de GitHub ; `wait` : délai pour toute la réponse).
+fn call(
+    url: &str,
+    json: bool,
+    wait: Option<Duration>,
+) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+    loop {
+        let system = SYSTEM_ROOTS.load(Ordering::Relaxed);
+        let mut req = agent(system)
+            .get(url)
+            .header("User-Agent", "minelib-launcher");
+        if json {
+            req = req.header("Accept", "application/vnd.github+json");
+        }
+        let res = match wait {
+            Some(w) => req.config().timeout_global(Some(w)).build().call(),
+            None => req.call(),
+        };
+        match res {
+            Err(e) if !system && refused_certificate(&e) => {
+                SYSTEM_ROOTS.store(true, Ordering::Relaxed);
+            }
+            r => return r,
+        }
+    }
+}
+
+fn get_text(url: &str) -> std::result::Result<String, ureq::Error> {
+    call(url, false, Some(API_WAIT))?.body_mut().read_to_string()
 }
 
 fn parse_tag(tag: &str) -> Option<u32> {
@@ -78,16 +176,17 @@ fn parse_release(json: &str) -> Option<Release> {
             && !n.contains("launcher")
     })?;
     let exe = name_of(game);
-    let sha256_url = assets
-        .iter()
-        .find(|a| name_of(a) == format!("{exe}.sha256"))
-        .and_then(|a| a.get("browser_download_url")?.as_str())
-        .map(str::to_string);
+    let size_of = |a: &serde_json::Value| a.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
+    let asset = |name: String| {
+        let a = assets.iter().find(|a| name_of(a) == name)?;
+        Some((a.get("browser_download_url")?.as_str()?.to_string(), size_of(a)))
+    };
     Some(Release {
         version,
         url: game.get("browser_download_url")?.as_str()?.to_string(),
-        size: game.get("size").and_then(|s| s.as_u64()).unwrap_or(0),
-        sha256_url,
+        size: size_of(game),
+        sha256_url: asset(format!("{exe}.sha256")).map(|(u, _)| u),
+        packed: asset(format!("{exe}.zst")),
     })
 }
 
@@ -130,20 +229,8 @@ fn plan(installed: Option<u32>, latest: std::result::Result<Latest, String>) -> 
     }
 }
 
-fn get(url: &str) -> std::result::Result<String, ureq::Error> {
-    http()
-        .get(url)
-        .header("User-Agent", "minelib-launcher")
-        .header("Accept", "application/vnd.github+json")
-        .call()?
-        .body_mut()
-        .read_to_string()
-}
-
-fn fetch_latest() -> std::result::Result<Latest, String> {
-    // Essais : une autre adresse que GitHub (`MINELIB_RELEASES_API`).
-    let api = std::env::var("MINELIB_RELEASES_API").unwrap_or_else(|_| API.to_string());
-    match get(&api) {
+fn fetch_latest(api: &str) -> std::result::Result<Latest, String> {
+    match call(api, true, Some(API_WAIT)).and_then(|mut r| r.body_mut().read_to_string()) {
         Ok(text) => parse_release(&text)
             .map(Latest::Found)
             .ok_or_else(|| "réponse de GitHub illisible".to_string()),
@@ -155,6 +242,10 @@ fn fetch_latest() -> std::result::Result<Latest, String> {
     }
 }
 
+// ---------------------------------------------------------------------------------------
+// Le jeu installé
+// ---------------------------------------------------------------------------------------
+
 /// Dossier du jeu installé.
 fn bin_dir() -> PathBuf {
     let home = std::env::var_os("MINELIB_HOME")
@@ -163,6 +254,12 @@ fn bin_dir() -> PathBuf {
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".minelib")))
         .unwrap_or_else(|| PathBuf::from(".minelib"));
     home.join("bin")
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// Version d'une partie FPS en ligne en cours (fichier du jeu `partie_en_cours.txt`, à
@@ -175,10 +272,7 @@ fn match_lock(bin: &Path) -> Option<u32> {
             .and_then(|v| v.trim().parse::<u64>().ok())
     };
     let (v, t) = (get("version")?, get("debut")?);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    (now.saturating_sub(t) < 3 * 3600).then_some(v as u32)
+    (now_secs().saturating_sub(t) < 3 * 3600).then_some(v as u32)
 }
 
 fn game_path(dir: &Path) -> PathBuf {
@@ -200,112 +294,332 @@ fn installed(dir: &Path) -> Option<u32> {
         .ok()
 }
 
-/// Télécharge et vérifie la nouvelle version, puis la met en place (l'ancienne reste
-/// jusqu'au dernier moment : un téléchargement raté ne casse rien).
-fn install(dir: &Path, r: &Release, state: &Shared) -> Result<()> {
-    use std::io::Read;
-    let want = match &r.sha256_url {
-        Some(u) => Some(
-            parse_sha256(&get(u).map_err(|e| anyhow!("empreinte : {e}"))?)
-                .ok_or_else(|| anyhow!("empreinte publiée illisible"))?,
-        ),
-        None => None,
-    };
-    let mut resp = http()
-        .get(&r.url)
-        .header("User-Agent", "minelib-launcher")
-        .call()
-        .map_err(|e| anyhow!("téléchargement : {e}"))?;
-    let mut reader = resp
-        .body_mut()
-        .with_config()
-        .limit(1024 * 1024 * 1024)
-        .reader();
-    let mut bytes = Vec::with_capacity(r.size as usize);
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        let n = reader.read(&mut buf).context("téléchargement interrompu")?;
-        if n == 0 {
-            break;
-        }
-        bytes.extend_from_slice(&buf[..n]);
-        state.lock().unwrap().phase = Phase::Downloading {
-            version: r.version,
-            done: bytes.len() as u64,
-            total: r.size,
-        };
-    }
-    if bytes.len() < 1024 || &bytes[..2] != b"MZ" || (r.size > 0 && bytes.len() as u64 != r.size) {
-        bail!("fichier reçu invalide");
-    }
-    if let Some(want) = want {
-        let got: [u8; 32] = Sha256::digest(&bytes).into();
-        if got != want {
-            bail!("l'empreinte ne correspond pas à celle publiée : fichier refusé");
-        }
-    }
-    std::fs::create_dir_all(dir).context("dossier du jeu")?;
-    let new = dir.join("minelib.new");
-    std::fs::write(&new, &bytes).context("écriture du jeu")?;
-    let exe = game_path(dir);
-    let _ = std::fs::remove_file(&exe);
-    std::fs::rename(&new, &exe).context("mise en place du jeu")?;
-    std::fs::write(dir.join("version.txt"), r.version.to_string()).context("version.txt")?;
-    Ok(())
-}
-
-/// Fichier que le jeu écrit quand sa fenêtre apparaît, entièrement chargée.
+/// Fichier que le jeu écrit quand sa fenêtre apparaît, entièrement chargée. (v409) Il y
+/// met aussi ses propres durées (rendu prêt, compte connecté, fenêtre montrée).
 fn ready_path(dir: &Path) -> PathBuf {
     dir.join("pret")
 }
 
-/// Lance le jeu (qui sait alors qu'il est tenu à jour par le lanceur), puis attend qu'il
-/// soit chargé : sa fenêtre n'apparaît qu'une fois prête, le lanceur reste affiché d'ici là.
-/// Fermer le lanceur pendant le chargement annule le lancement : le jeu (gardé dans
-/// `state.child`) est arrêté.
-fn launch(dir: &Path, state: &Shared) -> Result<()> {
-    let ready = ready_path(dir);
-    let _ = std::fs::remove_file(&ready);
-    if state.lock().unwrap().cancelled {
-        bail!("lancement annulé");
-    }
-    let child = std::process::Command::new(game_path(dir))
-        .current_dir(dir)
-        .env("MINELIB_LAUNCHER", "1")
-        .env("MINELIB_READY_FILE", &ready)
-        .spawn()
-        .context("lancement du jeu")?;
-    state.lock().unwrap().child = Some(child);
-    let start = Instant::now();
-    loop {
-        {
-            let mut st = state.lock().unwrap();
-            if st.cancelled {
-                if let Some(mut c) = st.child.take() {
-                    let _ = c.kill();
-                    let _ = c.wait();
+// ---------------------------------------------------------------------------------------
+// Téléchargement
+// ---------------------------------------------------------------------------------------
+
+/// Morceaux reçus par le fil qui télécharge, lus comme un flux.
+struct Chunks {
+    rx: Receiver<std::io::Result<Vec<u8>>>,
+    cur: Vec<u8>,
+    pos: usize,
+    end: bool,
+}
+
+impl Chunks {
+    /// Reçoit `body` sur un fil à part : la réception continue pendant qu'on décompresse,
+    /// calcule l'empreinte et écrit. `got` : octets reçus.
+    fn spawn(body: ureq::Body, got: Arc<AtomicU64>) -> Self {
+        let (tx, rx) = sync_channel(CHUNKS_WAITING);
+        std::thread::spawn(move || {
+            let mut reader = body.into_with_config().limit(MAX_GAME).reader();
+            loop {
+                let mut buf = vec![0u8; CHUNK];
+                let mut n = 0;
+                let err = loop {
+                    match reader.read(&mut buf[n..]) {
+                        Ok(0) => break None,
+                        Ok(k) => {
+                            n += k;
+                            got.fetch_add(k as u64, Ordering::Relaxed);
+                            if n == buf.len() {
+                                break None;
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(e) => break Some(e),
+                    }
+                };
+                let last = n < buf.len();
+                if n > 0 {
+                    buf.truncate(n);
+                    if tx.send(Ok(buf)).is_err() {
+                        return;
+                    }
                 }
-                bail!("lancement annulé");
+                if let Some(e) = err {
+                    let _ = tx.send(Err(e));
+                    return;
+                }
+                if last {
+                    return;
+                }
             }
-            if ready.exists() {
-                let _ = std::fs::remove_file(&ready);
-                // Le jeu est à lui : on ne l'arrête plus.
-                st.child = None;
-                return Ok(());
+        });
+        Self::from(rx)
+    }
+
+    fn from(rx: Receiver<std::io::Result<Vec<u8>>>) -> Self {
+        Self {
+            rx,
+            cur: Vec::new(),
+            pos: 0,
+            end: false,
+        }
+    }
+
+    /// Passe au morceau suivant (`false` : tout est arrivé).
+    fn next(&mut self) -> std::io::Result<bool> {
+        if self.end {
+            return Ok(false);
+        }
+        match self.rx.recv() {
+            Ok(Ok(v)) => {
+                self.cur = v;
+                self.pos = 0;
+                Ok(true)
             }
-            if let Some(Ok(Some(status))) = st.child.as_mut().map(|c| c.try_wait()) {
-                st.child = None;
-                bail!("le jeu s'est fermé pendant son chargement ({status}) : voir minelib.log");
+            Ok(Err(e)) => Err(e),
+            Err(_) => {
+                self.end = true;
+                Ok(false)
             }
         }
-        // Très long : le jeu se montrera de lui-même, on n'attend plus.
-        if start.elapsed().as_secs() > 120 {
-            state.lock().unwrap().child = None;
-            return Ok(());
+    }
+
+    /// Plus rien à lire ? (attend le morceau suivant s'il le faut)
+    fn at_end(&mut self) -> std::io::Result<bool> {
+        while self.pos >= self.cur.len() {
+            if !self.next()? {
+                return Ok(true);
+            }
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        Ok(false)
     }
 }
+
+impl Read for Chunks {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if out.is_empty() || self.at_end()? {
+            return Ok(0);
+        }
+        let n = out.len().min(self.cur.len() - self.pos);
+        out[..n].copy_from_slice(&self.cur[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+/// Où va le jeu reçu : le fichier, son empreinte et sa taille, faits au fil de l'eau.
+struct Sink {
+    file: BufWriter<std::fs::File>,
+    hash: Sha256,
+    len: u64,
+    head: Vec<u8>,
+}
+
+impl Sink {
+    fn create(path: &Path) -> Result<Self> {
+        let file = std::fs::File::create(path).context("écriture du jeu")?;
+        Ok(Self {
+            file: BufWriter::with_capacity(1 << 20, file),
+            hash: Sha256::new(),
+            len: 0,
+            head: Vec::new(),
+        })
+    }
+
+    fn put(&mut self, b: &[u8]) -> Result<()> {
+        if self.head.len() < 2 {
+            let k = (2 - self.head.len()).min(b.len());
+            self.head.extend_from_slice(&b[..k]);
+        }
+        self.hash.update(b);
+        self.file.write_all(b).context("écriture du jeu")?;
+        self.len += b.len() as u64;
+        if self.len > MAX_GAME {
+            bail!("fichier reçu invalide (trop gros)");
+        }
+        Ok(())
+    }
+
+    /// Fini : taille attendue (`size`, 0 si inconnue) et en-tête vérifiés, empreinte rendue.
+    fn finish(mut self, size: u64) -> Result<[u8; 32]> {
+        self.file.flush().context("écriture du jeu")?;
+        // Un exécutable de Windows commence par « MZ ».
+        let header_ok = !cfg!(windows) || self.head == b"MZ";
+        if self.len < 1024 || !header_ok || (size > 0 && self.len != size) {
+            bail!("fichier reçu invalide");
+        }
+        Ok(self.hash.finalize().into())
+    }
+}
+
+/// Copie `src` dans `sink` ; `tick` après chaque morceau (progression, annulation).
+fn pump(src: &mut impl Read, sink: &mut Sink, tick: &dyn Fn() -> Result<()>) -> Result<()> {
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = match src.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(anyhow!("réception du jeu : {e}")),
+        };
+        if n == 0 {
+            return Ok(());
+        }
+        sink.put(&buf[..n])?;
+        tick()?;
+    }
+}
+
+/// Reçoit `url` dans `out` (`packed` : compressé en zstd) : décompression, empreinte et
+/// écriture pendant que la suite arrive. Rend l'empreinte SHA-256 du jeu.
+fn receive(
+    url: &str,
+    net_size: u64,
+    packed: bool,
+    r: &Release,
+    out: &Path,
+    state: &Shared,
+) -> Result<[u8; 32]> {
+    let resp = call(url, false, None).map_err(|e| anyhow!("téléchargement : {e}"))?;
+    let total = if net_size > 0 {
+        net_size
+    } else {
+        resp.headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok()?.parse().ok())
+            .unwrap_or(0)
+    };
+    let got = Arc::new(AtomicU64::new(0));
+    let mut src = Chunks::spawn(resp.into_body(), got.clone());
+    let mut sink = Sink::create(out)?;
+    let tick = || -> Result<()> {
+        let mut st = state.lock().unwrap();
+        if st.cancelled {
+            bail!("lancement annulé");
+        }
+        st.phase = Phase::Downloading {
+            version: r.version,
+            done: got.load(Ordering::Relaxed),
+            total,
+        };
+        Ok(())
+    };
+    if packed {
+        // Une ou plusieurs trames zstd à la suite.
+        while !src.at_end().map_err(|e| anyhow!("téléchargement : {e}"))? {
+            let mut dec = ruzstd::decoding::StreamingDecoder::new(&mut src)
+                .map_err(|e| anyhow!("jeu compressé illisible : {e}"))?;
+            pump(&mut dec, &mut sink, &tick)?;
+        }
+    } else {
+        pump(&mut src, &mut sink, &tick)?;
+    }
+    sink.finish(r.size)
+}
+
+/// `….old` (0), `….old1`, `….old2`… : les noms que le jeu efface à son démarrage.
+fn aside_name(exe: &Path) -> PathBuf {
+    for i in 0..10 {
+        let p = if i == 0 {
+            exe.with_extension("old")
+        } else {
+            exe.with_extension(format!("old{i}"))
+        };
+        let _ = std::fs::remove_file(&p);
+        if std::fs::symlink_metadata(&p).is_err() {
+            return p;
+        }
+    }
+    exe.with_extension(format!("old{}", now_secs()))
+}
+
+/// Met `new` à la place du jeu. L'ancien est d'abord mis de côté (un exécutable encore
+/// ouvert, par le jeu qu'on vient d'arrêter ou par l'antivirus, se renomme mais ne s'efface
+/// pas), puis effacé s'il le peut ; sinon le jeu l'efface à son prochain démarrage.
+fn put_in_place(dir: &Path, new: &Path) -> Result<()> {
+    let exe = game_path(dir);
+    let aside = if exe.exists() {
+        let p = aside_name(&exe);
+        match std::fs::rename(&exe, &p) {
+            Ok(()) => Some(p),
+            Err(_) => {
+                std::fs::remove_file(&exe).context("mise de côté de l'ancienne version")?;
+                None
+            }
+        }
+    } else {
+        None
+    };
+    if let Err(e) = std::fs::rename(new, &exe) {
+        if let Some(p) = &aside {
+            let _ = std::fs::rename(p, &exe);
+        }
+        return Err(e).context("mise en place du jeu");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755));
+    }
+    if let Some(p) = aside {
+        let _ = std::fs::remove_file(p);
+    }
+    Ok(())
+}
+
+/// Télécharge la version `r` et la met en place (l'ancienne reste jusqu'au dernier moment :
+/// un téléchargement raté ne casse rien). Le jeu compressé d'abord s'il est publié, sinon (ou
+/// s'il échoue) l'exécutable ; l'empreinte publiée est demandée en même temps.
+fn install(dir: &Path, r: &Release, state: &Shared, tl: &mut Timeline) -> Result<()> {
+    let sha = r
+        .sha256_url
+        .clone()
+        .map(|u| std::thread::spawn(move || get_text(&u)));
+    std::fs::create_dir_all(dir).context("dossier du jeu")?;
+    let new = game_path(dir).with_extension("new");
+    let mut got = Err(anyhow!("rien à télécharger"));
+    if let Some((url, size)) = &r.packed {
+        got = receive(url, *size, true, r, &new, state);
+        match &got {
+            Ok(_) => tl.note(format!("jeu compressé reçu ({})", mo(*size))),
+            Err(_) if cancelled(state) => {}
+            Err(e) => tl.note(format!("jeu compressé : {e:#} ; on prend l'exécutable")),
+        }
+    }
+    if got.is_err() && !cancelled(state) {
+        got = receive(&r.url, r.size, false, r, &new, state);
+        if got.is_ok() {
+            tl.note(format!("exécutable reçu ({})", mo(r.size)));
+        }
+    }
+    let got = match got {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = std::fs::remove_file(&new);
+            return Err(e);
+        }
+    };
+    if let Some(job) = sha {
+        let text = job
+            .join()
+            .map_err(|_| anyhow!("empreinte : erreur"))?
+            .map_err(|e| anyhow!("empreinte : {e}"))?;
+        let want = parse_sha256(&text).ok_or_else(|| anyhow!("empreinte publiée illisible"))?;
+        if got != want {
+            let _ = std::fs::remove_file(&new);
+            bail!("l'empreinte ne correspond pas à celle publiée : fichier refusé");
+        }
+    }
+    put_in_place(dir, &new)?;
+    std::fs::write(dir.join("version.txt"), r.version.to_string()).context("version.txt")?;
+    Ok(())
+}
+
+fn mo(b: u64) -> String {
+    format!("{:.1} Mo", b as f64 / 1_048_576.0).replace('.', ",")
+}
+
+// ---------------------------------------------------------------------------------------
+// Le travail du lanceur
+// ---------------------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
 enum Phase {
@@ -316,6 +630,8 @@ enum Phase {
 }
 
 type Shared = Arc<Mutex<State>>;
+/// Prévient la fenêtre que le travail est fini.
+type Notify = Arc<dyn Fn() + Send + Sync>;
 
 struct State {
     phase: Phase,
@@ -326,66 +642,381 @@ struct State {
     child: Option<std::process::Child>,
 }
 
-/// Le travail du lanceur (fil à part) : GitHub, téléchargement, lancement.
-fn work(state: Shared, proxy: EventLoopProxy<()>) {
-    let dir = bin_dir();
-    let have = installed(&dir);
-    // Partie FPS en ligne commencée avec la version installée : on la garde jusqu'à la fin
-    // de la partie (une partie se finit dans la version où elle a commencé).
-    let held = have.is_some() && match_lock(&dir) == have;
-    let latest = if held {
-        Err("partie en cours".to_string())
-    } else {
-        fetch_latest()
-    };
-    let result = match plan(have, latest) {
-        Plan::Download(r) => {
-            state.lock().unwrap().phase = Phase::Downloading {
-                version: r.version,
-                done: 0,
-                total: r.size,
-            };
-            match install(&dir, &r, &state) {
-                Ok(()) => Ok(()),
-                // Raté mais une version est déjà là : on joue avec.
-                Err(_) if have.is_some() => Ok(()),
-                Err(e) => Err(format!("{e:#}")),
-            }
-        }
-        Plan::Launch => Ok(()),
-        Plan::Fail(e) => Err(e),
-    };
-    if result.is_ok() {
-        state.lock().unwrap().phase = Phase::Launching;
-    }
-    let next = match result.and_then(|()| launch(&dir, &state).map_err(|e| format!("{e:#}"))) {
-        Ok(()) => {
-            state.lock().unwrap().done = true;
-            Phase::Launching
-        }
-        Err(e) => Phase::Failed(e),
-    };
-    state.lock().unwrap().phase = next;
-    let _ = proxy.send_event(());
+fn new_state() -> Shared {
+    Arc::new(Mutex::new(State {
+        phase: Phase::Checking,
+        done: false,
+        cancelled: false,
+        child: None,
+    }))
 }
 
+fn cancelled(state: &Shared) -> bool {
+    state.lock().unwrap().cancelled
+}
+
+fn set_phase(state: &Shared, phase: Phase) {
+    state.lock().unwrap().phase = phase;
+}
+
+/// Où travaille le lanceur.
+#[derive(Clone)]
+struct Setup {
+    /// Dossier du jeu.
+    bin: PathBuf,
+    /// Adresse de la dernière version publiée (essais : `MINELIB_RELEASES_API`).
+    api: String,
+    /// Début de ce lancement (durées de `lanceur.txt`).
+    t0: Instant,
+}
+
+/// Ce qui s'est passé pendant un lancement, avec l'heure : `bin\lanceur.txt`.
+struct Timeline {
+    t0: Instant,
+    when: u64,
+    lines: Vec<String>,
+}
+
+fn secs(s: f32) -> String {
+    format!("{s:.2}").replace('.', ",")
+}
+
+/// Date et heure (UTC) de `secs` secondes après 1970.
+fn utc(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    // Jours → date (méthode de H. Hinnant, calendrier grégorien).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{d:02}/{m:02}/{y} {:02}:{:02}:{:02} UTC",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
+impl Timeline {
+    fn new(t0: Instant) -> Self {
+        Self {
+            t0,
+            when: now_secs(),
+            lines: Vec::new(),
+        }
+    }
+
+    fn at(&self) -> f32 {
+        self.t0.elapsed().as_secs_f32()
+    }
+
+    fn note(&mut self, what: impl AsRef<str>) {
+        let line = format!("{:>7} s  {}", secs(self.at()), what.as_ref());
+        self.lines.push(line);
+    }
+
+    /// Ce que le jeu a écrit dans `pret` en apparaissant (ses durées, depuis son démarrage
+    /// à `started` s du lanceur).
+    fn game(&mut self, text: &str, started: f32) {
+        let mut said = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && *l != "ok")
+            .peekable();
+        if said.peek().is_some() {
+            let head = format!(
+                "           le jeu, compté depuis son démarrage (à {} s) :",
+                secs(started)
+            );
+            let lines: Vec<String> = said.map(|l| format!("             {l}")).collect();
+            self.lines.push(head);
+            self.lines.extend(lines);
+        }
+    }
+
+    fn text(&self) -> String {
+        format!("{}\n{}", utc(self.when), self.lines.join("\n"))
+    }
+
+    /// Ajouté en tête de `lanceur.txt` (les `KEEP_RUNS` derniers lancements y restent).
+    fn save(&self, dir: &Path) {
+        const HEAD: &str = "Durées des derniers lancements (le plus récent en haut), comptées depuis l'ouverture du lanceur.";
+        let path = dir.join("lanceur.txt");
+        let old = std::fs::read_to_string(&path).unwrap_or_default();
+        let new = self.text();
+        let mut runs: Vec<&str> = old
+            .split("\n\n")
+            .map(str::trim)
+            .filter(|r| !r.is_empty() && !r.starts_with(HEAD))
+            .collect();
+        runs.insert(0, &new);
+        runs.truncate(KEEP_RUNS);
+        let _ = std::fs::create_dir_all(dir);
+        let _ = std::fs::write(&path, format!("{HEAD}\n\n{}\n", runs.join("\n\n")));
+    }
+}
+
+/// Démarre le jeu installé (qui sait alors qu'il est tenu à jour par le lanceur) : sa fenêtre
+/// reste cachée jusqu'à ce qu'il soit chargé. Gardé dans `state.child` : fermer le lanceur
+/// d'ici là l'arrête.
+fn start_game(dir: &Path, state: &Shared) -> Result<()> {
+    let ready = ready_path(dir);
+    let _ = std::fs::remove_file(&ready);
+    if cancelled(state) {
+        bail!("lancement annulé");
+    }
+    let child = std::process::Command::new(game_path(dir))
+        .current_dir(dir)
+        .env("MINELIB_LAUNCHER", "1")
+        .env("MINELIB_READY_FILE", &ready)
+        .spawn()
+        .context("lancement du jeu")?;
+    state.lock().unwrap().child = Some(child);
+    Ok(())
+}
+
+/// Où en est le jeu démarré.
+#[derive(Debug, PartialEq)]
+enum Game {
+    Loading,
+    /// Chargé et affiché ; ce qu'il a écrit dans `pret`.
+    Ready(String),
+    /// Fermé pendant son chargement.
+    Exited(String),
+    Cancelled,
+}
+
+fn poll_game(dir: &Path, state: &Shared) -> Game {
+    let ready = ready_path(dir);
+    let mut st = state.lock().unwrap();
+    if st.cancelled {
+        if let Some(mut c) = st.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        return Game::Cancelled;
+    }
+    if ready.exists() {
+        let text = std::fs::read_to_string(&ready).unwrap_or_default();
+        let _ = std::fs::remove_file(&ready);
+        // Le jeu est à lui : on ne l'arrête plus.
+        st.child = None;
+        return Game::Ready(text);
+    }
+    match st.child.as_mut().map(|c| c.try_wait()) {
+        Some(Ok(Some(status))) => {
+            st.child = None;
+            Game::Exited(status.to_string())
+        }
+        Some(Ok(None)) => Game::Loading,
+        Some(Err(e)) => {
+            st.child = None;
+            Game::Exited(e.to_string())
+        }
+        None => Game::Exited("arrêté".into()),
+    }
+}
+
+/// Arrête le jeu démarré (pas encore chargé).
+fn stop_game(state: &Shared) {
+    if let Some(mut c) = state.lock().unwrap().child.take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+}
+
+/// Attend que le jeu démarré soit chargé.
+fn wait_ready(dir: &Path, state: &Shared, tl: &mut Timeline, started: f32) -> std::result::Result<(), String> {
+    let start = Instant::now();
+    loop {
+        match poll_game(dir, state) {
+            Game::Ready(text) => {
+                tl.note("jeu prêt : sa fenêtre est affichée");
+                tl.game(&text, started);
+                return Ok(());
+            }
+            Game::Exited(s) => {
+                tl.note(format!("le jeu s'est fermé pendant son chargement ({s})"));
+                return Err(format!(
+                    "le jeu s'est fermé pendant son chargement ({s}) : voir minelib.log"
+                ));
+            }
+            Game::Cancelled => return Err("lancement annulé".into()),
+            Game::Loading => {}
+        }
+        // Très long : le jeu se montrera de lui-même, on n'attend plus.
+        if start.elapsed().as_secs() > 120 {
+            state.lock().unwrap().child = None;
+            tl.note("jeu toujours pas prêt après 2 minutes : le lanceur se ferme");
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Le travail du lanceur (fil à part). `Ok` : le jeu est chargé, le lanceur peut se fermer.
+///
+/// La version installée démarre tout de suite, pendant que GitHub répond. GitHub annonce une
+/// version plus récente avant qu'elle soit prête : elle est arrêtée, la nouvelle est
+/// téléchargée puis lancée. Elle est prête avant la réponse : on la garde (le jeu propose
+/// lui-même la mise à jour, il vérifie aussi). Partie FPS en ligne commencée avec la version
+/// installée : on la garde jusqu'à la fin de la partie (une partie se finit dans la version où
+/// elle a commencé), sans demander à GitHub.
+fn run(setup: &Setup, state: &Shared, tl: &mut Timeline) -> std::result::Result<(), String> {
+    let dir = &setup.bin;
+    let have = installed(dir);
+    let held = have.is_some() && match_lock(dir) == have;
+    let (tx, verdict) = channel();
+    if held {
+        tl.note("partie FPS en ligne en cours : cette version est gardée");
+        let _ = tx.send(Err("partie en cours".to_string()));
+    } else {
+        let api = setup.api.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(fetch_latest(&api));
+        });
+    }
+    let mut running = false;
+    let mut started = 0.0;
+    let mut exited = None;
+    match have {
+        Some(v) => match start_game(dir, state) {
+            Ok(()) => {
+                running = true;
+                started = tl.at();
+                set_phase(state, Phase::Launching);
+                tl.note(format!("version {v} installée : démarrée sans attendre GitHub"));
+            }
+            Err(e) => {
+                tl.note(format!("version {v} installée : {e:#}"));
+                exited = Some(format!("{e:#}"));
+            }
+        },
+        None => tl.note("aucune version installée"),
+    }
+    // La réponse de GitHub, ou le jeu prêt avant.
+    let latest = loop {
+        if running {
+            match poll_game(dir, state) {
+                Game::Ready(text) => {
+                    tl.note("jeu prêt avant la réponse de GitHub : il est gardé");
+                    tl.game(&text, started);
+                    return Ok(());
+                }
+                Game::Exited(s) => {
+                    running = false;
+                    tl.note(format!("le jeu s'est fermé pendant son chargement ({s})"));
+                    exited = Some(s);
+                }
+                Game::Cancelled => return Err("lancement annulé".into()),
+                Game::Loading => {}
+            }
+        } else if cancelled(state) {
+            return Err("lancement annulé".into());
+        }
+        match verdict.recv_timeout(Duration::from_millis(25)) {
+            Ok(l) => break l,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break Err("pas de réponse".to_string()),
+        }
+    };
+    match &latest {
+        Ok(Latest::Found(r)) => tl.note(format!("GitHub : dernière version {}", r.version)),
+        Ok(Latest::None) => tl.note("GitHub : aucune version publiée"),
+        Err(e) if held => {
+            let _ = e;
+        }
+        Err(e) => tl.note(format!("GitHub : {e}")),
+    }
+    match plan(have, latest) {
+        Plan::Launch if running => wait_ready(dir, state, tl, started),
+        // Fermé tout seul, et rien de plus récent : on le dit.
+        Plan::Launch => Err(format!(
+            "le jeu s'est fermé pendant son chargement ({}) : voir minelib.log",
+            exited.unwrap_or_default()
+        )),
+        Plan::Download(r) => {
+            if running {
+                stop_game(state);
+                tl.note("version installée arrêtée : une plus récente est publiée");
+            }
+            let total = r.packed.as_ref().map_or(r.size, |p| p.1);
+            set_phase(
+                state,
+                Phase::Downloading {
+                    version: r.version,
+                    done: 0,
+                    total,
+                },
+            );
+            match install(dir, &r, state, tl) {
+                Ok(()) => tl.note(format!("version {} installée", r.version)),
+                Err(_) if cancelled(state) => return Err("lancement annulé".into()),
+                // Raté mais une version est déjà là : on joue avec.
+                Err(e) if have.is_some() => {
+                    tl.note(format!("mise à jour ratée ({e:#}) : version installée lancée"))
+                }
+                Err(e) => return Err(format!("{e:#}")),
+            }
+            set_phase(state, Phase::Launching);
+            start_game(dir, state).map_err(|e| format!("{e:#}"))?;
+            let started = tl.at();
+            tl.note("jeu démarré");
+            wait_ready(dir, state, tl, started)
+        }
+        Plan::Fail(e) => Err(e),
+    }
+}
+
+fn work(setup: Setup, state: Shared, notify: Notify) {
+    let mut tl = Timeline::new(setup.t0);
+    let result = run(&setup, &state, &mut tl);
+    {
+        let mut st = state.lock().unwrap();
+        match result {
+            Ok(()) => {
+                st.done = true;
+                st.phase = Phase::Launching;
+            }
+            Err(e) => {
+                tl.note(format!("échec : {e}"));
+                st.phase = Phase::Failed(e);
+            }
+        }
+    }
+    tl.save(&setup.bin);
+    notify();
+}
+
+fn start_work(setup: Setup, state: Shared, notify: Notify) {
+    std::thread::spawn(move || work(setup, state, notify));
+}
+
+// ---------------------------------------------------------------------------------------
+// La fenêtre
+// ---------------------------------------------------------------------------------------
+
 struct App {
+    setup: Setup,
     state: Shared,
-    proxy: EventLoopProxy<()>,
+    notify: Notify,
     window: Option<Arc<Window>>,
     surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
     started: Instant,
-    /// Le logo tel qu'il est dans l'exécutable, et ramené à la taille de la fenêtre.
+    /// Le logo tel qu'il est dans l'exécutable (lu sur un fil à part pendant que la fenêtre
+    /// se crée), et ramené à la taille de la fenêtre.
+    logo_job: Option<std::thread::JoinHandle<Option<Rgba>>>,
     logo: Option<Rgba>,
     logo_at: Option<Rgba>,
 }
 
 impl App {
-    fn start_work(&self) {
-        let (s, p) = (self.state.clone(), self.proxy.clone());
-        std::thread::spawn(move || work(s, p));
-    }
-
     fn draw(&mut self) {
         let (Some(window), Some(surface)) = (&self.window, &mut self.surface) else {
             return;
@@ -523,13 +1154,16 @@ impl ApplicationHandler for App {
         }
         #[cfg(windows)]
         set_exe_icon(&window);
+        // Le logo, lu pendant que la fenêtre se créait : là pour la première image.
+        if let Some(job) = self.logo_job.take() {
+            self.logo = job.join().ok().flatten();
+        }
         window.set_visible(true);
         let surface = softbuffer::Context::new(window.clone())
             .and_then(|ctx| softbuffer::Surface::new(&ctx, window.clone()))
             .ok();
         self.window = Some(window);
         self.surface = surface;
-        self.start_work();
     }
 
     fn user_event(&mut self, _el: &ActiveEventLoop, _e: ()) {
@@ -560,7 +1194,11 @@ impl ApplicationHandler for App {
                 let failed = matches!(self.state.lock().unwrap().phase, Phase::Failed(_));
                 if failed {
                     self.state.lock().unwrap().phase = Phase::Checking;
-                    self.start_work();
+                    let setup = Setup {
+                        t0: Instant::now(),
+                        ..self.setup.clone()
+                    };
+                    start_work(setup, self.state.clone(), self.notify.clone());
                 }
             }
             _ => {}
@@ -777,21 +1415,34 @@ fn fit(text: &str, max_px: usize, s: usize) -> String {
 }
 
 fn main() {
+    // (v409) Tout part d'ici, en même temps : GitHub et la version installée (sur le fil du
+    // travail), le logo (sur un autre fil), la fenêtre (ce fil).
+    let t0 = Instant::now();
+    let logo_job = std::thread::spawn(decode_logo);
     let Ok(event_loop) = EventLoop::<()>::with_user_event().build() else {
         return;
     };
+    let proxy = event_loop.create_proxy();
+    let notify: Notify = Arc::new(move || {
+        let _ = proxy.send_event(());
+    });
+    let setup = Setup {
+        bin: bin_dir(),
+        // Essais : une autre adresse que GitHub (`MINELIB_RELEASES_API`).
+        api: std::env::var("MINELIB_RELEASES_API").unwrap_or_else(|_| API.to_string()),
+        t0,
+    };
+    let state = new_state();
+    start_work(setup.clone(), state.clone(), notify.clone());
     let mut app = App {
-        state: Arc::new(Mutex::new(State {
-            phase: Phase::Checking,
-            done: false,
-            cancelled: false,
-            child: None,
-        })),
-        proxy: event_loop.create_proxy(),
+        setup,
+        state,
+        notify,
         window: None,
         surface: None,
-        started: Instant::now(),
-        logo: decode_logo(),
+        started: t0,
+        logo_job: Some(logo_job),
+        logo: None,
         logo_at: None,
     };
     let _ = event_loop.run_app(&mut app);
@@ -807,6 +1458,7 @@ mod tests {
             url: "u".into(),
             size: 1,
             sha256_url: None,
+            packed: None,
         }
     }
 
@@ -845,8 +1497,18 @@ mod tests {
             (80, "https://x/g.exe", 9)
         );
         assert_eq!(r.sha256_url.as_deref(), Some("https://x/g.sha"));
+        assert_eq!(r.packed, None, "pas de jeu compressé publié : l'exécutable");
         assert!(parse_sha256(&"ab".repeat(32)).is_some());
         assert!(parse_sha256("court").is_none());
+        // (v409) Le jeu compressé, publié à côté : pris avec sa taille.
+        let json = r#"{"tag_name":"v409","assets":[
+            {"name":"minelib_v409.exe","browser_download_url":"https://x/g.exe","size":64000000},
+            {"name":"minelib_v409.exe.zst","browser_download_url":"https://x/g.zst","size":33000000},
+            {"name":"minelib-relay_v409.exe.zst","browser_download_url":"https://x/r.zst","size":1},
+            {"name":"minelib_v409.exe.sha256","browser_download_url":"https://x/g.sha","size":65}]}"#;
+        let r = parse_release(json).unwrap();
+        assert_eq!(r.packed, Some(("https://x/g.zst".to_string(), 33_000_000)));
+        assert_eq!(r.size, 64_000_000);
     }
 
     #[test]
@@ -871,5 +1533,320 @@ mod tests {
     fn long_texts_are_cut() {
         assert_eq!(fit("court", 800, 1), "court");
         assert!(fit(&"x".repeat(200), 160, 1).chars().count() <= 20);
+    }
+
+    #[test]
+    fn dates_of_the_runs() {
+        assert_eq!(utc(0), "01/01/1970 00:00:00 UTC");
+        assert_eq!(utc(951_782_400), "29/02/2000 00:00:00 UTC");
+        assert_eq!(utc(1_795_987_567), "29/11/2026 21:26:07 UTC");
+        assert_eq!(utc(4_102_444_799), "31/12/2099 23:59:59 UTC");
+    }
+
+    /// Un dossier vide pour un essai.
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("minelib-lanceur-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("bin")).unwrap();
+        d
+    }
+
+    /// Un faux GitHub : son adresse d'abord (l'API y nomme ses fichiers), ses réponses ensuite.
+    fn bind() -> (std::net::TcpListener, String) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        (l, base)
+    }
+
+    /// Un faux jeu (script) : prêt au bout de `ms`, il écrit sa version dans `pret`.
+    #[cfg(unix)]
+    fn fake_game(tag: &str, ms: u32) -> Vec<u8> {
+        let mut s = format!(
+            "#!/bin/sh\nsleep {}\nprintf 'ok\\nrendu prêt à 0,10 s\\nversion {tag}\\n' > \"$MINELIB_READY_FILE.tmp\"\nmv \"$MINELIB_READY_FILE.tmp\" \"$MINELIB_READY_FILE\"\n",
+            ms as f32 / 1000.0
+        )
+        .into_bytes();
+        // Plus de 1 Ko, comme un vrai jeu (un fichier reçu trop petit est refusé).
+        s.extend(std::iter::repeat_n(b'#', 4096));
+        s.push(b'\n');
+        s
+    }
+
+    #[cfg(unix)]
+    fn install_fake(bin: &Path, version: u32, game: &[u8]) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(game_path(bin), game).unwrap();
+        std::fs::set_permissions(game_path(bin), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(bin.join("version.txt"), version.to_string()).unwrap();
+    }
+
+    fn hex(h: &[u8]) -> String {
+        h.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn release_json(base: &str, v: u32, exe: &[u8], packed: Option<usize>) -> Vec<u8> {
+        let mut assets = vec![
+            format!(r#"{{"name":"minelib_v{v}.exe","browser_download_url":"{base}/jeu.exe","size":{}}}"#, exe.len()),
+            format!(r#"{{"name":"minelib_v{v}.exe.sha256","browser_download_url":"{base}/jeu.sha256","size":65}}"#),
+        ];
+        if let Some(n) = packed {
+            assets.push(format!(r#"{{"name":"minelib_v{v}.exe.zst","browser_download_url":"{base}/jeu.zst","size":{n}}}"#));
+        }
+        format!(r#"{{"tag_name":"v{v}","assets":[{}]}}"#, assets.join(",")).into_bytes()
+    }
+
+    fn run_once(home: &Path, api: String) -> (std::result::Result<(), String>, Timeline, Shared) {
+        let setup = Setup {
+            bin: home.join("bin"),
+            api,
+            t0: Instant::now(),
+        };
+        let state = new_state();
+        let mut tl = Timeline::new(setup.t0);
+        let res = run(&setup, &state, &mut tl);
+        (res, tl, state)
+    }
+
+    /// (v409) À jour : le jeu installé démarre avant la réponse de GitHub, qui ne le fait
+    /// pas attendre.
+    #[cfg(unix)]
+    #[test]
+    fn the_installed_game_starts_while_github_answers() {
+        let home = scratch("a-jour");
+        let bin = home.join("bin");
+        install_fake(&bin, 409, &fake_game("409", 100));
+        let (l, base) = bind();
+        let asked = serve(l, vec![("/api", release_json(&base, 409, b"MZ", None))], Duration::from_millis(600));
+        let t = Instant::now();
+        let (res, tl, _) = run_once(&home, format!("{base}/api"));
+        assert_eq!(res, Ok(()));
+        // Prêt au bout de 0,1 s : il n'a pas attendu les 0,6 s de GitHub.
+        assert!(t.elapsed() < Duration::from_millis(550), "{:?}\n{}", t.elapsed(), tl.text());
+        let text = tl.text();
+        assert!(text.contains("démarrée sans attendre GitHub"), "{text}");
+        assert!(text.contains("jeu prêt avant la réponse de GitHub"), "{text}");
+        assert!(text.contains("version 409"), "le jeu dit ce qu'il a fait : {text}");
+        assert_eq!(asked.lock().unwrap().as_slice(), ["/api"]);
+        // GitHub répond avant que le jeu soit prêt : même chose, on attend le jeu.
+        install_fake(&bin, 409, &fake_game("409", 400));
+        let (l, base) = bind();
+        serve(l, vec![("/api", release_json(&base, 409, b"MZ", None))], Duration::ZERO);
+        let (res, tl, _) = run_once(&home, format!("{base}/api"));
+        assert_eq!(res, Ok(()));
+        let text = tl.text();
+        assert!(text.contains("GitHub : dernière version 409") && text.contains("jeu prêt : sa fenêtre est affichée"), "{text}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// (v409) Une version plus récente : la version installée, déjà démarrée, est arrêtée ;
+    /// la nouvelle arrive compressée, est vérifiée, mise en place, puis lancée.
+    #[cfg(unix)]
+    #[test]
+    fn a_newer_version_replaces_the_one_already_starting() {
+        let home = scratch("nouvelle");
+        let bin = home.join("bin");
+        install_fake(&bin, 408, &fake_game("408", 2000));
+        let new = fake_game("409", 50);
+        let packed = ruzstd::encoding::compress_to_vec(&new[..], ruzstd::encoding::CompressionLevel::Fastest);
+        assert!(packed.len() < new.len() / 2, "le script se compresse bien");
+        let sha = hex(&Sha256::digest(&new));
+        let (l, base) = bind();
+        let routes = vec![
+            ("/api", release_json(&base, 409, &new, Some(packed.len()))),
+            ("/jeu.zst", packed.clone()),
+            ("/jeu.exe", new.clone()),
+            ("/jeu.sha256", format!("{sha}  minelib_v409.exe\n").into_bytes()),
+        ];
+        let asked = serve(l, routes, Duration::from_millis(150));
+        let (res, tl, state) = run_once(&home, format!("{base}/api"));
+        let text = tl.text();
+        assert_eq!(res, Ok(()), "{text}");
+        assert!(text.contains("version 408 installée : démarrée sans attendre GitHub"), "{text}");
+        assert!(text.contains("version installée arrêtée"), "{text}");
+        assert!(text.contains("jeu compressé reçu"), "{text}");
+        assert!(text.contains("version 409 installée"), "{text}");
+        assert!(text.contains("version 409"), "la nouvelle version a été lancée : {text}");
+        assert_eq!(std::fs::read(game_path(&bin)).unwrap(), new);
+        assert_eq!(std::fs::read_to_string(bin.join("version.txt")).unwrap(), "409");
+        assert!(!bin.join("minelib.new").exists() && !bin.join("minelib.old").exists());
+        assert!(state.lock().unwrap().child.is_none());
+        let asked = asked.lock().unwrap().clone();
+        assert!(asked.contains(&"/jeu.zst".to_string()) && !asked.contains(&"/jeu.exe".to_string()), "{asked:?}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// (v409) Le jeu compressé abîmé : l'exécutable est pris à la place ; une empreinte qui
+    /// ne correspond pas : rien n'est installé, la version installée est lancée.
+    #[cfg(unix)]
+    #[test]
+    fn a_broken_download_never_replaces_the_game() {
+        let home = scratch("abime");
+        let bin = home.join("bin");
+        // Plus lent que GitHub : la réponse arrive avant qu'il soit prêt.
+        let old = fake_game("408", 700);
+        install_fake(&bin, 408, &old);
+        let new = fake_game("409", 50);
+        let sha = hex(&Sha256::digest(&new));
+        let (l, base) = bind();
+        let routes = vec![
+            ("/api", release_json(&base, 409, &new, Some(190))),
+            ("/jeu.zst", b"pas du zstd".repeat(19)),
+            ("/jeu.exe", new.clone()),
+            ("/jeu.sha256", format!("{sha}\n").into_bytes()),
+        ];
+        let asked = serve(l, routes, Duration::from_millis(100));
+        let (res, tl, _) = run_once(&home, format!("{base}/api"));
+        let text = tl.text();
+        assert_eq!(res, Ok(()), "{text}");
+        assert!(text.contains("on prend l'exécutable") && text.contains("exécutable reçu"), "{text}");
+        assert_eq!(std::fs::read(game_path(&bin)).unwrap(), new);
+        assert!(asked.lock().unwrap().contains(&"/jeu.exe".to_string()));
+        // Mauvaise empreinte : refusé, l'ancienne version reste et se lance.
+        install_fake(&bin, 408, &old);
+        let (l, base) = bind();
+        let routes = vec![
+            ("/api", release_json(&base, 409, &new, None)),
+            ("/jeu.exe", new.clone()),
+            ("/jeu.sha256", format!("{}\n", "00".repeat(32)).into_bytes()),
+        ];
+        serve(l, routes, Duration::from_millis(100));
+        let (res, tl, _) = run_once(&home, format!("{base}/api"));
+        let text = tl.text();
+        assert_eq!(res, Ok(()), "{text}");
+        assert!(text.contains("mise à jour ratée") && text.contains("empreinte ne correspond pas"), "{text}");
+        assert_eq!(std::fs::read(game_path(&bin)).unwrap(), old, "l'ancien jeu est intact");
+        assert_eq!(std::fs::read_to_string(bin.join("version.txt")).unwrap(), "408");
+        assert!(!bin.join("minelib.new").exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// (v409) Un jeu installé qui se ferme tout seul pendant son chargement : la mise à jour
+    /// annoncée ensuite par GitHub est quand même faite.
+    #[cfg(unix)]
+    #[test]
+    fn a_game_that_closes_at_once_still_gets_updated() {
+        let home = scratch("ferme");
+        let bin = home.join("bin");
+        let mut broken = b"#!/bin/sh\nexit 3\n".to_vec();
+        broken.extend(std::iter::repeat_n(b'#', 2048));
+        install_fake(&bin, 408, &broken);
+        let new = fake_game("409", 50);
+        let sha = hex(&Sha256::digest(&new));
+        let (l, base) = bind();
+        let routes = vec![
+            ("/api", release_json(&base, 409, &new, None)),
+            ("/jeu.exe", new.clone()),
+            ("/jeu.sha256", format!("{sha}\n").into_bytes()),
+        ];
+        serve(l, routes, Duration::from_millis(300));
+        let (res, tl, _) = run_once(&home, format!("{base}/api"));
+        let text = tl.text();
+        assert_eq!(res, Ok(()), "{text}");
+        assert!(text.contains("s'est fermé pendant son chargement") && text.contains("version 409 installée"), "{text}");
+        // À jour mais il se ferme : on le dit.
+        install_fake(&bin, 409, &broken);
+        let (l, base) = bind();
+        serve(l, vec![("/api", release_json(&base, 409, b"MZ", None))], Duration::from_millis(200));
+        let (res, _, _) = run_once(&home, format!("{base}/api"));
+        assert!(res.unwrap_err().contains("fermé pendant son chargement"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Le faux GitHub sur `listener` : chaque demande reçoit la réponse de son chemin, après
+    /// `api_delay` pour `/api`. Rend les chemins demandés.
+    fn serve(
+        listener: std::net::TcpListener,
+        routes: Vec<(&'static str, Vec<u8>)>,
+        api_delay: Duration,
+    ) -> Arc<Mutex<Vec<String>>> {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let routes = Arc::new(routes);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let (routes, seen) = (routes.clone(), seen.clone());
+                std::thread::spawn(move || {
+                    let mut req = Vec::new();
+                    let mut b = [0u8; 1024];
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match s.read(&mut b) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => req.extend_from_slice(&b[..n]),
+                        }
+                    }
+                    let line = String::from_utf8_lossy(&req).lines().next().unwrap_or("").to_string();
+                    let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+                    seen.lock().unwrap().push(path.clone());
+                    if path == "/api" {
+                        std::thread::sleep(api_delay);
+                    }
+                    let body = routes.iter().find(|(p, _)| *p == path).map(|(_, b)| b.clone());
+                    let head = match &body {
+                        Some(b) => format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", b.len()),
+                        None => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+                    };
+                    let _ = s.write_all(head.as_bytes());
+                    if let Some(b) = body {
+                        let _ = s.write_all(&b);
+                    }
+                });
+            }
+        });
+        asked
+    }
+
+    /// (v409) Le flux de morceaux : lu d'un bout à l'autre, fin repérée, erreur transmise.
+    #[test]
+    fn chunks_read_as_one_stream() {
+        let (tx, rx) = sync_channel(4);
+        tx.send(Ok(b"abc".to_vec())).unwrap();
+        tx.send(Ok(Vec::new())).unwrap();
+        tx.send(Ok(b"defg".to_vec())).unwrap();
+        drop(tx);
+        let mut c = Chunks::from(rx);
+        let mut all = Vec::new();
+        c.read_to_end(&mut all).unwrap();
+        assert_eq!(all, b"abcdefg");
+        assert!(c.at_end().unwrap());
+        let (tx, rx) = sync_channel(4);
+        tx.send(Ok(b"ab".to_vec())).unwrap();
+        tx.send(Err(std::io::Error::other("coupé"))).unwrap();
+        let mut c = Chunks::from(rx);
+        let mut all = Vec::new();
+        assert!(c.read_to_end(&mut all).is_err());
+        // Deux trames zstd à la suite se lisent bout à bout.
+        let a = ruzstd::encoding::compress_to_vec(&b"premiere "[..], ruzstd::encoding::CompressionLevel::Fastest);
+        let b = ruzstd::encoding::compress_to_vec(&b"seconde"[..], ruzstd::encoding::CompressionLevel::Fastest);
+        let (tx, rx) = sync_channel(4);
+        tx.send(Ok([a, b].concat())).unwrap();
+        drop(tx);
+        let mut src = Chunks::from(rx);
+        let mut out = Vec::new();
+        while !src.at_end().unwrap() {
+            let mut d = ruzstd::decoding::StreamingDecoder::new(&mut src).unwrap();
+            d.read_to_end(&mut out).unwrap();
+        }
+        assert_eq!(out, b"premiere seconde");
+    }
+
+    /// (v409) `lanceur.txt` : le plus récent en haut, 20 lancements au plus.
+    #[test]
+    fn the_runs_are_kept_newest_first() {
+        let home = scratch("journal");
+        let bin = home.join("bin");
+        for i in 0..25 {
+            let mut tl = Timeline::new(Instant::now());
+            tl.note(format!("lancement {i}"));
+            tl.game("ok\nrendu prêt à 1,00 s\n", 0.02);
+            tl.save(&bin);
+        }
+        let text = std::fs::read_to_string(bin.join("lanceur.txt")).unwrap();
+        assert!(text.starts_with("Durées des derniers lancements"));
+        assert_eq!(text.matches("lancement ").count(), KEEP_RUNS);
+        assert!(text.find("lancement 24").unwrap() < text.find("lancement 23").unwrap());
+        assert!(!text.contains("lancement 4\n"));
+        assert!(text.contains("le jeu, compté depuis son démarrage (à 0,02 s) :\n             rendu prêt à 1,00 s"));
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
