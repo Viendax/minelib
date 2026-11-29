@@ -200,6 +200,43 @@ fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// (v399) Ce que diffuse vers l'œil, à peu près, une lumière de force `strength` (celle de
+/// `vl_epi_lights`) et de portée `r` que le regard passe à `b` blocs, de `a` à `c` autour de son
+/// point le plus proche d'elle : le même calcul que `vl_main_weight` de vl_composite.wgsl, qui
+/// choisit la lumière le long des droites de laquelle les rayons d'un pixel sont lissés.
+#[cfg(test)]
+fn vl_main_weight(strength: f32, r: f32, b: f32, a: f32, c: f32) -> f32 {
+    let bb = b.max(1e-3);
+    let k = (1.0 - bb / r).max(0.0);
+    strength * k * k * ((c / bb).atan() - (a / bb).atan()) / bb
+}
+
+/// (v399) `vl_main_light` de vl_composite.wgsl, pour le ciel (rien ne s'arrête) : l'indice de
+/// la lumière (`vl_epi_lights`) qui compte le plus le long du regard `d` (unitaire).
+#[cfg(test)]
+fn vl_main_light(found: &[([f32; 4], f32)], d: Vec3) -> Option<usize> {
+    let mut best = (0.0, None);
+    for (i, (a, strength)) in found.iter().enumerate() {
+        let rel = Vec3::new(a[0], a[1], a[2]);
+        let r = a[3].max(1e-3);
+        let t0 = rel.dot(d);
+        let b2 = (rel.length_squared() - t0 * t0).max(0.0);
+        if b2 >= r * r {
+            continue;
+        }
+        let h = (r * r - b2).sqrt();
+        let (ta, tb) = ((t0 - h).max(0.0), t0 + h);
+        if tb <= ta {
+            continue;
+        }
+        let w = vl_main_weight(*strength, r, b2.sqrt(), ta - t0, tb - t0);
+        if w > best.0 {
+            best = (w, Some(i));
+        }
+    }
+    best.1
+}
+
 /// (v223) Décalage de l'échantillon de la marche dans son carré, image `n` (suite de Halton
 /// en base 2 et 3, huit positions) : de −0,5 à 0,5.
 fn vl_jitter(n: u64) -> (f32, f32) {
@@ -4531,6 +4568,63 @@ mod tests {
             inner_deg: outer * 0.7,
             ..Default::default()
         }
+    }
+
+    /// (v399) « La pointe d'un projecteur n'est plus placée au bon endroit en la comparant avec
+    /// la position réelle quand j'arrête de bouger » : ses lumières du 29 novembre. Sur la
+    /// pointe de son Projecteur 2 et tout autour (jusqu'à un bloc et demi, vu de 8 blocs), les
+    /// rayons sont lissés le long des droites du projecteur, plus de sa Lumière 1 (ponctuelle,
+    /// portée 64, à 40 blocs, qui l'emportait huit fois) ; loin du projecteur, le long de celles
+    /// de la Lumière 1. Le shader fait le même calcul.
+    #[test]
+    fn the_rays_of_a_projector_tip_follow_the_projector() {
+        let light = |pos: [f32; 3], color: [f32; 3], intensity, beam, density, range, spot: Option<f32>| {
+            DynLight {
+                kind: if spot.is_some() { DynKind::Spot } else { DynKind::Point },
+                pos,
+                color,
+                intensity,
+                beam,
+                density,
+                range,
+                outer_deg: spot.unwrap_or(360.0),
+                ..Default::default()
+            }
+        };
+        let lights = [
+            light([-121.5, 136.58, -65.51], [0.72, 0.0, 0.82], 6.06, 5.0, 0.133, 64.0, None),
+            light([-99.15, 145.86, -36.67], [0.37, 0.0, 1.0], 20.0, 5.0, 0.101, 23.0, Some(64.0)),
+            light([-108.53, 135.29, -57.84], [1.0, 0.0, 0.0], 20.0, 1.0, 0.05, 14.25, Some(35.0)),
+        ];
+        let eye = Vec3::new(-94.12, 144.19, -30.94);
+        let found = vl_epi_lights(&lights, eye);
+        let index = |p: [f32; 3]| {
+            found
+                .iter()
+                .position(|(a, _)| (Vec3::new(a[0], a[1], a[2]) + eye - Vec3::from(p)).length() < 1e-3)
+                .unwrap()
+        };
+        let (point, projector) = (index(lights[0].pos), index(lights[1].pos));
+        let tip = Vec3::from(lights[1].pos);
+        // Sur la pointe, et à côté d'elle (au-dessus, à gauche, à droite, en dessous).
+        for off in [
+            Vec3::ZERO,
+            Vec3::new(0.0, 0.3, 0.0),
+            Vec3::new(-0.5, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(0.6, -0.8, 0.3),
+            Vec3::new(-1.0, -1.0, 0.0),
+        ] {
+            let d = (tip + off - eye).normalize();
+            assert_eq!(vl_main_light(&found, d), Some(projector), "{off}");
+        }
+        // Loin du projecteur, vers la Lumière 1 : elle.
+        let d = (Vec3::from(lights[0].pos) + Vec3::new(2.0, 1.0, 0.0) - eye).normalize();
+        assert_eq!(vl_main_light(&found, d), Some(point));
+        // Le shader fait le même calcul.
+        let shader = include_str!("shaders/vl_composite.wgsl");
+        assert!(shader.contains("let w = vl_main_weight(strength, r, sqrt(b2), ta - t0, tb - t0);"));
+        assert!(shader.contains("return strength * k * k * (atan(c / bb) - atan(a / bb)) / bb;"));
     }
 
     /// (v384) « Le faisceau dans l'air traîne derrière quand je me déplace (une trace qui reste

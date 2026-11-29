@@ -3032,7 +3032,7 @@ impl Renderer {
                 }),
                 stencil_ops: None,
             }),
-            timestamp_writes: None,
+            timestamp_writes: self.gpu_timer.as_ref().and_then(|t| t.pass(gpu_timer::SUN)),
             occlusion_query_set: None,
         });
         self.entities.draw_sun_casters(&mut pass, &self.sun_group);
@@ -4086,7 +4086,7 @@ impl Renderer {
                     }),
                     stencil_ops: None,
                 }),
-                timestamp_writes: None,
+                timestamp_writes: self.gpu_timer.as_ref().and_then(|t| t.pass(gpu_timer::REFLECT)),
                 occlusion_query_set: None,
             });
             pass.set_bind_group(0, &self.bind_groups[1 - write], &[]);
@@ -4287,7 +4287,7 @@ impl Renderer {
                     depth_ops: None,
                     stencil_ops: None,
                 }),
-                timestamp_writes: None,
+                timestamp_writes: self.gpu_timer.as_ref().and_then(|t| t.pass(gpu_timer::BALLS)),
                 occlusion_query_set: None,
             });
             self.bolts.draw_balls(&mut pass, self.world_group());

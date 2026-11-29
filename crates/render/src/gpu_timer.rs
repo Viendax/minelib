@@ -23,7 +23,12 @@ pub const LIGHTS_HALF: u32 = 8;
 pub const WATER: u32 = 9;
 /// (v200) Image des joueurs et des objets reflétés dans l'eau.
 pub const WATER_MIRROR: u32 = 10;
-const PASSES: u32 = 11;
+/// (v399) Reflets (raytracing), carte d'ombre du soleil (joueurs), boules de lumière : sans
+/// mesure jusqu'ici, ils étaient dans les « temps morts » du bilan (jusqu'à 4 ms sur Nuke).
+pub const REFLECT: u32 = 11;
+pub const SUN: u32 = 12;
+pub const BALLS: u32 = 13;
+const PASSES: u32 = 14;
 /// (v316) Début et fin de toutes les commandes de l'image, passes sans mesure comprises
 /// (`frame_start`, `resolve`) : seulement si la carte sait horodater hors d'une passe.
 const WHOLE_BEGIN: u32 = PASSES * 2;
@@ -277,6 +282,9 @@ impl GpuTimer {
                     water: ms(WATER),
                     water_mirror: ms(WATER_MIRROR),
                     bake: ms(BAKE),
+                    reflect: ms(REFLECT),
+                    sun: ms(SUN),
+                    balls: ms(BALLS),
                     span: if last > first && first != 0 {
                         (last - first) as f32 * self.period_ns / 1e6
                     } else {

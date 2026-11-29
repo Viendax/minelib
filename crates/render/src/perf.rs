@@ -28,6 +28,10 @@ pub struct GpuTimes {
     /// (v200) Image des joueurs et des objets reflétés dans l'eau.
     pub water_mirror: f32,
     pub bake: f32,
+    /// (v399) Reflets (raytracing), carte d'ombre du soleil, boules de lumière.
+    pub reflect: f32,
+    pub sun: f32,
+    pub balls: f32,
     /// Du début de la scène à la fin de l'affichage, temps morts entre passes compris.
     pub span: f32,
     /// Entre la fin de l'image précédente et le début de celle-ci, pour la carte graphique
@@ -64,6 +68,9 @@ impl GpuTimes {
             + self.water
             + self.water_mirror
             + self.bake
+            + self.reflect
+            + self.sun
+            + self.balls
     }
 
     /// Passes des lumières dynamiques et translucides, pour le journal (vide sans elles).
@@ -77,6 +84,9 @@ impl GpuTimes {
             ("rayons", self.volumetric),
             ("recomposition des rayons", self.vl_composite),
             ("cartes d'ombre", self.bake),
+            ("reflets", self.reflect),
+            ("ombres au soleil", self.sun),
+            ("boules de lumière", self.balls),
         ]
         .iter()
         .filter(|(_, v)| *v > 0.0)
@@ -262,6 +272,9 @@ pub fn gpu(t: GpuTimes) {
         p.window_gpu.0.water += t.water;
         p.window_gpu.0.water_mirror += t.water_mirror;
         p.window_gpu.0.bake += t.bake;
+        p.window_gpu.0.reflect += t.reflect;
+        p.window_gpu.0.sun += t.sun;
+        p.window_gpu.0.balls += t.balls;
         p.window_gpu.0.span += t.span;
         p.window_gpu.0.gap += t.gap;
         p.window_gpu.0.gap_n += t.gap_n;

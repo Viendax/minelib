@@ -8450,7 +8450,7 @@ impl Session {
         let s = SimState {
             pos: self.player.pos,
             crouch: self.player.crouch,
-            shown_pos: self.prev_pos.lerp(self.player.pos, a),
+            shown_pos: shown_between(self.prev_pos, self.player.pos, a),
             shown_crouch: self.prev_crouch + (self.player.crouch - self.prev_crouch) * a,
         };
         self.player.pos = s.shown_pos;
@@ -17597,6 +17597,37 @@ fn side_of_start(start: u8, i: u32) -> u8 {
         start
     } else {
         1 - start
+    }
+}
+
+/// (v399) La position montrée entre deux pas de la simulation, à la part `a` (0 … 1) du pas
+/// suivant : `p + (q − p)·a`, pas le `lerp` de glam (`p·(1 − a) + q·a`). Arrêté (q = p),
+/// celui-ci ne rendait pas toujours p au dernier chiffre près : selon l'endroit, l'œil bougeait
+/// d'un dernier chiffre une image sur deux ou trois (« il reste encore des vibrations possibles
+/// sous certains angles », 29 novembre ; l'anticrénelage le tolère depuis la v385, voir
+/// `minelib_render::taa::rounding_only`).
+fn shown_between(p: Vec3, q: Vec3, a: f32) -> Vec3 {
+    p + (q - p) * a
+}
+
+#[cfg(test)]
+mod shown_tests {
+    use super::*;
+
+    /// (v399) Arrêté, la position montrée est celle du joueur, au dernier chiffre près, quel
+    /// que soit l'instant entre deux pas (sa place sous sa lumière violette, le 29 novembre, où
+    /// le `lerp` de glam la déplaçait).
+    #[test]
+    fn a_still_player_is_shown_exactly_where_he_is() {
+        let p = Vec3::new(-124.283, 129.51, -67.107);
+        for i in 0..1000 {
+            let a = i as f32 / 1000.0;
+            assert_eq!(shown_between(p, p, a), p, "{a}");
+        }
+        // En mouvement : entre les deux.
+        let q = p + Vec3::X;
+        assert_eq!(shown_between(p, q, 0.0), p);
+        assert!((shown_between(p, q, 0.25) - (p + Vec3::X * 0.25)).length() < 1e-5);
     }
 }
 

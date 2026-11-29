@@ -228,6 +228,18 @@ fn vl_keep(ray: vec3<f32>) -> VlTap {
 
 /// (v251) Lumière posée qui compte le plus le long du regard `ray` (surface à la profondeur `z`,
 /// Z inversé) : son indice dans `vf.lights`, ou −1 (aucune ne l'éclaire avant la surface).
+///
+/// (v399) « La pointe d'un projecteur n'est plus placée au bon endroit en la comparant avec la
+/// position réelle quand j'arrête de bouger » : chaque lumière comptait pour sa force × sa
+/// portée × (1 − b / portée)³ (b : distance du regard à elle). Sa Lumière 1 (une lumière
+/// ponctuelle de portée 64, à 40 blocs) l'emportait ainsi huit fois sur son Projecteur 2 jusque
+/// sur la pointe de celui-ci : ses rayons y étaient lissés le long des droites de la Lumière 1,
+/// en travers de leurs bords, sur 8 pixels des rayons de chaque côté (une pente douce de 40 à 55
+/// pixels au bord du faisceau, la pointe étalée sur le côté, plus encore une fois arrêté : la
+/// nouvelle image, alors seule, a pris tout le lissage). Maintenant, ce que chaque lumière
+/// diffuse vers l'œil le long du regard, à peu près : sa force, sa baisse avec la distance, et
+/// l'intégrale de 1 / (b² + t²) sur la part du regard dans sa sphère (devant la surface) — près
+/// de sa pointe, une lumière l'emporte sur toute autre plus loin du regard.
 fn vl_main_light(ray: vec3<f32>, z: f32) -> i32 {
     let n = u32(vf.epi.x);
     if n == 0u {
@@ -251,20 +263,31 @@ fn vl_main_light(ray: vec3<f32>, z: f32) -> i32 {
         if b2 >= r * r {
             continue;
         }
-        // Le regard passe dans sa sphère, devant la surface : d'autant plus fort qu'il passe
-        // près d'elle (la lumière tombe en carré de la distance).
+        // Le regard passe dans sa sphère, devant la surface : ce qu'elle y diffuse vers l'œil
+        // (v399, voir plus haut).
         let h = sqrt(r * r - b2);
-        if t0 + h <= 0.0 || t0 - h >= t_surf {
+        let ta = max(t0 - h, 0.0);
+        let tb = min(t0 + h, t_surf);
+        if tb <= ta {
             continue;
         }
-        let k = 1.0 - sqrt(b2) / r;
-        let w = strength * r * k * k * k;
+        let w = vl_main_weight(strength, r, sqrt(b2), ta - t0, tb - t0);
         if w > best {
             best = w;
             bi = i32(i);
         }
     }
     return bi;
+}
+
+/// (v399) Ce que diffuse vers l'œil, à peu près, une lumière de force `strength` et de portée
+/// `r` que le regard passe à `b` blocs, de `a` à `c` autour de son point le plus proche d'elle :
+/// la force, la baisse avec la distance en ce point, et l'intégrale de 1 / (b² + t²) de `a` à `c`.
+/// Le même calcul que `vl_main_weight` de lights.rs (essais).
+fn vl_main_weight(strength: f32, r: f32, b: f32, a: f32, c: f32) -> f32 {
+    let bb = max(b, 1e-3);
+    let k = max(1.0 - bb / r, 0.0);
+    return strength * k * k * (atan(c / bb) - atan(a / bb)) / bb;
 }
 
 /// (v251) Droite épipolaire du pixel `p` (pixels des rayons, centre à l'entier) : celle qui va
