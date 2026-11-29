@@ -5872,14 +5872,12 @@ impl Session {
             // (v368) « Les murets doivent pouvoir se poser horizontalement vers un mur », « couchés,
             // centrés sur le bloc du mur sur lequel on a cliqué » : contre le côté d'un bloc, le
             // muret se couche dans l'axe de la face visée, au milieu de sa case, donc en face du
-            // milieu du bloc cliqué, où qu'on ait cliqué sur la face. Debout comme avant sur le
-            // dessus ou le dessous d'un bloc, ou contre un poteau (muret, clôture, vitre : on
-            // prolonge la ligne). (v387) Accroupi, il suit l'axe de la face visée, même contre un
-            // poteau (voir `wall_placement`).
+            // milieu du bloc cliqué, où qu'on ait cliqué sur la face. (v403) Sans Maj, toujours
+            // debout ; avec Maj, toujours couché (voir `wall_placement`).
             if let Some(Item::Block(b)) = self.inventory.selected_item() {
                 let sneaking = keys.held(input, Action::Sneak);
                 // (Debout avec un muret debout en main : la pose ordinaire, plus bas.)
-                let id = wall_placement(b, hit.normal, hit.id, sneaking, thin_snow);
+                let id = wall_placement(b, hit.normal, self.player.look_dir(), sneaking, thin_snow);
                 if let Some(id) = id.filter(|&id| id != b) {
                     if free && !self.player.overlaps_block([x, y, z]) {
                         self.dirty.extend(self.world.set(x, y, z, id));
@@ -16390,14 +16388,20 @@ fn give_picked_to(bag: &mut inventory::Inventory, wanted: Item, creative: bool) 
 /// un muret.
 ///
 /// (v387) « Tous les murets, dont les poutres structurelles de scène font partie, doivent se
-/// poser verticalement et horizontalement en sneak » : accroupi (`sneaking`), le muret suit
-/// l'axe de la face visée, partout : debout sur le dessus ou le dessous, couché contre un
-/// côté, même celui d'un poteau (une poutre qui part du poteau). Avant, accroupi, il était
-/// toujours debout.
+/// poser verticalement et horizontalement en sneak » : accroupi, le muret suivait l'axe de la
+/// face visée (debout sur un dessus, couché contre un côté).
+///
+/// (v403) « Les murets / poutres de scène doivent, peu importe ce qu'il se passe, se poser
+/// droit et allongés en sneak » (Viendax, 29 novembre, 18 h 39) : la face visée ne décide plus
+/// rien. **Sans Maj, toujours debout** (aussi contre le côté d'un bloc) ; **avec Maj
+/// (`sneaking`), toujours couché** (aussi sur un dessus, un dessous, à la place d'une neige
+/// fine) : contre un côté, dans l'axe de la face (une poutre qui part du bloc visé, centrée
+/// sur lui) ; ailleurs, droit devant, dans l'axe où l'on regarde (`look`). Avant, sur un dessus
+/// il était toujours debout, et contre un côté toujours couché, sauf contre un poteau sans Maj.
 fn wall_placement(
     held: BlockId,
     normal: [i32; 3],
-    on: BlockId,
+    look: Vec3,
     sneaking: bool,
     thin_snow: bool,
 ) -> Option<BlockId> {
@@ -16406,12 +16410,15 @@ fn wall_placement(
     if !matches!(wall.def().shape, Shape::Post(PostKind::Wall)) {
         return None;
     }
-    let side = normal[1] == 0 && !thin_snow;
-    let on_post = matches!(on.def().shape, Shape::Post(_));
-    if !side || (on_post && !sneaking) {
+    if !sneaking {
         return Some(wall);
     }
-    lying_wall(wall, if normal[0] != 0 { 1 } else { 2 }).or(Some(wall))
+    let along_x = if normal[1] == 0 && !thin_snow {
+        normal[0] != 0
+    } else {
+        look.x.abs() >= look.z.abs()
+    };
+    lying_wall(wall, if along_x { 1 } else { 2 }).or(Some(wall))
 }
 
 /// (v377) Le bloc d'inventaire d'une machine de soirée posée : cassée, la machine neuve (son
@@ -18355,12 +18362,14 @@ mod stairs_tests {
         assert!(surv.slots.iter().all(|s| s.is_none()));
     }
 
-    /// (v368) Contre le côté d'un mur, le muret se couche dans l'axe de la face visée ;
-    /// debout sur le dessus, contre un poteau ; un muret couché en main se pose comme un
-    /// muret ; rien pour un autre bloc. (v387) Accroupi, il suit l'axe de la face visée
-    /// partout, même contre un poteau.
+    /// (v403) « Les murets / poutres de scène doivent, peu importe ce qu'il se passe, se poser
+    /// droit et allongés en sneak » : sans Maj, toujours debout, quelle que soit la face visée
+    /// (dessus, dessous, côté d'un bloc, d'un poteau, d'un muret couché, neige fine) ; avec
+    /// Maj, toujours couché : contre un côté, dans l'axe de la face (une poutre qui part du
+    /// bloc visé) ; sur un dessus, un dessous ou à la place d'une neige fine, dans l'axe où l'on
+    /// regarde. Un muret couché en main se pose comme le muret ; rien pour un autre bloc.
     #[test]
-    fn walls_lie_against_the_side_of_a_wall() {
+    fn walls_stand_up_and_lie_down_when_sneaking() {
         use minelib_world::registry::{lying_wall, lying_wall_axis, registry};
         let reg = registry();
         let wall = reg.by_key("wall_cobblestone").unwrap();
@@ -18368,45 +18377,48 @@ mod stairs_tests {
         let fence = reg.by_key("fence_oak").unwrap();
         let x = lying_wall(wall, 1).unwrap();
         let z = lying_wall(wall, 2).unwrap();
-        for n in [[1, 0, 0], [-1, 0, 0]] {
-            assert_eq!(wall_placement(wall, n, stone, false, false), Some(x));
-        }
-        for n in [[0, 0, 1], [0, 0, -1]] {
-            assert_eq!(wall_placement(wall, n, stone, false, false), Some(z));
-        }
         assert_eq!(lying_wall_axis(x), Some(1));
-        // Debout : dessus, dessous, contre un poteau (muret, clôture), neige fine.
-        assert_eq!(wall_placement(wall, [0, 1, 0], stone, false, false), Some(wall));
-        assert_eq!(wall_placement(wall, [0, -1, 0], stone, false, false), Some(wall));
-        assert_eq!(wall_placement(wall, [1, 0, 0], wall, false, false), Some(wall));
-        assert_eq!(wall_placement(wall, [0, 0, 1], fence, false, false), Some(wall));
-        assert_eq!(wall_placement(wall, [1, 0, 0], stone, false, true), Some(wall));
-        // (v387) Accroupi : l'axe de la face visée, partout. Couché contre un côté, même celui
-        // d'un poteau ; debout sur le dessus et le dessous, et à la place d'une neige fine.
-        assert_eq!(wall_placement(wall, [1, 0, 0], stone, true, false), Some(x));
-        assert_eq!(wall_placement(wall, [-1, 0, 0], wall, true, false), Some(x));
-        assert_eq!(wall_placement(wall, [0, 0, 1], fence, true, false), Some(z));
-        assert_eq!(wall_placement(wall, [0, 1, 0], stone, true, false), Some(wall));
-        assert_eq!(wall_placement(wall, [0, -1, 0], wall, true, false), Some(wall));
-        assert_eq!(wall_placement(wall, [1, 0, 0], stone, true, true), Some(wall));
-        // Les poutres de scène (l'aluminium et la noire) aussi : une poutre qui part du poteau.
+        let faces = [[1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1], [0, 1, 0], [0, -1, 0]];
+        let looks = [Vec3::X, Vec3::NEG_Z, Vec3::new(0.3, -0.9, 0.2), Vec3::new(-0.1, 0.8, 0.6)];
+        // Sans Maj : debout, partout (la pose ordinaire), une neige fine aussi.
+        for (n, look) in faces.iter().zip(looks.iter().cycle()) {
+            for snow in [false, true] {
+                assert_eq!(wall_placement(wall, *n, *look, false, snow), Some(wall), "{n:?}");
+            }
+        }
+        // Avec Maj : couché. Contre un côté, dans l'axe de la face, où que l'on regarde.
+        for look in looks {
+            assert_eq!(wall_placement(wall, [1, 0, 0], look, true, false), Some(x));
+            assert_eq!(wall_placement(wall, [-1, 0, 0], look, true, false), Some(x));
+            assert_eq!(wall_placement(wall, [0, 0, 1], look, true, false), Some(z));
+            assert_eq!(wall_placement(wall, [0, 0, -1], look, true, false), Some(z));
+        }
+        // Sur un dessus, un dessous, à la place d'une neige fine : droit devant.
+        for n in [[0, 1, 0], [0, -1, 0]] {
+            assert_eq!(wall_placement(wall, n, Vec3::new(0.7, -0.6, 0.2), true, false), Some(x));
+            assert_eq!(wall_placement(wall, n, Vec3::new(-0.2, -0.6, -0.7), true, false), Some(z));
+        }
+        assert_eq!(wall_placement(wall, [1, 0, 0], Vec3::new(0.1, -0.5, 0.9), true, true), Some(z));
+        // Les poutres de scène (l'aluminium et la noire) pareil.
         for key in ["truss", "truss_black"] {
             let t = reg.by_key(key).unwrap();
             let (tx, tz) = (lying_wall(t, 1).unwrap(), lying_wall(t, 2).unwrap());
-            assert_eq!(wall_placement(t, [1, 0, 0], t, false, false), Some(t), "{key}");
-            assert_eq!(wall_placement(t, [1, 0, 0], t, true, false), Some(tx), "{key}");
-            assert_eq!(wall_placement(t, [0, 0, -1], t, true, false), Some(tz), "{key}");
-            assert_eq!(wall_placement(t, [0, 1, 0], t, true, false), Some(t), "{key}");
-            assert_eq!(wall_placement(t, [0, 0, 1], stone, false, false), Some(tz), "{key}");
+            assert_eq!(wall_placement(t, [1, 0, 0], Vec3::X, false, false), Some(t), "{key}");
+            assert_eq!(wall_placement(t, [0, 1, 0], Vec3::X, false, false), Some(t), "{key}");
+            assert_eq!(wall_placement(t, [1, 0, 0], Vec3::Z, true, false), Some(tx), "{key}");
+            assert_eq!(wall_placement(t, [0, 0, -1], Vec3::X, true, false), Some(tz), "{key}");
+            assert_eq!(wall_placement(t, [0, 1, 0], Vec3::NEG_X, true, false), Some(tx), "{key}");
+            assert_eq!(wall_placement(t, [0, -1, 0], Vec3::Z, true, false), Some(tz), "{key}");
+            // Couchée en main : comme la poutre.
+            assert_eq!(wall_placement(tz, [0, 1, 0], Vec3::X, false, false), Some(t), "{key}");
+            assert_eq!(wall_placement(tz, [0, 1, 0], Vec3::X, true, false), Some(tx), "{key}");
         }
-        // Contre un muret couché : couché aussi (au bout, on prolonge la poutre).
-        assert_eq!(wall_placement(wall, [1, 0, 0], x, false, false), Some(x));
         // Un muret couché en main : comme le muret.
-        assert_eq!(wall_placement(z, [0, 1, 0], stone, false, false), Some(wall));
-        assert_eq!(wall_placement(z, [1, 0, 0], stone, false, false), Some(x));
+        assert_eq!(wall_placement(z, [0, 1, 0], Vec3::X, false, false), Some(wall));
+        assert_eq!(wall_placement(z, [1, 0, 0], Vec3::X, true, false), Some(x));
         // Un autre bloc : la pose ordinaire.
-        assert_eq!(wall_placement(stone, [1, 0, 0], stone, false, false), None);
-        assert_eq!(wall_placement(fence, [1, 0, 0], stone, false, false), None);
+        assert_eq!(wall_placement(stone, [1, 0, 0], Vec3::X, true, false), None);
+        assert_eq!(wall_placement(fence, [1, 0, 0], Vec3::X, true, false), None);
     }
 
     #[test]
