@@ -1,0 +1,19 @@
+Logo de Minelib (assets/logo/) : un cube néon et un fusil, sur des rayons de lumière.
+
+- Image de départ générée par Viendax avec Grok, l'IA de xAI. Selon les conditions
+  d'utilisation de xAI pour les particuliers (version du 27 octobre 2026), ce qui est généré
+  (« Output ») appartient à l'utilisateur ; xAI garde de son côté le droit de l'utiliser, et
+  une IA peut donner une image proche à un autre utilisateur. Aucune marque de xAI n'est
+  utilisée, donc aucune mention de Grok n'est exigée : elle est faite ici par transparence.
+- Retouches (29 novembre 2026) : les cristaux remplacés par des rayons de lumière, le motif
+  du cube redessiné (« Cœur de lumière »), le fond retiré. Le fusil a été détouré avec
+  HQ-SAM (Segment Anything en haute qualité) et son bord affiné avec PyMatting, deux outils
+  open source ; il est repris tel quel, avec son contour coloré.
+- Le fusil est un fusil générique sans nom, sans logo et sans marquage : aucune marque de
+  fabricant d'armes n'y figure. Ne pas ajouter de nom d'arme réel au logo.
+
+Fichiers :
+- minelib_logo.png : le logo entier, fond transparent, 1024 × 1024.
+- minelib.ico : l'icône de minelib.exe et de minelib-launcher.exe (16 à 256 px), aussi celle
+  de leurs fenêtres et de la barre des tâches de Windows.
+- minelib_lanceur.png : le logo affiché dans la fenêtre du lanceur, 512 × 512.

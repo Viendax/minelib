@@ -6,6 +6,16 @@
 //! dans `main.rs`) : sur un portable à deux cartes, les pilotes NVIDIA et AMD lancent alors
 //! le jeu sur la carte dédiée avec leur profil « hautes performances ».
 
+/// (v407) Chemin complet du logo (`assets/logo/minelib.ico` à la racine du dépôt), écrit
+/// tel quel dans le fichier de ressources copié dans `OUT_DIR` : barres obliques inverses
+/// doublées pour le compilateur de ressources de Windows.
+fn icon_path() -> String {
+    let crate_dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    let root = crate_dir.parent().and_then(|p| p.parent()).unwrap_or(&crate_dir);
+    let ico = root.join("assets").join("logo").join("minelib.ico");
+    ico.display().to_string().replace('\\', "\\\\")
+}
+
 fn main() {
     let target = std::env::var("TARGET").unwrap_or_default();
     if target.contains("windows") {
@@ -18,9 +28,11 @@ fn main() {
             .unwrap_or_else(|| "0".into());
         println!("cargo:rerun-if-changed=src/update.rs");
         println!("cargo:rerun-if-changed=windows/minelib.rc");
+        println!("cargo:rerun-if-changed=../../assets/logo/minelib.ico");
         let out = std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("minelib.rc");
         let rc = std::fs::read_to_string("windows/minelib.rc").unwrap_or_default();
-        std::fs::write(&out, rc.replace("@V@", &version)).unwrap();
+        let rc = rc.replace("@V@", &version).replace("@ICO@", &icon_path());
+        std::fs::write(&out, rc).unwrap();
         if let Err(e) = embed_resource::compile(&out, embed_resource::NONE).manifest_optional() {
             println!("cargo:warning=informations de l'exécutable absentes : {e}");
         }

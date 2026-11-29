@@ -2,6 +2,11 @@
 // dit qui il est et ce qu'il fait est moins souvent pris pour un virus par les antivirus.
 #include <winver.h>
 
+// (v407) Le logo (assets/logo/minelib.ico, de 16 à 256 px) : icône de l'exécutable,
+// reprise par le programme pour sa fenêtre et la barre des tâches. Chemin écrit par
+// build.rs.
+1 ICON "@ICO@"
+
 1 VERSIONINFO
 FILEVERSION     0,1,0,0
 PRODUCTVERSION  0,1,0,0

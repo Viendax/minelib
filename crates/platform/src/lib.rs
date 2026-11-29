@@ -519,6 +519,25 @@ fn grab_cursor(w: &Window) -> bool {
     }
 }
 
+/// (v407) Le logo du jeu sur sa fenêtre : barre de titre, barre des tâches de Windows,
+/// Alt+Tab. C'est l'icône de l'exécutable (ressource 1, `assets/logo/minelib.ico`), prise à
+/// la taille exacte pour l'échelle de l'écran (16, 20, 24, 32… px : pas d'icône floue). Un
+/// exécutable sans icône garde celle de Windows.
+#[cfg(windows)]
+fn set_exe_icon(w: &Window) {
+    use winit::platform::windows::{IconExtWindows, WindowExtWindows};
+    let at = |base: f64| {
+        let n = (base * w.scale_factor()).round().max(base) as u32;
+        Some(winit::dpi::PhysicalSize::new(n, n))
+    };
+    if let Ok(icon) = winit::window::Icon::from_resource(1, at(16.0)) {
+        w.set_window_icon(Some(icon));
+    }
+    if let Ok(icon) = winit::window::Icon::from_resource(1, at(32.0)) {
+        w.set_taskbar_icon(Some(icon));
+    }
+}
+
 impl<G: GameLoop> ApplicationHandler for App<G> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
@@ -542,6 +561,8 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
                 .create_window(attrs)
                 .expect("création de la fenêtre"),
         );
+        #[cfg(windows)]
+        set_exe_icon(&window);
         if let Some(f) = filter_keys() {
             log::warn!("clavier : {f}");
         }

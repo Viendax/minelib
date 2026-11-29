@@ -24,6 +24,12 @@ use winit::window::{Window, WindowId};
 const API: &str = "https://api.github.com/repos/Viendax/minelib/releases/latest";
 const PAGE: &str = "https://github.com/Viendax/minelib/releases";
 
+/// (v407) Le logo, fond transparent (`assets/logo/minelib_lanceur.png`, 512 × 512).
+const LOGO_PNG: &[u8] = include_bytes!("../../../assets/logo/minelib_lanceur.png");
+/// Couleurs du logo, cyan à gauche et magenta à droite : nom du jeu, barre de progression.
+const CYAN: u32 = 0x46e1ff;
+const MAGENTA: u32 = 0xeb46ff;
+
 /// Une version publiée : numéro, exécutable du jeu, sa taille et son empreinte.
 #[derive(Clone, Debug, PartialEq)]
 struct Release {
@@ -369,6 +375,9 @@ struct App {
     window: Option<Arc<Window>>,
     surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
     started: Instant,
+    /// Le logo tel qu'il est dans l'exécutable, et ramené à la taille de la fenêtre.
+    logo: Option<Rgba>,
+    logo_at: Option<Rgba>,
 }
 
 impl App {
@@ -387,6 +396,11 @@ impl App {
         };
         if surface.resize(w, h).is_err() {
             return;
+        }
+        // Le logo à la taille de la fenêtre (refait seulement si elle change).
+        let side = (size.height as usize / 2).min(size.width as usize * 2 / 3);
+        if self.logo_at.as_ref().map(|l| l.w) != Some(side) {
+            self.logo_at = self.logo.as_ref().map(|l| resize(l, side.max(1)));
         }
         let Ok(mut buf) = surface.buffer_mut() else {
             return;
@@ -408,7 +422,16 @@ impl App {
             }
         }
         let cx = c.w / 2;
-        c.text_center("MINELIB", cx, c.h / 6, scale * 3, 0xffd966);
+        // (v407) Le logo en haut, puis le nom du jeu aux couleurs du logo, l'étape en cours
+        // et la barre de progression.
+        if let Some(l) = &self.logo_at {
+            c.blit(l, cx.saturating_sub(l.w / 2), c.h * 2 / 100);
+        }
+        let name = "MINELIB";
+        let last = (name.chars().count() - 1) as f32;
+        c.text_center_by(name, cx, c.h * 55 / 100, scale, &|i| {
+            mix(CYAN, MAGENTA, i as f32 / last)
+        });
         let phase = self.state.lock().unwrap().phase.clone();
         let (title, frac): (String, Option<f32>) = match &phase {
             Phase::Checking => ("Recherche de la dernière version…".into(), None),
@@ -437,17 +460,19 @@ impl App {
             Phase::Failed(e) => (e.clone(), None),
         };
         let failed = matches!(phase, Phase::Failed(_));
-        let ts = scale.max(2) / 2 + usize::from(scale >= 3);
+        // Taille des textes : la plus grande où tient une ligne de 42 caractères (l'adresse
+        // de la page des versions), comme avant dans la fenêtre moins haute.
+        let ts = (c.w.saturating_sub(16) / (42 * 8)).max(1);
         let title = fit(&title, c.w.saturating_sub(16), ts);
         c.text_center(
             &title,
             cx,
-            c.h / 2 - 12 * ts,
+            c.h * 67 / 100,
             ts,
             if failed { 0xff8a70 } else { 0xffffff },
         );
-        let (bw, bh) = (c.w * 3 / 4, 6 * scale);
-        let (bx, by) = (cx - bw / 2, c.h / 2 + 4 * scale);
+        let (bw, bh) = (c.w * 3 / 4, 5 * scale);
+        let (bx, by) = (cx - bw / 2, c.h * 76 / 100);
         c.fill(
             bx.saturating_sub(1),
             by.saturating_sub(1),
@@ -457,17 +482,18 @@ impl App {
         );
         c.fill(bx, by, bw, bh, 0x2c2d33);
         match frac {
-            Some(f) => c.fill(bx, by, (bw as f32 * f) as usize, bh, 0x59cc66),
+            Some(f) => c.gradient(bx, by, (bw as f32 * f) as usize, bh, 0, bw),
             None if !failed => {
                 let t = (self.started.elapsed().as_secs_f32() * 1.5).sin() * 0.5 + 0.5;
                 let seg = bw / 5;
-                c.fill(bx + ((bw - seg) as f32 * t) as usize, by, seg, bh, 0x9999b3);
+                let from = ((bw - seg) as f32 * t) as usize;
+                c.gradient(bx + from, by, seg, bh, from, bw);
             }
             None => {}
         }
         if failed {
-            c.text_center("Clic : réessayer", cx, by + bh + 8 * scale, ts, 0xbbbbbb);
-            c.text_center(PAGE, cx, c.h - 12 * ts, ts.max(1), 0x777788);
+            c.text_center("Clic : réessayer", cx, by + bh + 4 * scale, ts, 0xbbbbbb);
+            c.text_center(PAGE, cx, c.h - 10 * ts, ts, 0x777788);
         }
         let _ = buf.present();
     }
@@ -480,7 +506,7 @@ impl ApplicationHandler for App {
         }
         let attrs = Window::default_attributes()
             .with_title("Minelib")
-            .with_inner_size(LogicalSize::new(560.0, 260.0))
+            .with_inner_size(LogicalSize::new(560.0, 340.0))
             .with_resizable(false)
             .with_visible(false);
         let Ok(window) = el.create_window(attrs) else {
@@ -495,6 +521,8 @@ impl ApplicationHandler for App {
             let y = mp.y + (ms.height as i32 - ws.height as i32) / 2;
             window.set_outer_position(winit::dpi::PhysicalPosition::new(x.max(mp.x), y.max(mp.y)));
         }
+        #[cfg(windows)]
+        set_exe_icon(&window);
         window.set_visible(true);
         let surface = softbuffer::Context::new(window.clone())
             .and_then(|ctx| softbuffer::Surface::new(&ctx, window.clone()))
@@ -571,11 +599,53 @@ impl Canvas<'_> {
         }
     }
 
+    /// Une image (alpha prémultiplié) posée en `x`, `y` par-dessus ce qui est dessiné.
+    fn blit(&mut self, img: &Rgba, x: usize, y: usize) {
+        for iy in 0..img.h {
+            let yy = y + iy;
+            if yy >= self.h {
+                break;
+            }
+            for ix in 0..img.w {
+                let xx = x + ix;
+                if xx >= self.w {
+                    break;
+                }
+                let [r, g, b, a] = img.px[iy * img.w + ix];
+                if a == 0 {
+                    continue;
+                }
+                let d = &mut self.px[yy * self.w + xx];
+                let keep = 255 - a as u32;
+                let over = |src: u8, shift: u32| {
+                    let dst = (*d >> shift) & 0xff;
+                    (src as u32 + (dst * keep + 127) / 255).min(255) << shift
+                };
+                *d = over(r, 16) | over(g, 8) | over(b, 0);
+            }
+        }
+    }
+
+    /// Rectangle aux couleurs du logo, de cyan à magenta sur une longueur `full` dont il
+    /// commence à `from` (la barre de progression entière).
+    fn gradient(&mut self, x: usize, y: usize, w: usize, h: usize, from: usize, full: usize) {
+        for i in 0..w {
+            let t = (from + i) as f32 / full.max(1) as f32;
+            self.fill(x + i, y, 1, h, mix(CYAN, MAGENTA, t));
+        }
+    }
+
     /// Texte en police 8 × 8 (Latin-1), agrandi `s` fois, centré sur `cx`.
     fn text_center(&mut self, text: &str, cx: usize, y: usize, s: usize, rgb: u32) {
+        self.text_center_by(text, cx, y, s, &|_| rgb);
+    }
+
+    /// Le même, chaque lettre de la couleur `color(rang de la lettre)`.
+    fn text_center_by(&mut self, text: &str, cx: usize, y: usize, s: usize, color: &dyn Fn(usize) -> u32) {
         let width = text.chars().count() * 8 * s;
         let mut x = cx.saturating_sub(width / 2);
-        for ch in text.chars() {
+        for (i, ch) in text.chars().enumerate() {
+            let rgb = color(i);
             let g = glyph(ch);
             for (row, bits) in g.iter().enumerate() {
                 for col in 0..8 {
@@ -594,6 +664,94 @@ impl Canvas<'_> {
             }
             x += 8 * s;
         }
+    }
+}
+
+/// Mélange de deux couleurs 0x00RRGGBB (`t` = 0 : `a`, 1 : `b`).
+fn mix(a: u32, b: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let ch = |s: u32| {
+        let (x, y) = (((a >> s) & 0xff) as f32, ((b >> s) & 0xff) as f32);
+        ((x + (y - x) * t).round() as u32) << s
+    };
+    ch(16) | ch(8) | ch(0)
+}
+
+/// (v407) Une image RGBA, alpha prémultiplié.
+struct Rgba {
+    w: usize,
+    h: usize,
+    px: Vec<[u8; 4]>,
+}
+
+/// Le logo, lu dans l'exécutable (PNG RGBA 8 bits).
+fn decode_logo() -> Option<Rgba> {
+    let mut reader = png::Decoder::new(std::io::Cursor::new(LOGO_PNG))
+        .read_info()
+        .ok()?;
+    let mut buf = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
+        return None;
+    }
+    let (w, h) = (info.width as usize, info.height as usize);
+    let px = buf
+        .get(..w * h * 4)?
+        .chunks_exact(4)
+        .map(|p| {
+            let a = p[3] as u32;
+            let m = |c: u8| ((c as u32 * a + 127) / 255) as u8;
+            [m(p[0]), m(p[1]), m(p[2]), p[3]]
+        })
+        .collect();
+    Some(Rgba { w, h, px })
+}
+
+/// L'image ramenée à `side` × `side` : chaque pixel est la moyenne de ceux qu'il couvre
+/// (réduction nette, sans crénelage) ; agrandie, le pixel le plus proche.
+fn resize(src: &Rgba, side: usize) -> Rgba {
+    let mut px = Vec::with_capacity(side * side);
+    for y in 0..side {
+        let (y0, y1) = span(y, side, src.h);
+        for x in 0..side {
+            let (x0, x1) = span(x, side, src.w);
+            let mut acc = [0u32; 4];
+            for sy in y0..y1 {
+                for p in &src.px[sy * src.w + x0..sy * src.w + x1] {
+                    for (a, &c) in acc.iter_mut().zip(p) {
+                        *a += c as u32;
+                    }
+                }
+            }
+            let n = ((y1 - y0) * (x1 - x0)) as u32;
+            px.push(acc.map(|a| ((a + n / 2) / n) as u8));
+        }
+    }
+    Rgba { w: side, h: side, px }
+}
+
+/// Pixels de la source (sur `src`) couverts par le pixel `i` sur `n` : au moins un.
+fn span(i: usize, n: usize, src: usize) -> (usize, usize) {
+    let a = (i * src / n).min(src - 1);
+    let b = ((i + 1) * src / n).clamp(a + 1, src);
+    (a, b)
+}
+
+/// (v407) Le logo sur la fenêtre : barre de titre, barre des tâches, Alt+Tab. C'est l'icône
+/// de l'exécutable (ressource 1, `assets/logo/minelib.ico`) à la taille exacte pour
+/// l'échelle de l'écran.
+#[cfg(windows)]
+fn set_exe_icon(w: &Window) {
+    use winit::platform::windows::{IconExtWindows, WindowExtWindows};
+    let at = |base: f64| {
+        let n = (base * w.scale_factor()).round().max(base) as u32;
+        Some(winit::dpi::PhysicalSize::new(n, n))
+    };
+    if let Ok(icon) = winit::window::Icon::from_resource(1, at(16.0)) {
+        w.set_window_icon(Some(icon));
+    }
+    if let Ok(icon) = winit::window::Icon::from_resource(1, at(32.0)) {
+        w.set_taskbar_icon(Some(icon));
     }
 }
 
@@ -633,6 +791,8 @@ fn main() {
         window: None,
         surface: None,
         started: Instant::now(),
+        logo: decode_logo(),
+        logo_at: None,
     };
     let _ = event_loop.run_app(&mut app);
 }
@@ -648,6 +808,28 @@ mod tests {
             size: 1,
             sha256_url: None,
         }
+    }
+
+    #[test]
+    fn the_logo_is_drawn_above_the_text() {
+        let logo = decode_logo().expect("logo lisible dans l'exécutable");
+        assert_eq!((logo.w, logo.h), (512, 512));
+        // Coin transparent (les rayons s'effacent vers le bord), centre opaque (le cube).
+        assert_eq!(logo.px[0][3], 0);
+        assert_eq!(logo.px[256 * 512 + 256][3], 255);
+        let small = resize(&logo, 170);
+        assert_eq!((small.w, small.h, small.px.len()), (170, 170, 170 * 170));
+        assert_eq!(small.px[85 * 170 + 85][3], 255);
+        assert_eq!(resize(&logo, 600).px.len(), 600 * 600);
+        // Posé sur un fond sombre : le coin garde le fond, le centre prend le logo.
+        let mut px = vec![0x1d1e22u32; 200 * 200];
+        let mut c = Canvas { px: &mut px, w: 200, h: 200 };
+        c.blit(&small, 15, 4);
+        assert_eq!(px[4 * 200 + 15], 0x1d1e22);
+        let [r, g, b, _] = small.px[85 * 170 + 85];
+        assert_eq!(px[(4 + 85) * 200 + 15 + 85], (r as u32) << 16 | (g as u32) << 8 | b as u32);
+        // Nom et barre : de cyan à magenta.
+        assert_eq!((mix(CYAN, MAGENTA, 0.0), mix(CYAN, MAGENTA, 1.0)), (CYAN, MAGENTA));
     }
 
     #[test]
