@@ -2110,6 +2110,19 @@ const TABLE: &[[&str; 7]] = &[
         "A preparar os shaders…",
         "Shaders worden voorbereid…",
     ],
+    // (v413) Les étapes de l'écran de chargement : « Monde : 804/804 chunks · Shaders : 60 % ».
+    ["Monde", "World", "Mundo", "Welt", "Mondo", "Mundo", "Wereld"],
+    ["Shaders", "Shaders", "Shaders", "Shader", "Shader", "Shaders", "Shaders"],
+    [
+        "Météo du serveur",
+        "Server weather",
+        "Clima del servidor",
+        "Server-Wetter",
+        "Meteo del server",
+        "Clima do servidor",
+        "Serverweer",
+    ],
+    ["en attente", "waiting", "en espera", "ausstehend", "in attesa", "em espera", "wachtend"],
     [
         "Lumières indisponibles sur cette carte graphique (voir le journal).",
         "Lights are unavailable on this graphics card (see the log).",
@@ -2632,6 +2645,13 @@ mod tests {
         // (v405) Le bouton « Tester » des machines, et ses secondes.
         assert_eq!(translate("Test : 14 s").as_deref(), Some("Test: 14 s"));
         assert_eq!(translate("Tester").as_deref(), Some("Test"));
+        // (v413) Les étapes de l'écran de chargement, morceau par morceau.
+        assert_eq!(translate("Monde : 612/804 chunks").as_deref(), Some("World: 612/804 chunks"));
+        assert_eq!(translate("Shaders : 60 %").as_deref(), Some("Shaders: 60 %"));
+        assert_eq!(
+            translate("Météo du serveur : en attente").as_deref(),
+            Some("Server weather: waiting")
+        );
         // Éditeur de lumières : libellés, valeurs « Libellé : nombre », préréglages.
         assert_eq!(
             translate("Lumières automatiques : 3").as_deref(),

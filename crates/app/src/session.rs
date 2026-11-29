@@ -508,6 +508,10 @@ struct Loading {
     /// (v295) Part de la barre de chargement (0 à 1) : le temps déjà attendu sur le temps
     /// d'attente estimé (`load_bar`). Elle ne recule jamais.
     bar: f32,
+    /// (v413) Part faite des shaders attendus (0 à 1, `Renderer::shaders_part`).
+    shaders_part: f32,
+    /// (v413) En ligne : la météo du serveur pas encore arrivée.
+    weather_wait: bool,
 }
 
 impl Loading {
@@ -517,7 +521,44 @@ impl Loading {
             shown: (0, 1),
             shaders: false,
             bar: 0.0,
+            shaders_part: 0.0,
+            weather_wait: false,
         }
+    }
+}
+
+/// (v413) Ce que montre l'écran de chargement d'un monde : sa barre, et où en est chacune des
+/// deux étapes. Viendax, 29 novembre, 21 h 45 : « pourquoi c'est écrit chargement des shaders
+/// pendant le chargement du jeu, y a que les shaders qui chargent ? » ; 23 h 12 : « afficher
+/// les deux étapes sur l'écran de chargement, par exemple Monde : 804/804 chunks · Shaders :
+/// 60 % ». Avant, son titre était « Préparation des shaders… » tant qu'ils n'étaient pas
+/// prêts, alors que le monde se chargeait en même temps.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LoadingView {
+    /// Part de la barre (0 à 1).
+    pub bar: f32,
+    /// Chunks affichés, et combien il en faut (toute la distance de rendu).
+    pub chunks: (usize, usize),
+    /// Shaders : part prête, en pour cent (100 : prêts ; 99 au plus avant).
+    pub shaders: u32,
+    /// En ligne : la météo du serveur pas encore arrivée.
+    pub weather: bool,
+}
+
+impl LoadingView {
+    /// La ligne des deux étapes, chaque morceau passé par `tr` (la langue de l'interface) :
+    /// « Monde : 612/804 chunks · Shaders : 60 % ».
+    pub fn steps(&self, tr: impl Fn(&str) -> String) -> String {
+        let (shown, wanted) = self.chunks;
+        let world = tr(&format!("Monde : {}/{wanted} chunks", shown.min(wanted)));
+        let shaders = tr(&format!("Shaders : {} %", self.shaders.min(100)));
+        format!("{world} · {shaders}")
+    }
+
+    /// En ligne, tant que la météo du serveur n'est pas arrivée (l'écran l'attend aussi) : une
+    /// ligne de plus, sous les étapes.
+    pub fn waiting(&self, tr: impl Fn(&str) -> String) -> Option<String> {
+        self.weather.then(|| tr("Météo du serveur : en attente"))
     }
 }
 
@@ -8742,6 +8783,9 @@ impl Session {
             } else {
                 renderer.shaders_left(lights)
             };
+            // (v413) Ce que l'écran montre de chaque étape.
+            l.shaders_part = if l.shaders { 1.0 } else { renderer.shaders_part(lights).min(0.99) };
+            l.weather_wait = !weather;
             let left = load_left(elapsed, l.shown, shaders_left, weather);
             l.bar = l.bar.max(load_bar(elapsed, left));
             if loading_done(l, weather) {
@@ -8783,8 +8827,23 @@ impl Session {
 
     /// (v220) Monde en cours de chargement : part déjà faite (0 à 1), et shaders prêts.
     /// (v295) La part est celle du temps d'attente estimé (`load_bar`), plus celle des chunks.
-    pub fn loading_progress(&self) -> Option<(f32, bool)> {
-        self.loading.as_ref().map(|l| (l.bar.clamp(0.0, 1.0), l.shaders))
+    /// (v413) Et où en est chaque étape (`LoadingView`).
+    pub fn loading_progress(&self) -> Option<LoadingView> {
+        self.loading.as_ref().map(Self::view_of)
+    }
+
+    /// (v413) Ce que l'écran de chargement montre de `l`.
+    fn view_of(l: &Loading) -> LoadingView {
+        LoadingView {
+            bar: l.bar.clamp(0.0, 1.0),
+            chunks: l.shown,
+            shaders: if l.shaders {
+                100
+            } else {
+                (l.shaders_part.clamp(0.0, 0.99) * 100.0) as u32
+            },
+            weather: l.weather_wait,
+        }
     }
 
     pub fn online_match(&self) -> bool {
@@ -17878,7 +17937,7 @@ mod loading_tests {
             since: long_ago,
             shown: (shown, all),
             shaders,
-            bar: 0.0,
+            ..Loading::new()
         };
         assert!(!loading_done(&l(4224, 4225, true), true), "un chunk manque");
         assert!(!loading_done(&l(4225, 4225, false), true), "shaders pas prêts");
@@ -17886,10 +17945,9 @@ mod loading_tests {
         assert!(!loading_done(&l(0, 0, true), true));
         assert!(loading_done(&l(4225, 4225, true), true));
         let fresh = Loading {
-            since: std::time::Instant::now(),
             shown: (81, 81),
             shaders: true,
-            bar: 0.0,
+            ..Loading::new()
         };
         assert!(!loading_done(&fresh, true), "l'écran se montre au moins LOAD_MIN_S");
         // Une seule porte, dans `check_loaded`, qui passe par `loading_done` et compte toute
@@ -17906,6 +17964,29 @@ mod loading_tests {
         let gate = &src[src.find("fn loading_done(").unwrap()..];
         let gate = &gate[..gate.find("\n}\n").unwrap()];
         assert!(!gate.contains("||"), "une autre façon d'entrer : {gate}");
+    }
+
+    /// (v413) « Afficher les deux étapes sur l'écran de chargement, par exemple Monde : 804/804
+    /// chunks · Shaders : 60 % » : la ligne des étapes, chacune où elle en est ; la météo du
+    /// serveur, en ligne, tant qu'on l'attend ; les shaders à 100 % seulement prêts.
+    #[test]
+    fn the_loading_screen_shows_both_steps() {
+        let same = |t: &str| t.to_string();
+        let v = LoadingView { bar: 0.4, chunks: (612, 804), shaders: 60, weather: false };
+        assert_eq!(v.steps(same), "Monde : 612/804 chunks · Shaders : 60 %");
+        assert_eq!(v.waiting(same), None);
+        let v = LoadingView { chunks: (810, 804), shaders: 100, weather: true, ..v };
+        assert_eq!(v.steps(same), "Monde : 804/804 chunks · Shaders : 100 %");
+        assert_eq!(v.waiting(same).as_deref(), Some("Météo du serveur : en attente"));
+        // Les shaders pas prêts : 99 % au plus ; la ligne tient dans la fenêtre la plus petite.
+        let mut l = Loading::new();
+        l.shaders_part = 1.0;
+        let s = Session::view_of(&l);
+        assert_eq!(s.shaders, 99);
+        l.shaders = true;
+        assert_eq!(Session::view_of(&l).shaders, 100);
+        let line = LoadingView { chunks: (4225, 4225), shaders: 99, ..v }.steps(same);
+        assert!(minelib_render::Ui::text_width(&line, 1.0) <= 400.0, "{line}");
     }
 
     /// (v344) Mort en construction en ligne : le jeu demande au relais où réapparaître

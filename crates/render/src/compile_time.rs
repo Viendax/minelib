@@ -98,6 +98,14 @@ pub fn record(name: &str, secs: f32) {
     record_at(&minelib_assets::data_dir(), name, secs);
 }
 
+/// (v413) Part déjà faite (0 à 0,99), estimée, d'une compilation lancée il y a `elapsed` s et
+/// qui prend d'habitude `expected` s : le temps passé sur le temps passé plus ce qui reste
+/// (`left`). Jamais finie tant qu'elle ne l'est pas vraiment : 99 % au plus.
+pub fn part(elapsed: f32, expected: f32) -> f32 {
+    let e = elapsed.max(0.0);
+    (e / (e + left(e, expected))).min(0.99)
+}
+
 /// (v295) Secondes qui restent, estimées, à une compilation lancée il y a `elapsed` s et qui
 /// prend d'habitude `expected` s. Plus longue que d'habitude : on ne sait plus, il reste
 /// « un peu » (la barre ralentit au bout au lieu de se remplir avant la fin).
@@ -108,6 +116,17 @@ pub fn left(elapsed: f32, expected: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (v413) La part faite d'une compilation, pour l'écran de chargement : 0 au départ, la
+    /// moitié à mi-temps, 99 % au plus même en retard.
+    #[test]
+    fn the_part_of_a_compilation_grows_and_never_ends_early() {
+        assert_eq!(part(0.0, 60.0), 0.0);
+        assert!((part(30.0, 60.0) - 30.0 / 60.5).abs() < 1e-6);
+        assert!(part(59.0, 60.0) > part(30.0, 60.0));
+        assert_eq!(part(120.0, 60.0), 0.99);
+        assert_eq!(part(-1.0, 60.0), 0.0);
+    }
 
     #[test]
     fn compile_durations_are_kept_from_one_launch_to_the_next() {

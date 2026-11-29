@@ -2183,6 +2183,29 @@ impl Renderer {
         world.max(lit)
     }
 
+    /// (v413) Part déjà faite (0 à 1) des compilations de shaders qu'attend l'écran de
+    /// chargement d'un monde (celles du monde ; celles des lumières si `lights`), pour qu'il la
+    /// montre : la plus en retard des deux (`compile_time::part`). 1 : tout est prêt.
+    pub fn shaders_part(&self, lights: bool) -> f32 {
+        let [world_s, lights_s] = self.compile_expect;
+        let world = match &self.taa {
+            Some(t) if t.heavy.try_get().is_none() => {
+                compile_time::part(t.heavy.elapsed(), world_s)
+            }
+            _ => 1.0,
+        };
+        if !lights {
+            return world;
+        }
+        let lit = match &self.lit {
+            Some(l) if l.try_get().is_none() => compile_time::part(l.elapsed(), lights_s),
+            Some(_) => 1.0,
+            // Pas encore lancée (peu de cœurs : après celle du monde).
+            None => 0.0,
+        };
+        world.min(lit)
+    }
+
     /// Variantes éclairées, si elles sont prêtes.
     fn lit_pipes(&self) -> Option<&LitPipes> {
         self.lit.as_ref()?.try_get()?.as_ref().ok()

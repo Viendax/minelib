@@ -6806,8 +6806,8 @@ impl GameLoop for Game {
                     s.light_editor_ui(&mut self.ui, sizef, input, renderer.dyn_stats());
                 }
             }
-            if let Some((part, shaders)) = loading {
-                world_loading_screen(&mut self.ui, input, size, part, shaders);
+            if let Some(view) = loading {
+                world_loading_screen(&mut self.ui, input, size, &view);
             }
             // (v311) `/deleteworld` vient d'être tapé : l'écran de confirmation.
             if self
@@ -7006,20 +7006,28 @@ impl GameLoop for Game {
 /// Cartes déjà jouées en ligne (`maps/partagees.txt`, une signature par ligne).
 /// (v220) Écran de chargement d'un monde, par-dessus le jeu (voir `Session::loading`) :
 /// fond des menus, ce qu'on attend et une barre (`part`, 0 à 1).
-fn world_loading_screen(ui: &mut Ui, input: &Input, size: (u32, u32), part: f32, shaders: bool) {
+/// L'écran de chargement d'un monde : son titre, sa barre, et (v413) où en est chacune des deux
+/// étapes, qui vont en même temps (« Monde : 804/804 chunks · Shaders : 60 % »). Avant, le
+/// titre disait « Préparation des shaders… » tant qu'ils n'étaient pas prêts.
+fn world_loading_screen(
+    ui: &mut Ui,
+    input: &Input,
+    size: (u32, u32),
+    view: &session::LoadingView,
+) {
     let mut c = Ctx::new(ui, input, size);
     c.background();
     let s = c.s;
-    let title = if shaders {
-        "Chargement du monde…"
-    } else {
-        "Préparation des shaders…"
-    };
-    c.text_center(title, c.h * 0.42, s * 2.0, WHITE);
+    c.text_center("Chargement du monde…", c.h * 0.42, s * 2.0, WHITE);
     let (w, h) = (160.0 * s, 4.0 * s);
     let (x, y) = ((c.w - w) / 2.0, c.h * 0.42 + 26.0 * s);
     c.ui.rect(x, y, w, h, [0.0, 0.0, 0.0, 0.6]);
-    c.ui.rect(x, y, w * part.clamp(0.0, 1.0), h, [0.35, 0.85, 0.4, 1.0]);
+    c.ui.rect(x, y, w * view.bar.clamp(0.0, 1.0), h, [0.35, 0.85, 0.4, 1.0]);
+    let steps = view.steps(minelib_render::tr);
+    c.text_center(&steps, y + h + 10.0 * s, s, GREY);
+    if let Some(wait) = view.waiting(minelib_render::tr) {
+        c.text_center(&wait, y + h + 22.0 * s, s, GREY);
+    }
 }
 
 fn load_shared(root: &std::path::Path) -> std::collections::HashSet<[u8; 32]> {
