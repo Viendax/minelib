@@ -115,7 +115,7 @@ let i='';try{if(mp&&mp.getVideoData)i=mp.getVideoData().video_id||'';}catch(e){}
 let du=-1;try{du=mp&&mp.getDuration?+mp.getDuration():(v?+v.duration:-1);}catch(e){}
 let vr=null;if(v&&innerWidth>0&&innerHeight>0){const b=v.getBoundingClientRect(),q=(x,n)=>Math.round(Math.min(1,Math.max(0,x/n))*1000)/1000;
 vr=[q(b.left,innerWidth),q(b.top,innerHeight),q(b.right,innerWidth),q(b.bottom,innerHeight)];}
-let o={u:location.href,t:v?Math.round(v.currentTime*1000)/1000:-1,p:v?v.paused:true,a:!!document.querySelector('.ad-showing')||pubShort(),w:attend(),i:i,e:!!(v&&v.ended)||Date.now()-fin<1600,d:du>0&&isFinite(du)?Math.round(du*1000)/1000:-1,fs:!!document.fullscreenElement,vr:vr};
+let o={u:location.href,t:v?Math.round(v.currentTime*1000)/1000:-1,p:v?v.paused:true,a:!!document.querySelector('.ad-showing')||pubShort(),w:attend(),i:i,e:!!(v&&v.ended)||Date.now()-fin<1600,d:du>0&&isFinite(du)?Math.round(du*1000)/1000:-1,fs:!!document.fullscreenElement,fy:!!(mp&&mp.classList&&mp.classList.contains('ytp-fullscreen')),vr:vr};
 if(!v&&dmS&&Date.now()-dmQ<2000){o.t=Math.round((dmS.videoTime||0)*1000)/1000;o.p=!(dmS.playerIsPlaying||dmS.playerIsBuffering);
 o.a=!!dmS.adIsPlaying;o.e=dmFin||!!dmS.playerIsReplayScreen;o.i=dmS.videoId&&/^[A-Za-z0-9]{5,12}$/.test(dmS.videoId)?'dm:'+dmS.videoId:'';
 o.d=dmS.videoDuration>0?Math.round(dmS.videoDuration*1000)/1000:-1;o.t=Math.round((o.t+(o.p?0:(Date.now()-dmQ)/1000))*1000)/1000;}

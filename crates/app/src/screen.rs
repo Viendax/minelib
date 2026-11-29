@@ -366,6 +366,15 @@ fn page_plein_ecran(json: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// (v401) Le lecteur de YouTube de la page est-il lui-même en plein écran (`fy`, sa classe
+/// `ytp-fullscreen`) ? Sans ce champ (autre page), comme la page (`fs`).
+fn page_plein_youtube(json: &str) -> bool {
+    let v: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+    v.get("fy")
+        .and_then(|f| f.as_bool())
+        .unwrap_or_else(|| v.get("fs").and_then(|f| f.as_bool()).unwrap_or(false))
+}
+
 /// (v354) Une vidéo de YouTube sur son site (`/watch`, pas un Short ni le lecteur) : son
 /// numéro.
 fn video_youtube_du_site(url: &str) -> Option<String> {
@@ -394,6 +403,22 @@ fn video_youtube_du_site(url: &str) -> Option<String> {
 /// états de la page ne vont pas à regarder ensemble (pas de pause ni de reprise données aux
 /// autres), et le secours relance la vidéo si elle est restée en pause.
 const PLEIN_ESSAIS: u8 = 3;
+const PLEIN_ATTENTE_S: f32 = 3.5;
+const PLEIN_MUET_S: f32 = 2.5;
+/// (v401) « Je ne peux pas scroll ni même mettre la vidéo en plein écran » (17 h 46) : l'image de
+/// sa télé (v400) montrait la page normale, alors que la page était en plein écran pour le
+/// navigateur. Le double clic partait à l'instant où la vidéo démarrait : le navigateur passait
+/// la page en plein écran, mais YouTube ne changeait pas son affichage, et la page restait
+/// coincée là (plus de défilement, son bouton plein écran sans effet). Reproduit sur son PC
+/// (`--essai-plein-ecran`, 29/11) : double clic à 0,4 s de vidéo, coincée (deux fois sur
+/// deux) ; à 1,6 s, une fois sur deux rien ; à 3,5 s et plus, le vrai plein écran (toutes les
+/// fois). Le double clic attend maintenant que la vidéo joue depuis tant de secondes.
+const PLEIN_APRES_S: f32 = 4.0;
+/// (v401) Une page en plein écran sans que le lecteur de YouTube le soit (`fy` faux) depuis tant
+/// de secondes : coincée, elle sort du plein écran (`PLEIN_DEFAIRE_JS`), puis un autre essai.
+const PLEIN_COINCE_S: f32 = 1.5;
+/// (v401) Sortie du plein écran d'une page coincée.
+const PLEIN_DEFAIRE_JS: &str = "(()=>{if(document.fullscreenElement)document.exitFullscreen().catch(()=>{});})()";
 /// (v400) Une vidéo qui joue sans qu'aucune image en vienne depuis tant de secondes : la
 /// capture de son onglet est recréée, au plus toutes les `RECAPTURE_ENCORE_S` secondes.
 const RECAPTURE_S: f32 = 3.0;
@@ -455,27 +480,28 @@ impl Cliche {
         });
     }
 }
-const PLEIN_ATTENTE_S: f32 = 3.5;
-const PLEIN_MUET_S: f32 = 2.5;
 
 /// (v391) Le secours : 1,5 s après le double clic, si la page n'est pas en plein écran, le
 /// bouton plein écran du lecteur de YouTube (celui que le joueur cliquerait ; le double clic
 /// vient de donner à la page le droit de passer en plein écran). (v397) Il relance la vidéo si
 /// elle jouait et que le double clic l'a laissée en pause, et dit au journal du navigateur
 /// (`navigateur-sortie.log`) quand la page sort du plein écran (et après combien de temps). La
-/// page y dit ce qui a marché, ou l'erreur.
+/// page y dit ce qui a marché, ou l'erreur. (v401) Réussi, c'est le lecteur de YouTube lui-même
+/// en plein écran (`ytp-fullscreen`), pas seulement la page : une page en plein écran sans lui
+/// est coincée, elle en sort tout de suite (le jeu refera un essai).
 const PLEIN_SECOURS_JS: &str = "(()=>{const D=m=>{try{window.chrome.webview.postMessage('__minelib_diag__plein écran : '+m)}catch(e){}};\
+const Y=()=>{const p=document.querySelector('#movie_player');return !!(p&&p.classList.contains('ytp-fullscreen'));};\
 if(!window.__mlb_fse){window.__mlb_fse=1;document.addEventListener('fullscreenerror',()=>D('refusé par le navigateur'));\
 document.addEventListener('fullscreenchange',()=>{if(document.fullscreenElement){window.__mlb_fs0=Date.now();}\
 else if(window.__mlb_fs0){D('sorti après '+((Date.now()-window.__mlb_fs0)/1000).toFixed(1)+' s');window.__mlb_fs0=0;}});}\
 if(document.fullscreenElement&&!window.__mlb_fs0)window.__mlb_fs0=Date.now();\
 setTimeout(()=>{const v=document.querySelector('video');\
 if(window.__mlb_jouait&&v&&v.paused&&!v.ended){v.play();D('vidéo relancée après le double clic');}\
-if(document.fullscreenElement){D('oui (double clic)');return;}\
+if(Y()){D('oui (double clic)');return;}\
+if(document.fullscreenElement){D('page en plein écran, mais pas le lecteur de YouTube : coincée, défaite');document.exitFullscreen().catch(()=>{});return;}\
 const p=document.querySelector('#movie_player');const b=p&&p.querySelector('.ytp-fullscreen-button');\
 if(!b){D('non, pas de bouton plein écran dans la page');return;}\
-if(p.classList.contains('ytp-fullscreen')){D('le lecteur se dit déjà en plein écran');return;}\
-b.click();setTimeout(()=>D(document.fullscreenElement?'oui (bouton du lecteur)':'non, même avec le bouton du lecteur'),800);},1500);})()";
+b.click();setTimeout(()=>D(Y()?'oui (bouton du lecteur)':document.fullscreenElement?'page en plein écran sans le lecteur de YouTube, même avec le bouton':'non, même avec le bouton du lecteur'),800);},1500);})()";
 
 /// (v391) Le plein écran de la vidéo de YouTube lancée sur un onglet : où on en est.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -493,6 +519,13 @@ struct Plein {
     /// (v397) Les états de la page ne vont pas à regarder ensemble pendant tant de secondes
     /// (la pause et la reprise des deux clics du double clic ne sont pas des gestes).
     muet: f32,
+    /// (v401) La vidéo joue (pas une pub) au dernier état, et depuis combien de temps.
+    joue: bool,
+    joue_depuis: f32,
+    /// (v401) Au dernier état : la page en plein écran (`fs`) sans que le lecteur de YouTube le
+    /// soit (`fy`), et depuis combien de temps.
+    coince: bool,
+    coince_depuis: f32,
 }
 
 /// (v391) Ce qu'il faut faire pour le plein écran, à un état de la page.
@@ -500,7 +533,7 @@ struct Plein {
 enum PleinAct {
     /// N-ième essai : (v397) un double clic au milieu du lecteur, et son secours.
     Appui(u8),
-    /// La page est en plein écran (après tant d'appuis ; 0 : elle l'était déjà).
+    /// Le lecteur de YouTube est en plein écran (après tant d'appuis ; 0 : il l'était déjà).
     Fait(u8),
     /// Toujours pas en plein écran après `PLEIN_ESSAIS` appuis.
     Abandon,
@@ -509,22 +542,31 @@ enum PleinAct {
 
 impl Plein {
     /// Un état de la page qui montre la vidéo de YouTube `v` : elle joue (`joue`), une pub
-    /// joue (`pub_`), elle est en plein écran (`fs`).
-    fn etat(&mut self, v: &str, joue: bool, pub_: bool, fs: bool) -> PleinAct {
+    /// joue (`pub_`), la page est en plein écran (`fs`), le lecteur de YouTube l'est (`fy`).
+    fn etat(&mut self, v: &str, joue: bool, pub_: bool, fs: bool, fy: bool) -> PleinAct {
         if self.video.as_deref() != Some(v) {
             *self = Plein {
                 video: Some(v.to_string()),
                 ..Plein::default()
             };
         }
+        let joue = joue && !pub_;
+        if !joue {
+            self.joue_depuis = 0.0;
+        }
+        self.joue = joue;
+        self.coince = fs && !fy;
+        if !self.coince {
+            self.coince_depuis = 0.0;
+        }
         if self.fait || self.abandon {
             return PleinAct::Rien;
         }
-        if fs {
+        if fs && fy {
             self.fait = true;
             return PleinAct::Fait(self.essais);
         }
-        if !joue || pub_ || self.dans > 0.0 {
+        if !joue || self.coince || self.dans > 0.0 || self.joue_depuis < PLEIN_APRES_S {
             return PleinAct::Rien;
         }
         if self.essais >= PLEIN_ESSAIS {
@@ -540,6 +582,23 @@ impl Plein {
     fn passe(&mut self, dt: f32) {
         self.dans = (self.dans - dt).max(0.0);
         self.muet = (self.muet - dt).max(0.0);
+        if self.joue {
+            self.joue_depuis += dt;
+        }
+        if self.coince {
+            self.coince_depuis += dt;
+        }
+    }
+
+    /// (v401) La page est-elle coincée en plein écran depuis `PLEIN_COINCE_S` (à défaire) ?
+    /// Une fois : la suite attend l'état d'après.
+    fn a_defaire(&mut self) -> bool {
+        if self.coince && self.coince_depuis >= PLEIN_COINCE_S {
+            self.coince = false;
+            self.coince_depuis = 0.0;
+            return true;
+        }
+        false
     }
 }
 
@@ -1822,6 +1881,7 @@ impl Displays {
         let mut blur = Vec::new();
         let mut recapturer = Vec::new();
         let mut cliches = Vec::new();
+        let mut defaire = Vec::new();
         for (id, tab) in self.tabs.iter_mut() {
             tab.lower_for = if tab.want_fps < tab.fps_sent {
                 tab.lower_for + dt
@@ -1830,6 +1890,10 @@ impl Displays {
             };
             tab.typing_ok = (tab.typing_ok - dt).max(0.0);
             tab.plein.passe(dt);
+            // (v401) Une page coincée en plein écran (YouTube pas) : elle en sort.
+            if tab.opened && tab.plein.a_defaire() {
+                defaire.push(*id);
+            }
             // (v400) Une vidéo qui joue sans image du navigateur depuis `RECAPTURE_S` : la
             // capture de son onglet est recréée (au plus toutes les `RECAPTURE_ENCORE_S`).
             tab.sans_image += dt;
@@ -1874,6 +1938,13 @@ impl Displays {
             }
         }
         if let Some(b) = self.browser.as_mut() {
+            for id in defaire {
+                log::warn!(
+                    "écrans vidéo : écran {id}, page en plein écran sans le lecteur de YouTube \
+                     (affichage normal, défilement et plein écran bloqués) : elle en sort"
+                );
+                b.send(&format!("eval {id} {PLEIN_DEFAIRE_JS}"));
+            }
             for (id, sans) in recapturer {
                 log::warn!(
                     "écrans vidéo : écran {id}, sa vidéo joue mais aucune image n'en vient depuis \
@@ -2182,9 +2253,11 @@ impl Displays {
                             // si elle l'est déjà). (v391) Jusqu'à ce que la page le soit
                             // (`Plein`, `PLEIN_ESSAIS`), puis plus rien pour ce lancement.
                             // (v397) Un double clic sur le lecteur au lieu de F.
-                            tab.page_fs = page_plein_ecran(&s);
+                            // (v401) En plein écran : la page et (YouTube) son lecteur.
+                            let (fs, fy) = (page_plein_ecran(&s), page_plein_youtube(&s));
+                            tab.page_fs = fs && fy;
                             if let Some(v) = video_youtube_du_site(&tab.addr) {
-                                match tab.plein.etat(&v, tab.playing, tab.ad, tab.page_fs) {
+                                match tab.plein.etat(&v, tab.playing, tab.ad, fs, fy) {
                                     PleinAct::Appui(n) => {
                                         log::info!(
                                             "écrans vidéo : écran {id}, {v} mise en plein écran \
@@ -2599,8 +2672,8 @@ struct Tab {
     /// (v354) La vidéo de YouTube mise en plein écran (touche F) sur cette page ; (v391) où
     /// on en est, jusqu'à ce que la page le soit.
     plein: Plein,
-    /// (v400) La page est en plein écran (son dernier état) : elle prend tout l'écran, la
-    /// recherche à côté rentre (elle revient quand la page en sort).
+    /// (v400) La page est en plein écran (son dernier état ; v401 : YouTube aussi), pour le
+    /// journal.
     page_fs: bool,
     /// (v400) Images reçues du navigateur, et depuis quand aucune (secondes) : une vidéo qui
     /// joue sans image depuis `RECAPTURE_S` fait recréer la capture de son onglet.
@@ -2775,8 +2848,11 @@ impl Tab {
     fn update(&mut self, dt: f32) {
         // (v253) La file d'attente ; (v257) avec la recherche à côté, tout l'écran la garde
         // ouverte ; (v289) sur toutes les pages, depuis le bord gauche.
-        // (v400) Pas pendant le plein écran de la page : elle a tout l'écran.
-        let etendu = self.cote.as_ref().is_some_and(|c| c.voulue) && !self.page_fs;
+        // (v401) Ouverte ou non comme le joueur l'a voulu, plein écran ou pas (« le volet de
+        // recherche de la playlist ne s'ouvre plus correctement », 17 h 53 : la v400 la
+        // rentrait pendant le plein écran, et la page coincée en plein écran l'empêchait de
+        // sortir).
+        let etendu = self.cote.as_ref().is_some_and(|c| c.voulue);
         self.panel_open = self.panneau.target(self.cursor, self.ray, etendu, self.pres, dt);
         self.panel_ago += dt;
         // (v289) Le volet et la recherche glissent ; l'image est recollée à chaque pas.
@@ -2865,7 +2941,7 @@ impl Tab {
         if !(self.range() && self.panel_open) {
             return PAGE_W;
         }
-        let cote = if self.cote.as_ref().is_some_and(|c| c.voulue) && !self.page_fs { COTE_W } else { 0 };
+        let cote = if self.cote.as_ref().is_some_and(|c| c.voulue) { COTE_W } else { 0 };
         PAGE_W - VOLET_W - cote
     }
 
@@ -4016,26 +4092,25 @@ console.log(JSON.stringify({{log,yt:vids[0].k2&&vids[0].k2.gain.v,cdn:vids[1].__
     /// essai est un double clic sur le lecteur ; pendant `PLEIN_MUET_S`, les états de la page
     /// ne vont pas à regarder ensemble.
     #[test]
-    fn en_plein_ecran_la_page_a_tout_l_ecran() {
-        // (v400) La recherche à côté ouverte (une vidéo lancée d'elle) : la page plus étroite ;
-        // en plein écran, elle rentre (le volet seul, s'il est sorti), et revient après.
+    fn en_plein_ecran_la_recherche_reste_comme_le_joueur_la_veut() {
+        // (v401) La recherche à côté ouverte (pour la file) : elle reste ouverte et s'ouvre,
+        // plein écran ou non (la v400 la rentrait : elle ne s'ouvrait plus correctement).
         let mut y = Tab::new(&crate::watch::watch_url("dQw4w9WgXcQ", 0.0));
         y.addr = y.url.clone();
         y.panel_open = true;
         y.cote = Some(Cote::new(5, "yt", RECHERCHE_VIDEO));
-        assert_eq!(y.largeur_voulue(), PAGE_W - VOLET_W - COTE_W);
         y.page_fs = true;
-        assert_eq!(y.largeur_voulue(), PAGE_W - VOLET_W, "la recherche rentre");
+        assert_eq!(y.largeur_voulue(), PAGE_W - VOLET_W - COTE_W);
+        // Le joueur l'a ouverte (volet armé depuis le bord) et vise ailleurs sur l'écran.
+        y.panneau.armed = true;
         y.pres = true;
-        y.cursor = None;
+        y.cursor = Some([0.5, 0.5]);
         y.ray = Some([0.5, 0.5]);
         for _ in 0..60 {
             y.update(0.016);
         }
-        assert!(!y.panel_open, "le joueur ne vise pas le bord : le volet rentre aussi");
-        assert_eq!(y.largeur_voulue(), PAGE_W);
-        y.page_fs = false;
-        assert!(y.cote.as_ref().is_some_and(|c| c.voulue), "elle revient quand la page en sort");
+        assert!(y.panel_open, "elle tient le volet ouvert tant que le joueur est là");
+        assert!(y.s > 0.99, "sortie");
     }
 
     #[test]
@@ -4067,47 +4142,82 @@ console.log(JSON.stringify({{log,yt:vids[0].k2&&vids[0].k2.gain.v,cdn:vids[1].__
     fn le_double_clic_jusqu_au_plein_ecran() {
         let (x, y) = ("dQw4w9WgXcQ", "aaaaaaaaaaa");
         let mut p = Plein::default();
-        assert_eq!(p.etat(x, true, true, false), PleinAct::Rien, "pendant la pub");
-        assert_eq!(p.etat(x, true, false, false), PleinAct::Appui(1));
+        assert_eq!(p.etat(x, true, true, false, false), PleinAct::Rien, "pendant la pub");
+        // (v401) Pas à l'instant où la vidéo démarre : YouTube n'y suivait pas le navigateur.
+        assert_eq!(p.etat(x, true, false, false, false), PleinAct::Rien, "elle vient de démarrer");
+        p.passe(PLEIN_APRES_S);
+        assert_eq!(p.etat(x, true, false, false, false), PleinAct::Appui(1));
         assert!(p.muet > 0.0, "la pause du double clic irait aux autres");
         p.passe(PLEIN_MUET_S);
         assert_eq!(p.muet, 0.0);
-        assert_eq!(p.etat(x, true, false, false), PleinAct::Rien, "le temps de voir si ça a pris");
+        assert_eq!(p.etat(x, true, false, false, false), PleinAct::Rien, "le temps de voir si ça a pris");
         p.passe(PLEIN_ATTENTE_S);
-        assert_eq!(p.etat(x, true, false, false), PleinAct::Appui(2));
-        assert_eq!(p.etat(x, true, false, true), PleinAct::Fait(2));
+        assert_eq!(p.etat(x, true, false, false, false), PleinAct::Appui(2));
+        // (v401) La page en plein écran sans le lecteur de YouTube : pas réussi, coincée ; elle
+        // en sort (une fois), puis le vrai plein écran.
+        assert_eq!(p.etat(x, true, false, true, false), PleinAct::Rien);
+        assert!(!p.a_defaire(), "le temps que YouTube suive");
+        p.passe(PLEIN_COINCE_S);
+        assert!(p.a_defaire(), "coincée : elle sort du plein écran");
+        assert!(!p.a_defaire(), "une fois");
+        assert_eq!(p.etat(x, true, false, true, true), PleinAct::Fait(2));
         p.passe(10.0);
-        assert_eq!(p.etat(x, true, false, false), PleinAct::Rien, "le joueur en est sorti");
+        assert_eq!(p.etat(x, true, false, false, false), PleinAct::Rien, "le joueur en est sorti");
+        // Coincée après coup aussi (le défilement et le bouton du joueur ne marchaient plus).
+        assert_eq!(p.etat(x, true, false, true, false), PleinAct::Rien);
+        p.passe(PLEIN_COINCE_S);
+        assert!(p.a_defaire());
         // Une autre vidéo : on recommence (rien en pause) ; au bout des essais, abandon.
-        assert_eq!(p.etat(y, false, false, false), PleinAct::Rien);
-        assert_eq!(p.etat(y, true, false, false), PleinAct::Appui(1));
+        assert_eq!(p.etat(y, false, false, false, false), PleinAct::Rien);
+        assert_eq!(p.etat(y, true, false, false, false), PleinAct::Rien);
+        p.passe(PLEIN_APRES_S / 2.0);
+        assert_eq!(p.etat(y, false, false, false, false), PleinAct::Rien, "en pause");
+        p.passe(PLEIN_APRES_S / 2.0);
+        assert_eq!(p.etat(y, true, false, false, false), PleinAct::Rien, "la pause remet à zéro");
+        p.passe(PLEIN_APRES_S);
+        assert_eq!(p.etat(y, true, false, false, false), PleinAct::Appui(1));
         for n in 2..=PLEIN_ESSAIS {
             p.passe(PLEIN_ATTENTE_S);
-            assert_eq!(p.etat(y, true, false, false), PleinAct::Appui(n));
+            assert_eq!(p.etat(y, true, false, false, false), PleinAct::Appui(n));
         }
         p.passe(PLEIN_ATTENTE_S);
-        assert_eq!(p.etat(y, true, false, false), PleinAct::Abandon);
+        assert_eq!(p.etat(y, true, false, false, false), PleinAct::Abandon);
         p.passe(PLEIN_ATTENTE_S);
-        assert_eq!(p.etat(y, true, false, false), PleinAct::Rien);
+        assert_eq!(p.etat(y, true, false, false, false), PleinAct::Rien);
         // Déjà en plein écran (la page l'était) : aucun essai.
         let mut p = Plein::default();
-        assert_eq!(p.etat(x, true, false, true), PleinAct::Fait(0));
+        assert_eq!(p.etat(x, true, false, true, true), PleinAct::Fait(0));
         // Le jeu relance la même vidéo : de nouveau en plein écran.
         let mut d = Displays::new();
         let url = crate::watch::watch_url(x, 0.0);
         let mut t = Tab::new(&url);
-        assert_eq!(t.plein.etat(x, true, false, true), PleinAct::Fait(0));
+        assert_eq!(t.plein.etat(x, true, false, true, true), PleinAct::Fait(0));
         d.tabs.insert(1, t);
         d.open(1, &url);
-        assert_eq!(d.tabs.get_mut(&1).unwrap().plein.etat(x, true, false, false), PleinAct::Appui(1));
-        // Le secours tient sur une ligne, relance la vidéo restée en pause, ne clique le bouton
-        // que hors plein écran, dit la sortie du plein écran, et le reste au journal.
+        let p = &mut d.tabs.get_mut(&1).unwrap().plein;
+        assert_eq!(p.etat(x, true, false, false, false), PleinAct::Rien);
+        p.passe(PLEIN_APRES_S);
+        assert_eq!(p.etat(x, true, false, false, false), PleinAct::Appui(1));
+        // (v401) L'état de la page dit si le lecteur de YouTube est en plein écran.
+        assert!(page_plein_youtube(r#"{"fs":true,"fy":true}"#));
+        assert!(!page_plein_youtube(r#"{"fs":true,"fy":false}"#));
+        assert!(page_plein_youtube(r#"{"fs":true}"#), "autre page : comme la page");
+        assert!(
+            crate::edge::scripts::PAGE_JS.contains("fy:!!(mp&&mp.classList&&mp.classList.contains('ytp-fullscreen'))"),
+            "le script d'état le dit"
+        );
+        // Le secours tient sur une ligne, relance la vidéo restée en pause, ne dit réussi que le
+        // lecteur de YouTube en plein écran, défait une page coincée, ne clique le bouton que
+        // hors plein écran, dit la sortie du plein écran, et le reste au journal.
         let js = PLEIN_SECOURS_JS;
         assert!(!js.contains('\n') && js.starts_with("(()=>{") && js.ends_with("})()"), "{js}");
         assert!(js.contains("if(window.__mlb_jouait&&v&&v.paused&&!v.ended){v.play();"));
-        assert!(js.contains("if(document.fullscreenElement){D('oui (double clic)');return;}"));
+        assert!(js.contains("classList.contains('ytp-fullscreen')"));
+        assert!(js.contains("if(Y()){D('oui (double clic)');return;}"));
+        assert!(js.contains("if(document.fullscreenElement){D('page en plein écran, mais pas le lecteur de YouTube : coincée, défaite');document.exitFullscreen()"));
         assert!(js.contains(".ytp-fullscreen-button") && js.contains("__minelib_diag__"));
         assert!(js.contains("'fullscreenchange'") && js.contains("D('sorti après '"));
+        assert!(PLEIN_DEFAIRE_JS.contains("document.exitFullscreen()"));
         // Le navigateur double-clique là où la page dit que le lecteur est.
         let l = crate::edge::scripts::LECTEUR_JS;
         assert!(!l.contains('\n') && l.contains("#movie_player") && l.contains("window.__mlb_jouait="));
