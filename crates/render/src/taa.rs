@@ -113,6 +113,9 @@ pub struct Taa {
     frame: u32,
     /// Nombre d'images depuis que la caméra ne bouge plus.
     pub still_frames: u32,
+    /// (v384) Pareil, en comptant immobile la caméra qui n'a bougé que de l'arrondi de sa
+    /// position (voir `rounding_only`) : c'est lui qui règle la moyenne.
+    calm_frames: u32,
     /// (v374) Cases de l'écran marquées à cette image (`mark`) : pour le journal d'essai.
     pub marked: u32,
     /// (v374) Par case de l'écran (`TILES`, ligne par ligne) : images écoulées depuis que la
@@ -130,6 +133,32 @@ pub struct Taa {
     /// (v254) Et sa caméra : les shaders la reçoivent comptée depuis celle d'aujourd'hui.
     pub prev_eye: Option<glam::Vec3>,
     pub reset: bool,
+}
+
+/// (v384) La caméra, depuis l'image d'avant (vue-projection `prev`, œil `prev_eye`), n'a-t-elle
+/// bougé que de l'arrondi de sa position (`step`, `turn` : `camera_motion` de lib.rs) ?
+///
+/// « Il reste encore des vibrations possibles sous certains angles » (sa lumière violette dans
+/// le bloc de feuillage, vue d'en dessous). Le jeu montre la position du joueur entre ses deux
+/// derniers pas (`a·p + (1 − a)·q` : pas toujours p au dernier chiffre près quand q = p) :
+/// immobile, selon l'endroit où l'on est, l'œil bougeait d'un dernier chiffre une image sur
+/// deux ou trois (sous llvmpipe, sa scène vue de six endroits sous le bloc : quatre fois sur
+/// six). L'anticrénelage croyait la caméra en mouvement et ne posait jamais sa moyenne (une
+/// image nouvelle sur 9 ou 10 au lieu de 1 sur 64) : les bords des trous du feuillage devant
+/// la lumière scintillaient au rythme du décalage sous-pixel (écart d'une image à l'autre
+/// jusqu'à 247 sur 255 au bord d'un trou). Immobile : un pas de moins de quatre derniers
+/// chiffres de la position, sans avoir tourné (le même angle que celui d'une vue avec
+/// elle-même, l'arrondi du calcul compris).
+pub fn rounding_only(prev: glam::Mat4, prev_eye: glam::Vec3, step: f32, turn: f32) -> bool {
+    let noise = 4.0 * prev_eye.abs().max_element().max(1.0) * f32::EPSILON;
+    step * crate::NEAR <= noise && turn <= self_turn(prev)
+}
+
+/// (v384) Angle (rad) que `camera_motion` (lib.rs) trouve entre une vue et elle-même : zéro, ou
+/// l'arrondi de son calcul (un vecteur unitaire par lui-même : un peu moins que 1).
+fn self_turn(m: glam::Mat4) -> f32 {
+    let f = glam::Vec3::new(m.x_axis.w, m.y_axis.w, m.z_axis.w).normalize_or_zero();
+    f.dot(f).clamp(-1.0, 1.0).acos()
 }
 
 /// (v374) Cases de l'écran (`TILES` : colonnes, lignes) que touche un rectangle de l'écran
@@ -582,6 +611,7 @@ impl Taa {
             frame: 0,
             written: 0,
             still_frames: 0,
+            calm_frames: 0,
             marked: 0,
             tile_age: [TILE_OLD; TILES.0 * TILES.1],
             cam_step: 0.0,
@@ -761,9 +791,25 @@ impl Taa {
         let Some(t) = &self.targets else { return };
         let write = (self.frame % 2) as usize;
         let reset = std::mem::take(&mut self.reset);
+        // (v384) Une caméra qui n'a bougé que de l'arrondi de sa position est immobile.
+        let calm = self.still_frames > 0
+            || self
+                .prev_view_proj
+                .zip(self.prev_eye)
+                .is_some_and(|(m, e)| rounding_only(m, e, self.cam_step, self.cam_turn));
+        self.calm_frames = if calm {
+            self.calm_frames.saturating_add(1)
+        } else {
+            0
+        };
+        let (step, turn) = if calm {
+            (0.0, 0.0)
+        } else {
+            (self.cam_step, self.cam_turn)
+        };
         // Caméra immobile : moyenne de plus en plus longue (1/9 … 1/64) — tous les décalages
         // sous-pixel finissent par peser autant, l'image ne bouge plus.
-        let still = 1.0 / (9 + self.still_frames).min(64) as f32;
+        let still = 1.0 / (9 + self.calm_frames).min(64) as f32;
         let (jx, jy) = self.jitter();
         let scale = t.internal.0 as f32 / t.size.0 as f32;
         let p = Params {
@@ -774,7 +820,7 @@ impl Taa {
                 BLEND,
             ],
             // (v374) y : plus lu (la scène changée est dite case par case, `tiles`).
-            still: [still, 0.0, self.cam_step, self.cam_turn],
+            still: [still, 0.0, step, turn],
             internal: [t.internal.0 as f32, t.internal.1 as f32, scale, 0.0],
             jitter: [jx, jy, 0.0, 0.0],
             tiles: std::array::from_fn(|i| std::array::from_fn(|k| self.tile_age[i * 4 + k] as f32)),
@@ -824,6 +870,44 @@ impl Taa {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use glam::{Mat4, Vec3};
+
+    /// (v384) « Il reste encore des vibrations possibles sous certains angles » : à l'arrêt,
+    /// la position montrée entre deux pas identiques (`lerp` de glam, `a·p + (1 − a)·p`) n'est
+    /// pas toujours p au dernier chiffre près ; l'anticrénelage doit tenir la caméra pour
+    /// immobile. Un vrai pas (un millimètre) ou un vrai tour (un millième de radian), non.
+    #[test]
+    fn a_camera_that_only_rounds_is_still() {
+        let proj = Mat4::perspective_infinite_reverse_rh(1.2, 16.0 / 9.0, crate::NEAR);
+        let vp = |eye: Vec3, dir: Vec3| proj * Mat4::look_to_rh(eye, dir, Vec3::Y);
+        let feet = Vec3::new(-124.283, 129.51, -67.107);
+        let lift = Vec3::Y * 1.62;
+        // Un instant entre deux pas où l'arrondi déplace la position (sur sa scène).
+        let shown = (1..1000)
+            .map(|i| feet.lerp(feet, i as f32 / 1000.0))
+            .find(|p| *p != feet)
+            .expect("l'arrondi du lerp déplace la position ici");
+        let dir = Vec3::new(0.6, 0.64, 0.48).normalize();
+        let (e0, e1) = (feet + lift, shown + lift);
+        assert_ne!(e0, e1);
+        let (m0, m1) = (vp(e0, dir), vp(e1, dir));
+        assert!(!m0.abs_diff_eq(m1, 1e-6), "lib.rs la croyait en mouvement");
+        let (step, turn) = crate::camera_motion(m0, e0, m1, e1);
+        assert!(rounding_only(m0, e0, step, turn), "{step} {turn}");
+        // Plusieurs directions de regard : l'arrondi de l'angle d'une vue avec elle-même.
+        for d in [Vec3::X, Vec3::new(0.3, -0.9, 0.1), Vec3::new(-0.7, 0.1, 0.7), dir] {
+            let d = d.normalize();
+            let (step, turn) = crate::camera_motion(vp(e0, d), e0, vp(e1, d), e1);
+            assert!(rounding_only(vp(e0, d), e0, step, turn), "{d} : {step} {turn}");
+        }
+        // Un vrai pas, un vrai tour.
+        let walked = e0 + Vec3::X * 0.001;
+        let (step, turn) = crate::camera_motion(m0, e0, vp(walked, dir), walked);
+        assert!(!rounding_only(m0, e0, step, turn));
+        let turned = Mat4::from_rotation_y(0.001).transform_vector3(dir);
+        let (step, turn) = crate::camera_motion(m0, e0, vp(e0, turned), e0);
+        assert!(!rounding_only(m0, e0, step, turn), "{turn}");
+    }
 
     /// (v374) Un changement de la scène ne touche que ses cases de l'écran : un rectangle au
     /// milieu, ses cases ; un point dans un coin, une seule ; tout l'écran, toutes. La taille du
