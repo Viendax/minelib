@@ -38,6 +38,12 @@
 //!   chez eux, le Short se met en pause et son temps s'arrête, puis tout reprend ensemble
 //!   quand la pub est finie. Pas pour les nouveaux venus : qui arrive sur un Short déjà
 //!   commencé (plus de `ARRIVANT_S` secondes) n'arrête personne avec ses pubs.
+//! - **(v390) Une pub fait attendre au plus [`PUB_MAX_S`] secondes** (demande du
+//!   propriétaire : « au bout de x secondes de pub, la vidéo se lance quoi qu'il arrive pour
+//!   ceux qui ont passé la pub »). Ensuite, ceux qui n'ont plus de pub reprennent ; celui dont
+//!   la pub dure encore les rejoint au même moment de la vidéo quand elle finit (il saute ce
+//!   qu'il a manqué). Son temps partagé reprend lui aussi au bout de ce temps, et il dit aux
+//!   autres que sa pub ne les retient plus : tous restent d'accord sur le temps de la vidéo.
 
 use std::collections::{HashMap, HashSet};
 
@@ -64,6 +70,13 @@ const ARRIVANT_S: f32 = 3.0;
 /// chez eux sans nouvelle depuis tant (un joueur parti ne bloque personne).
 const PUB_REDIT_S: f32 = 1.0;
 const PUB_OUBLI_S: f32 = 3.0;
+/// (v390) « Au bout de x secondes de pub, la vidéo se lance quoi qu'il arrive pour ceux qui
+/// ont passé la pub » (le propriétaire, 29/11, 14 h 39 : il pensait à 20 s et demandait le
+/// mieux) : la pub d'un joueur fait attendre les autres au plus tant de secondes. 25 s : une
+/// pub qu'on ne peut pas passer dure jusqu'à 15 ou 20 s selon le pays (20 s en Europe), plus
+/// le temps qu'elle charge et que le jeu voie sa fin ; une pub qu'on peut passer se passe
+/// après 5 s ; deux pubs à la suite (2 × 15 ou 2 × 20 s) sont coupées.
+pub const PUB_MAX_S: f32 = 25.0;
 /// Un écran est montré aux joueurs à moins de tant de blocs de lui.
 pub const RANGE: f32 = 64.0;
 /// Un écran annoncé plus loin que ça de celui qui l'annonce est refusé.
@@ -253,6 +266,27 @@ fn au_bout_de_sa_video(p: &Page) -> bool {
 /// se rouvre donc pas sur une pub.
 const PRESENT_EXPIRE_S: f32 = 60.0;
 
+/// (v390) La pub d'un autre sur la vidéo d'un écran, vue d'ici.
+#[derive(Clone, Copy, Debug, Default)]
+struct PubAutre {
+    /// Sans nouvelle depuis tant de secondes : oubliée au-delà de `PUB_OUBLI_S`.
+    age: f32,
+    /// Elle fait attendre depuis tant de secondes : au-delà de `PUB_MAX_S`, plus personne ici
+    /// ne l'attend (même si elle est encore redite : un jeu d'avant la v390 la redit jusqu'à
+    /// sa fin).
+    duree: f32,
+}
+
+/// (v390) Les écrans dont la vidéo attend la pub d'un autre (une qui fait attendre depuis
+/// moins de `PUB_MAX_S`).
+fn attendus(attentes: &HashMap<u32, (String, HashMap<String, PubAutre>)>) -> HashSet<u32> {
+    attentes
+        .iter()
+        .filter(|(_, (_, qui))| qui.values().any(|p| p.duree < PUB_MAX_S))
+        .map(|(id, _)| *id)
+        .collect()
+}
+
 /// Vidéo partagée d'un écran, telle qu'on la connaît ici.
 struct Track {
     video: Video,
@@ -280,6 +314,10 @@ struct Track {
     pub_dans: f32,
     /// (v293) Notre page attend la fin de la pub d'un autre (Short en pause, temps arrêté).
     en_attente: bool,
+    /// (v390) Depuis combien de temps notre pub passe (secondes, 0 sans pub) ; et si elle
+    /// retient encore les autres et notre temps partagé (moins de `PUB_MAX_S`).
+    ma_pub_s: f32,
+    pub_retient: bool,
     /// (v353) Durée de la vidéo, dite par la page quand elle la montre (0 : pas connue), et
     /// de quelle vidéo : le temps partagé s'arrête à la fin, jamais au-delà.
     duree: f32,
@@ -323,6 +361,8 @@ impl Track {
             pub_dite: false,
             pub_dans: 0.0,
             en_attente: false,
+            ma_pub_s: 0.0,
+            pub_retient: false,
             duree: 0.0,
             duree_de: String::new(),
             duree0: 0.0,
@@ -411,8 +451,8 @@ pub struct Party {
     corrections: Vec<(String, u32)>,
     out: Vec<(Vec<String>, Vec<u8>)>,
     /// (v293) Pubs des autres sur le Short d'un écran : (le Short, qui (minuscules) → depuis
-    /// quand sans nouvelle).
-    attentes: HashMap<u32, (String, HashMap<String, f32>)>,
+    /// quand sans nouvelle ; (v390) et depuis quand elle fait attendre).
+    attentes: HashMap<u32, (String, HashMap<String, PubAutre>)>,
     /// (v318) Origine de la partie (`World::origin_blocks`) : les écrans d'ici en comptent ;
     /// ceux qui partent sur le réseau, et leurs numéros, sont à leur place absolue (deux
     /// joueurs dont les parties comptent depuis des origines différentes parlent des mêmes
@@ -1234,10 +1274,12 @@ impl Party {
                     *e = (video, HashMap::new());
                 }
                 if on {
-                    if !e.1.contains_key(&qui) {
+                    // (v390) Une pub déjà connue garde le temps depuis lequel elle fait attendre.
+                    let p = e.1.entry(qui).or_insert_with(|| {
                         log::info!("regarder ensemble : écran {screen}, pub chez {from} : on l'attend");
-                    }
-                    e.1.insert(qui, 0.0);
+                        PubAutre::default()
+                    });
+                    p.age = 0.0;
                 } else if e.1.remove(&qui).is_some() {
                     log::info!("regarder ensemble : écran {screen}, pub finie chez {from}");
                 }
@@ -1315,21 +1357,34 @@ impl Party {
         // (v293) Les pubs des autres sur un Short : oubliées sans nouvelle, ou quand l'écran
         // montre autre chose. Tant qu'il en reste une, ou que la nôtre passe (on n'est pas un
         // nouveau venu), le temps du Short s'arrête : tout le monde reprend au même moment.
+        // (v390) Chaque pub ne fait attendre que `PUB_MAX_S` secondes (la nôtre aussi : notre
+        // temps partagé reprend avec celui des autres, et on leur dit qu'elle ne les retient
+        // plus ; voir plus bas).
         let tracks = &self.tracks;
         self.attentes.retain(|id, (v, qui)| {
-            qui.retain(|_, age| {
-                *age += dt;
-                *age < PUB_OUBLI_S
+            qui.retain(|_, p| {
+                p.age += dt;
+                p.duree += dt;
+                p.age < PUB_OUBLI_S
             });
             !qui.is_empty() && tracks.get(id).is_some_and(|t| avec_pubs(&t.video) && t.video.id == *v)
         });
+        let attendus = attendus(&self.attentes);
         for (id, t) in self.tracks.iter_mut() {
             let ma_pub = avec_pubs(&t.video)
                 && !t.arrivant
                 && self.pages.get(id).is_some_and(|s| {
                     s.page.vraie_pub && s.page.video.as_deref() == Some(t.video.id.as_str())
                 });
-            if !self.attentes.contains_key(id) && !ma_pub {
+            t.pub_retient = ma_pub && t.ma_pub_s < PUB_MAX_S;
+            if t.pub_retient && t.ma_pub_s + dt >= PUB_MAX_S {
+                log::info!(
+                    "regarder ensemble : écran {id}, notre pub dure depuis {PUB_MAX_S:.0} s : les \
+                     autres reprennent, on les rejoindra à sa fin"
+                );
+            }
+            t.ma_pub_s = if ma_pub { t.ma_pub_s + dt } else { 0.0 };
+            if !attendus.contains(id) && !t.pub_retient {
                 t.age += dt;
             }
             t.settle -= dt;
@@ -1443,9 +1498,9 @@ impl Party {
             // puis sa fin. Pas si l'on est arrivé sur ce Short déjà commencé.
             // (v354) Toute vidéo qui a des pubs (plus seulement les Shorts : demande du
             // propriétaire, « que ça attende tout le monde comme pour les Shorts »).
-            let ma_pub = avec_pubs(&t.video)
-                && !t.arrivant
-                && page.is_some_and(|p| p.vraie_pub && p.video.as_deref() == Some(t.video.id.as_str()));
+            // (v390) Tant qu'elle retient les autres (`PUB_MAX_S`) : ensuite, on leur dit sa
+            // fin, même si elle dure encore.
+            let ma_pub = t.pub_retient;
             if (ma_pub && t.pub_dans <= 0.0) || (!ma_pub && t.pub_dite) {
                 t.pub_dite = ma_pub;
                 t.pub_dans = PUB_REDIT_S;
@@ -1500,15 +1555,19 @@ impl Party {
             }
             // (v293) La pub d'un autre sur ce Short : notre page attend, en pause, au temps
             // (arrêté) du Short ; elle reprend avec tout le monde quand elle est finie.
-            let attente = avec_pubs(&t.video) && self.attentes.contains_key(&id);
+            // (v390) Ou quand elle fait attendre depuis `PUB_MAX_S` secondes.
+            let attente = avec_pubs(&t.video) && attendus.contains(&id);
             if attente || t.en_attente {
                 if attente != t.en_attente {
                     t.en_attente = attente;
-                    log::info!(
-                        "regarder ensemble : écran {id}, {} à {:.1} s",
-                        if attente { "Short en pause, on attend une pub" } else { "pub finie, le Short reprend" },
-                        t.now()
-                    );
+                    let quoi = if attente {
+                        "vidéo en pause, on attend une pub".to_string()
+                    } else if self.attentes.contains_key(&id) {
+                        format!("une pub fait attendre depuis {PUB_MAX_S:.0} s : la vidéo reprend sans elle")
+                    } else {
+                        "pub finie, la vidéo reprend".to_string()
+                    };
+                    log::info!("regarder ensemble : écran {id}, {quoi} à {:.1} s", t.now());
                     if let Some(p) = on_it.filter(|p| !p.ad || !attente) {
                         let p_now = page_now(p, page_age);
                         let seek = (p.t < 0.0 || (p_now - t.now()).abs() > FINE_S).then(|| t.now());
@@ -2984,6 +3043,64 @@ mod tests {
         assert!(ps[0].page(id).paused, "Alice n'attend pas la pub de Carol");
         run(&mut ps, 6.0);
         assert!(!ps[0].page(id).paused);
+    }
+
+    /// (v390) « Au bout de x secondes de pub, la vidéo se lance quoi qu'il arrive pour ceux
+    /// qui ont passé la pub » : la longue pub de Bob (45 s) fait attendre Alice `PUB_MAX_S`
+    /// secondes, puis elle reprend sans lui ; à la fin de sa pub, Bob est amené au même moment
+    /// qu'elle, et leurs temps partagés sont d'accord. Une pub plus courte se fait toujours
+    /// attendre en entier, et la pub suivante de Bob fait de nouveau attendre.
+    #[test]
+    fn une_longue_pub_ne_fait_attendre_que_25_s() {
+        let (mut ps, id) = deux_devant(0.0);
+        run(&mut ps, 3.0);
+        let avant = ps[0].page(id).t;
+        ps[1].page(id).ad = 45.0;
+        run(&mut ps, 3.0);
+        assert!(ps[0].page(id).paused, "Alice n'attend pas la pub de Bob");
+        run(&mut ps, PUB_MAX_S - 5.0);
+        assert!(ps[0].page(id).paused, "Alice n'a pas attendu {PUB_MAX_S} s");
+        let fige = ps[0].page(id).t;
+        assert!(fige < avant + 1.5, "Alice a continué : {avant} puis {fige}");
+        run(&mut ps, 4.0);
+        assert!(!ps[0].page(id).paused, "Alice attend encore après {PUB_MAX_S} s");
+        assert!(ps[1].page(id).ad > 0.0, "la pub de Bob devait durer encore");
+        run(&mut ps, 25.0);
+        let (a, b) = (ps[0].page(id).t, ps[1].page(id).t);
+        assert!(!ps[0].page(id).paused && !ps[1].page(id).paused);
+        assert!(a > fige + 20.0, "Alice n'a pas continué sans Bob : {fige} puis {a}");
+        assert!(close(a, b, 1.5), "Bob n'a pas rejoint Alice : Alice {a}, Bob {b}");
+        let (ta, tb) = (ps[0].party.tracks[&id].now(), ps[1].party.tracks[&id].now());
+        assert!(close(ta, tb, 1.0), "temps partagés : Alice {ta}, Bob {tb}");
+        // La pub suivante de Bob (8 s) fait de nouveau attendre Alice, en entier.
+        ps[1].page(id).ad = 8.0;
+        run(&mut ps, 3.0);
+        assert!(ps[0].page(id).paused, "la pub suivante de Bob ne fait plus attendre");
+        run(&mut ps, 4.0);
+        assert!(ps[0].page(id).paused, "Alice n'attend pas toute la pub courte de Bob");
+        run(&mut ps, 6.0);
+        let (a, b) = (ps[0].page(id).t, ps[1].page(id).t);
+        assert!(!ps[0].page(id).paused && !ps[1].page(id).paused);
+        assert!(close(a, b, 1.5), "après la pub courte : Alice {a}, Bob {b}");
+
+        // Un Bob d'avant la v390 redit sa pub tant qu'elle dure (et garde son temps arrêté) :
+        // Alice ne l'attend pas plus de `PUB_MAX_S` secondes pour autant.
+        let (mut ps, id) = deux_devant(0.0);
+        run(&mut ps, 2.0);
+        ps[1].page(id).ad = 40.0;
+        let mut attendu = 0.0;
+        for _ in 0..640 {
+            ps[1].party.tracks.get_mut(&id).unwrap().ma_pub_s = 0.0;
+            run(&mut ps, 0.05);
+            if ps[0].page(id).paused {
+                attendu += 0.05;
+            }
+        }
+        assert!(!ps[0].page(id).paused, "Alice attend encore la pub de Bob");
+        assert!(
+            (PUB_MAX_S - 1.5..PUB_MAX_S + 2.0).contains(&attendu),
+            "Alice a attendu {attendu} s"
+        );
     }
 
     /// (v353) Le journal du 27/11, 06:35 : la vidéo partagée allait au-delà de la fin (471 s
