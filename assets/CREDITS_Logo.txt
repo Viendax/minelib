@@ -12,8 +12,14 @@ Logo de Minelib (assets/logo/) : un cube néon et un fusil, sur des rayons de lu
 - Le fusil est un fusil générique sans nom, sans logo et sans marquage : aucune marque de
   fabricant d'armes n'y figure. Ne pas ajouter de nom d'arme réel au logo.
 
+- Version simplifiée, lisible de loin (v409) : redessinée par script à partir du logo, en
+  aplats (faces du cube de couleur unie, arêtes néon épaisses, losange blanc sur le dessus,
+  fusil en silhouette de gros pixels avec un contour blanc, huit rayons courts), cadrée au
+  plus près du cube et du fusil pour se voir de loin. Elle sert d'icône.
+
 Fichiers :
 - minelib_logo.png : le logo entier, fond transparent, 1024 × 1024.
-- minelib.ico : l'icône de minelib.exe et de minelib-launcher.exe (16 à 256 px), aussi celle
-  de leurs fenêtres et de la barre des tâches de Windows.
-- minelib_lanceur.png : le logo affiché dans la fenêtre du lanceur, 512 × 512.
+- minelib_logo_simplifie.png : la version simplifiée, fond transparent, 1024 × 1024.
+- minelib.ico : tiré de la version simplifiée (16 à 256 px) ; l'icône de minelib.exe et de
+  minelib-launcher.exe, aussi celle de leurs fenêtres et de la barre des tâches de Windows.
+- minelib_lanceur.png : le logo entier affiché dans la fenêtre du lanceur, 512 × 512.
