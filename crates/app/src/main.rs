@@ -6903,6 +6903,10 @@ impl GameLoop for Game {
                     || s.cursor_free
                     // Éditeur de lumières : souris libre, sauf pendant qu'elle tourne la vue.
                     || (s.light_editor.open && !s.light_editor.looking)
+                    // (v396) « Ne lock plus ma souris quand le jeu est en chargement » : souris
+                    // libre derrière l'écran de chargement d'un monde (à l'ouverture, après un
+                    // /tp lointain), capturée en y entrant.
+                    || s.loading_progress().is_some()
             }),
             _ => true,
         }
@@ -7332,4 +7336,25 @@ fn save_volumes(path: &std::path::Path, v: &std::collections::HashMap<String, f3
     let mut lines: Vec<String> = v.iter().map(|(k, x)| format!("{k}={x:.2}")).collect();
     lines.sort();
     let _ = std::fs::write(path, lines.join("\n") + "\n");
+}
+
+#[cfg(test)]
+mod mouse_tests {
+    /// (v396) « Ne lock plus ma souris quand le jeu est en chargement » (Viendax, 29 novembre).
+    /// Derrière l'écran de chargement d'un monde, la fenêtre voit une interface ouverte : la
+    /// souris est relâchée et un clic ne la capture pas ; elle l'est de nouveau quand cette
+    /// « interface » se ferme, en entrant dans le monde (la règle de `minelib_platform`).
+    #[test]
+    fn the_mouse_is_free_while_a_world_loads() {
+        let src = include_str!("main.rs");
+        let ui = &src[src.find("fn ui_open(&self) -> bool {").unwrap()..];
+        let ui = &ui[..ui.find("\n    }\n").unwrap()];
+        assert!(ui.contains("|| s.loading_progress().is_some()"));
+        let platform = include_str!("../../platform/src/lib.rs");
+        assert!(platform.contains(
+            "if open && self.input.grabbed {\n            self.set_grab(false);\n        } \
+             else if !open && self.ui_was_open {\n            self.set_grab(true);"
+        ));
+        assert!(platform.contains("if down && !self.input.grabbed && !self.game.ui_open() {"));
+    }
 }
