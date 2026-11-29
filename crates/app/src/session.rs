@@ -16645,13 +16645,17 @@ struct Scratch {
     light_casters: Vec<minelib_render::PlayerInstance>,
 }
 
+/// (v408) Une réponse de `SunSeen` : le numéro des réponses (`SunSeen::epoch`) à sa réponse,
+/// le soleil atteint la place, et (v369) le bloc qui coupe son ombre (`None` : pas encore
+/// cherché).
+type SunAnswer = (u32, bool, Option<Option<minelib_render::SunCut>>);
+
 /// (v197) Réponses de `sun_reaches` gardées par demi-bloc (voir `Session::sun_seen`).
 struct SunSeen {
     sun: [f32; 3],
     since: std::time::Instant,
-    /// Par demi-bloc : (v408) le numéro des réponses (`epoch`) à sa réponse, le soleil
-    /// l'atteint, et (v369) le bloc qui coupe son ombre (`None` : pas encore cherché).
-    seen: HashMap<[i32; 3], (u32, bool, Option<Option<minelib_render::SunCut>>)>,
+    /// Par demi-bloc : sa réponse (`SunAnswer`).
+    seen: HashMap<[i32; 3], SunAnswer>,
     /// (v408) Numéro des réponses à jour : un de plus quand le soleil a tourné ou au bout de
     /// deux secondes. Les réponses d'avant restent, et sont recherchées au fil des images
     /// (`budget`) : avant, tout était oublié d'un coup, et les milliers de PNJ d'une foule
@@ -16735,7 +16739,7 @@ const SHADOW_LIGHT_NEAR: f32 = 48.0;
 /// `SHADOW_LIGHT_NEAR / 4`. `None` : aucune lumière.
 fn shadow_light_box(lights: &[(Vec3, f32)]) -> Option<(Vec3, Vec3)> {
     lights.iter().fold(None, |acc, &(c, r)| {
-        let reach = Vec3::splat(r.min(SHADOW_LIGHT_NEAR / 4.0).max(0.0));
+        let reach = Vec3::splat(r.clamp(0.0, SHADOW_LIGHT_NEAR / 4.0));
         let (lo, hi) = (c - reach, c + reach);
         Some(acc.map_or((lo, hi), |(a, b): (Vec3, Vec3)| (a.min(lo), b.max(hi))))
     })
