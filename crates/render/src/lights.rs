@@ -33,6 +33,13 @@ pub const MAX_DYN_LIGHTS: usize = 256;
 /// Tuiles de l'écran (chacune garde la liste des lumières qui peuvent la toucher).
 pub const TILES_X: u32 = 32;
 pub const TILES_Y: u32 = 18;
+/// (v378) Tranches de distance à la caméra (`Z_BIN_SIZE` blocs chacune, la dernière jusqu'au
+/// bout) : les lumières qui peuvent toucher un point à cette distance (voir `bin_tiles`).
+pub const Z_BINS: u32 = 32;
+pub const Z_BIN_SIZE: f32 = 4.0;
+/// Mots des masques des tuiles : celles de l'écran, celle de la marge des rayons, puis les
+/// tranches de distance.
+const TILE_WORDS: usize = ((TILES_X * TILES_Y + 1 + Z_BINS) * WORDS) as usize;
 const WORDS: u32 = (MAX_DYN_LIGHTS / 32) as u32;
 /// Boîtes des joueurs (ombres) : autant que les ombres du soleil.
 const MAX_BOXES: usize = crate::MAX_SHADOW_BOXES;
@@ -50,6 +57,38 @@ const GOBO_MAX_DEG: f32 = 179.0;
 pub const SHADOW_QUALITY: [(u32, u32); 4] = [(2048, 128), (4096, 256), (8192, 512), (8192, 1024)];
 /// Noms des qualités d'ombre.
 pub const SHADOW_QUALITY_NAMES: [&str; 4] = ["Basse", "Moyenne", "Haute", "Ultra"];
+/// (v378) Cases par côté de l'atlas quand il faut plus de cartes d'ombre que la qualité n'en
+/// donne (voir `shadow_layout`) : 1024 cases, 169 lumières ponctuelles.
+pub const DENSE_SIDE: u32 = 32;
+/// (v378) Côté de l'atlas (pixels) quand il en faut autant, au moins : des cases de 128 pixels.
+const DENSE_ATLAS: u32 = 4096;
+/// (v378) Images de suite où la moitié des cases de la qualité suffirait, avant de revenir à
+/// son atlas (tout est alors refait : pas à chaque pas).
+const DENSE_HOLD: u32 = 900;
+
+/// (v378) Atlas et case des cartes d'ombre (pixels) à la qualité `quality`. `dense` : il faut
+/// plus de cartes que cette qualité n'en donne (les lumières du jeu sur une carte qui en est
+/// pleine : 41 seulement avaient la leur) : `DENSE_SIDE` cases par côté, dans un atlas de
+/// `DENSE_ATLAS` pixels au moins. En qualité Basse : des cases de la même taille (128 px) dans
+/// un atlas deux fois plus grand de côté (4096 px, 192 Mo de mémoire vidéo avec les cartes des
+/// joueurs et des teintes, au lieu de 48), pas des cases plus petites : le bord des ombres
+/// nettes est suivi dans la grille de blocs partout où la carte hésite, à deux texels d'un
+/// bord, et des texels deux fois plus gros doublaient ce travail (Nuke, rendu logiciel).
+pub fn shadow_layout(quality: u8, dense: bool) -> (u32, u32) {
+    let (size, tile) = SHADOW_QUALITY[(quality as usize).min(SHADOW_QUALITY.len() - 1)];
+    dense_layout(size, tile, dense, u32::MAX)
+}
+
+/// Atlas et case (pixels) : ceux de la qualité (`size`, `tile`), ou ceux qu'il faut pour
+/// `DENSE_SIDE` cases par côté (`dense`). `max` : la plus grande texture que permet la carte
+/// graphique (moins de cases, ou plus petites, si elle ne permet pas l'atlas voulu).
+fn dense_layout(size: u32, tile: u32, dense: bool, max: u32) -> (u32, u32) {
+    if !dense || size / tile.max(1) >= DENSE_SIDE {
+        return (size.min(max.max(tile)), tile);
+    }
+    let size = size.max(DENSE_ATLAS).min(max.max(16));
+    (size, (size / DENSE_SIDE).max(16))
+}
 
 const NOISE_SIZE: u32 = 32;
 /// Lumière volumétrique en demi- ou quart de résolution : deux couches (jusqu'à la surface la
@@ -289,6 +328,10 @@ pub struct DynLight {
     pub gobo_rotation: f32,
     pub gobo_scale: f32,
     pub gobo_invert: bool,
+    /// (v378) Ne s'allume qu'avec sa carte d'ombre (une lumière du jeu : torche, bloc
+    /// lumineux). En attendant son calcul (quelques images quand il y en a beaucoup d'un
+    /// coup), elle reste éteinte, au lieu d'éclairer un instant à travers les murs.
+    pub wait_for_map: bool,
 }
 
 impl Default for DynLight {
@@ -317,6 +360,7 @@ impl Default for DynLight {
             gobo_rotation: 0.0,
             gobo_scale: 1.0,
             gobo_invert: false,
+            wait_for_map: false,
         }
     }
 }
@@ -649,9 +693,70 @@ pub fn screen_rect(view_proj: Mat4, eye: Vec3, center: Vec3, radius: f32) -> Opt
     Some([u0, v0, u1, v1])
 }
 
+/// (v378) Plans qui séparent les colonnes (ou les lignes) de tuiles de l'écran, pour ranger
+/// les lumières (`bin_tiles`) : le plan `k` passe par l'œil et par la limite `k` de l'écran
+/// (`n` + 1 limites) ; `axis`, `w` : lignes x (ou y) et w de la matrice comptée depuis l'œil.
+struct TilePlanes {
+    axis: Vec3,
+    w: Vec3,
+    /// Pour chaque limite : sa place sur l'écran (NDC) et l'inverse de la longueur de sa normale.
+    cuts: Vec<(f32, f32)>,
+}
+
+impl TilePlanes {
+    /// `ndc(k)` : place de la limite `k` (de −1 à 1 pour les colonnes, de 1 à −1 pour les lignes).
+    fn new(axis: Vec3, w: Vec3, n: u32, ndc: impl Fn(f32) -> f32) -> Self {
+        let cuts = (0..=n)
+            .map(|k| {
+                let b = ndc(k as f32 / n as f32);
+                (b, 1.0 / (axis - w * b).length().max(1e-12))
+            })
+            .collect();
+        Self { axis, w, cuts }
+    }
+
+    /// Distance (blocs) du point `d` (compté depuis l'œil) au plan de la limite `k`, positive du
+    /// côté des NDC croissants.
+    fn side(&self, d: Vec3, k: usize) -> f32 {
+        let (b, inv) = self.cuts[k];
+        (self.axis.dot(d) - b * self.w.dot(d)) * inv
+    }
+
+    /// Tuiles (de la première à la dernière) que peut toucher la sphère de centre `d` (depuis
+    /// l'œil) et de rayon `r`. `up` : les limites vont des NDC croissants aux décroissants
+    /// (les lignes, de haut en bas).
+    fn span(&self, d: Vec3, r: f32, up: bool) -> Option<(u32, u32)> {
+        let sign = if up { -1.0 } else { 1.0 };
+        let mut span: Option<(u32, u32)> = None;
+        let mut before = self.side(d, 0) * sign;
+        for k in 1..self.cuts.len() {
+            let after = self.side(d, k) * sign;
+            // Entre les limites k − 1 et k : un point de la sphère après la première et un
+            // avant la seconde.
+            if before > -r && after < r {
+                let t = k as u32 - 1;
+                span = Some(span.map_or((t, t), |(a, _)| (a, t)));
+            }
+            before = after;
+        }
+        span
+    }
+}
+
 /// Range chaque lumière dans les tuiles de l'écran qu'elle peut toucher (bit `i` du masque).
 /// (v223) Une tuile de plus, après celles de l'écran : les lumières posées qui ont des rayons
 /// et touchent la marge préparée autour de l'écran (voir `VL_MARGIN`).
+///
+/// (v378) « 200 FPS avec les lumières ponctuelles » : avec 169 lumières du jeu allumées, le
+/// tiers du temps de la passe des lumières était de parcourir, à chaque pixel, celles de sa
+/// tuile (rendu logiciel, Nuke). Deux tris de plus, sans rien changer à l'image :
+/// - une lumière proche (la caméra à moins de 1,74 fois sa portée) était rangée dans toutes
+///   les tuiles ; maintenant dans celles que sa sphère peut toucher seulement : chaque colonne
+///   et chaque ligne de tuiles est une tranche entre deux plans qui passent par l'œil
+///   (`TilePlanes`) ; derrière la caméra, plus loin que sa portée : dans aucune ;
+/// - après les tuiles, `Z_BINS` tranches de distance à la caméra : les lumières qui peuvent
+///   toucher un point à cette distance. Le shader ne garde que celles qui sont dans la tuile
+///   du pixel et dans la tranche de sa distance (`dl_zbin_base`).
 pub fn bin_tiles(lights: &[DynLight], view_proj: Mat4, eye: Vec3, tiles: &mut [u32]) {
     tiles.fill(0);
     let wide = Mat4::from_scale(Vec3::new(
@@ -660,6 +765,13 @@ pub fn bin_tiles(lights: &[DynLight], view_proj: Mat4, eye: Vec3, tiles: &mut [u
         1.0,
     )) * view_proj;
     let margin = (TILES_X * TILES_Y * WORDS) as usize;
+    let bins = margin + WORDS as usize;
+    let rel = crate::eye_relative(view_proj);
+    let row = |k: usize| Vec3::new(rel.x_axis[k], rel.y_axis[k], rel.z_axis[k]);
+    let (ax, ay, aw) = (row(0), row(1), row(3));
+    let cols = TilePlanes::new(ax, aw, TILES_X, |t| t * 2.0 - 1.0);
+    let rows = TilePlanes::new(ay, aw, TILES_Y, |t| 1.0 - t * 2.0);
+    let fwd = aw / aw.length().max(1e-12);
     for (i, l) in lights.iter().enumerate().take(MAX_DYN_LIGHTS) {
         let (c, r) = bounding_sphere(l);
         let (word, bit) = (i / 32, 1u32 << (i % 32));
@@ -670,13 +782,28 @@ pub fn bin_tiles(lights: &[DynLight], view_proj: Mat4, eye: Vec3, tiles: &mut [u
         {
             tiles[margin + word] |= bit;
         }
-        let Some([u0, v0, u1, v1]) = screen_rect(view_proj, eye, c, r) else {
+        let d = c - eye;
+        let dist = d.length();
+        // (Une marge : le décalage de l'anticrénelage, moins d'un pixel, et les arrondis.)
+        let reach = r + 0.02 + 0.004 * dist;
+        // Tranches de distance (demi-bloc de marge).
+        if tiles.len() >= bins + (Z_BINS * WORDS) as usize {
+            let last = Z_BINS as usize - 1;
+            let k0 = (((dist - r - 0.5).max(0.0) / Z_BIN_SIZE) as usize).min(last);
+            let k1 = (((dist + r + 0.5) / Z_BIN_SIZE) as usize).min(last);
+            for k in k0..=k1 {
+                tiles[bins + k * WORDS as usize + word] |= bit;
+            }
+        }
+        // Toute derrière la caméra.
+        if fwd.dot(d) < -reach {
+            continue;
+        }
+        let (Some((tx0, tx1)), Some((ty0, ty1))) =
+            (cols.span(d, reach, false), rows.span(d, reach, true))
+        else {
             continue;
         };
-        let tx0 = ((u0 * TILES_X as f32).floor() as u32).min(TILES_X - 1);
-        let tx1 = ((u1 * TILES_X as f32).floor() as u32).min(TILES_X - 1);
-        let ty0 = ((v0 * TILES_Y as f32).floor() as u32).min(TILES_Y - 1);
-        let ty1 = ((v1 * TILES_Y as f32).floor() as u32).min(TILES_Y - 1);
         for ty in ty0..=ty1 {
             for tx in tx0..=tx1 {
                 tiles[((ty * TILES_X + tx) * WORDS) as usize + word] |= bit;
@@ -735,6 +862,34 @@ fn box_mask(l: &DynLight, boxes: &[crate::ShadowBox]) -> u64 {
         }
     }
     mask
+}
+
+/// (v378) Faut-il l'atlas aux 1024 cases (`shadow_layout`) ? `need` cartes à faire,
+/// `roomy` cases à la qualité choisie ; `was` : c'était déjà le cas ; `calm` : images de suite
+/// où la moitié des cases de la qualité aurait suffi. On y passe dès qu'il en manque une ; on
+/// en revient après `DENSE_HOLD` images à la moitié ou moins (tout l'atlas est refait à chaque
+/// changement : pas pour une lumière de plus ou de moins au bord).
+fn dense_wanted(was: bool, calm: &mut u32, need: u32, roomy: u32) -> bool {
+    if need > roomy {
+        *calm = 0;
+        return true;
+    }
+    if !was {
+        return false;
+    }
+    if need * 2 > roomy {
+        *calm = 0;
+        return true;
+    }
+    *calm += 1;
+    *calm <= DENSE_HOLD
+}
+
+/// (v378) La lumière `l` attend-elle sa carte d'ombre pour s'allumer (`DynLight::wait_for_map`) ?
+/// `block_maps` : les cartes se calculent (la grille de blocs est là) ; `tile` : la sienne est
+/// prête.
+fn waits_for_map(l: &DynLight, block_maps: bool, tile: Option<u32>) -> bool {
+    l.wait_for_map && block_maps && tile.is_none()
 }
 
 /// Une lumière dans le format du shader. `tile` : première case d'ombre prête (sinon pas
@@ -1538,6 +1693,11 @@ pub(crate) struct DynGpu {
     atlas_size: u32,
     tile_size: u32,
     quality: u8,
+    /// (v378) L'atlas a ses 1024 cases (`shadow_layout`) ; il en faut plus que la qualité n'en
+    /// donne (`wants_dense`) ; images de suite où la moitié suffirait.
+    dense: bool,
+    wants_dense: bool,
+    dense_calm: u32,
     max_texture: u32,
     cmp_sampler: wgpu::Sampler,
     gobo_view: wgpu::TextureView,
@@ -2442,10 +2602,11 @@ impl DynGpu {
             (MAX_DYN_LIGHTS * std::mem::size_of::<GpuLight>()) as u64,
             wgpu::BufferUsages::STORAGE,
         );
-        // (v223) Une tuile de plus : la marge des rayons (voir `bin_tiles`).
+        // (v223) Une tuile de plus : la marge des rayons (voir `bin_tiles`). (v378) Puis les
+        // tranches de distance.
         let tiles_buf = buf(
             "lumières : tuiles",
-            ((TILES_X * TILES_Y + 1) * WORDS * 4) as u64,
+            (TILE_WORDS * 4) as u64,
             wgpu::BufferUsages::STORAGE,
         );
         let vl_frame_buf = buf(
@@ -2786,6 +2947,9 @@ impl DynGpu {
             atlas_size: 0,
             tile_size: 0,
             quality: u8::MAX,
+            dense: false,
+            wants_dense: false,
+            dense_calm: 0,
             max_texture,
             cmp_sampler,
             gobo_view: Self::gobo_texture(device, queue, &[]),
@@ -2827,7 +2991,7 @@ impl DynGpu {
             half_now: false,
             half_trial: HalfTrial::default(),
             gpu_lights: Vec::new(),
-            tiles: vec![0; ((TILES_X * TILES_Y + 1) * WORDS) as usize],
+            tiles: vec![0; TILE_WORDS],
             ent_atlas: None,
             ent_size: 0,
             tint_atlas: None,
@@ -2936,14 +3100,16 @@ impl DynGpu {
 
     /// Atlas des ombres à la qualité voulue (recréé s'il change : toutes les cartes sont à
     /// refaire).
-    fn ensure_atlas(&mut self, device: &wgpu::Device, quality: u8) {
+    fn ensure_atlas(&mut self, device: &wgpu::Device, quality: u8, dense: bool) {
         let q = quality.min(SHADOW_QUALITY.len() as u8 - 1);
-        if self.atlas.is_some() && self.quality == q {
+        if self.atlas.is_some() && self.quality == q && self.dense == dense {
             return;
         }
-        let (mut size, tile) = SHADOW_QUALITY[q as usize];
-        // Carte qui ne permet pas une si grande texture : moins de cases.
-        size = size.min(self.max_texture.max(tile));
+        let (size, tile) = SHADOW_QUALITY[q as usize];
+        // Carte qui ne permet pas une si grande texture : moins de cases. (v378) Beaucoup de
+        // lumières : plus de cases (`shadow_layout`).
+        let (size, tile) = dense_layout(size, tile, dense, self.max_texture);
+        self.dense = dense;
         let tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("ombres des lumières"),
             size: wgpu::Extent3d {
@@ -3121,7 +3287,13 @@ impl DynGpu {
         // décident que de leur douceur (ombres douces, ou simple arrêt net, bien moins cher).
         let block_maps = voxels.is_some();
         if block_maps && !self.lights.is_empty() {
-            self.ensure_atlas(device, st.shadow_quality);
+            // (v378) Plus de cartes à faire que la qualité n'a de cases : l'atlas aux 1024
+            // cases, tant qu'il en faut plus de la moitié.
+            let need: u32 = self.lights.iter().map(|l| ShadowKey::of(l).tiles()).sum();
+            let (size, tile) = shadow_layout(st.shadow_quality, false);
+            let roomy = (size / tile.max(1)).pow(2);
+            self.wants_dense = dense_wanted(self.wants_dense, &mut self.dense_calm, need, roomy);
+            self.ensure_atlas(device, st.shadow_quality, self.wants_dense);
         }
         let block_maps = block_maps && self.quality != u8::MAX;
         // 1. Places dans l'atlas, dans l'ordre des lumières (les premières passent avant).
@@ -3173,7 +3345,11 @@ impl DynGpu {
         again.retain(|&i| self.lights[i].owner == 0);
         // 2. Cases à calculer : premiers calculs d'abord (jusqu'à 4 fois le budget), puis les
         // cartes périmées dans la limite du budget (au moins une lumière par image).
-        let budget = st.bake_budget.max(1) as usize;
+        // (v378) Le budget compte en cases de la qualité : quatre cases deux fois plus
+        // petites de côté pour une (autant de texels à calculer).
+        let full_tile = shadow_layout(st.shadow_quality, false).1;
+        let budget = st.bake_budget.max(1) as usize
+            * ((full_tile / self.tile_size.max(1)).max(1) as usize).pow(2);
         self.jobs.clear();
         let per = (self.atlas_size / self.tile_size.max(1)).max(1);
         // (v223) Carte refaite d'une lumière posée qui a des rayons : ses ombres dans les rayons
@@ -3334,6 +3510,17 @@ impl DynGpu {
             self.any_soft |= soft && tiles_of[i].is_some();
             self.any_player_shadow |= mask != 0 || ent_of[i];
             let tinted = self.cache.slots.get(&l.id).is_some_and(|s| s.tinted);
+            // (v378) Une lumière du jeu sans sa carte (pas encore calculée) : éteinte.
+            let unlit = DynLight {
+                intensity: 0.0,
+                beam: 0.0,
+                ..*l
+            };
+            let l = if waits_for_map(l, block_maps, tiles_of[i]) {
+                &unlit
+            } else {
+                l
+            };
             self.gpu_lights.push(pack_light(
                 l,
                 tiles_of[i],
@@ -4290,6 +4477,60 @@ mod tests {
     }
 
     /// Carte faite (pour la lumière telle qu'elle est) avec une grille qui en voyait `cover`.
+    /// (v378) « Les lumières ponctuelles, je veux qu'elles chargent de plus loin » : quand il
+    /// faut plus de cartes d'ombre que la qualité n'a de cases, l'atlas en a 1024 (plus grand
+    /// en qualité Basse, découpé plus fin au-dessus) ; on y passe dès qu'il en manque une, on en
+    /// revient quand la moitié suffit depuis un moment ; une lumière du jeu attend sa carte
+    /// pour s'allumer (pas d'éclair à travers les murs le temps de la calculer).
+    #[test]
+    fn many_lights_get_smaller_shadow_tiles() {
+        assert_eq!(shadow_layout(0, false), (2048, 128));
+        // Basse : les mêmes cases, dans un atlas deux fois plus grand de côté.
+        assert_eq!(shadow_layout(0, true), (4096, 128));
+        assert_eq!(shadow_layout(1, true), (4096, 128));
+        assert_eq!(shadow_layout(2, true), (8192, 256));
+        assert_eq!(shadow_layout(3, true), (8192, 256));
+        assert_eq!(shadow_layout(9, false), SHADOW_QUALITY[3]);
+        for q in 0..4 {
+            let (size, tile) = shadow_layout(q, true);
+            assert_eq!((size / tile).pow(2), DENSE_SIDE * DENSE_SIDE);
+            assert_eq!(shadow_layout(q, false), SHADOW_QUALITY[q as usize]);
+        }
+        // Une carte graphique qui ne permet qu'un petit atlas : des cases plus petites, jamais
+        // minuscules ; et comme avant sans beaucoup de lumières (moins de cases).
+        assert_eq!(dense_layout(2048, 128, true, 2048), (2048, 64));
+        assert_eq!(dense_layout(2048, 128, true, 256), (256, 16));
+        assert_eq!(dense_layout(8192, 1024, false, 4096), (4096, 1024));
+        assert_eq!(dense_layout(2048, 128, false, 64), (128, 128));
+        // On y passe dès qu'une carte manque ; on y reste tant qu'il en faut plus de la moitié.
+        let mut calm = 0;
+        assert!(!dense_wanted(false, &mut calm, 256, 256));
+        assert!(dense_wanted(false, &mut calm, 257, 256));
+        assert!(dense_wanted(true, &mut calm, 129, 256));
+        assert_eq!(calm, 0);
+        // La moitié suffit : on en revient après `DENSE_HOLD` images de suite, pas avant.
+        for _ in 0..DENSE_HOLD {
+            assert!(dense_wanted(true, &mut calm, 128, 256));
+        }
+        assert!(!dense_wanted(true, &mut calm, 128, 256));
+        calm = 0;
+        for _ in 0..10 {
+            dense_wanted(true, &mut calm, 100, 256);
+        }
+        assert_eq!(calm, 10);
+        assert!(dense_wanted(true, &mut calm, 129, 256));
+        assert_eq!(calm, 0, "le compte repart");
+        // Une lumière du jeu sans sa carte : éteinte (si les cartes se calculent).
+        let game = DynLight {
+            wait_for_map: true,
+            ..Default::default()
+        };
+        assert!(waits_for_map(&game, true, None));
+        assert!(!waits_for_map(&game, true, Some(3)));
+        assert!(!waits_for_map(&game, false, None));
+        assert!(!waits_for_map(&DynLight::default(), true, None));
+    }
+
     fn baked_slot(c: &mut ShadowCache, l: &DynLight, cover: f32) {
         let s = c.request(l, 1).unwrap();
         s.baked = true;
@@ -4441,6 +4682,111 @@ mod tests {
         assert_eq!(tiles[m] & 0b111, 0b001, "{:b}", tiles[m]);
         let on_screen: u32 = tiles[..m].iter().fold(0, |a, w| a | w);
         assert_eq!(on_screen & 1, 0, "hors de l'écran");
+    }
+
+    /// (v378) « 200 FPS avec les lumières ponctuelles » : une lumière n'est rangée que dans
+    /// les tuiles de l'écran et les tranches de distance où elle peut toucher quelque chose
+    /// (avant : dans toutes les tuiles dès que la caméra était à moins de 1,74 fois sa portée) ;
+    /// et jamais une tuile ni une tranche oubliée : tout point de l'écran à sa portée la trouve
+    /// dans les deux (la même image).
+    #[test]
+    fn a_light_is_binned_only_where_it_can_reach() {
+        let proj = Mat4::perspective_infinite_reverse_rh(75f32.to_radians(), 16.0 / 9.0, 0.05);
+        let eye = Vec3::new(3.0, 64.0, -2.0);
+        let look = Vec3::new(0.3, -0.1, -1.0).normalize();
+        let vp = proj * Mat4::look_to_rh(eye, look, Vec3::Y);
+        let right = look.cross(Vec3::Y).normalize();
+        let at = |id: u64, p: Vec3, range: f32| DynLight {
+            id,
+            pos: p.to_array(),
+            range,
+            ..Default::default()
+        };
+        let lights = [
+            // Sur le côté droit, tout près (à 10 blocs, portée 8) : la droite de l'écran.
+            at(1, eye + right * 10.0 + look * 3.0, 8.0),
+            // Derrière la caméra, hors de portée.
+            at(2, eye - look * 12.0, 8.0),
+            // Derrière, mais la caméra est dans sa portée : tout l'écran.
+            at(3, eye - look * 5.0, 8.0),
+            // Loin devant (à 60 blocs, portée 6).
+            at(4, eye + look * 60.0, 6.0),
+        ];
+        let mut tiles = vec![0u32; TILE_WORDS];
+        bin_tiles(&lights, vp, eye, &mut tiles);
+        let has = |tx: u32, ty: u32, i: usize| {
+            tiles[((ty * TILES_X + tx) * WORDS) as usize + i / 32] & (1 << (i % 32)) != 0
+        };
+        let count = |i: usize| {
+            (0..TILES_Y)
+                .flat_map(|ty| (0..TILES_X).map(move |tx| (tx, ty)))
+                .filter(|&(tx, ty)| has(tx, ty, i))
+                .count()
+        };
+        let all = (TILES_X * TILES_Y) as usize;
+        assert!(count(0) > 0 && count(0) < all / 2, "{}", count(0));
+        assert!(has(TILES_X - 1, TILES_Y / 2, 0) && !has(0, TILES_Y / 2, 0));
+        assert_eq!(count(1), 0);
+        assert_eq!(count(2), all);
+        assert!(count(3) > 0 && count(3) < 40, "{}", count(3));
+        // Tranches de distance : de sa distance moins sa portée à sa distance plus sa portée.
+        let bins = ((TILES_X * TILES_Y + 1) * WORDS) as usize;
+        let in_bin = |k: u32, i: usize| tiles[bins + (k * WORDS) as usize + i / 32] & (1 << (i % 32)) != 0;
+        let span = |i: usize| (0..Z_BINS).filter(|k| in_bin(*k, i)).collect::<Vec<_>>();
+        assert_eq!(span(3), (13..=16).collect::<Vec<_>>(), "de 53,5 à 66,5 blocs");
+        assert_eq!(span(2), (0..=3).collect::<Vec<_>>(), "de 0 à 13,5 blocs");
+        // Au-delà de la dernière tranche : dans la dernière.
+        let far = [at(9, eye + look * 400.0, 6.0)];
+        bin_tiles(&far, vp, eye, &mut tiles);
+        assert!(tiles[bins + ((Z_BINS - 1) * WORDS) as usize] & 1 != 0);
+        assert!(tiles[bins + ((Z_BINS - 2) * WORDS) as usize] & 1 == 0);
+        // Jamais d'oubli : des lumières au hasard, des points au hasard dans le champ ; un point
+        // à portée d'une lumière la trouve dans sa tuile et dans sa tranche.
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 40) as f32 / (1u64 << 24) as f32
+        };
+        let many: Vec<DynLight> = (0..200)
+            .map(|i| {
+                let p = eye + Vec3::new(rnd() - 0.5, (rnd() - 0.5) * 0.4, rnd() - 0.5) * 120.0;
+                at(i, p, 2.0 + rnd() * 14.0)
+            })
+            .collect();
+        bin_tiles(&many, vp, eye, &mut tiles);
+        let (mut reached, mut listed) = (0usize, 0usize);
+        let up = right.cross(look);
+        let (th, tw) = ((75f32.to_radians() * 0.5).tan(), (75f32.to_radians() * 0.5).tan() * 16.0 / 9.0);
+        for _ in 0..4000 {
+            let (u, v, depth) = (rnd(), rnd(), 0.2 + rnd() * rnd() * 100.0);
+            let dir = look + right * ((u * 2.0 - 1.0) * tw) + up * ((1.0 - v * 2.0) * th);
+            let p = eye + dir * depth;
+            let c = vp * Vec4::from((p, 1.0));
+            let (su, sv) = (c.x / c.w * 0.5 + 0.5, 0.5 - c.y / c.w * 0.5);
+            assert!((su - u).abs() < 1e-3 && (sv - v).abs() < 1e-3);
+            let tx = ((u * TILES_X as f32) as u32).min(TILES_X - 1);
+            let ty = ((v * TILES_Y as f32) as u32).min(TILES_Y - 1);
+            let k = ((p.distance(eye) / Z_BIN_SIZE) as u32).min(Z_BINS - 1);
+            for (i, l) in many.iter().enumerate() {
+                let tile = tiles[((ty * TILES_X + tx) * WORDS) as usize + i / 32] & (1 << (i % 32)) != 0;
+                let bin = tiles[bins + (k * WORDS) as usize + i / 32] & (1 << (i % 32)) != 0;
+                listed += (tile && bin) as usize;
+                if p.distance(Vec3::from(l.pos)) < l.range {
+                    reached += 1;
+                    assert!(tile && bin, "lumière {i} oubliée en {p:?} (tuile {tile}, tranche {bin})");
+                }
+            }
+        }
+        assert!(reached > 500, "{reached}");
+        // Et peu de lumières de trop : moins de quatre parcourues pour une qui touche.
+        assert!(listed < reached * 4, "{listed} parcourues pour {reached} à portée");
+        // Le shader lit les mêmes tranches.
+        let src = include_str!("shaders/dynlights.wgsl");
+        assert!(src.contains(&format!("const DL_ZBINS: u32 = {Z_BINS}u;")));
+        assert!(src.contains(&format!("const DL_ZBIN_SIZE: f32 = {Z_BIN_SIZE:.1};")));
+        assert!(src.contains("dtiles[base + w] & dtiles[zbin + w]"));
     }
 
     #[test]

@@ -118,6 +118,17 @@ fn dl_tile_base(frag: vec2<f32>, size: vec2<f32>) -> u32 {
     return (ty * gx + tx) * dh.counts.w;
 }
 
+/// (v378) Tranches de distance à la caméra (`Z_BINS`, `Z_BIN_SIZE` de lights.rs), rangées
+/// après les tuiles de l'écran et celle de la marge des rayons : premier mot du masque des
+/// lumières qui peuvent toucher un point à `dist` blocs de la caméra (voir `bin_tiles`).
+const DL_ZBINS: u32 = 32u;
+const DL_ZBIN_SIZE: f32 = 4.0;
+
+fn dl_zbin_base(dist: f32) -> u32 {
+    let k = min(u32(max(dist, 0.0) / DL_ZBIN_SIZE), DL_ZBINS - 1u);
+    return (dh.counts.y * dh.counts.z + 1u + k) * dh.counts.w;
+}
+
 /// Une lumière au moins dans la tuile du pixel `frag` ?
 fn dl_tile_any(frag: vec2<f32>, size: vec2<f32>) -> bool {
     if dh.counts.x == 0u {
@@ -754,11 +765,13 @@ fn dyn_light(
         return o;
     }
     let base = dl_tile_base(frag, size);
+    // (v378) Et à la distance de ce point (voir `bin_tiles`).
+    let zbin = dl_zbin_base(distance(p, cam));
     let words = dl_tile_words(count);
     let v = normalize(cam - p);
     let noise = dl_ign(frag);
     for (var w = 0u; w < words; w++) {
-        var bits = dtiles[base + w];
+        var bits = dtiles[base + w] & dtiles[zbin + w];
         loop {
             if bits == 0u {
                 break;

@@ -59,8 +59,8 @@ pub use blasts::{Blast, BLAST_BOMB, BLAST_FLASH, BLAST_HE};
 pub use flames::Flame;
 pub use latency::{LowLatencyKind, Marker};
 pub use lights::{
-    bounding_sphere, DynKind, DynLight, DynSettings, DynState, DynStats, GoboImage, VoxelBricks,
-    GOBO_SIZE, MAX_DYN_LIGHTS, MAX_GOBOS, SHADOW_QUALITY, SHADOW_QUALITY_NAMES,
+    bounding_sphere, shadow_layout, DynKind, DynLight, DynSettings, DynState, DynStats, GoboImage,
+    VoxelBricks, GOBO_SIZE, MAX_DYN_LIGHTS, MAX_GOBOS, SHADOW_QUALITY, SHADOW_QUALITY_NAMES,
 };
 pub use overlay::{set_translator, tr, Line, Overlay, Ui};
 pub use rain::{Rain, TOPS_N as RAIN_TOPS_N};

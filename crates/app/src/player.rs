@@ -96,6 +96,12 @@ const SHALLOW: f32 = 0.4;
 const LEDGE_BOOST: f32 = 6.0;
 pub const HEIGHT: f32 = 1.8;
 pub const EYE: f32 = 1.62;
+/// (v378) Plafond du monde pour les joueurs (hauteur des pieds, en blocs) : celle que `/tp`
+/// accepte au plus, dans le jeu et au relais. Le monde n'a des blocs que jusqu'à 512 ; monter
+/// ne charge rien de plus (les chunks se chargent selon la distance à l'horizontale), mais
+/// très haut la position perd en précision (un centimètre vers 100 000 blocs : l'image
+/// tremblerait).
+pub const CEILING: f32 = 4096.0;
 
 const GRAVITY: f32 = 28.0;
 const JUMP_SPEED: f32 = 8.6;
@@ -622,7 +628,19 @@ impl Player {
         held.map(|s| (s, false))
     }
 
+    /// Un pas du joueur. (v378) « Je peux mettre un plafond de vol si tu veux » — « oui » :
+    /// personne ne monte plus haut que `CEILING`, en volant, en mode fantôme ou autrement ; on
+    /// y reste, libre d'aller de côté et de redescendre.
     pub fn update(&mut self, world: &World, m: &MoveInput, dt: f32) {
+        self.step(world, m, dt);
+        if self.pos.y > CEILING {
+            self.pos.y = CEILING;
+            self.vel.y = self.vel.y.min(0.0);
+            self.rest.y = 0.0;
+        }
+    }
+
+    fn step(&mut self, world: &World, m: &MoveInput, dt: f32) {
         // Vitesse verticale d'avant ce pas (sur une échelle, la gravité n'y est pas).
         let vy0 = self.vel.y;
         let v0 = self.vel;
@@ -2991,6 +3009,66 @@ mod stop_tests {
     /// Vol : un appui bref avance peu (on peut s'approcher d'un mur sans le percuter),
     /// lâcher les touches arrête sur place, la pleine vitesse vient vite quand même, et
     /// rien ne ralentit près des blocs : le long d'un mur on garde toute sa vitesse.
+    /// (v378) « Je peux mettre un plafond de vol si tu veux » — « oui » : en volant vers le
+    /// haut (ou en mode fantôme), on s'arrête à `CEILING`, la hauteur que `/tp` accepte au
+    /// plus ; on y vole encore de côté, et on en redescend.
+    #[test]
+    fn nobody_flies_above_the_ceiling() {
+        let mut w = World::new(0);
+        for x in -4..4 {
+            for z in -4..4 {
+                w.insert_empty(minelib_world::ChunkPos { x, z });
+            }
+        }
+        let dt = crate::session::SIM_TICK;
+        for noclip in [false, true] {
+            let mut p = Player::new(Vec3::new(0.5, CEILING - 6.0, 0.5));
+            p.pitch = 0.0;
+            p.flying = true;
+            p.noclip = noclip;
+            let up = MoveInput {
+                up: 1.0,
+                sprint: true,
+                ..Default::default()
+            };
+            let mut top = p.pos.y;
+            for _ in 0..(3.0 / dt) as usize {
+                p.update(&w, &up, dt);
+                assert!(p.pos.y <= CEILING, "{}", p.pos.y);
+                top = top.max(p.pos.y);
+            }
+            assert_eq!((p.pos.y, top), (CEILING, CEILING), "fantôme {noclip}");
+            assert!(p.vel.y <= 0.0);
+            // De côté, sous le plafond : comme ailleurs.
+            let x0 = p.pos.x;
+            let side = MoveInput {
+                strafe: 1.0,
+                up: 1.0,
+                ..Default::default()
+            };
+            for _ in 0..(1.0 / dt) as usize {
+                p.update(&w, &side, dt);
+            }
+            assert!((p.pos.x - x0).abs() > 5.0 && p.pos.y == CEILING, "{:?}", p.pos);
+            // Et on en redescend.
+            let down = MoveInput {
+                up: -1.0,
+                ..Default::default()
+            };
+            for _ in 0..(1.0 / dt) as usize {
+                p.update(&w, &down, dt);
+            }
+            assert!(p.pos.y < CEILING - 5.0, "{}", p.pos.y);
+        }
+        // Posé plus haut par une vieille sauvegarde : ramené au plafond au premier pas.
+        let mut p = Player::new(Vec3::new(0.5, 9000.0, 0.5));
+        p.flying = true;
+        p.update(&w, &MoveInput::default(), dt);
+        assert_eq!(p.pos.y, CEILING);
+        // La hauteur que /tp accepte (session.rs, relais).
+        assert_eq!(CEILING, 4096.0);
+    }
+
     #[test]
     fn flying_taps_move_little_and_releasing_stops_on_the_spot() {
         let mut w = World::new(0);

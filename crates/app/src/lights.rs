@@ -847,116 +847,572 @@ pub struct AutoLight {
     pub inside: bool,
 }
 
+/// (v378) Un bloc lumineux et sa boule de lumière (`Lights::balls`) : lui-même pour une
+/// lumière seule, chacun des blocs réunis pour une lumière qui en réunit plusieurs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Glow {
+    pub pos: Vec3,
+    pub rgb: [u8; 3],
+    pub strength: f32,
+    /// Rang de sa lumière dans `AutoScan::lights`.
+    pub light: usize,
+}
+
+/// (v378) Ce que rend une recherche des lumières du jeu (`AutoScanner::scan`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AutoScan {
+    /// Les lumières, de la plus proche à la plus lointaine.
+    pub lights: Vec<AutoLight>,
+    /// Les blocs lumineux de ces lumières, dans leur ordre.
+    pub glows: Vec<Glow>,
+    /// Pour chaque lumière : elle est dans un endroit plein de lumières (`MERGE_DENSE`).
+    pub crowded: Vec<bool>,
+    /// Blocs lumineux trouvés.
+    pub found: usize,
+    /// Lumières avant de réunir celles des endroits qui en sont pleins (`MERGE_DENSE`).
+    pub single: usize,
+}
+
+/// (v378) Côté (blocs) des cubes du monde où les lumières d'un endroit qui en est plein sont
+/// réunies (voir `AutoScanner::scan`).
+pub const MERGE_CELL: i32 = 8;
+/// (v378) Un endroit est plein de lumières quand il y en a au moins autant dans son cube de
+/// `MERGE_CELL` blocs et ses 26 voisins (24 blocs de côté) : là, chaque point serait à portée
+/// d'une douzaine de lumières et plus.
+pub const MERGE_DENSE: usize = 40;
+/// (v378) Force d'une lumière qui en réunit d'autres : la somme des leurs, jusque-là.
+pub const MERGE_STRENGTH_MAX: f32 = 16.0;
+/// (v378) Recherches (4 par seconde) entre deux vérifications des murs d'un cube déjà réuni
+/// (un mur posé depuis entre deux de ses lumières les sépare).
+const MERGE_REFRESH: u32 = 40;
+
+/// (v378) Les lumières d'un cube réunies, gardées d'une recherche à l'autre.
+struct MergedCell {
+    /// Empreinte de ses lumières (places, couleurs, forces).
+    sig: u64,
+    /// Recherche où il a été calculé, et dernière où il a servi.
+    at: u32,
+    seen: u32,
+    out: Vec<(AutoLight, Vec<AutoLight>)>,
+}
+
+/// (v378) Recherche des lumières du jeu autour de la caméra (`scan`), avec ce qu'elle garde
+/// d'une fois à l'autre : les cubes dont les lumières sont réunies.
+#[derive(Default)]
+pub struct AutoScanner {
+    cells: HashMap<[i32; 3], MergedCell>,
+    scans: u32,
+}
+
+/// Le cube de `MERGE_CELL` blocs où est `p`.
+fn merge_cell_of(p: Vec3) -> [i32; 3] {
+    let c = p.floor().as_ivec3();
+    [
+        c.x.div_euclid(MERGE_CELL),
+        c.y.div_euclid(MERGE_CELL),
+        c.z.div_euclid(MERGE_CELL),
+    ]
+}
+
+/// (v378) Ce bloc peut-il séparer deux endroits (pour réunir des lumières, `clear_path`) ? Un
+/// bloc plein ; un cube à trous (feuillage) ; une dalle, une trappe, un panneau, un escalier ;
+/// une boîte qui tient presque toute la case dans deux directions au moins (un tapis, un
+/// coffre). Pas le verre (la lumière le traverse), ni ce qu'on traverse soi-même (lichen,
+/// lianes), ni une clôture, une plante, une lanterne, une bougie. Prudent : la forme exacte du bloc n'est pas suivie ; au pire, deux lumières
+/// qu'on aurait pu réunir gardent chacune la leur. (Un plafond de dalles ou de trappes sépare
+/// bien deux étages : sans cela, une lumière de l'étage du dessus prenait celles de la pièce
+/// du dessous, qui restait dans le noir.)
+fn stops_light(def: &minelib_world::registry::BlockDef) -> bool {
+    use minelib_world::registry::Shape;
+    if def.full {
+        return true;
+    }
+    // (Ni ce qu'on traverse : lichen, lianes.)
+    if def.translucent || !def.solid {
+        return false;
+    }
+    match def.shape {
+        Shape::Cube | Shape::Panel { .. } | Shape::Stairs { .. } => true,
+        Shape::Box { min, max } => {
+            (0..3)
+                .filter(|&k| max[k].saturating_sub(min[k]) >= 12)
+                .count()
+                >= 2
+        }
+        _ => false,
+    }
+}
+
+/// (v378) La lumière va-t-elle tout droit de `a` à `b` ? Les blocs qui peuvent séparer deux
+/// endroits l'arrêtent (`stops_light`), pas ceux où sont `a` et `b` (un bloc lumineux plein).
+fn clear_path(world: &World, a: Vec3, b: Vec3) -> bool {
+    let to = b - a;
+    let len = to.length();
+    if len < 1e-4 {
+        return true;
+    }
+    let d = to / len;
+    let start = a.floor().as_ivec3();
+    let end = b.floor().as_ivec3();
+    let mut cell = start;
+    let step = glam::IVec3::new(
+        if d.x > 0.0 { 1 } else { -1 },
+        if d.y > 0.0 { 1 } else { -1 },
+        if d.z > 0.0 { 1 } else { -1 },
+    );
+    let axis_t = |k: usize| {
+        if d[k].abs() < 1e-6 {
+            (f32::MAX, f32::MAX)
+        } else {
+            let edge = if d[k] > 0.0 { cell[k] as f32 + 1.0 } else { cell[k] as f32 };
+            ((edge - a[k]) / d[k], 1.0 / d[k].abs())
+        }
+    };
+    let (mut tx, dx) = axis_t(0);
+    let (mut ty, dy) = axis_t(1);
+    let (mut tz, dz) = axis_t(2);
+    // Au plus trois cases par bloc parcouru.
+    for _ in 0..(len as usize * 3 + 4) {
+        let t = if tx <= ty && tx <= tz {
+            cell.x += step.x;
+            let t = tx;
+            tx += dx;
+            t
+        } else if ty <= tz {
+            cell.y += step.y;
+            let t = ty;
+            ty += dy;
+            t
+        } else {
+            cell.z += step.z;
+            let t = tz;
+            tz += dz;
+            t
+        };
+        if t >= len || cell == end {
+            return true;
+        }
+        if stops_light(world.get(cell.x, cell.y, cell.z).def()) {
+            return false;
+        }
+    }
+    true
+}
+
+/// (v378) `m` éclaire-t-elle le même endroit que `seed` (on peut alors les réunir en `seed`) ?
+/// La lumière va tout droit de l'une à l'autre, et de `seed` aux abords de `m` (à un bloc et
+/// quart d'elle dans les six directions, là où rien ne l'arrête) : aux deux tiers
+/// au moins. Une lumière vue par une porte, dans la pièce d'à côté, garde la sienne.
+fn same_space(world: &World, seed: &AutoLight, m: &AutoLight) -> bool {
+    if !clear_path(world, seed.pos, m.pos) {
+        return false;
+    }
+    let (mut free, mut seen) = (0, 0);
+    for d in [Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y, Vec3::Z, Vec3::NEG_Z] {
+        let q = m.pos + d * 1.25;
+        let c = q.floor().as_ivec3();
+        if stops_light(world.get(c.x, c.y, c.z).def()) {
+            continue;
+        }
+        free += 1;
+        if clear_path(world, seed.pos, q) {
+            seen += 1;
+        }
+    }
+    seen * 3 >= free * 2
+}
+
+/// (v378) Une lumière pour celles de `group` (la première : celle où elle est posée) : à sa
+/// place, de la somme de leurs forces (`MERGE_STRENGTH_MAX` au plus) et de leurs couleurs
+/// mêlées selon leur force, un peu plus large qu'elles (un quart de l'écart de la plus
+/// éloignée). Une seule : elle-même.
+fn fuse(group: &[AutoLight]) -> AutoLight {
+    let seed = group[0];
+    if group.len() == 1 {
+        return seed;
+    }
+    let mut lin = Vec3::ZERO;
+    let (mut strength, mut radius, mut spread) = (0.0f32, 0.0f32, 0.0f32);
+    for m in group {
+        lin += Vec3::from(m.rgb.map(|v| (v as f32 / 255.0).powf(2.2))) * m.strength;
+        strength += m.strength;
+        radius = radius.max(m.radius);
+        spread = spread.max(m.pos.distance(seed.pos));
+    }
+    let top = lin.max_element().max(1e-6);
+    AutoLight {
+        rgb: (lin / top)
+            .to_array()
+            .map(|v| (v.powf(1.0 / 2.2) * 255.0).round().clamp(0.0, 255.0) as u8),
+        strength: strength.min(MERGE_STRENGTH_MAX),
+        radius: radius + 0.25 * spread,
+        ..seed
+    }
+}
+
+/// (v378) Les lumières `members` d'un cube plein de lumières, réunies : celle qui est le plus
+/// près de leur milieu prend avec elle toutes celles qui éclairent le même endroit qu'elle
+/// (`same_space`) ; de même pour celles qui restent, jusqu'à la dernière. Chaque lumière
+/// rendue avec celles qu'elle réunit (elle d'abord).
+fn merge_cell(world: &World, members: &[AutoLight]) -> Vec<(AutoLight, Vec<AutoLight>)> {
+    let mut rest = members.to_vec();
+    let mut out = Vec::new();
+    while !rest.is_empty() {
+        let mid = rest.iter().map(|m| m.pos).sum::<Vec3>() / rest.len() as f32;
+        let mut si = 0;
+        for (i, m) in rest.iter().enumerate() {
+            if m.pos.distance_squared(mid) < rest[si].pos.distance_squared(mid) - 1e-6 {
+                si = i;
+            }
+        }
+        let seed = rest.remove(si);
+        let (mut group, mut others) = (vec![seed], Vec::new());
+        for m in rest {
+            if same_space(world, &seed, &m) {
+                group.push(m);
+            } else {
+                others.push(m);
+            }
+        }
+        out.push((fuse(&group), group));
+        rest = others;
+    }
+    out
+}
+
+/// (v378) Deux blocs lumineux se touchent : leurs lumières à un bloc et demi au plus (deux
+/// cases voisines par une face ou une arête).
+pub const TOUCH: f32 = 1.5;
+/// (v378) Une lumière qui réunit des blocs lumineux qui se touchent ne va pas plus loin de la
+/// sienne (une longue rangée de lampes en donne une tous les quelques blocs).
+pub const TOUCH_SPAN: f32 = 2.5;
+
+/// (v378) Des blocs lumineux qui se touchent (`TOUCH`), de proche en proche, sans rien entre
+/// eux : une seule lumière, de la somme de leurs forces (`fuse`), à la place de celui qui est
+/// le plus près de leur milieu ; aucun à plus de `TOUCH_SPAN` du premier de la suite. Deux bougies sur des blocs voisins, une
+/// rangée de lampes collées : avant, autant de lumières au même endroit, toutes calculées à
+/// chaque pixel qu'elles éclairent. `fixtures` : triées ; chaque lumière rendue avec les blocs
+/// lumineux qu'elle réunit (le sien d'abord).
+fn merge_touching(world: &World, fixtures: &[AutoLight]) -> Vec<(AutoLight, Vec<AutoLight>)> {
+    // Par case de 2 blocs : les voisines à moins de `TOUCH` sont dans les 27 cases autour.
+    let cell = |p: Vec3| (p * 0.5).floor().as_ivec3().to_array();
+    let mut grid: HashMap<[i32; 3], Vec<usize>> = HashMap::new();
+    for (i, f) in fixtures.iter().enumerate() {
+        grid.entry(cell(f.pos)).or_default().push(i);
+    }
+    let mut taken = vec![false; fixtures.len()];
+    let mut out = Vec::with_capacity(fixtures.len());
+    for i in 0..fixtures.len() {
+        if taken[i] {
+            continue;
+        }
+        taken[i] = true;
+        let seed = fixtures[i];
+        let mut group = vec![i];
+        let mut k = 0;
+        while k < group.len() {
+            let at = fixtures[group[k]];
+            let c = cell(at.pos);
+            let mut next = Vec::new();
+            for dz in -1..=1 {
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        if let Some(v) = grid.get(&[c[0] + dx, c[1] + dy, c[2] + dz]) {
+                            next.extend(v.iter().copied().filter(|&j| {
+                                !taken[j]
+                                    && fixtures[j].pos.distance(at.pos) <= TOUCH
+                                    && fixtures[j].pos.distance(seed.pos) <= TOUCH_SPAN
+                                    && clear_path(world, at.pos, fixtures[j].pos)
+                            }));
+                        }
+                    }
+                }
+            }
+            // (Le même ordre quel que soit celui des cases.)
+            next.sort_unstable();
+            for j in next {
+                taken[j] = true;
+                group.push(j);
+            }
+            k += 1;
+        }
+        let mut members: Vec<AutoLight> = group.iter().map(|&j| fixtures[j]).collect();
+        // À la place de celui qui est le plus près de leur milieu.
+        let mid = members.iter().map(|m| m.pos).sum::<Vec3>() / members.len() as f32;
+        let mut best = 0;
+        for (k, m) in members.iter().enumerate() {
+            if m.pos.distance_squared(mid) < members[best].pos.distance_squared(mid) - 1e-6 {
+                best = k;
+            }
+        }
+        members.swap(0, best);
+        out.push((fuse(&members), members));
+    }
+    out
+}
+
+/// Empreinte des lumières d'un cube (places, couleurs, forces).
+fn members_sig(members: &[AutoLight]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |v: u32| h = (h ^ v as u64).wrapping_mul(0x0100_0000_01b3);
+    for m in members {
+        for v in m.pos.to_array() {
+            eat(v.to_bits());
+        }
+        eat(u32::from_le_bytes([m.rgb[0], m.rgb[1], m.rgb[2], m.inside as u8]));
+        eat(m.strength.to_bits());
+        eat(m.radius.to_bits());
+    }
+    h
+}
+
 /// Blocs lumineux autour de `cam` (dans `radius` blocs) : torches (à leur flamme) et blocs
 /// lumineux (au centre). Les blocs pleins entourés d'autres blocs pleins ne se voient pas
 /// (`culling`) ; un amas de blocs pleins de même couleur (lave, pierre lumineuse) donne une
 /// seule lumière par cube de 4 blocs. Triés du plus proche au plus loin. Renvoie aussi le
-/// nombre de blocs lumineux trouvés.
+/// nombre de blocs lumineux trouvés. (Sans rien garder d'une recherche à l'autre : voir
+/// `AutoScanner::scan`.)
+#[cfg(test)]
 pub fn scan_auto(world: &World, cam: Vec3, radius: f32, culling: bool) -> (Vec<AutoLight>, usize) {
-    use minelib_world::{ChunkPos, CHUNK_SIZE};
-    let mut out = Vec::new();
-    let mut found = 0;
-    let near = |p: Vec3| p.distance_squared(cam) < radius * radius;
-    let mut seen = std::collections::HashSet::new();
-    for (p, t) in world.torches() {
-        let id = world.get(p[0], p[1], p[2]);
-        let pos = Vec3::from(crate::session::flame_center(id, p));
-        if !near(pos) {
-            continue;
-        }
-        seen.insert(p);
-        found += 1;
-        let c = world.torch_color(&t);
-        let m = c.iter().copied().max().unwrap_or(1).max(1) as u32;
-        out.push(AutoLight {
-            pos,
-            rgb: c.map(|v| (v as u32 * 255 / m) as u8),
-            strength: 1.0,
-            radius: 10.0,
-            inside: false,
-        });
-    }
-    // Amas : (cube de 4, couleur) → (somme des positions, nombre).
-    let mut clusters: HashMap<([i32; 3], [u8; 3]), (Vec3, u32)> = HashMap::new();
-    let r = (radius as i32 + CHUNK_SIZE as i32 - 1) / CHUNK_SIZE as i32;
-    let c0 = ChunkPos::containing(cam.x.floor() as i32, cam.z.floor() as i32);
-    for cz in c0.z - r..=c0.z + r {
-        for cx in c0.x - r..=c0.x + r {
-            let Some(ch) = world.chunk(ChunkPos { x: cx, z: cz }) else {
+    let s = AutoScanner::default().scan(world, cam, radius, culling);
+    (s.lights, s.found)
+}
+
+impl AutoScanner {
+    /// Les lumières du jeu autour de `cam` (voir `scan_auto`).
+    ///
+    /// (v378) « Les lumières ponctuelles, je veux qu'elles chargent de plus loin : je rentre
+    /// dans une pièce, elle n'est pas totalement éclairée » ; « 200 FPS avec les lumières
+    /// ponctuelles ». Sur une carte comme Nuke, il y a 640 lumières à moins de 50 blocs (60 à
+    /// moins de 12) : chaque point est à portée d'une trentaine, que la carte calcule toutes,
+    /// et la place ne suffisait que pour les 41 plus proches (10 blocs). Là où un endroit est
+    /// plein de lumières (`MERGE_DENSE`), celles d'un même cube de `MERGE_CELL` blocs qui
+    /// éclairent le même endroit sont réunies en une seule, de la somme de leurs forces
+    /// (`merge_cell`) : le même éclairage, de trois à quatre fois moins de lumières à calculer
+    /// par point, et de la place pour celles de toute la pièce. Les cubes sont ceux du monde,
+    /// pas ceux de la caméra : rien ne change quand on se déplace. Ailleurs (quelques torches
+    /// dans une pièce), chaque bloc lumineux garde sa lumière, comme avant.
+    ///
+    /// (v378) Un amas de blocs lumineux pleins qui se touchent (un plafonnier de deux blocs) :
+    /// sa lumière est dans celui de ses blocs qui est le plus près de son milieu (`inside`).
+    /// Avant, elle était à leur milieu : le plus souvent dans un de ses blocs, qui l'arrêtait
+    /// tout entière ; ces amas n'éclairaient rien.
+    pub fn scan(&mut self, world: &World, cam: Vec3, radius: f32, culling: bool) -> AutoScan {
+        use minelib_world::{ChunkPos, CHUNK_SIZE};
+        self.scans = self.scans.wrapping_add(1);
+        let mut fixtures = Vec::new();
+        let mut found = 0;
+        let near = |p: Vec3| p.distance_squared(cam) < radius * radius;
+        let mut seen = std::collections::HashSet::new();
+        for (p, t) in world.torches() {
+            let id = world.get(p[0], p[1], p[2]);
+            let pos = Vec3::from(crate::session::flame_center(id, p));
+            if !near(pos) {
                 continue;
-            };
-            let (ox, oz) = (cx * CHUNK_SIZE as i32, cz * CHUNK_SIZE as i32);
-            for ([x, y, z], id) in ch.emitters() {
-                let p = [ox + x as i32, y as i32, oz + z as i32];
-                let Some(rgb) = id.def().light else { continue };
-                if seen.contains(&p) {
+            }
+            seen.insert(p);
+            found += 1;
+            let c = world.torch_color(&t);
+            let m = c.iter().copied().max().unwrap_or(1).max(1) as u32;
+            fixtures.push(AutoLight {
+                pos,
+                rgb: c.map(|v| (v as u32 * 255 / m) as u8),
+                strength: 1.0,
+                radius: 10.0,
+                inside: false,
+            });
+        }
+        // Amas : (cube de 4, couleur) → ses blocs.
+        let mut clusters: HashMap<([i32; 3], [u8; 3]), Vec<[i32; 3]>> = HashMap::new();
+        let r = (radius as i32 + CHUNK_SIZE as i32 - 1) / CHUNK_SIZE as i32;
+        let c0 = ChunkPos::containing(cam.x.floor() as i32, cam.z.floor() as i32);
+        for cz in c0.z - r..=c0.z + r {
+            for cx in c0.x - r..=c0.x + r {
+                let Some(ch) = world.chunk(ChunkPos { x: cx, z: cz }) else {
                     continue;
-                }
-                let def = id.def();
-                let torch = id.is_torch();
-                let pos = if torch {
-                    Vec3::from(crate::session::flame_center(id, p))
-                } else {
-                    Vec3::new(p[0] as f32 + 0.5, p[1] as f32 + 0.5, p[2] as f32 + 0.5)
                 };
-                if !near(pos) {
-                    continue;
-                }
-                found += 1;
-                if culling && def.full {
-                    let open = [
-                        [1, 0, 0],
-                        [-1, 0, 0],
-                        [0, 1, 0],
-                        [0, -1, 0],
-                        [0, 0, 1],
-                        [0, 0, -1],
-                    ]
-                    .iter()
-                    .any(|d| {
-                        let n = world.get(p[0] + d[0], p[1] + d[1], p[2] + d[2]);
-                        !n.def().full
-                    });
-                    if !open {
+                let (ox, oz) = (cx * CHUNK_SIZE as i32, cz * CHUNK_SIZE as i32);
+                for ([x, y, z], id) in ch.emitters() {
+                    let p = [ox + x as i32, y as i32, oz + z as i32];
+                    let Some(rgb) = id.def().light else { continue };
+                    if seen.contains(&p) {
                         continue;
                     }
-                }
-                let m = rgb.iter().copied().max().unwrap_or(1).max(1) as u32;
-                let norm = rgb.map(|v| (v as u32 * 255 / m) as u8);
-                if def.full && !torch {
-                    let cell = [p[0].div_euclid(4), p[1].div_euclid(4), p[2].div_euclid(4)];
-                    let e = clusters.entry((cell, norm)).or_insert((Vec3::ZERO, 0));
-                    e.0 += pos;
-                    e.1 += 1;
-                } else {
-                    out.push(AutoLight {
-                        pos,
-                        rgb: norm,
-                        strength: m as f32 / 255.0,
-                        radius: 10.0,
-                        inside: !torch,
-                    });
+                    let def = id.def();
+                    let torch = id.is_torch();
+                    let pos = if torch {
+                        Vec3::from(crate::session::flame_center(id, p))
+                    } else {
+                        Vec3::new(p[0] as f32 + 0.5, p[1] as f32 + 0.5, p[2] as f32 + 0.5)
+                    };
+                    if !near(pos) {
+                        continue;
+                    }
+                    found += 1;
+                    if culling && def.full {
+                        let open = [
+                            [1, 0, 0],
+                            [-1, 0, 0],
+                            [0, 1, 0],
+                            [0, -1, 0],
+                            [0, 0, 1],
+                            [0, 0, -1],
+                        ]
+                        .iter()
+                        .any(|d| {
+                            let n = world.get(p[0] + d[0], p[1] + d[1], p[2] + d[2]);
+                            !n.def().full
+                        });
+                        if !open {
+                            continue;
+                        }
+                    }
+                    let m = rgb.iter().copied().max().unwrap_or(1).max(1) as u32;
+                    let norm = rgb.map(|v| (v as u32 * 255 / m) as u8);
+                    if def.full && !torch {
+                        let cell = [p[0].div_euclid(4), p[1].div_euclid(4), p[2].div_euclid(4)];
+                        clusters.entry((cell, norm)).or_default().push(p);
+                    } else {
+                        fixtures.push(AutoLight {
+                            pos,
+                            rgb: norm,
+                            strength: m as f32 / 255.0,
+                            radius: 10.0,
+                            inside: !torch,
+                        });
+                    }
                 }
             }
         }
-    }
-    for ((_, rgb), (sum, n)) in clusters {
-        let pos = sum / n as f32;
-        // Plusieurs blocs : une seule lumière un peu plus forte et plus large, au milieu.
-        out.push(AutoLight {
-            pos,
-            rgb,
-            strength: (1.0 + 0.1 * (n.min(8) as f32 - 1.0)).min(1.6),
-            radius: 12.0 + if n > 1 { 3.0 } else { 0.0 },
-            inside: n == 1,
+        let center = |p: &[i32; 3]| Vec3::new(p[0] as f32 + 0.5, p[1] as f32 + 0.5, p[2] as f32 + 0.5);
+        for ((_, rgb), mut blocks) in clusters {
+            // (L'ordre des blocs ne dépend pas de celui des chunks.)
+            blocks.sort_unstable();
+            let n = blocks.len();
+            let mid = blocks.iter().map(center).sum::<Vec3>() / n as f32;
+            // (v378) Dans celui de ses blocs qui est le plus près de son milieu.
+            let mut best = center(&blocks[0]);
+            for b in &blocks[1..] {
+                let c = center(b);
+                if c.distance_squared(mid) < best.distance_squared(mid) - 1e-6 {
+                    best = c;
+                }
+            }
+            // Plusieurs blocs : une seule lumière un peu plus forte et plus large.
+            fixtures.push(AutoLight {
+                pos: best,
+                rgb,
+                strength: (1.0 + 0.1 * (n.min(8) as f32 - 1.0)).min(1.6),
+                radius: 12.0 + if n > 1 { 3.0 } else { 0.0 },
+                inside: true,
+            });
+        }
+        // Le même ordre quels que soient les chunks et la caméra.
+        fixtures.sort_by(|a, b| {
+            a.pos
+                .x
+                .total_cmp(&b.pos.x)
+                .then(a.pos.y.total_cmp(&b.pos.y))
+                .then(a.pos.z.total_cmp(&b.pos.z))
         });
+        let single = fixtures.len();
+        // (v378) Des blocs lumineux qui se touchent : une seule lumière.
+        let touching = merge_touching(world, &fixtures);
+        // (v378) Les endroits pleins de lumières : leurs cubes réunis.
+        // (Chaque lumière avec les blocs lumineux qu'elle réunit déjà.)
+        let mut cells: HashMap<[i32; 3], Vec<usize>> = HashMap::new();
+        for (i, (f, _)) in touching.iter().enumerate() {
+            cells.entry(merge_cell_of(f.pos)).or_default().push(i);
+        }
+        let mut groups: Vec<(AutoLight, Vec<AutoLight>, bool)> = Vec::with_capacity(touching.len());
+        for (cell, members) in &cells {
+            let mut around = 0;
+            for dz in -1..=1 {
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        let k = [cell[0] + dx, cell[1] + dy, cell[2] + dz];
+                        // (Comptées en blocs lumineux, pas en lumières déjà réunies.)
+                        around += cells
+                            .get(&k)
+                            .map_or(0, |v| v.iter().map(|&i| touching[i].1.len()).sum());
+                    }
+                }
+            }
+            if around < MERGE_DENSE || members.len() < 2 {
+                let crowded = around >= MERGE_DENSE;
+                groups.extend(members.iter().map(|&i| (touching[i].0, touching[i].1.clone(), crowded)));
+                continue;
+            }
+            let own = members;
+            let lights: Vec<AutoLight> = own.iter().map(|&i| touching[i].0).collect();
+            let members = &lights;
+            let sig = members_sig(members);
+            // Chaque cube revérifie ses murs à son tour, pas tous à la même recherche.
+            let turn = MERGE_REFRESH + (cell[0] ^ cell[1] ^ cell[2]).rem_euclid(16) as u32;
+            let scans = self.scans;
+            let fresh = self
+                .cells
+                .get(cell)
+                .is_some_and(|c| c.sig == sig && scans.wrapping_sub(c.at) < turn);
+            if !fresh {
+                // Les blocs lumineux de chacune : ceux des lumières qu'elle réunit.
+                let out = merge_cell(world, members)
+                    .into_iter()
+                    .map(|(l, m)| {
+                        let blocks = m
+                            .iter()
+                            .flat_map(|x| {
+                                own.iter()
+                                    .find(|&&i| touching[i].0 == *x)
+                                    .map_or_else(|| vec![*x], |&i| touching[i].1.clone())
+                            })
+                            .collect();
+                        (l, blocks)
+                    })
+                    .collect();
+                self.cells.insert(
+                    *cell,
+                    MergedCell {
+                        sig,
+                        at: scans,
+                        seen: scans,
+                        out,
+                    },
+                );
+            }
+            if let Some(c) = self.cells.get_mut(cell) {
+                c.seen = scans;
+                groups.extend(c.out.iter().map(|(l, m)| (*l, m.clone(), true)));
+            }
+        }
+        let scans = self.scans;
+        self.cells.retain(|_, c| c.seen == scans);
+        groups.sort_by(|a, b| {
+            a.0.pos
+                .distance_squared(cam)
+                .total_cmp(&b.0.pos.distance_squared(cam))
+                .then(a.0.pos.x.total_cmp(&b.0.pos.x))
+                .then(a.0.pos.y.total_cmp(&b.0.pos.y))
+                .then(a.0.pos.z.total_cmp(&b.0.pos.z))
+        });
+        let mut out = AutoScan {
+            found,
+            single,
+            ..Default::default()
+        };
+        for (light, members, crowded) in groups {
+            let k = out.lights.len();
+            out.crowded.push(crowded);
+            out.glows.extend(members.iter().map(|m| Glow {
+                pos: m.pos,
+                rgb: m.rgb,
+                strength: m.strength,
+                light: k,
+            }));
+            out.lights.push(light);
+        }
+        out
     }
-    out.sort_by(|a, b| {
-        a.pos
-            .distance_squared(cam)
-            .total_cmp(&b.pos.distance_squared(cam))
-    });
-    (out, found)
 }
 
 impl LightSettings {
@@ -1005,6 +1461,14 @@ pub fn held_torch(pos: Vec3, rgb: [u8; 3], s: &LightSettings) -> DynLight {
     }
 }
 
+/// (v378) Ce qu'il reste de la sphère où la lumière des blocs laisse la place aux lumières du
+/// jeu (`Lights::torch_swap`), selon la part `crowded` de ces lumières qui sont dans un endroit
+/// plein de lumières : toute jusqu'à un cinquième, plus rien à partir de trois cinquièmes.
+fn swap_scale_for(crowded: f32) -> f32 {
+    let t = ((crowded - 0.2) / 0.4).clamp(0.0, 1.0);
+    1.0 - t * t * (3.0 - 2.0 * t)
+}
+
 /// Identifiant de la lumière de la torche tenue (à part des lumières posées et
 /// automatiques, et de la lampe torche).
 const HELD_TORCH_ID: u64 = 0x7f1a_5410_0000_0002;
@@ -1033,6 +1497,15 @@ pub struct Lights {
     /// Lumières automatiques trouvées à la dernière recherche, et combien de blocs.
     auto: Vec<AutoLight>,
     pub auto_found: usize,
+    /// (v378) Les blocs lumineux de ces lumières (leurs boules de lumière), et ce que la
+    /// recherche garde d'une fois à l'autre.
+    auto_glows: Vec<Glow>,
+    scanner: AutoScanner,
+    /// (v378) Part des lumières du jeu allumées qui sont dans un endroit plein de lumières
+    /// (0 … 1), et ce qu'il reste alors de la sphère où la lumière des blocs laisse la place
+    /// (1 : toute ; 0 : rien, la lumière des blocs reste partout ; voir `torch_swap`).
+    auto_crowded: f32,
+    swap_scale: f32,
     auto_timer: f32,
     /// (v201) Où la dernière recherche a été faite (caméra), si elle l'a été.
     auto_center: Option<Vec3>,
@@ -1094,6 +1567,10 @@ impl Lights {
             save_in: 0.0,
             auto: Vec::new(),
             auto_found: 0,
+            auto_glows: Vec::new(),
+            scanner: AutoScanner::default(),
+            auto_crowded: 0.0,
+            swap_scale: 1.0,
             auto_timer: 0.0,
             auto_center: None,
             point_torches: false,
@@ -1222,24 +1699,45 @@ impl Lights {
             self.auto_timer -= dt;
             if self.auto_timer <= 0.0 {
                 self.auto_timer = 0.25;
-                let (v, found) = scan_auto(
+                let scan = self.scanner.scan(
                     world,
                     cam,
                     self.settings.auto_radius as f32,
                     self.settings.auto_culling,
                 );
-                self.auto = v;
-                self.auto_found = found;
+                self.auto = scan.lights;
+                self.auto_glows = scan.glows;
+                self.auto_found = scan.found;
                 self.auto_center = Some(cam);
+                let on = self.auto_active();
+                self.auto_crowded = if on == 0 {
+                    0.0
+                } else {
+                    scan.crowded.iter().take(on).filter(|c| **c).count() as f32 / on as f32
+                };
                 // (v375) Dans le journal : les blocs lumineux trouvés autour de soi, les
                 // lumières qu'ils donnent (un amas : une seule) et celles qui ont leur lumière
-                // ponctuelle (la place manque pour les autres : voir `point_cap`).
-                minelib_render::perf::gauge("blocs lumineux trouvés", found as f32);
+                // ponctuelle (la place manque pour les autres : voir `point_cap`). (v378) Et
+                // ce qu'il y en avait avant de réunir celles des endroits qui en sont pleins.
+                minelib_render::perf::gauge("blocs lumineux trouvés", scan.found as f32);
+                minelib_render::perf::gauge("lumières du jeu avant de les réunir", scan.single as f32);
                 minelib_render::perf::gauge("lumières du jeu", self.auto.len() as f32);
                 minelib_render::perf::gauge("lumières du jeu allumées", self.auto_active() as f32);
+                minelib_render::perf::gauge(
+                    "lumières du jeu : rayon où la lumière des blocs laisse la place",
+                    self.torch_swap().map_or(0.0, |s| s.1),
+                );
             }
+            // (v378) Dans un endroit plein de lumières, la lumière des blocs reste : la sphère
+            // où elle laisse la place se referme (en deux secondes, pas d'un coup).
+            let want = swap_scale_for(self.auto_crowded);
+            let step = (dt * 0.5).max(0.0);
+            self.swap_scale += (want - self.swap_scale).clamp(-step, step);
         } else if self.auto_center.is_some() || !self.auto.is_empty() {
             self.auto.clear();
+            self.auto_glows.clear();
+            self.auto_crowded = 0.0;
+            self.swap_scale = 1.0;
             self.auto_found = 0;
             self.auto_center = None;
             self.auto_timer = 0.0;
@@ -1256,9 +1754,9 @@ impl Lights {
     /// (six cases chacune : les murs arrêtent leur lumière, comme celle des blocs), avec la
     /// place que prennent les lumières posées et une lampe ou une torche tenue.
     fn point_cap(&self) -> usize {
-        let table = minelib_render::SHADOW_QUALITY;
-        let q = (self.settings.render.shadow_quality as usize).min(table.len() - 1);
-        let (atlas, tile) = table[q];
+        // (v378) Avec les cases que l'atlas a quand il en faut beaucoup (`shadow_layout`) :
+        // 1024 à toutes les qualités, 169 lumières.
+        let (atlas, tile) = minelib_render::shadow_layout(self.settings.render.shadow_quality, true);
         let per = (atlas / tile.max(1)) as usize;
         let placed: usize = self
             .loaded()
@@ -1278,6 +1776,15 @@ impl Lights {
     /// (v201) Torches en lumières ponctuelles : centre et rayon de la sphère où chaque bloc
     /// lumineux a sa lumière (la lumière des blocs y laisse la place) : celle de la
     /// recherche, ou jusqu'à la dernière lumière gardée quand il y en a plus que de place.
+    ///
+    /// (v378) Dans un endroit plein de lumières (une carte éclairée partout, comme Nuke), la
+    /// lumière des blocs reste : c'est elle qui éclaire les plafonds et tout ce que les
+    /// lumières ne voient pas en face ; sans elle, la pièce est plus sombre qu'avant (plafond
+    /// d'un couloir de Nuke : 106 sur 255 avec elle, 32 sans). Jusqu'à la v377 elle y restait
+    /// déjà, faute de place : seules les 41 lumières les plus proches avaient la leur, à 10
+    /// blocs, et la sphère s'arrêtait là. La sphère se referme donc selon la part des lumières
+    /// allumées qui sont dans un tel endroit (`swap_scale_for`) ; ailleurs (quelques torches),
+    /// rien ne change.
     pub fn torch_swap(&self) -> Option<(Vec3, f32)> {
         let center = self.auto_center.filter(|_| self.point_torches)?;
         let n = self.auto_active();
@@ -1287,7 +1794,8 @@ impl Lights {
         } else {
             self.settings.auto_radius as f32
         };
-        (radius > 0.0).then_some((center, radius))
+        // (Jamais tout à fait fermée : les lumières du jeu sont là, la torche tenue aussi.)
+        (radius > 0.0).then_some((center, (radius * self.swap_scale).max(0.01)))
     }
 
     /// Nombre de lumières automatiques actives.
@@ -1307,6 +1815,11 @@ impl Lights {
     /// (v251) Boules de lumière des lumières chargées et allumées qui en ont une (`ball`).
     /// (v365) Des projecteurs aussi (avant : des lumières ponctuelles seulement).
     pub fn balls(&self) -> Vec<Ball> {
+        let auto = if self.auto_on() && self.settings.auto_ball > 0.0 {
+            self.auto_active()
+        } else {
+            0
+        };
         self.loaded()
             .map(|i| &self.scene[i])
             .filter(|l| l.on && l.ball > 0.0)
@@ -1319,14 +1832,11 @@ impl Lights {
             })
             // (v365) Celles des lumières du jeu (torches, blocs lumineux) : la même boule pour
             // toutes (onglet Auto), de la couleur de chacune.
+            // (v378) Une par bloc lumineux, aussi quand une lumière en réunit plusieurs.
             .chain(
-                self.auto
+                self.auto_glows
                     .iter()
-                    .take(if self.auto_on() && self.settings.auto_ball > 0.0 {
-                        self.auto_active()
-                    } else {
-                        0
-                    })
+                    .filter(|g| g.light < auto)
                     .map(|a| Ball {
                         at: a.pos.to_array(),
                         radius: self.settings.auto_ball,
@@ -1368,6 +1878,9 @@ impl Lights {
                     // (Sa place telle quelle : celle du modèle passe par la double précision.)
                     pos: a.pos.to_array(),
                     inside_block: a.inside,
+                    // (v378) Avec les torches ponctuelles (les murs arrêtent leur lumière) :
+                    // allumée avec sa carte d'ombre, pas avant.
+                    wait_for_map: self.point_torches,
                     ..l.to_dyn()
                 });
             }
@@ -1650,7 +2163,9 @@ mod tests {
         assert!(v[0].inside);
         let (all, _) = scan_auto(&w, cam, 40.0, false);
         assert_eq!(all.len(), 2, "sans tri, tous");
-        // Un amas de 8 blocs dans un même cube de 4 : une seule lumière, au milieu.
+        // Un amas de 8 blocs dans un même cube de 4 : une seule lumière. (v378) Dans celui de
+        // ses blocs qui est le plus près de son milieu (le premier, à égalité) : à leur milieu
+        // (5, y + 1, 5), elle était dans un de ses blocs, qui l'arrêtait tout entière.
         let mut w2 = World::new(0);
         w2.ensure_chunk(ChunkPos { x: 0, z: 0 });
         for x in 4..6 {
@@ -1663,8 +2178,268 @@ mod tests {
         let (m, found) = scan_auto(&w2, Vec3::new(8.0, y as f32, 8.0), 40.0, false);
         assert_eq!(found, 8);
         assert_eq!(m.len(), 1);
-        assert!(m[0].pos.distance(Vec3::new(5.0, y as f32 + 1.0, 5.0)) < 1e-4);
-        assert!(m[0].radius > 12.0 && !m[0].inside);
+        assert!(m[0].pos.distance(Vec3::new(4.5, y as f32 + 0.5, 4.5)) < 1e-4);
+        assert!(m[0].radius > 12.0 && m[0].inside);
+        assert_eq!(w2.get(4, y, 4), glow, "dans un de ses blocs");
+    }
+
+    /// Un monde vide autour de l'origine, pour les essais des lumières réunies.
+    fn crowd_world() -> World {
+        use minelib_world::ChunkPos;
+        let mut w = World::new(0);
+        for cz in -1..=2 {
+            for cx in -1..=2 {
+                w.ensure_chunk(ChunkPos { x: cx, z: cz });
+            }
+        }
+        // (De l'air partout où l'essai pose ses blocs.)
+        for x in -8..40 {
+            for z in -8..40 {
+                for y in 196..216 {
+                    w.set(x, y, z, minelib_world::BlockId::AIR);
+                }
+            }
+        }
+        w
+    }
+
+    /// (v378) « Les lumières ponctuelles, je veux qu'elles chargent de plus loin : je rentre
+    /// dans une pièce, elle n'est pas totalement éclairée » ; « 200 FPS avec les lumières
+    /// ponctuelles ». Dans un endroit plein de lumières (Nuke : 60 à moins de 12 blocs), celles
+    /// d'un même cube de 8 blocs qui éclairent le même endroit sont réunies en une seule, de la
+    /// somme de leurs forces ; un mur entre elles les sépare ; les cubes sont ceux du monde, pas
+    /// ceux de la caméra ; chaque bloc lumineux garde sa boule de lumière.
+    #[test]
+    fn a_place_full_of_lights_gets_one_light_for_several() {
+        let mut w = crowd_world();
+        let lamp = minelib_world::registry::registry().by_key("light:15").unwrap();
+        assert!(!lamp.def().full && lamp.def().light.is_some());
+        let y = 204;
+        // 144 lampes, une tous les 2 blocs, sur 24 blocs de côté : 16 par cube de 8.
+        for x in (0..24).step_by(2) {
+            for z in (0..24).step_by(2) {
+                w.set(x, y, z, lamp);
+            }
+        }
+        let cam = Vec3::new(12.0, y as f32, 12.0);
+        let mut scanner = AutoScanner::default();
+        let s = scanner.scan(&w, cam, 60.0, true);
+        assert_eq!((s.found, s.single), (144, 144));
+        assert_eq!(s.lights.len(), 9, "une par cube de 8 blocs");
+        assert_eq!(s.glows.len(), 144, "chaque lampe garde sa boule de lumière");
+        let one = (lamp.def().light.unwrap().iter().copied().max().unwrap() as f32) / 255.0;
+        for (k, l) in s.lights.iter().enumerate() {
+            // À la place d'une des lampes (dans sa case), de la force des 16.
+            let c = l.pos.floor().as_ivec3();
+            assert_eq!(w.get(c.x, c.y, c.z), lamp);
+            assert!(l.inside);
+            assert!((l.strength - (16.0 * one).min(MERGE_STRENGTH_MAX)).abs() < 1e-3, "{}", l.strength);
+            // Un peu plus large qu'une seule, pas beaucoup (elle est près de leur milieu).
+            assert!(l.radius > 10.0 && l.radius < 12.0, "{}", l.radius);
+            assert_eq!(s.glows.iter().filter(|g| g.light == k).count(), 16);
+            for g in s.glows.iter().filter(|g| g.light == k) {
+                assert_eq!(merge_cell_of(g.pos), merge_cell_of(l.pos));
+            }
+        }
+        // Triées de la plus proche à la plus lointaine.
+        assert!(s
+            .lights
+            .windows(2)
+            .all(|p| p[0].pos.distance(cam) <= p[1].pos.distance(cam)));
+        // Vues d'ailleurs : les mêmes lumières (rien ne change quand on se déplace).
+        let other = AutoScanner::default().scan(&w, Vec3::new(3.0, y as f32 + 4.0, 20.0), 60.0, true);
+        let key = |l: &AutoLight| (l.pos.to_array().map(f32::to_bits), l.strength.to_bits());
+        let mut a: Vec<_> = s.lights.iter().map(key).collect();
+        let mut b: Vec<_> = other.lights.iter().map(key).collect();
+        a.sort();
+        b.sort();
+        assert_eq!(a, b);
+        // Un mur plein à travers les cubes du bord (x = 3) : de chaque côté, sa lumière.
+        for z in -8..32 {
+            for yy in y - 8..y + 8 {
+                w.set(3, yy, z, minelib_world::BlockId::STONE);
+            }
+        }
+        // (Un cube déjà réuni revérifie ses murs à son tour : pas à chaque recherche.)
+        let mut last = scanner.scan(&w, cam, 60.0, true);
+        for _ in 0..MERGE_REFRESH + 16 {
+            last = scanner.scan(&w, cam, 60.0, true);
+        }
+        assert_eq!(last, AutoScanner::default().scan(&w, cam, 60.0, true));
+        assert_eq!(last.lights.len(), 12, "trois cubes coupés en deux par le mur");
+        for (k, l) in last.lights.iter().enumerate() {
+            for g in last.glows.iter().filter(|g| g.light == k) {
+                assert_eq!(g.pos.x < 3.0, l.pos.x < 3.0, "pas à travers le mur");
+            }
+        }
+        assert!(s.crowded.iter().all(|c| *c) && s.crowded.len() == 9);
+        // Peu de lumières (une pièce et ses quelques torches) : chacune la sienne, comme avant.
+        let mut few = crowd_world();
+        for (x, z) in [(1, 1), (3, 1), (1, 5), (6, 6), (2, 3)] {
+            few.set(x, y, z, lamp);
+        }
+        let s = AutoScanner::default().scan(&few, cam, 60.0, true);
+        assert_eq!((s.lights.len(), s.single, s.glows.len()), (5, 5, 5));
+        assert!(s.lights.iter().all(|l| l.radius == 10.0 && (l.strength - one).abs() < 1e-6));
+        assert!(s.crowded.iter().all(|c| !*c));
+        // Dans l'endroit plein de lumières, la lumière des blocs reste (c'est elle qui éclaire
+        // les plafonds) : la sphère où elle laisse la place se referme, en deux secondes ; avec
+        // quelques torches, elle garde toute sa taille.
+        assert_eq!((swap_scale_for(0.0), swap_scale_for(0.2), swap_scale_for(0.6), swap_scale_for(1.0)), (1.0, 1.0, 0.0, 0.0));
+        assert!((swap_scale_for(0.4) - 0.5).abs() < 1e-6);
+        let root = std::env::temp_dir().join(format!("minelib-pleines-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut l = Lights::load(&root, &root);
+        l.point_torches = true;
+        l.update(0.1, &w, cam, true);
+        assert_eq!(l.auto_crowded, 1.0);
+        let (_, r0) = l.torch_swap().unwrap();
+        assert!(r0 > 40.0, "pas d'un coup : {r0}");
+        for _ in 0..25 {
+            l.update(0.1, &w, cam, true);
+        }
+        let (_, r) = l.torch_swap().unwrap();
+        assert!(r <= 0.011 && r > 0.0, "{r}");
+        assert_eq!(l.frame_lights().len(), 12, "les lumières, elles, sont toutes là");
+        let mut l = Lights::load(&root, &root);
+        l.point_torches = true;
+        for _ in 0..25 {
+            l.update(0.1, &few, cam, true);
+        }
+        assert_eq!(l.torch_swap().unwrap().1, l.settings.auto_radius as f32);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// (v378) Des blocs lumineux qui se touchent (deux bougies sur des blocs voisins, une
+    /// rangée de lampes collées) : une seule lumière, de la somme de leurs forces ; chacun
+    /// garde sa boule de lumière. Avant : autant de lumières au même endroit, toutes calculées
+    /// à chaque pixel qu'elles éclairent (Nuke : 234 des 648 lumières du site A en avaient une
+    /// autre à moins d'un bloc et demi).
+    #[test]
+    fn luminous_blocks_that_touch_make_one_light() {
+        let mut w = crowd_world();
+        let lamp = minelib_world::registry::registry().by_key("light:15").unwrap();
+        let one = (lamp.def().light.unwrap().iter().copied().max().unwrap() as f32) / 255.0;
+        let y = 204;
+        // Voisines par une face ; par une arête ; à deux blocs (elles ne se touchent pas) ;
+        // par une arête, un bloc plein de chaque côté (rien ne passe de l'une à l'autre).
+        for (x, z) in [(2, 2), (3, 2), (10, 10), (11, 11), (20, 2), (22, 2), (30, 30), (31, 31)] {
+            w.set(x, y, z, lamp);
+        }
+        w.set(31, y, 30, minelib_world::BlockId::STONE);
+        w.set(30, y, 31, minelib_world::BlockId::STONE);
+        // Une rangée de six lampes collées : une lumière pour trois.
+        for x in 0..6 {
+            w.set(x, y, 20, lamp);
+        }
+        let cam = Vec3::new(12.0, y as f32, 12.0);
+        let s = AutoScanner::default().scan(&w, cam, 60.0, true);
+        assert_eq!((s.found, s.single, s.glows.len()), (14, 14, 14));
+        assert_eq!(s.lights.len(), 8, "{:?}", s.lights);
+        assert!(s.crowded.iter().all(|c| !*c));
+        let at = |x: f32, z: f32| {
+            let p = Vec3::new(x, y as f32 + 0.5, z);
+            let k = s.lights.iter().position(|l| l.pos.distance(p) < 1e-4);
+            k.map(|k| (s.lights[k], s.glows.iter().filter(|g| g.light == k).count()))
+        };
+        let (pair, n) = at(2.5, 2.5).expect("à la place d'une des deux");
+        assert_eq!(n, 2);
+        assert!((pair.strength - 2.0 * one).abs() < 1e-6 && (pair.radius - 10.25).abs() < 1e-4);
+        assert!(at(3.5, 2.5).is_none());
+        assert_eq!(at(10.5, 10.5).map(|v| v.1), Some(2));
+        assert!(at(11.5, 11.5).is_none());
+        for (x, z) in [(20.5, 2.5), (22.5, 2.5), (30.5, 30.5), (31.5, 31.5)] {
+            let (l, n) = at(x, z).expect("chacune la sienne");
+            assert_eq!((n, l.radius), (1, 10.0));
+            assert!((l.strength - one).abs() < 1e-6);
+        }
+        // La rangée : deux lumières, au milieu de chaque moitié.
+        for x in [1.5, 4.5] {
+            let (l, n) = at(x, 20.5).expect("au milieu de ses trois lampes");
+            assert_eq!(n, 3);
+            assert!((l.strength - 3.0 * one).abs() < 1e-6 && l.inside);
+        }
+        assert!(TOUCH < 2.0 && TOUCH_SPAN >= 2.0);
+    }
+
+    /// (v378) Deux lumières ne sont réunies que si elles éclairent le même endroit : celle de
+    /// la pièce d'à côté, vue par une porte d'un bloc, garde la sienne.
+    #[test]
+    fn a_light_seen_through_a_door_keeps_its_own() {
+        let mut w = crowd_world();
+        let y = 204;
+        let at = |x: f32| AutoLight {
+            pos: Vec3::new(x, y as f32 + 0.5, 4.5),
+            rgb: [255; 3],
+            strength: 1.0,
+            radius: 10.0,
+            inside: false,
+        };
+        let (a, b) = (at(1.5), at(6.5));
+        assert!(clear_path(&w, a.pos, b.pos) && same_space(&w, &a, &b), "rien entre elles");
+        // Un mur entre elles, percé d'une porte d'un bloc sur leur ligne.
+        for z in -4..12 {
+            for yy in y - 4..y + 5 {
+                w.set(4, yy, z, minelib_world::BlockId::STONE);
+            }
+        }
+        assert!(!clear_path(&w, a.pos, b.pos) && !same_space(&w, &a, &b), "le mur");
+        w.set(4, y, 4, minelib_world::BlockId::AIR);
+        assert!(clear_path(&w, a.pos, b.pos), "par la porte");
+        assert!(!same_space(&w, &a, &b), "mais pas la pièce autour");
+        // Un plafond de dalles ou de trappes sépare deux étages (Nuke : une lumière de l'étage
+        // du dessus prenait celles de la pièce du dessous, qui restait dans le noir) ; une
+        // clôture ou une lanterne, non.
+        let reg = minelib_world::registry::registry();
+        let stops = |key: &str| stops_light(reg.by_key(key).unwrap_or_else(|| panic!("{key}")).def());
+        for key in ["stone", "slab:planks_oak:top", "slab:planks_oak:bottom", "leaves_oak"] {
+            assert!(stops(key), "{key}");
+        }
+        for key in ["air", "glass", "light:15", "soul_lantern:hanging", "torch", "glow_lichen:0"] {
+            assert!(!stops(key), "{key}");
+        }
+        use minelib_world::registry::Shape;
+        for d in &reg.defs {
+            match d.shape {
+                Shape::Stairs { .. } | Shape::Panel { .. } if !d.translucent && d.solid => {
+                    assert!(stops_light(d), "{}", d.key)
+                }
+                Shape::Post(_) | Shape::Cross | Shape::Torch | Shape::Invisible | Shape::Air => {
+                    assert!(!stops_light(d), "{}", d.key)
+                }
+                _ => {}
+            }
+        }
+        let (low, high) = (at(1.5), AutoLight { pos: Vec3::new(1.5, y as f32 + 2.5, 4.5), ..at(1.5) });
+        let mut floors = crowd_world();
+        assert!(same_space(&floors, &low, &high));
+        let slab = reg.by_key("slab:planks_oak:top").unwrap();
+        for x in -4..8 {
+            for z in -4..12 {
+                floors.set(x, y + 1, z, slab);
+            }
+        }
+        assert!(!clear_path(&floors, low.pos, high.pos) && !same_space(&floors, &low, &high));
+        // Le verre n'arrête pas la lumière.
+        let glass = minelib_world::registry::registry().by_key("glass").unwrap();
+        assert!(!glass.def().full);
+        for z in -4..12 {
+            for yy in y - 4..y + 5 {
+                w.set(4, yy, z, glass);
+            }
+        }
+        assert!(same_space(&w, &a, &b), "une vitre");
+        // Plusieurs lumières en une : leurs couleurs mêlées selon leur force.
+        let red = AutoLight { rgb: [255, 0, 0], ..a };
+        let blue = AutoLight { rgb: [0, 0, 255], strength: 0.5, ..b };
+        let f = fuse(&[red, blue]);
+        assert_eq!((f.pos, f.inside), (red.pos, red.inside));
+        assert_eq!((f.rgb[0], f.rgb[1]), (255, 0));
+        assert!(f.rgb[2] > 150 && f.rgb[2] < 220, "{:?}", f.rgb);
+        assert!((f.strength - 1.5).abs() < 1e-6 && (f.radius - 11.25).abs() < 1e-4);
+        assert_eq!(fuse(&[red]), red);
+        let many = vec![a; 40];
+        assert_eq!(fuse(&many).strength, MERGE_STRENGTH_MAX);
     }
 
     /// (v201) Torches en lumières ponctuelles (réglage vidéo) : les lumières automatiques
@@ -1706,9 +2481,16 @@ mod tests {
         assert_eq!(l.frame_lights().len(), 23);
         let (c, r) = l.torch_swap().unwrap();
         assert!(c.distance(cam) < 1e-4 && r == l.settings.auto_radius as f32);
-        // Qualité Ultra : 64 cases, 9 lumières ; la lumière des blocs revient après la
-        // dernière (à 16 blocs).
+        // Qualité Ultra : 64 cases seulement. (v378) L'atlas en a 1024 quand il en faut plus
+        // (`shadow_layout`) : les 23 encore, toutes allumées avec leur carte d'ombre
+        // seulement.
         l.settings.render.shadow_quality = 3;
+        assert_eq!(l.frame_lights().len(), 23);
+        assert!(l.frame_lights().iter().all(|d| d.wait_for_map));
+        assert_eq!(l.point_cap(), (32 * 32 - 6) / 6);
+        // Pas plus que le réglage : 9 lumières ; la lumière des blocs revient après la
+        // dernière (à 16 blocs).
+        l.settings.auto_max = 9;
         assert_eq!(l.frame_lights().len(), 9);
         let (_, r) = l.torch_swap().unwrap();
         assert!((r - 16.0).abs() < 1e-4, "{r}");
