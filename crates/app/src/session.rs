@@ -1218,9 +1218,13 @@ pub struct Session {
     walk_amp: f32,
     /// (v303) Le reste de l'allure de notre modèle (`player_model::Pose`) : en l'air,
     /// direction du déplacement par rapport au regard, course ; et accroupi en vol qui
-    /// descend (0 … 1).
+    /// descend (0 … 1). (v393) Accroupi en vol : tant qu'*Accroupi* est tenue
+    /// (`next_fly_crouch`).
     anim: (f32, f32, f32),
     fly_crouch: f32,
+    /// (v393) *Accroupi* tenue pour se déplacer à cette image (pas en mode FPS, ni l'inventaire
+    /// ou le tchat ouvert).
+    fly_sneak: bool,
     /// (v359) Depuis quand le joueur n'a plus de sol sous les pieds (secondes).
     off_ground_s: f32,
     /// (v359) La distance de la caméra F5 (adoucie quand elle repart).
@@ -1762,6 +1766,7 @@ impl Session {
             walk_amp: 0.0,
             anim: (0.0, 0.0, 0.0),
             fly_crouch: 0.0,
+            fly_sneak: false,
             off_ground_s: 0.0,
             f5_dist: THIRD_PERSON_DIST,
             opened: HashMap::new(),
@@ -3059,6 +3064,7 @@ impl Session {
             if self.inventory.open || typing || editing {
                 m = MoveInput::default();
             }
+            self.fly_sneak = m.sneak && !fps_mode;
             // Diagnostic : le joueur avance encore alors qu'aucune touche de déplacement
             // n'est tenue (au sol, hors eau et échelle) : noté une fois au journal, avec
             // tout ce qui peut l'expliquer.
@@ -3654,9 +3660,10 @@ impl Session {
             self.walk_amp += (target - self.walk_amp) * (dt * 10.0).min(1.0);
             // (v303) Le reste de l'allure de notre modèle : le saut, la direction du
             // déplacement par rapport au regard, la course ; « et qu'on se sneak quand on
-            // descend en vol » : en vol, tant qu'on descend, il se met accroupi (notre boîte ne
-            // bouge pas ; (v359) la caméra à la première personne suit sa tête,
-            // `first_person_eye`).
+            // descend en vol » : en vol, (v393) tant qu'*Accroupi* est tenue (même immobile,
+            // avec Saut), il se met accroupi (notre boîte ne bouge pas ; (v359) la caméra à la
+            // première personne suit sa tête, `first_person_eye` ; (v393) en F5 aussi,
+            // `model_eye`).
             // (v359) « Mon personnage a des vibrations en F5 » : posé sur une dalle, un tapis,
             // une marche, le sol peut manquer un pas sur deux ; l'allure en l'air ne vient
             // qu'après `AIR_GRACE_S` sans sol (ou tout de suite en montant : un saut).
@@ -3679,9 +3686,12 @@ impl Session {
                 }
                 let run = crate::player_model::run_of(flat.length());
                 self.anim.2 += (run - self.anim.2) * (dt * 8.0).min(1.0);
-                let sinking = p.flying && !p.noclip && p.vel.y < -0.5;
-                let step = if sinking { dt / FLY_CROUCH_S } else { -dt / FLY_CROUCH_S };
-                self.fly_crouch = (self.fly_crouch + step).clamp(0.0, 1.0);
+                self.fly_crouch = next_fly_crouch(
+                    self.fly_crouch,
+                    p.flying && !p.noclip,
+                    self.fly_sneak,
+                    dt,
+                );
                 if let Some(fixed) = test_gait() {
                     self.anim = fixed;
                 }
@@ -7772,6 +7782,19 @@ impl Session {
         self.player.crouch.max(self.fly_crouch)
     }
 
+    /// (v393) Les yeux tels que les montre notre modèle : accroupi en vol (`fly_crouch`), ils
+    /// descendent avec sa tête, comme accroupi au sol (`player.eye()` ne connaît que
+    /// l'accroupi du joueur).
+    fn model_eye(&self) -> Vec3 {
+        let more = self.pose_crouch() - self.player.crouch;
+        let eye = self.player.eye();
+        if more > 0.0 {
+            eye - Vec3::Y * crate::player::CROUCH_DROP * more
+        } else {
+            eye
+        }
+    }
+
     fn body_pose(&self) -> crate::player_model::Pose {
         let (walk, swing) = self.stride();
         crate::player_model::Pose {
@@ -8066,7 +8089,7 @@ impl Session {
         let back = if self.perspective == 2 { look } else { -look };
         minelib_world::raycast::raycast_solid(
             &self.world,
-            self.player.eye().into(),
+            self.model_eye().into(),
             back.into(),
             THIRD_PERSON_DIST,
         )
@@ -8102,7 +8125,9 @@ impl Session {
             }
             (eye, self.view_with_punch(), self.player.look_dir())
         } else {
-            let eye = self.player.eye();
+            // (v393) Les yeux du modèle : accroupi en vol, la caméra descend avec sa tête, comme
+            // accroupi au sol (avant : elle descendait d'un coup en touchant le sol).
+            let eye = self.model_eye();
             let look = self.player.look_dir();
             // (v305) « Je dois pouvoir descendre ma caméra jusqu'au sol en F5 » : plus de limite
             // (la v295 la gardait à 55° au plus sous les yeux). Ce que l'écran coupe alors du
@@ -16665,6 +16690,24 @@ pub fn stride_rate(speed: f32) -> f32 {
 /// (v303) En vol, le temps (s) de se mettre accroupi quand on descend, et d'en revenir.
 const FLY_CROUCH_S: f32 = 0.15;
 
+/// (v393) L'accroupi de notre modèle en vol (`fly_crouch`) après `dt` : il va vers 1 en
+/// `FLY_CROUCH_S` tant qu'*Accroupi* est tenue en vol, vers 0 sinon.
+///
+/// « Sneak et jump en fly, je devrais être immobile comme là, mais bien en sneak » ; « quand je
+/// finis par toucher le sol en fly sneak, je dois rester en sneak, pas à moitié me desneak »
+/// (Viendax, 29 novembre). Avant (v303), c'était tant qu'on descendait (vitesse vers le bas) :
+/// avec Saut en plus, immobile, le modèle restait debout ; et en touchant le sol, cet accroupi
+/// s'en allait (plus de descente) pendant que celui du joueur posé arrivait
+/// (`player::Player::crouch`, v309) : entre les deux, le modèle se relevait à moitié.
+fn next_fly_crouch(now: f32, flying: bool, sneak: bool, dt: f32) -> f32 {
+    let step = if flying && sneak {
+        dt / FLY_CROUCH_S
+    } else {
+        -dt / FLY_CROUCH_S
+    };
+    (now + step).clamp(0.0, 1.0)
+}
+
 /// (v247) Vitesse (blocs/s) au-delà de laquelle la cadence ne monte plus : la marche.
 const STRIDE_TOP: f32 = 4.4;
 
@@ -18953,4 +18996,76 @@ pub fn covered_above(world: &World, e: Vec3) -> bool {
         );
         (from..c.top()).any(|y| c.get(lx, y, lz).is_solid())
     })
+}
+
+#[cfg(test)]
+mod fly_crouch_tests {
+    use super::*;
+    use crate::player::{MoveInput, Player};
+
+    /// (v393) « Sneak et jump en fly, je devrais être immobile comme là, mais bien en sneak » ;
+    /// « quand je finis par toucher le sol en fly sneak, je dois rester en sneak, pas à moitié
+    /// me desneak en touchant le sol » (Viendax, 29 novembre). Le vol (`player.rs`) et
+    /// l'accroupi de notre modèle (`pose_crouch` : le plus grand de celui du joueur et de
+    /// `next_fly_crouch`), pas de jeu après pas de jeu.
+    #[test]
+    fn sneaking_in_flight_crouches_and_stays_crouched_on_landing() {
+        let mut w = World::new(0);
+        w.insert_empty(ChunkPos { x: 0, z: 0 });
+        for z in 0..16 {
+            for x in 0..16 {
+                w.set(x, 10, z, BlockId::STONE);
+            }
+        }
+        let mut p = Player::new(Vec3::new(8.5, 16.0, 8.5));
+        p.flying = true;
+        let mut fly = 0.0f32;
+        let step = |p: &mut Player, fly: &mut f32, m: &MoveInput| {
+            p.update(&w, m, SIM_TICK);
+            *fly = next_fly_crouch(*fly, p.flying && !p.noclip, m.sneak, SIM_TICK);
+            p.crouch.max(*fly)
+        };
+        let second = (1.0 / SIM_TICK) as usize;
+        // Accroupi et Saut tenues : immobile, mais accroupi (le modèle ; la boîte ne bouge pas
+        // en l'air).
+        let both = MoveInput {
+            sneak: true,
+            jump: true,
+            up: 0.0,
+            ..Default::default()
+        };
+        let y0 = p.pos.y;
+        let mut pose = 0.0;
+        for _ in 0..second / 2 {
+            pose = step(&mut p, &mut fly, &both);
+        }
+        assert!((p.pos.y - y0).abs() < 1e-4, "immobile : {y0} → {}", p.pos.y);
+        assert!(pose > 0.999, "accroupi : {pose}");
+        assert!(p.crouch < 0.01, "la boîte en l'air : {}", p.crouch);
+        // Accroupi seule : on descend accroupi jusqu'au sol, et l'on y reste accroupi ; le
+        // modèle ne se relève pas, même un instant, en le touchant.
+        let down = MoveInput {
+            sneak: true,
+            up: -1.0,
+            ..Default::default()
+        };
+        let mut lowest = 1.0f32;
+        let mut landed = false;
+        for _ in 0..second * 4 {
+            lowest = lowest.min(step(&mut p, &mut fly, &down));
+            landed |= p.on_ground;
+        }
+        assert!(landed && (p.pos.y - 11.0).abs() < 1e-3, "posé : {}", p.pos.y);
+        assert!(lowest > 0.999, "relevé à moitié en touchant le sol : {lowest}");
+        assert!(p.crouch > 0.99 && p.flying, "accroupi au sol, toujours en vol");
+        // Lâchée : on se relève.
+        let mut pose = 1.0;
+        for _ in 0..second / 2 {
+            pose = step(&mut p, &mut fly, &MoveInput::default());
+        }
+        assert!(pose < 0.01, "relevé : {pose}");
+        // Sans Accroupi en vol, ou à pied (l'accroupi du joueur suffit) : rien.
+        assert_eq!(next_fly_crouch(0.0, true, false, 0.5), 0.0);
+        assert_eq!(next_fly_crouch(0.0, false, true, 0.5), 0.0);
+    }
 }
