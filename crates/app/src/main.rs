@@ -7200,6 +7200,15 @@ fn main() -> anyhow::Result<()> {
     if let Some(code) = parental::aide(&std::env::args().collect::<Vec<_>>()) {
         std::process::exit(code);
     }
+    // (v398) L'essai réel du plein écran des écrans (voir `screen::essai_plein_ecran`).
+    {
+        let args: Vec<String> = std::env::args().collect();
+        if args.get(1).is_some_and(|a| a == "--essai-plein-ecran") {
+            // Big Buck Bunny (Blender), assez longue pour tous les essais.
+            let video = args.get(2).filter(|v| crate::watch::valid_id(v)).map_or("aqz-KE-bpKQ", |v| v.as_str());
+            std::process::exit(screen::essai_plein_ecran(video));
+        }
+    }
     // Version annoncée au relais (parties FPS entre jeux de la même version).
     minelib_net::client::GAME_VERSION.store(update::VERSION, std::sync::atomic::Ordering::Relaxed);
     // Essais : MINELIB_FUSION=0, pas de fusion des faces voisines (voir `mesh::merge_flat_faces`).

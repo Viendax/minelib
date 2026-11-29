@@ -105,6 +105,9 @@ pub enum Cmd {
     /// (v397) Un double clic de la souris au milieu du lecteur de la page (`scripts::LECTEUR_JS`),
     /// comme le joueur : le plein écran de YouTube.
     Double(u32),
+    /// (v400) `recapture <id>` : la capture de l'onglet est recréée (sa vidéo joue, mais il
+    /// n'en vient plus d'image).
+    Recapture(u32),
     Eval(u32, String),
     Fps(u32, i32),
     Cote(u32, i32, i32),
@@ -143,6 +146,7 @@ pub fn parse_cmd(line: &str) -> Option<Cmd> {
         "blur" => Cmd::Blur(id),
         "focus" => Cmd::Focus(id),
         "double" => Cmd::Double(id),
+        "recapture" => Cmd::Recapture(id),
         "eval" => Cmd::Eval(id, rest.to_string()),
         "fps" => Cmd::Fps(id, num()?),
         "cote" => Cmd::Cote(id, num()?, num()?),
@@ -451,6 +455,7 @@ mod tests {
         assert_eq!(parse_cmd("focus 9"), Some(Cmd::Focus(9)));
         // (v397) Le double clic sur le lecteur.
         assert_eq!(parse_cmd("double 9"), Some(Cmd::Double(9)));
+        assert_eq!(parse_cmd("recapture 4"), Some(Cmd::Recapture(4)));
         assert_eq!(
             parse_cmd("open 7 https://www.youtube.com/watch?v=x"),
             Some(Cmd::Open(7, "https://www.youtube.com/watch?v=x".into()))

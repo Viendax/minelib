@@ -394,6 +394,67 @@ fn video_youtube_du_site(url: &str) -> Option<String> {
 /// états de la page ne vont pas à regarder ensemble (pas de pause ni de reprise données aux
 /// autres), et le secours relance la vidéo si elle est restée en pause.
 const PLEIN_ESSAIS: u8 = 3;
+/// (v400) Une vidéo qui joue sans qu'aucune image en vienne depuis tant de secondes : la
+/// capture de son onglet est recréée, au plus toutes les `RECAPTURE_ENCORE_S` secondes.
+const RECAPTURE_S: f32 = 3.0;
+const RECAPTURE_ENCORE_S: f32 = 10.0;
+
+/// (v400) « Fais des essais réels sur mon PC » : ce que montre un écran 2 puis 6 secondes
+/// après le passage de sa page en plein écran, écrit au journal (images reçues du navigateur
+/// depuis, lumière de l'image, place du volet et de la recherche) et gardé en image
+/// (`logs\tele-plein-2s.png`, `logs\tele-plein-6s.png`, les dernières) : ce que le joueur
+/// voit, sans rien lui demander.
+struct Cliche {
+    id: u32,
+    depuis: f32,
+    images: u32,
+    n: u8,
+    pixels: Vec<u8>,
+    taille: (u32, u32),
+    largeur: u32,
+    volet: f32,
+    recherche: f32,
+    page_fs: bool,
+}
+
+impl Cliche {
+    /// En tâche de fond (l'image se code en PNG sans ralentir le jeu).
+    fn enregistrer(self) {
+        let _ = std::thread::Builder::new().name("cliché d'écran".into()).spawn(move || {
+            let (w, h) = self.taille;
+            let (mut somme, mut n) = (0u64, 0u64);
+            for p in self.pixels.chunks_exact(4).step_by(5) {
+                somme += (u64::from(p[0]) + u64::from(p[1]) + u64::from(p[2])) / 3;
+                n += 1;
+            }
+            let lumiere = somme as f32 / n.max(1) as f32;
+            let nom = format!("tele-plein-{}.png", if self.n == 0 { "2s" } else { "6s" });
+            let chemin = minelib_assets::data_dir().join("logs").join(&nom);
+            let complete = w > 0 && h > 0 && self.pixels.len() >= (w * h * 4) as usize;
+            let image = complete && {
+                let mut img = image::RgbImage::new(w, h);
+                for (i, p) in img.pixels_mut().enumerate() {
+                    let q = i * 4;
+                    *p = image::Rgb([self.pixels[q + 2], self.pixels[q + 1], self.pixels[q]]);
+                }
+                img.save(&chemin).is_ok()
+            };
+            log::info!(
+                "écrans vidéo : écran {}, {:.1} s après le plein écran : {} images reçues du \
+                 navigateur, page en plein écran : {}, image de l'écran {w}×{h} de lumière {lumiere:.0} \
+                 (page mise en page à {} px, volet sorti à {:.0} %, recherche à {:.0} %){}",
+                self.id,
+                self.depuis,
+                self.images,
+                if self.page_fs { "oui" } else { "non" },
+                self.largeur,
+                self.volet * 100.0,
+                self.recherche * 100.0,
+                if image { format!(", image logs\\{nom}") } else { String::new() }
+            );
+        });
+    }
+}
 const PLEIN_ATTENTE_S: f32 = 3.5;
 const PLEIN_MUET_S: f32 = 2.5;
 
@@ -828,6 +889,8 @@ pub struct Displays {
     /// Lancements ratés de suite, et attente avant le prochain essai (secondes).
     failures: u32,
     retry_in: f32,
+    /// (v398) Prochain coup d'œil à `logs\essai-plein-ecran.demande` (secondes).
+    essai_dans: f32,
     /// Session du navigateur : 0 pour `cef-cache`, n pour `cef-cache-<n+1>`.
     cache: u32,
     /// Depuis combien de temps il n'y a plus d'écran (secondes).
@@ -880,6 +943,7 @@ impl Displays {
             absent: false,
             failures: 0,
             retry_in: 0.0,
+            essai_dans: 5.0,
             cache: 0,
             idle: 0.0,
             tabs: std::collections::HashMap::new(),
@@ -1747,9 +1811,17 @@ impl Displays {
     /// le navigateur après `IDLE_STOP_S` sans écran, le relance s'il s'est arrêté.
     pub fn update(&mut self, dt: f32) {
         self.retry_in = (self.retry_in - dt).max(0.0);
+        // (v398) L'essai réel du plein écran, à la demande.
+        self.essai_dans -= dt;
+        if self.essai_dans <= 0.0 {
+            self.essai_dans = 2.0;
+            essai_demande();
+        }
         // (v243) Fenêtre de saisie après un clic, et champ qui perd le focus après Entrée ;
         // temps depuis lequel un onglet voudrait moins d'images par seconde.
         let mut blur = Vec::new();
+        let mut recapturer = Vec::new();
+        let mut cliches = Vec::new();
         for (id, tab) in self.tabs.iter_mut() {
             tab.lower_for = if tab.want_fps < tab.fps_sent {
                 tab.lower_for + dt
@@ -1758,6 +1830,41 @@ impl Displays {
             };
             tab.typing_ok = (tab.typing_ok - dt).max(0.0);
             tab.plein.passe(dt);
+            // (v400) Une vidéo qui joue sans image du navigateur depuis `RECAPTURE_S` : la
+            // capture de son onglet est recréée (au plus toutes les `RECAPTURE_ENCORE_S`).
+            tab.sans_image += dt;
+            tab.recapture_dans = (tab.recapture_dans - dt).max(0.0);
+            if tab.opened
+                && tab.playing
+                && !tab.ad
+                && tab.sans_image > RECAPTURE_S
+                && tab.recapture_dans <= 0.0
+            {
+                tab.recapture_dans = RECAPTURE_ENCORE_S;
+                recapturer.push((*id, tab.sans_image));
+            }
+            // (v400) Ce que l'écran montre 2 et 6 s après son passage en plein écran.
+            if let Some((t, r0, k)) = tab.cliches.as_mut() {
+                *t += dt;
+                if *t >= if *k == 0 { 2.0 } else { 6.0 } {
+                    cliches.push(Cliche {
+                        id: *id,
+                        depuis: *t,
+                        images: tab.recues.wrapping_sub(*r0),
+                        n: *k,
+                        pixels: tab.pixels.clone(),
+                        taille: tab.size,
+                        largeur: tab.largeur,
+                        volet: tab.o,
+                        recherche: tab.s,
+                        page_fs: tab.page_fs,
+                    });
+                    *k += 1;
+                }
+                if *k >= 2 {
+                    tab.cliches = None;
+                }
+            }
             if let Some(t) = tab.blur_in.as_mut() {
                 *t -= dt;
                 if *t <= 0.0 {
@@ -1765,6 +1872,18 @@ impl Displays {
                     blur.push(*id);
                 }
             }
+        }
+        if let Some(b) = self.browser.as_mut() {
+            for (id, sans) in recapturer {
+                log::warn!(
+                    "écrans vidéo : écran {id}, sa vidéo joue mais aucune image n'en vient depuis \
+                     {sans:.1} s : capture recréée"
+                );
+                b.send(&format!("recapture {id}"));
+            }
+        }
+        for c in cliches {
+            c.enregistrer();
         }
         // (v389) La distance de chaque page (`reach_js`), redonnée quand elle a changé d'un
         // pas (`REACH_STEP`), au plus toutes les `REACH_EVERY` secondes, et redite toutes les
@@ -1944,6 +2063,8 @@ impl Displays {
                 }
                 for (id, (w, h, px)) in frames {
                     if let Some(tab) = self.tabs.get_mut(&id) {
+                        tab.recues = tab.recues.wrapping_add(1);
+                        tab.sans_image = 0.0;
                         tab.page = px;
                         tab.page_size = (w, h);
                         tab.page_version += 1;
@@ -2061,8 +2182,9 @@ impl Displays {
                             // si elle l'est déjà). (v391) Jusqu'à ce que la page le soit
                             // (`Plein`, `PLEIN_ESSAIS`), puis plus rien pour ce lancement.
                             // (v397) Un double clic sur le lecteur au lieu de F.
+                            tab.page_fs = page_plein_ecran(&s);
                             if let Some(v) = video_youtube_du_site(&tab.addr) {
-                                match tab.plein.etat(&v, tab.playing, tab.ad, page_plein_ecran(&s)) {
+                                match tab.plein.etat(&v, tab.playing, tab.ad, tab.page_fs) {
                                     PleinAct::Appui(n) => {
                                         log::info!(
                                             "écrans vidéo : écran {id}, {v} mise en plein écran \
@@ -2073,6 +2195,8 @@ impl Displays {
                                     }
                                     PleinAct::Fait(n) if n > 0 => {
                                         log::info!("écrans vidéo : écran {id}, {v} en plein écran (essai {n})");
+                                        // (v400) Ce que l'écran en montre, au journal.
+                                        tab.cliches = Some((0.0, tab.recues, 0));
                                     }
                                     PleinAct::Abandon => log::warn!(
                                         "écrans vidéo : écran {id}, {v} toujours pas en plein écran après \
@@ -2475,6 +2599,17 @@ struct Tab {
     /// (v354) La vidéo de YouTube mise en plein écran (touche F) sur cette page ; (v391) où
     /// on en est, jusqu'à ce que la page le soit.
     plein: Plein,
+    /// (v400) La page est en plein écran (son dernier état) : elle prend tout l'écran, la
+    /// recherche à côté rentre (elle revient quand la page en sort).
+    page_fs: bool,
+    /// (v400) Images reçues du navigateur, et depuis quand aucune (secondes) : une vidéo qui
+    /// joue sans image depuis `RECAPTURE_S` fait recréer la capture de son onglet.
+    recues: u32,
+    sans_image: f32,
+    recapture_dans: f32,
+    /// (v400) Ce que montre l'écran après son passage en plein écran : (depuis, images reçues
+    /// alors, prochain cliché), voir `cliche_tele`.
+    cliches: Option<(f32, u32, u8)>,
     /// Image affichée (BGRA), de taille `size`.
     pixels: Vec<u8>,
     size: (u32, u32),
@@ -2583,6 +2718,11 @@ impl Tab {
             reach_wait: 0.0,
             reach_again: 0.0,
             plein: Plein::default(),
+            page_fs: false,
+            recues: 0,
+            sans_image: 0.0,
+            recapture_dans: 0.0,
+            cliches: None,
             pixels: Vec::new(),
             size: (W, H),
             page: Vec::new(),
@@ -2635,7 +2775,8 @@ impl Tab {
     fn update(&mut self, dt: f32) {
         // (v253) La file d'attente ; (v257) avec la recherche à côté, tout l'écran la garde
         // ouverte ; (v289) sur toutes les pages, depuis le bord gauche.
-        let etendu = self.cote.as_ref().is_some_and(|c| c.voulue);
+        // (v400) Pas pendant le plein écran de la page : elle a tout l'écran.
+        let etendu = self.cote.as_ref().is_some_and(|c| c.voulue) && !self.page_fs;
         self.panel_open = self.panneau.target(self.cursor, self.ray, etendu, self.pres, dt);
         self.panel_ago += dt;
         // (v289) Le volet et la recherche glissent ; l'image est recollée à chaque pas.
@@ -2724,7 +2865,7 @@ impl Tab {
         if !(self.range() && self.panel_open) {
             return PAGE_W;
         }
-        let cote = if self.cote.as_ref().is_some_and(|c| c.voulue) { COTE_W } else { 0 };
+        let cote = if self.cote.as_ref().is_some_and(|c| c.voulue) && !self.page_fs { COTE_W } else { 0 };
         PAGE_W - VOLET_W - cote
     }
 
@@ -3875,6 +4016,54 @@ console.log(JSON.stringify({{log,yt:vids[0].k2&&vids[0].k2.gain.v,cdn:vids[1].__
     /// essai est un double clic sur le lecteur ; pendant `PLEIN_MUET_S`, les états de la page
     /// ne vont pas à regarder ensemble.
     #[test]
+    fn en_plein_ecran_la_page_a_tout_l_ecran() {
+        // (v400) La recherche à côté ouverte (une vidéo lancée d'elle) : la page plus étroite ;
+        // en plein écran, elle rentre (le volet seul, s'il est sorti), et revient après.
+        let mut y = Tab::new(&crate::watch::watch_url("dQw4w9WgXcQ", 0.0));
+        y.addr = y.url.clone();
+        y.panel_open = true;
+        y.cote = Some(Cote::new(5, "yt", RECHERCHE_VIDEO));
+        assert_eq!(y.largeur_voulue(), PAGE_W - VOLET_W - COTE_W);
+        y.page_fs = true;
+        assert_eq!(y.largeur_voulue(), PAGE_W - VOLET_W, "la recherche rentre");
+        y.pres = true;
+        y.cursor = None;
+        y.ray = Some([0.5, 0.5]);
+        for _ in 0..60 {
+            y.update(0.016);
+        }
+        assert!(!y.panel_open, "le joueur ne vise pas le bord : le volet rentre aussi");
+        assert_eq!(y.largeur_voulue(), PAGE_W);
+        y.page_fs = false;
+        assert!(y.cote.as_ref().is_some_and(|c| c.voulue), "elle revient quand la page en sort");
+    }
+
+    #[test]
+    fn une_video_qui_joue_sans_image_fait_recreer_la_capture() {
+        // (v400) Aucune image du navigateur depuis `RECAPTURE_S` alors que la vidéo joue : la
+        // capture est redemandée, puis pas avant `RECAPTURE_ENCORE_S`.
+        let mut d = Displays::new();
+        let mut t = Tab::new(&crate::watch::watch_url("dQw4w9WgXcQ", 0.0));
+        t.opened = true;
+        t.playing = true;
+        d.tabs.insert(1, t);
+        d.update(RECAPTURE_S - 0.5);
+        assert_eq!(d.tabs[&1].recapture_dans, 0.0, "pas encore");
+        d.update(1.0);
+        assert_eq!(d.tabs[&1].recapture_dans, RECAPTURE_ENCORE_S);
+        d.update(1.0);
+        assert!(d.tabs[&1].recapture_dans < RECAPTURE_ENCORE_S, "pas redemandée tout de suite");
+        // En pause (rien ne bouge, aucune image n'est attendue) : rien.
+        let mut d = Displays::new();
+        let mut t = Tab::new(&crate::watch::watch_url("dQw4w9WgXcQ", 0.0));
+        t.opened = true;
+        t.playing = false;
+        d.tabs.insert(1, t);
+        d.update(RECAPTURE_S * 3.0);
+        assert_eq!(d.tabs[&1].recapture_dans, 0.0);
+    }
+
+    #[test]
     fn le_double_clic_jusqu_au_plein_ecran() {
         let (x, y) = ("dQw4w9WgXcQ", "aaaaaaaaaaa");
         let mut p = Plein::default();
@@ -4182,4 +4371,285 @@ console.log(JSON.stringify({{log,yt:vids[0].k2&&vids[0].k2.gain.v,cdn:vids[1].__
         assert!(PIXELS.iter().all(|r| r.chars().count() == 16));
         assert!(pixels().count() > 100);
     }
+}
+
+/// (v398) `logs\essai-plein-ecran.demande` : l'essai réel du plein écran
+/// (`essai_plein_ecran`), lancé à part (ce programme même, `--essai-plein-ecran`), sans rien
+/// changer au jeu ; la demande devient `essai-plein-ecran.en-cours`, puis `.fait`.
+fn essai_demande() {
+    let logs = minelib_assets::data_dir().join("logs");
+    let demande = logs.join("essai-plein-ecran.demande");
+    if !demande.is_file() {
+        return;
+    }
+    if std::fs::rename(&demande, logs.join("essai-plein-ecran.en-cours")).is_err() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--essai-plein-ecran")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Pas de fenêtre de console.
+        cmd.creation_flags(0x0800_0000);
+    }
+    match cmd.spawn() {
+        Ok(_) => log::info!("écrans vidéo : essai du plein écran lancé (logs\\essai-plein-ecran.txt)"),
+        Err(e) => log::warn!("écrans vidéo : essai du plein écran non lancé : {e}"),
+    }
+}
+
+/// (v398) « C'est toujours pas bon, fais des essais réels sur mon PC pour corriger ça, à coup
+/// sûr » (le propriétaire, 29/11, 16 h 39). Sur son PC, la page était bien en plein écran (le
+/// navigateur le disait), mais la télé du jeu montrait du noir. `minelib.exe
+/// --essai-plein-ecran` : le vrai navigateur des écrans (Edge WebView2, ce programme même),
+/// dans des sessions à part (`ecrans-edge-8` et suivantes, sans toucher à celle du jeu), sur
+/// une vraie vidéo de YouTube, sans le son, met la vidéo en plein écran comme le jeu (double
+/// clic) puis par le bouton du lecteur, et écrit ce que la télé en aurait montré : la
+/// luminosité des images capturées, combien il en arrive, l'état de la page
+/// (`logs\essai-plein-ecran.txt`) et quelques images (`logs\essai-plein-ecran-*.png`). Une
+/// série par jeu d'arguments de Chromium, lus dans `logs\essai-plein-ecran.en-cours` (une ligne
+/// par série, la ligne vide pour ceux du jeu). Le jeu le lance quand il trouve
+/// `logs\essai-plein-ecran.demande` (voir `Displays::essai_demande`). Code de sortie : 0 fini,
+/// 1 navigateur non lancé.
+pub fn essai_plein_ecran(video: &str) -> i32 {
+    use std::fmt::Write as _;
+    let logs = minelib_assets::data_dir().join("logs");
+    let _ = std::fs::create_dir_all(&logs);
+    let chemin = logs.join("essai-plein-ecran.txt");
+    let t0 = std::time::Instant::now();
+    let rapport = std::cell::RefCell::new(String::new());
+    let note = |s: &str| {
+        let mut r = rapport.borrow_mut();
+        let _ = writeln!(r, "{:7.2} s  {s}", t0.elapsed().as_secs_f32());
+        let _ = std::fs::write(&chemin, r.as_bytes());
+    };
+    let demande = logs.join("essai-plein-ecran.en-cours");
+    let texte = std::fs::read_to_string(&demande).unwrap_or_default();
+    let video = texte
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("video=").map(str::to_string))
+        .filter(|v| crate::watch::valid_id(v))
+        .unwrap_or_else(|| video.to_string());
+    let video = video.as_str();
+    // Des essais à soi : `essai=<nom>|<ce que c'est>|<commande>;;<commande>…` (commandes du
+    // navigateur pour l'onglet 1 : `focus 1`, `double 1`, `key 1 f`, `eval 1 <script>`).
+    let a_soi: Vec<(String, String, Vec<String>)> = texte
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("essai="))
+        .filter_map(|l| {
+            let mut it = l.splitn(3, '|');
+            let (nom, quoi, cmds) = (it.next()?, it.next()?, it.next()?);
+            Some((
+                nom.to_string(),
+                quoi.to_string(),
+                cmds.split(";;").map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).collect(),
+            ))
+        })
+        .collect();
+    let mut series: Vec<String> = texte
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.starts_with('#') && !l.starts_with("video=") && !l.starts_with("essai="))
+        .collect();
+    if series.iter().all(|l| l.is_empty()) {
+        series = vec![
+            String::new(),
+            "--disable-direct-composition-video-overlays".into(),
+            String::new(),
+        ];
+    }
+    note(&format!(
+        "essai du plein écran, version {}, vidéo {video}, {} séries",
+        crate::update::VERSION,
+        series.len()
+    ));
+    // Ce que la télé montrerait : taille, luminosité moyenne (0 à 255), part des points
+    // qui ne sont pas noirs.
+    let mesure = |f: &Frame| -> (u32, u32, f32, f32) {
+        let (w, h, px) = f;
+        let (mut somme, mut clairs, mut n) = (0u64, 0u64, 0u64);
+        for p in px.chunks_exact(4).step_by(7) {
+            let l = (u64::from(p[0]) + u64::from(p[1]) + u64::from(p[2])) / 3;
+            somme += l;
+            clairs += u64::from(l > 24);
+            n += 1;
+        }
+        let n = n.max(1) as f32;
+        (*w, *h, somme as f32 / n, clairs as f32 / n)
+    };
+    let png = |f: &Frame, nom: &str| -> String {
+        let (w, h, px) = f;
+        let mut img = image::RgbImage::new(*w, *h);
+        for (i, p) in img.pixels_mut().enumerate() {
+            let k = i * 4;
+            if k + 3 < px.len() {
+                *p = image::Rgb([px[k + 2], px[k + 1], px[k]]);
+            }
+        }
+        let f = logs.join(format!("essai-plein-ecran-{nom}.png"));
+        match img.save(&f) {
+            Ok(()) => format!("image {nom}"),
+            Err(e) => format!("image non enregistrée ({e})"),
+        }
+    };
+    for (k, args) in series.iter().enumerate() {
+        let k = k as u32;
+        note(&format!(
+            "=== série {} : {} ===",
+            k + 1,
+            if args.is_empty() { "arguments du jeu" } else { args.as_str() }
+        ));
+        std::env::set_var("MINELIB_EDGE_ARGS", args);
+        let Ok(mut b) = Browser::start(7 + k, "noire", 0.0) else {
+            note("navigateur non lancé");
+            return 1;
+        };
+        let mut etat = String::new();
+        let mut image: Option<Frame> = None;
+        let mut recues = 0u32;
+        // Les nouvelles du navigateur pendant `s` secondes ; rend les images reçues.
+        let mut attendre = |b: &mut Browser, etat: &mut String, image: &mut Option<Frame>, s: f32| -> u32 {
+            let fin = std::time::Instant::now() + std::time::Duration::from_secs_f32(s);
+            let mut n = 0;
+            while std::time::Instant::now() < fin {
+                let (mut f, ev) = b.take();
+                if let Some(i) = f.remove(&1) {
+                    *image = Some(i);
+                    n += 1;
+                }
+                for (id, e) in ev {
+                    if let (1, Event::State(j)) = (id, e) {
+                        *etat = j;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+            recues += n;
+            n
+        };
+        let resume = |etat: &str, image: &Option<Frame>, n: u32, s: f32| -> String {
+            let v: serde_json::Value = serde_json::from_str(etat).unwrap_or_default();
+            let img = match image {
+                Some(f) => {
+                    let (w, h, l, c) = mesure(f);
+                    format!("télé {w}×{h} lum {l:.0} clair {:.0} %", c * 100.0)
+                }
+                None => "pas d'image".into(),
+            };
+            format!(
+                "{img}, {:.1} images/s ; page : plein écran {}, {} à {:.1} s{}",
+                n as f32 / s.max(0.1),
+                if v.get("fs").and_then(|x| x.as_bool()).unwrap_or(false) { "OUI" } else { "non" },
+                if v.get("p").and_then(|x| x.as_bool()).unwrap_or(true) { "en pause" } else { "joue" },
+                v.get("t").and_then(|x| x.as_f64()).unwrap_or(-1.0),
+                if v.get("a").and_then(|x| x.as_bool()).unwrap_or(false) { ", PUB" } else { "" },
+            )
+        };
+        // Comme le jeu : le volet à côté, la vidéo dans l'écran.
+        b.send(&format!("cote 2 {VOLET_W} {PAGE_H}"));
+        b.send(&format!("open 2 {}", crate::edge::scripts::VOLET));
+        b.send(&format!("open 1 {}", crate::watch::watch_url(video, 0.0)));
+        // La page d'accord sur les cookies d'une session neuve : « Tout refuser ».
+        const REFUSER_JS: &str = "(()=>{const b=[...document.querySelectorAll('button,[role=button]')].find(x=>/^\\s*(Tout refuser|Reject all)\\s*$/i.test(x.innerText||x.getAttribute('aria-label')||''));if(b)b.click();})()";
+        const DIAG_JS: &str = "(()=>{if(window.__mlb_essai)return;window.__mlb_essai=1;const D=m=>{try{window.chrome.webview.postMessage('__minelib_diag__essai plein écran : '+m)}catch(e){}};document.addEventListener('fullscreenchange',()=>D(document.fullscreenElement?'entré ('+(document.fullscreenElement.id||document.fullscreenElement.tagName)+')':'sorti'));document.addEventListener('fullscreenerror',()=>D('refusé par le navigateur'));})()";
+        let mut joue = 0.0;
+        let mut vu = String::new();
+        let mut pret = false;
+        for _ in 0..120 {
+            let n = attendre(&mut b, &mut etat, &mut image, 0.5);
+            let v: serde_json::Value = serde_json::from_str(&etat).unwrap_or_default();
+            let u = v.get("u").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let r = format!("{} ({})", resume(&etat, &image, n, 0.5), u.chars().take(60).collect::<String>());
+            if r.split(" lum ").next() != vu.split(" lum ").next() || u.contains("consent") {
+                note(&format!("chargement : {r}"));
+                vu = r;
+            }
+            // (L'accord sur les cookies est aussi une fenêtre dans la page de YouTube.)
+            b.send(&format!("eval 1 {REFUSER_JS}"));
+            let ok = v.get("t").and_then(|x| x.as_f64()).unwrap_or(-1.0) >= 0.0
+                && !v.get("p").and_then(|x| x.as_bool()).unwrap_or(true)
+                && !v.get("a").and_then(|x| x.as_bool()).unwrap_or(false)
+                && u.contains("watch");
+            joue = if ok { joue + 0.5 } else { 0.0 };
+            if joue >= 4.0 {
+                pret = true;
+                break;
+            }
+        }
+        if !pret {
+            note(&format!("la vidéo n'a pas joué hors pub en 60 s : série arrêtée ({})", resume(&etat, &image, 0, 1.0)));
+            if let Some(f) = &image {
+                note(&png(f, &format!("{}-jamais", k + 1)));
+            }
+            drop(b);
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            continue;
+        }
+        b.send(&format!("eval 1 {DIAG_JS}"));
+        b.send(&format!("eval 1 {REFUSER_JS}"));
+        let n = attendre(&mut b, &mut etat, &mut image, 2.0);
+        note(&format!("la vidéo joue : {}", resume(&etat, &image, n, 2.0)));
+        if let Some(f) = &image {
+            note(&png(f, &format!("{}-0-avant", k + 1)));
+        }
+        // Les façons d'y aller : comme le jeu (double clic, l'écran ayant le focus), puis le
+        // bouton du lecteur (un appui de touche pour l'activation, le bouton cliqué par script).
+        let bouton = "eval 1 (()=>{const p=document.querySelector('#movie_player');const b=p&&p.querySelector('.ytp-fullscreen-button');if(b&&!document.fullscreenElement)b.click();})()".to_string();
+        let essais: Vec<(String, String, Vec<String>)> = if a_soi.is_empty() {
+            vec![
+                ("A".into(), "double clic sur le lecteur (comme le jeu)".into(), vec!["focus 1".into(), "double 1".into()]),
+                ("B".into(), "touche F puis bouton du lecteur".into(), vec!["focus 1".into(), "key 1 f".into(), bouton]),
+            ]
+        } else {
+            a_soi.clone()
+        };
+        for (lettre, quoi, action) in essais {
+            // Hors plein écran (et sans le style d'un essai d'avant), la vidéo qui joue.
+            b.send(&format!("largeur 1 {PAGE_W}"));
+            b.send("eval 1 (()=>{if(document.fullscreenElement)document.exitFullscreen();const s=document.getElementById('__mlb_plein');if(s)s.remove();document.documentElement.classList.remove('mlb-plein');window.dispatchEvent(new Event('resize'));const v=document.querySelector('video');if(v&&v.paused)v.play();})()");
+            let n = attendre(&mut b, &mut etat, &mut image, 3.0);
+            note(&format!("--- essai {}{lettre} : {quoi} ; avant : {}", k + 1, resume(&etat, &image, n, 3.0)));
+            // Commandes du navigateur, et deux à soi : `pause <s>` (attendre), `image <nom>`
+            // (l'image et l'état à cet instant).
+            for c in &action {
+                if let Some(x) = c.strip_prefix("pause ") {
+                    let s = x.trim().parse::<f32>().unwrap_or(1.0).clamp(0.0, 30.0);
+                    attendre(&mut b, &mut etat, &mut image, s);
+                } else if let Some(nom) = c.strip_prefix("image ") {
+                    let n = attendre(&mut b, &mut etat, &mut image, 0.3);
+                    let img = match &image {
+                        Some(f) => format!(" ; {}", png(f, &format!("{}{lettre}-{}", k + 1, nom.trim()))),
+                        None => String::new(),
+                    };
+                    note(&format!("  {} : {}{img}", nom.trim(), resume(&etat, &image, n, 0.3)));
+                } else {
+                    b.send(c);
+                }
+            }
+            let mut deja = 0.0;
+            for t in [1.0f32, 2.0, 4.0, 8.0] {
+                let n = attendre(&mut b, &mut etat, &mut image, t - deja);
+                let pas = t - deja;
+                deja = t;
+                let img = match (&image, t == 2.0 || t == 8.0) {
+                    (Some(f), true) => format!(" ; {}", png(f, &format!("{}{lettre}-{t:.0}s", k + 1))),
+                    _ => String::new(),
+                };
+                note(&format!("  à {t:.0} s : {}{img}", resume(&etat, &image, n, pas)));
+            }
+        }
+        note(&format!("fin de la série {} ({recues} images reçues)", k + 1));
+        drop(b);
+        std::thread::sleep(std::time::Duration::from_secs(3));
+    }
+    note("fin de l'essai (ce qu'en dit le navigateur : navigateur-sortie.log)");
+    let _ = std::fs::rename(&demande, logs.join("essai-plein-ecran.fait"));
+    0
 }

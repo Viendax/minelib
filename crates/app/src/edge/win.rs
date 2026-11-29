@@ -24,7 +24,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
     take_pwstr, wait_with_pump, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
     BasicAuthenticationRequestedEventHandler, CallDevToolsProtocolMethodCompletedHandler,
-    CoreWebView2EnvironmentOptions, CreateCoreWebView2CompositionControllerCompletedHandler,
+    ContainsFullScreenElementChangedEventHandler, CoreWebView2EnvironmentOptions, CreateCoreWebView2CompositionControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler, DevToolsProtocolEventReceivedEventHandler,
     DownloadStartingEventHandler, ExecuteScriptCompletedHandler, HistoryChangedEventHandler,
     LaunchingExternalUriSchemeEventHandler, NavigationCompletedEventHandler,
@@ -764,6 +764,21 @@ impl Navigateur {
                     &mut jeton,
                 )?;
             }
+            // (v398) La page entre en plein écran ou en sort : au journal.
+            vue.add_ContainsFullScreenElementChanged(
+                &ContainsFullScreenElementChangedEventHandler::create(Box::new(move |sender, _| {
+                    let Some(v) = sender else { return Ok(()) };
+                    let mut plein = BOOL(0);
+                    let _ = v.ContainsFullScreenElement(&mut plein);
+                    eprintln!(
+                        "{} onglet {id} : WebView2 : plein écran de la page : {}",
+                        heure(),
+                        if plein.as_bool() { "oui" } else { "non" }
+                    );
+                    Ok(())
+                })),
+                &mut jeton,
+            )?;
             // Chargement raté : au journal.
             vue.add_NavigationCompleted(
                 &NavigationCompletedEventHandler::create(Box::new(move |_, args| {
@@ -958,6 +973,7 @@ impl Navigateur {
             | Cmd::Largeur(id, _)
             | Cmd::Focus(id)
             | Cmd::Double(id)
+            | Cmd::Recapture(id)
             | Cmd::Eval(id, _)
             | Cmd::Back(id)
             | Cmd::Forward(id) => Some(*id),
@@ -1065,6 +1081,27 @@ impl Navigateur {
                 // souris (le plein écran de YouTube) : le script dit où est le lecteur, puis les
                 // évènements de la souris y arrivent (déplacement, appui, relâche, double clic,
                 // relâche, comme Windows les donne).
+                // (v400) Plus d'image de la capture alors que la vidéo de la page joue (le jeu
+                // le voit) : une nouvelle capture du visuel de l'onglet, à sa taille.
+                Cmd::Recapture(id) => {
+                    if let (Some(gpu), Some(o)) = (self.gpu.as_ref(), self.onglets.get_mut(&id)) {
+                        let (w, h) = match o.capture.as_ref() {
+                            Some(c) => (c.taille.Width, c.taille.Height),
+                            None => {
+                                let (w, h) = self.cotes.get(&id).copied().unwrap_or((self.opts.width, self.opts.height));
+                                (w as i32, h as i32)
+                            }
+                        };
+                        let avant = o.images;
+                        match Capture::new(gpu, &o.visuel, w, h) {
+                            Ok(c) => {
+                                o.capture = Some(c);
+                                eprintln!("{} onglet {id} : capture recréée ({avant} images jusque-là), le jeu n'en recevait plus", heure());
+                            }
+                            Err(e) => eprintln!("{} onglet {id} : capture non recréée ({e})", heure()),
+                        }
+                    }
+                }
                 Cmd::Double(id) => {
                     if let Some(o) = self.onglets.get(&id) {
                         let controleur = o.controleur.clone();
@@ -1462,13 +1499,38 @@ fn arguments(restreint: filtre::Restreint) -> String {
             regles.push_str(&format!(", MAP {hote} {vers}"));
         }
     }
+    // (v398) Essais (`screen::essai_plein_ecran`) : des arguments en plus, de
+    // `MINELIB_EDGE_ARGS` ; leurs listes de fonctions (`--disable-features=`,
+    // `--enable-features=`) s'ajoutent à celles d'ici (Chromium ne garde que la dernière).
+    let (mut sans, mut avec, mut autres) = (
+        String::from("CalculateNativeWinOcclusion,msSmartScreenProtection"),
+        String::new(),
+        String::new(),
+    );
+    for x in std::env::var("MINELIB_EDGE_ARGS").unwrap_or_default().split_whitespace() {
+        if let Some(l) = x.strip_prefix("--disable-features=") {
+            sans.push(',');
+            sans.push_str(l);
+        } else if let Some(l) = x.strip_prefix("--enable-features=") {
+            if !avec.is_empty() {
+                avec.push(',');
+            }
+            avec.push_str(l);
+        } else {
+            autres.push(' ');
+            autres.push_str(x);
+        }
+    }
     let mut a = format!(
         "--autoplay-policy=no-user-gesture-required \
-         --disable-features=CalculateNativeWinOcclusion,msSmartScreenProtection \
+         --disable-features={sans} \
          --disable-background-timer-throttling --disable-renderer-backgrounding \
          --disable-backgrounding-occluded-windows \
-         --host-resolver-rules=\"{regles}\""
+         --host-resolver-rules=\"{regles}\"{autres}"
     );
+    if !avec.is_empty() {
+        a.push_str(&format!(" --enable-features={avec}"));
+    }
     // (v248) Diagnostic à la demande : `logs\journal-reseau.demande`.
     let logs = minelib_assets::data_dir().join("logs");
     if logs.join("journal-reseau.demande").is_file() {
