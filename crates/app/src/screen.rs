@@ -1505,10 +1505,7 @@ impl Displays {
         tab.vol = ((tab.vol + dv) * 20.0).round().clamp(0.0, 20.0) / 20.0;
         let v = tab.vol;
         tab.vol_pour.clone_from(&tab.addr);
-        // (v388) Fois la distance (`reach`).
-        let heard = tab.heard_vol();
-        tab.vol_sent = heard;
-        self.eval(id, &volume_js(heard));
+        self.eval(id, &volume_js(v));
         v
     }
 
@@ -1587,20 +1584,24 @@ impl Displays {
                 }
             }
         }
-        // (v388) Le volume entendu de chaque page (son volume fois la distance), redonné quand
-        // il a changé d'un pas, au plus toutes les `VOL_EVERY` secondes.
-        let mut vols = Vec::new();
+        // (v389) La distance de chaque page (`reach_js`), redonnée quand elle a changé d'un
+        // pas (`REACH_STEP`), au plus toutes les `REACH_EVERY` secondes, et redite toutes les
+        // `REACH_AGAIN` secondes tant qu'elle baisse le son (une page rechargée l'a perdue).
+        let mut gains = Vec::new();
         for (id, tab) in self.tabs.iter_mut() {
-            tab.vol_wait = (tab.vol_wait - dt).max(0.0);
-            let heard = tab.heard_vol();
-            if tab.opened && tab.vol_wait <= 0.0 && (heard - tab.vol_sent).abs() > 0.01 {
-                tab.vol_sent = heard;
-                tab.vol_wait = VOL_EVERY;
-                vols.push((*id, heard));
+            tab.reach_wait = (tab.reach_wait - dt).max(0.0);
+            tab.reach_again = (tab.reach_again - dt).max(0.0);
+            let due = reach_changed(tab.reach_sent, tab.reach)
+                || (tab.reach < 1.0 && tab.reach_again <= 0.0);
+            if tab.opened && tab.reach_wait <= 0.0 && due {
+                tab.reach_sent = tab.reach;
+                tab.reach_wait = REACH_EVERY;
+                tab.reach_again = REACH_AGAIN;
+                gains.push((*id, tab.reach));
             }
         }
-        for (id, v) in vols {
-            self.eval(id, &volume_js(v));
+        for (id, g) in gains {
+            self.eval(id, &reach_js(g));
         }
         // (v257) La recherche à côté : saisie, perte du focus après Entrée, et fermeture
         // (son onglet se ferme une fois qu'elle est rentrée sous la file).
@@ -1861,15 +1862,15 @@ impl Displays {
                             tab.panel_page = page_panel(&s);
                             // (v353) Une page qui s'ouvre (vidéo suivante, autre site) : le
                             // volume de l'écran lui est redonné, s'il n'est pas à fond.
-                            // (v388) Le volume entendu : le sien fois la distance.
-                            if tab.vol_pour != tab.addr {
+                            if tab.vol < 0.999 && tab.vol_pour != tab.addr {
                                 tab.vol_pour.clone_from(&tab.addr);
-                                tab.vol_sent = 1.0;
-                                let heard = tab.heard_vol();
-                                if heard < 0.999 {
-                                    tab.vol_sent = heard;
-                                    b.send(&format!("eval {id} {}", volume_js(heard)));
-                                }
+                                b.send(&format!("eval {id} {}", volume_js(tab.vol)));
+                            }
+                            // (v389) Une autre page (ou rechargée) : la distance lui est
+                            // redonnée (`update`).
+                            if tab.reach_pour != tab.addr {
+                                tab.reach_pour.clone_from(&tab.addr);
+                                tab.reach_sent = 1.0;
                             }
                             // (v354) Une vidéo de YouTube sur son site qui joue : « F » à la
                             // place du joueur, pour la mettre en plein écran dans l'écran (une
@@ -2199,22 +2200,52 @@ fn on_screen(p: [f32; 2]) -> bool {
     (0.0..=1.0).contains(&p[0]) && (0.0..=1.0).contains(&p[1])
 }
 
-/// (v388) Le volume entendu d'un écran est redonné à sa page au plus tant de fois par seconde,
-/// et seulement s'il a changé d'un pas (5 %) : un script de volume trop souvent fait de petites
-/// coupures (v213).
-const VOL_EVERY: f32 = 0.3;
+/// (v389) La distance d'un écran est redonnée à sa page au plus toutes les tant de secondes,
+/// et seulement si elle a changé d'un pas (2 %), ou d'un coup jusqu'au silence ou au plein.
+const REACH_EVERY: f32 = 0.25;
+const REACH_STEP: f32 = 0.02;
+const REACH_AGAIN: f32 = 3.0;
 
-impl Tab {
-    /// (v388) Le volume que sa page doit jouer : le sien (les flèches), fois la distance
-    /// (`reach`), par pas ronds de 5 % (jamais zéro tant qu'on l'entend un peu).
-    fn heard_vol(&self) -> f32 {
-        let v = (self.vol * self.reach).clamp(0.0, 1.0);
-        if v <= 0.0 {
-            0.0
-        } else {
-            ((v * 20.0).round() / 20.0).max(0.05)
-        }
-    }
+/// (v389) La distance `now` est-elle à redire à la page, qui a reçu `sent` ?
+fn reach_changed(sent: f32, now: f32) -> bool {
+    (now - sent).abs() >= REACH_STEP - 1e-4
+        || ((now <= 0.0) != (sent <= 0.0))
+        || ((now >= 1.0) != (sent >= 1.0))
+}
+
+/// (v389) Le son d'une page selon la distance (`g`, de 0 à 1 : `pa::tv_gain`), **sans jamais
+/// toucher à son volume** : « la télé n'a pas le droit de dépasser le volume qu'elle a au
+/// maximum » (Viendax, 29 novembre, 14 h 24). En v388, la distance réglait le volume du lecteur
+/// (`setVolume`) : une vidéo que YouTube jouait à 25 % repartait à 90 % près de l'écran (et
+/// YouTube le gardait pour la suite).
+///
+/// Maintenant, le son de chaque vidéo de la page passe par un gain (Web Audio :
+/// `createMediaElementSource` → `GainNode`), multiplié par la distance : le volume du lecteur,
+/// son curseur, celui des flèches (`volume_js`) restent le maximum. Seulement pour une vidéo
+/// lisible par la page (`blob:` comme YouTube, la même origine, ou CORS) : une autre serait
+/// rendue muette par le navigateur ; elle garde alors son son sans distance. La page
+/// redonne le gain chaque seconde aux vidéos qui arrivent (Shorts, une autre balise). Le son
+/// suivi par les machines (`captureStream`) est pris avant le gain : elles entendent la
+/// vidéo de près, d'où qu'on soit.
+pub fn reach_js(g: f32) -> String {
+    let g = g.clamp(0.0, 1.0);
+    format!(
+        "(()=>{{const W=window;W.__mlb_g={g:.3};\
+         if(!W.__mlb_gain){{W.__mlb_gain=()=>{{\
+         const ok=m=>{{const s=m.currentSrc||m.src||'';if(!s)return false;\
+         if(s.startsWith('blob:')||m.crossOrigin!=null)return true;\
+         try{{return new URL(s,location.href).origin===location.origin;}}catch(e){{return false;}}}};\
+         const g=W.__mlb_g;let C=W.__mlb_ac;\
+         for(const m of document.querySelectorAll('video,audio')){{\
+         if(m.__mlb_k===undefined){{if(g>=1||!ok(m))continue;\
+         try{{if(!C)C=W.__mlb_ac=new (W.AudioContext||W.webkitAudioContext)();\
+         const k=C.createGain();C.createMediaElementSource(m).connect(k);k.connect(C.destination);\
+         m.__mlb_k=k;}}catch(e){{m.__mlb_k=null;}}}}\
+         if(m.__mlb_k&&C){{if(C.state==='suspended')C.resume();\
+         m.__mlb_k.gain.setTargetAtTime(g,C.currentTime,0.08);}}}}}};\
+         setInterval(()=>W.__mlb_gain(),1000);}}\
+         W.__mlb_gain();}})()"
+    )
 }
 
 /// Ce qu'affiche un écran.
@@ -2229,11 +2260,14 @@ struct Tab {
     vol: f32,
     vol_pour: String,
     /// (v388) Le son de l'écran selon la distance (0 à 1, `pa::tv_gain` : à 48 blocs, deux
-    /// fois plus loin par un haut-parleur voisin) ; le volume donné en dernier à sa page
-    /// (`heard_vol`), et le temps avant de pouvoir le redonner (`VOL_EVERY`).
+    /// fois plus loin par un haut-parleur voisin). (v389) La distance donnée en dernier à sa
+    /// page (`reach_js`), pour quelle adresse, et le temps avant de pouvoir la redonner
+    /// (`REACH_EVERY`).
     reach: f32,
-    vol_sent: f32,
-    vol_wait: f32,
+    reach_sent: f32,
+    reach_pour: String,
+    reach_wait: f32,
+    reach_again: f32,
     /// (v354) La vidéo de YouTube mise en plein écran (touche F) sur cette page.
     plein_pour: Option<String>,
     /// Image affichée (BGRA), de taille `size`.
@@ -2334,8 +2368,10 @@ impl Tab {
             vol: 1.0,
             vol_pour: String::new(),
             reach: 1.0,
-            vol_sent: 1.0,
-            vol_wait: 0.0,
+            reach_sent: 1.0,
+            reach_pour: String::new(),
+            reach_wait: 0.0,
+            reach_again: 0.0,
             plein_pour: None,
             pixels: Vec::new(),
             size: (W, H),
@@ -3049,6 +3085,84 @@ fn read_records(mut out: impl std::io::Read, inbox: std::sync::Arc<std::sync::Mu
 
 #[cfg(test)]
 mod tests {
+
+    /// (v389) « La télé n'a pas le droit de dépasser le volume qu'elle a au maximum » : la
+    /// distance ne règle qu'un gain (Web Audio), jamais le volume du lecteur, et ce gain ne
+    /// passe jamais 1. Elle est redite à chaque pas de 2 %, et quand elle coupe ou rend tout le
+    /// son. (Le script lui-même est essayé dans Node avec une fausse page :
+    /// `the_distance_gain_script_runs_in_a_page`.)
+    #[test]
+    fn the_distance_never_raises_a_page_volume() {
+        let js = reach_js(0.42);
+        assert!(js.contains("W.__mlb_g=0.420"), "{js}");
+        for never in ["setVolume", ".volume=", "unMute"] {
+            assert!(!js.contains(never), "{never}");
+        }
+        assert!(js.contains("createGain") && js.contains("createMediaElementSource"));
+        assert!(reach_js(3.0).contains("W.__mlb_g=1.000"));
+        assert!(reach_js(-1.0).contains("W.__mlb_g=0.000"));
+        assert!(!reach_changed(0.50, 0.51));
+        assert!(reach_changed(0.50, 0.52));
+        assert!(reach_changed(0.01, 0.0));
+        assert!(reach_changed(0.99, 1.0));
+        assert!(!reach_changed(1.0, 1.0));
+    }
+
+    /// (v389) Le script de la distance dans une fausse page (Node, s'il est là) : une vidéo de
+    /// YouTube (`blob:`) passe par un gain réglé à la distance, une seule fois branchée ; une
+    /// vidéo d'un autre site sans CORS n'est pas touchée (le navigateur la rendrait muette) ;
+    /// à 1, rien n'est branché ; une vidéo arrivée après prend le gain à la seconde suivante.
+    #[test]
+    fn the_distance_gain_script_runs_in_a_page() {
+        let Ok(out) = std::process::Command::new("node").arg("--version").output() else {
+            eprintln!("Node absent : essai sauté");
+            return;
+        };
+        if !out.status.success() {
+            return;
+        }
+        let page = format!(
+            r#"
+const log=[];let timers=[];
+class Gain{{constructor(){{this.gain={{v:1,setTargetAtTime:(x)=>{{this.gain.v=x;log.push('g'+x);}}}};}}connect(){{}}}}
+class AC{{constructor(){{this.state='running';this.currentTime=0;log.push('ac');}}createGain(){{return new Gain();}}
+createMediaElementSource(m){{if(m.src.startsWith('https://autre'))throw new Error('x');log.push('src:'+m.id);return {{connect(k){{m.k2=k;}}}};}}
+resume(){{}}}}
+const vids=[{{id:'yt',src:'blob:https://www.youtube.com/1',currentSrc:'blob:https://www.youtube.com/1',crossOrigin:null}},
+{{id:'cdn',src:'https://cdn.example/v.mp4',currentSrc:'https://cdn.example/v.mp4',crossOrigin:null}}];
+global.window=global;global.AudioContext=AC;global.location={{href:'https://www.youtube.com/watch?v=x',origin:'https://www.youtube.com'}};
+global.document={{querySelectorAll:()=>vids}};global.setInterval=(f)=>{{timers.push(f);}};
+{one};
+{two};
+{full};
+vids.push({{id:'short',src:'blob:https://www.youtube.com/2',currentSrc:'blob:https://www.youtube.com/2',crossOrigin:null}});
+timers.forEach(f=>f());
+console.log(JSON.stringify({{log,yt:vids[0].k2&&vids[0].k2.gain.v,cdn:vids[1].__mlb_k,short:vids[2].k2&&vids[2].k2.gain.v,timers:timers.length}}));
+"#,
+            one = reach_js(0.5),
+            two = reach_js(0.25),
+            full = reach_js(1.0),
+        );
+        let dir = std::env::temp_dir().join(format!("mlb_reach_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("page.js");
+        std::fs::write(&file, page).unwrap();
+        let out = std::process::Command::new("node").arg(&file).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let v: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+        // Branchée une fois, à 0,5 puis 0,25 puis 1 (rendue entière).
+        let log: Vec<&str> = v["log"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
+        assert_eq!(log.iter().filter(|x| x.starts_with("src:yt")).count(), 1, "{log:?}");
+        assert!(log.contains(&"g0.5") && log.contains(&"g0.25"), "{log:?}");
+        assert_eq!(v["yt"].as_f64(), Some(1.0));
+        // L'autre site n'est pas touché ; la vidéo arrivée après prend le gain (à 1 : rien à
+        // brancher).
+        assert!(v["cdn"].is_null(), "{v}");
+        assert!(v["short"].is_null(), "à 1, rien n'est branché : {v}");
+        assert_eq!(v["timers"].as_u64(), Some(1), "une seule boucle par page");
+    }
 
     #[test]
     fn on_sait_quelle_part_de_l_ecran_est_a_l_image() {

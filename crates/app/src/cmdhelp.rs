@@ -153,6 +153,8 @@ pub const HELP: &[Help] = &[
         forms: &[
             ("/give <bloc> [nombre]", "ex. /give mirror, /give iron_block"),
             ("/give foudre | lampe | ecran", "Foudre de Zeus, lampe torche, écran vidéo"),
+            // (v389) Le micro et le haut-parleur.
+            ("/give micro | speaker", "micro, haut-parleur"),
             ("/give petit_ecran | grand_ecran | ecran_geant", "autres tailles d'écran"),
             ("/give tête <pseudo> [nombre]", "la tête d'un joueur, avec son skin"),
         ],

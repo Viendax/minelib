@@ -12412,6 +12412,12 @@ impl Session {
                 }
                 let reg = minelib_world::registry::registry();
                 let want = arg.unwrap_or("").to_lowercase();
+                // (v389) Le haut-parleur sous ses autres noms (« speaker » est sa clé).
+                let want = match want.as_str() {
+                    "haut_parleur" | "hautparleur" | "haut-parleurs" | "enceinte" | "hp"
+                    | "speakers" => "speaker".to_string(),
+                    _ => want,
+                };
                 let mut next = parts.next();
                 // Tête d'un joueur du jeu : /give tête <pseudo> [nombre] (son skin, tenu à
                 // jour, posée comme dans Minecraft).
