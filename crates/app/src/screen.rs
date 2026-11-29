@@ -357,8 +357,27 @@ fn video_youtube_du_site(url: &str) -> Option<String> {
 /// d'abord le clavier d'un champ de texte (YouTube y laisse la touche F au champ), puis, si
 /// la page n'est toujours pas en plein écran, clique le bouton plein écran du lecteur de
 /// YouTube (`PLEIN_SECOURS_JS`).
+///
+/// (v395) « Ça fonctionne mais pas à tous les coups » (15 h 53). Son journal : chaque plein
+/// écran réussi l'a été par le bouton du lecteur (jamais par F seule) ; les deux ratés, après
+/// un clic dans la playlist du volet, sont « refusé par le navigateur » (F comme le bouton).
+/// Le volet est un autre onglet du navigateur, qui garde le focus après un clic (il n'est pas
+/// fermé quand il rentre) ; la page de l'écran ne l'a plus, et le navigateur lui refuse le
+/// plein écran. Chaque essai rend donc d'abord le focus du navigateur à la page de l'écran
+/// (`focus`, `MoveFocus` : le jeu garde celui de Windows) et met le clavier sur le lecteur de
+/// YouTube (`PLEIN_PREPARE_JS`, pour que F lui arrive), puis appuie sur F `PLEIN_TOUCHE_S`
+/// plus tard.
 const PLEIN_ESSAIS: u8 = 3;
-const PLEIN_ATTENTE_S: f32 = 3.0;
+const PLEIN_ATTENTE_S: f32 = 3.5;
+const PLEIN_TOUCHE_S: f32 = 0.3;
+
+/// (v395) Avant l'appui sur F : le clavier quitte un champ de texte, et va au lecteur de
+/// YouTube (comme après un clic sur la vidéo) : ses raccourcis, dont F, sont à lui.
+const PLEIN_PREPARE_JS: &str = "(()=>{let a=document.activeElement;\
+while(a&&a.shadowRoot&&a.shadowRoot.activeElement)a=a.shadowRoot.activeElement;\
+if(a&&(a.tagName==='INPUT'||a.tagName==='TEXTAREA'||a.isContentEditable)&&a.blur)a.blur();\
+const p=document.querySelector('#movie_player');\
+if(p&&p.focus&&!p.contains(document.activeElement))p.focus({preventScroll:true});})()";
 
 /// (v391) Le secours d'un appui sur F : 1,5 s après, si la page n'est pas en plein écran, le
 /// bouton plein écran du lecteur de YouTube (celui que le joueur cliquerait ; l'appui sur F
@@ -385,12 +404,15 @@ struct Plein {
     fait: bool,
     /// `PLEIN_ESSAIS` appuis sans plein écran : plus rien (c'est écrit au journal).
     abandon: bool,
+    /// (v395) L'appui sur F de cet essai, dans tant de secondes (le focus d'abord).
+    touche_dans: Option<f32>,
 }
 
 /// (v391) Ce qu'il faut faire pour le plein écran, à un état de la page.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum PleinAct {
-    /// Appuyer sur F (n-ième appui).
+    /// N-ième essai : le focus à la page et le clavier au lecteur (`PLEIN_PREPARE_JS`) ; F
+    /// suit (`Plein::passe`).
     Appui(u8),
     /// La page est en plein écran (après tant d'appuis ; 0 : elle l'était déjà).
     Fait(u8),
@@ -425,11 +447,25 @@ impl Plein {
         }
         self.essais += 1;
         self.dans = PLEIN_ATTENTE_S;
+        self.touche_dans = Some(PLEIN_TOUCHE_S);
         PleinAct::Appui(self.essais)
     }
 
-    fn passe(&mut self, dt: f32) {
+    /// Avance de `dt` ; `true` : appuyer sur F maintenant (avec son secours).
+    fn passe(&mut self, dt: f32) -> bool {
         self.dans = (self.dans - dt).max(0.0);
+        match self.touche_dans.as_mut() {
+            Some(t) => {
+                *t -= dt;
+                if *t <= 0.0 {
+                    self.touche_dans = None;
+                    true
+                } else {
+                    false
+                }
+            }
+            None => false,
+        }
     }
 }
 
@@ -1655,6 +1691,8 @@ impl Displays {
         // (v243) Fenêtre de saisie après un clic, et champ qui perd le focus après Entrée ;
         // temps depuis lequel un onglet voudrait moins d'images par seconde.
         let mut blur = Vec::new();
+        // (v395) Les appuis sur F dus (plein écran), le focus déjà rendu à leur page.
+        let mut touches_f = Vec::new();
         for (id, tab) in self.tabs.iter_mut() {
             tab.lower_for = if tab.want_fps < tab.fps_sent {
                 tab.lower_for + dt
@@ -1662,7 +1700,9 @@ impl Displays {
                 0.0
             };
             tab.typing_ok = (tab.typing_ok - dt).max(0.0);
-            tab.plein.passe(dt);
+            if tab.plein.passe(dt) {
+                touches_f.push(*id);
+            }
             if let Some(t) = tab.blur_in.as_mut() {
                 *t -= dt;
                 if *t <= 0.0 {
@@ -1715,6 +1755,12 @@ impl Displays {
         for id in blur {
             if let Some(b) = self.browser.as_mut() {
                 b.send(&format!("blur {id}"));
+            }
+        }
+        for id in touches_f {
+            if let Some(b) = self.browser.as_mut() {
+                b.send(&format!("key {id} f"));
+                b.send(&format!("eval {id} {PLEIN_SECOURS_JS}"));
             }
         }
         for bid in fermees {
@@ -1971,9 +2017,10 @@ impl Displays {
                                             "écrans vidéo : écran {id}, {v} mise en plein écran \
                                              (touche F, essai {n} sur {PLEIN_ESSAIS})"
                                         );
-                                        b.send(&format!("blur {id}"));
-                                        b.send(&format!("key {id} f"));
-                                        b.send(&format!("eval {id} {PLEIN_SECOURS_JS}"));
+                                        // (v395) Le focus à la page et le clavier au lecteur ;
+                                        // F dans `PLEIN_TOUCHE_S` (`update`).
+                                        b.send(&format!("focus {id}"));
+                                        b.send(&format!("eval {id} {PLEIN_PREPARE_JS}"));
                                     }
                                     PleinAct::Fait(n) if n > 0 => {
                                         log::info!("écrans vidéo : écran {id}, {v} en plein écran (essai {n})");
@@ -3771,6 +3818,10 @@ console.log(JSON.stringify({{log,yt:vids[0].k2&&vids[0].k2.gain.v,cdn:vids[1].__
         let mut p = Plein::default();
         assert_eq!(p.etat(x, true, true, false), PleinAct::Rien, "pendant la pub");
         assert_eq!(p.etat(x, true, false, false), PleinAct::Appui(1));
+        // (v395) Le focus d'abord, F `PLEIN_TOUCHE_S` après (une seule fois par essai).
+        assert!(!p.passe(PLEIN_TOUCHE_S / 2.0));
+        assert!(p.passe(PLEIN_TOUCHE_S));
+        assert!(!p.passe(PLEIN_TOUCHE_S));
         p.passe(1.0);
         assert_eq!(p.etat(x, true, false, false), PleinAct::Rien, "le temps de voir si ça a pris");
         p.passe(PLEIN_ATTENTE_S);
@@ -3800,7 +3851,12 @@ console.log(JSON.stringify({{log,yt:vids[0].k2&&vids[0].k2.gain.v,cdn:vids[1].__
         d.tabs.insert(1, t);
         d.open(1, &url);
         assert_eq!(d.tabs.get_mut(&1).unwrap().plein.etat(x, true, false, false), PleinAct::Appui(1));
-        // Le secours tient sur une ligne, ne clique que hors plein écran, et le dit.
+        // Le secours tient sur une ligne, ne clique que hors plein écran, et le dit. (v395) La
+        // préparation : seulement un champ perd le clavier, le lecteur le prend.
+        for js in [PLEIN_SECOURS_JS, PLEIN_PREPARE_JS] {
+            assert!(!js.contains('\n') && js.starts_with("(()=>{") && js.ends_with("})()"), "{js}");
+        }
+        assert!(PLEIN_PREPARE_JS.contains("a.tagName==='INPUT'") && PLEIN_PREPARE_JS.contains("p.focus({preventScroll:true})"));
         assert!(!PLEIN_SECOURS_JS.contains('\n'));
         assert!(PLEIN_SECOURS_JS.starts_with("(()=>{") && PLEIN_SECOURS_JS.ends_with("})()"));
         assert!(PLEIN_SECOURS_JS.contains("if(document.fullscreenElement){D('oui (touche F)');return;}"));

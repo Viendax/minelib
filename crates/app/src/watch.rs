@@ -961,15 +961,25 @@ impl Party {
             if cote {
                 return self.lance_cote(id, vid, me);
             }
-            let en_cours = self.tracks.get(&id).filter(|t| {
-                let fini = self.pages.get(&id).is_some_and(|s| {
-                    s.page.ended && s.page.video.as_deref() == Some(t.video.id.as_str())
-                });
-                !t.video.short && !fini
-            });
-            let Some(t) = en_cours else {
+            // (v395) « J'ai cliqué sur une vidéo YouTube, c'est reparti sur [la vidéo] d'avant
+            // qui avait été mise en pause, ça aurait dû lancer ma nouvelle vidéo » (le
+            // propriétaire, 29/11, 15 h 52). Son journal : la vidéo de l'écran était finie, la
+            // page sur la vidéo que le site avait lancée toute seule (ignorée, en pause) ; « finie »
+            // n'était vu que sur la page elle-même : le clic est allé au bout de la file, et la
+            // page est revenue à la vidéo finie. Comme un clic dans la recherche (v296) : seule une
+            // lecture en cours (pas en pause, pas finie, pas un Short) met la cliquée à la suite ;
+            // sinon elle se lance pour tous (celle d'avant passe dans les vues).
+            let Some(t) = self.tracks.get(&id) else {
                 return Some(Act::Open(id, watch_url(&vid, 0.0)));
             };
+            if t.video.short || t.video.paused || self.fini(id) {
+                if t.video.id == vid {
+                    // Déjà celle de l'écran : elle reprend, la page y revient.
+                    let k = t.video.lus.len();
+                    return self.geste(id, Geste::Reprend, k, &vid, me);
+                }
+                return self.lance(id, vid, me, "le site");
+            }
             // (v354) La page montre déjà celle en cours (un clic sur une vidéo à côté, sur le
             // site de YouTube) : elle n'est pas rechargée (une pub de plus, une coupure).
             let dessus = self
@@ -1146,6 +1156,15 @@ impl Party {
             self.put(id, video);
             return None;
         }
+        self.lance(id, vid, me, "la recherche")
+    }
+
+    /// (v292) La vidéo `vid` se lance pour tous sur l'écran `id` : celle en cours passe dans
+    /// les vues, la nouvelle sort de celles à suivre si elle y était. (v395) Aussi pour un clic
+    /// sur le site (`order`) quand rien ne joue. `d_ou` : d'où, pour le journal.
+    fn lance(&mut self, id: u32, vid: String, me: &str, d_ou: &str) -> Option<Act> {
+        let t = self.tracks.get(&id)?;
+        let mut video = t.at_now();
         video.lus.push(std::mem::replace(&mut video.id, vid.clone()));
         if let Some(k) = video.queue.iter().position(|v| *v == vid) {
             video.queue.remove(k);
@@ -1156,7 +1175,7 @@ impl Party {
         video.seq = self.next_seq(id);
         video.by = me.chars().take(32).collect();
         video.rogne();
-        log::info!("regarder ensemble : écran {id}, {vid} lancée depuis la recherche");
+        log::info!("regarder ensemble : écran {id}, {vid} lancée depuis {d_ou}");
         self.give(id, video);
         None
     }
@@ -1178,8 +1197,10 @@ impl Party {
     fn fini(&self, id: u32) -> bool {
         let Some(t) = self.tracks.get(&id) else { return false };
         // (v353) Ou la vidéo partagée est au bout (sa durée est connue) : un clic la relance
-        // depuis le début, pas à la fin (le lecteur repartait de zéro, en boucle).
+        // depuis le début, pas à la fin (le lecteur repartait de zéro, en boucle). (v395) Ou le
+        // site est passé tout seul à une autre vidéo après sa fin (`auto_ignoree`).
         t.au_bout()
+            || t.auto_ignoree.is_some()
             || self.pages.get(&id).is_some_and(|s| {
                 s.page.ended && s.page.video.as_deref() == Some(t.video.id.as_str())
             })
@@ -3022,6 +3043,51 @@ mod tests {
         page.act(&Act::Open(id, watch_url(w, 0.0)));
         run(&mut ps, 2.0);
         assert_eq!(ps[0].party.tracks[&id].video.id, w);
+    }
+
+    /// (v395) Le journal du 29/11, 14 h 51 : la vidéo de l'écran finie, la page sur la vidéo
+    /// que le site a lancée toute seule (ignorée, en pause), un clic sur une vidéo du site la
+    /// mettait au bout de la file et ramenait la page sur la vidéo finie. Maintenant, sans
+    /// lecture en cours (finie, ou en pause), la cliquée se lance pour tous ; pendant une
+    /// lecture, elle va à la suite, comme avant.
+    #[test]
+    fn un_clic_sur_le_site_lance_la_video_quand_rien_ne_joue() {
+        let clic = |v: &str| format!(r#"{{"clic":"{v}"}}"#);
+        let (z, w, v) = ("zzzzzzzzzzz", "wwwwwwwwwww", "vvvvvvvvvvv");
+        let (mut ps, id) = deux_devant(12.0);
+        run(&mut ps, 8.0);
+        // La vidéo X est finie ; le site lance Y tout seul chez Alice : ignorée, en pause.
+        let page = ps[0].page(id);
+        assert!(page.ended, "pas finie");
+        page.url = watch_url(Y, 0.0);
+        (page.t, page.paused, page.ended) = (0.0, false, false);
+        run(&mut ps, 3.0);
+        assert!(ps[0].page(id).paused && ps[0].party.tracks[&id].auto_ignoree.as_deref() == Some(Y));
+        // Alice clique Z sur le site : Z se lance pour tous, X passe dans les vues.
+        assert_eq!(ps[0].party.order(id, &clic(z), A, false), None);
+        run(&mut ps, 4.0);
+        for p in ps.iter_mut() {
+            let name = p.name;
+            let t = &p.party.tracks[&id];
+            assert_eq!((t.video.id.as_str(), t.video.lus.as_slice(), t.video.queue.len()), (z, &[X.to_string()][..], 0), "{name}");
+            let page = p.page(id);
+            assert_eq!(page.video().as_deref(), Some(z), "{name} : la page n'est pas sur la cliquée");
+            assert!(!page.paused, "{name}");
+        }
+        // Bob met Z en pause ; Alice clique W : W se lance (Z dans les vues).
+        ps[1].page(id).paused = true;
+        run(&mut ps, 2.0);
+        assert!(ps[0].party.tracks[&id].video.paused);
+        assert_eq!(ps[0].party.order(id, &clic(w), A, false), None);
+        run(&mut ps, 4.0);
+        assert_eq!(ps[1].party.tracks[&id].video.id, w);
+        assert_eq!(ps[1].page(id).video().as_deref(), Some(w));
+        // W joue : un clic sur V la met à la suite, sans rien arrêter.
+        assert_eq!(ps[0].party.order(id, &clic(v), A, false), None);
+        run(&mut ps, 2.0);
+        let t = &ps[1].party.tracks[&id];
+        assert_eq!((t.video.id.as_str(), t.video.queue.as_slice()), (w, &[v.to_string()][..]));
+        assert_eq!(ps[0].page(id).video().as_deref(), Some(w));
     }
 
     /// (v354) Carol arrive sur une vidéo déjà commencée : sa pub d'arrivée ne fait attendre

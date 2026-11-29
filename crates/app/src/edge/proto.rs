@@ -98,6 +98,10 @@ pub enum Cmd {
     Text(u32, String),
     Key(u32, String),
     Blur(u32),
+    /// (v395) L'onglet reprend le focus du navigateur (`MoveFocus`), sans toucher au focus de
+    /// Windows (le jeu le garde) : un clic dans le volet le lui avait pris, et le navigateur
+    /// refusait alors le plein écran à la page de l'écran.
+    Focus(u32),
     Eval(u32, String),
     Fps(u32, i32),
     Cote(u32, i32, i32),
@@ -134,6 +138,7 @@ pub fn parse_cmd(line: &str) -> Option<Cmd> {
         "text" => Cmd::Text(id, rest.to_string()),
         "key" => Cmd::Key(id, rest.trim().to_string()),
         "blur" => Cmd::Blur(id),
+        "focus" => Cmd::Focus(id),
         "eval" => Cmd::Eval(id, rest.to_string()),
         "fps" => Cmd::Fps(id, num()?),
         "cote" => Cmd::Cote(id, num()?, num()?),
@@ -438,6 +443,8 @@ mod tests {
         assert_eq!(parse_cmd("wheel 3 5 6 -120"), Some(Cmd::Wheel(3, 5, 6, -120)));
         assert_eq!(parse_cmd("cote 9 464 720"), Some(Cmd::Cote(9, 464, 720)));
         assert_eq!(parse_cmd("largeur 9 928"), Some(Cmd::Largeur(9, 928)));
+        // (v395) Le focus du navigateur rendu à un onglet (avant l'appui sur F).
+        assert_eq!(parse_cmd("focus 9"), Some(Cmd::Focus(9)));
         assert_eq!(
             parse_cmd("open 7 https://www.youtube.com/watch?v=x"),
             Some(Cmd::Open(7, "https://www.youtube.com/watch?v=x".into()))

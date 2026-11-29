@@ -956,6 +956,7 @@ impl Navigateur {
             | Cmd::Key(id, _)
             | Cmd::Blur(id)
             | Cmd::Largeur(id, _)
+            | Cmd::Focus(id)
             | Cmd::Eval(id, _)
             | Cmd::Back(id)
             | Cmd::Forward(id) => Some(*id),
@@ -1050,6 +1051,13 @@ impl Navigateur {
                 Cmd::Blur(id) => {
                     if let Some(o) = self.onglets.get(&id) {
                         script(&o.vue, scripts::BLUR_JS);
+                    }
+                }
+                // (v395) Le focus du navigateur revient à cet onglet (la fenêtre cachée ne
+                // devient jamais active : le jeu garde celui de Windows).
+                Cmd::Focus(id) => {
+                    if let Some(o) = self.onglets.get(&id) {
+                        let _ = o.ctrl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
                     }
                 }
                 Cmd::Eval(id, js) => {
