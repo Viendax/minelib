@@ -7283,19 +7283,9 @@ impl Session {
         // (v251) Boules de lumière des lumières ponctuelles (l'éclat de la source, dessiné
         // comme un éclair : par-dessus l'image, caché par ce qui est devant).
         if self.lights_allowed() {
+            // (v411) Le segment de chacune : `Ball::bolt` (le même pour les lyres).
             for ball in self.lights.balls() {
-                let at = ball.at;
-                self.storm.bolts.push(minelib_render::BoltSeg {
-                    a: [at[0], at[1], at[2], minelib_render::BOLT_BALL],
-                    b: [at[0], at[1], at[2], minelib_render::BOLT_BALL],
-                    color: ball.color,
-                    force_a: ball.force,
-                    // (v258) Pour une boule : le fondu de ses bords (`BOLT_BALL`).
-                    force_b: ball.edge,
-                    width_a: ball.radius,
-                    width_b: ball.radius,
-                    screen: 0.0,
-                });
+                self.storm.bolts.push(ball.bolt());
             }
         }
         // (v373) L'ampoule des lampes torches allumées : la sienne et celles des autres.

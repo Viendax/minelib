@@ -21,9 +21,10 @@
 //! une poutre de scène ou un muret, plus étroits que leur case, elle avance jusqu'à les
 //! toucher.
 //!
-//! **Ce qu'elle fait** (`Rig::update`) : la lyre jette un faisceau droit (`BOLT_BEAM`) et
-//! éclaire là où il tombe (un projecteur sans carte d'ombre, dont la portée s'arrête au mur
-//! touché) ; le laser tire un éventail de rayons fins, visibles de loin (un trait garde
+//! **Ce qu'elle fait** (`Rig::update`) : la lyre est un projecteur de l'éditeur (v401 ; v411,
+//! par conception : `LyreLight::projector`, rendu par le code des projecteurs de l'éditeur),
+//! ses rayons et sa lumière là où ils tombent, son trait (`BOLT_BEAM`) quand ses rayons ne sont
+//! pas dessinés ; le laser tire un éventail de rayons fins, visibles de loin (un trait garde
 //! quelques pixels de large à toute distance) ; le stroboscope éclaire par éclats.
 //!
 //! **Le son** (`Ear`) : la page de l'écran dit 25 fois par seconde le niveau des graves, des
@@ -948,31 +949,36 @@ impl LyreLight {
         rgb_of(h, s * self.saturation, v * self.value)
     }
 
-    /// Sa lumière (`id`, de `from` vers `dir`, de couleur `c` linéaire, `dim` de 0 à 1 selon
-    /// la musique) ; `len` : jusqu'au premier bloc plein dans l'axe (sans ombres, elle s'arrête
-    /// là : elle n'éclaire pas derrière lui).
-    pub fn light(&self, id: u64, from: Vec3, dir: Vec3, c: [f32; 3], dim: f32, len: f32) -> DynLight {
-        let all = self.angle > crate::lights::ANGLE_MAX + 0.5;
-        DynLight {
-            id,
-            kind: if all { DynKind::Point } else { DynKind::Spot },
-            pos: (from + dir * 0.05).to_array(),
-            dir: dir.to_array(),
-            color: c,
-            intensity: self.intensity * dim,
-            range: if self.shadows { self.range } else { (len + 0.6).min(self.range) },
-            outer_deg: self.angle,
-            inner_deg: (self.angle - self.edge).max(1.0).min(self.angle),
-            entities_only: self.entities_only,
-            blocks_only: self.blocks_only,
-            bulb: self.bulb,
-            shadows: self.shadows,
-            beam: if self.volumetric { self.beam } else { 0.0 },
-            density: self.density,
-            anisotropy: self.anisotropy,
-            beam_fade: Some(self.near_source),
-            ..Default::default()
-        }
+    /// (v411) Le projecteur de l'éditeur qu'est la lyre à cet instant : celui que règle sa page
+    /// (`to_placed`), à sa lentille `from`, tourné vers `dir` (sa tête), de sa couleur `srgb`
+    /// (celle de la lyre, nuancée : `tint`), d'intensité celle de sa page × `dim` (la musique et
+    /// la clarté de la scène, de 0 à 1). Sa lumière (`PlacedLight::to_dyn`), ses rayons et sa
+    /// boule de lumière (`PlacedLight::ball`) sont faits par le code des projecteurs posés dans
+    /// l'éditeur, rien d'autre : « ça doit être le même code par conception, si un changement
+    /// est apporté à l'un ça impacte l'autre » (Viendax, 29 novembre, 22 h 58 ; « le même code
+    /// qu'un projecteur classique pour la lumière au sol », 22 h 41 ; « son interface ne change
+    /// pas », 22 h 50). Essai : `a_lyre_is_an_editor_projector_by_design`.
+    ///
+    /// Avant (v401), sa lumière était faite à part : sans ombres, sa portée s'arrêtait au
+    /// premier bloc plein dans l'axe, et sa tache au sol était coupée d'un bord droit, à moitié
+    /// éteinte (« c'est censé être rond »). Comme un projecteur sans ombres, elle va maintenant
+    /// jusqu'à sa portée, à travers les murs ; avec « Ombres », elle s'arrête aux blocs.
+    pub fn projector(
+        &self,
+        id: u64,
+        from: Vec3,
+        dir: Vec3,
+        srgb: [f32; 3],
+        dim: f32,
+    ) -> crate::lights::PlacedLight {
+        let mut p = self.to_placed();
+        p.id = id;
+        let at = from + dir * 0.05;
+        p.position = at.to_array().map(f64::from);
+        p.direction = dir.to_array();
+        p.color = srgb;
+        p.intensity = self.intensity * dim;
+        p
     }
 }
 
@@ -1438,7 +1444,8 @@ impl Rig {
                     }
                     let from = head.transform_point3(Vec3::new(0.0, LYRE_LENS + 0.1, 0.0));
                     let dir = head.transform_vector3(Vec3::Y).normalize_or_zero();
-                    // (v401) Jusqu'au premier bloc plein, à sa portée au plus.
+                    // (v401) Le trait d'avant (sans rayons) : jusqu'au premier bloc plein, à sa
+                    // portée au plus.
                     let len = ray_len(world, from, dir, ll.range);
                     let c = lin(color);
                     // (v401) Ses rayons, comme ceux d'un projecteur (sa lumière, plus bas) ; le
@@ -1448,19 +1455,12 @@ impl Rig {
                     if !rays {
                         self.show.beams.push(beam(from, from + dir * len, c, 0.8 * dim, 0.3 * dim, LYRE_HALF));
                     }
-                    // (v401) Sa boule de lumière, à la lentille (sa page), comme celle d'une
-                    // lumière de l'éditeur.
-                    if ll.ball > 0.0 {
-                        self.show.beams.push(BoltSeg {
-                            a: [from.x, from.y, from.z, minelib_render::BOLT_BALL],
-                            b: [from.x, from.y, from.z, minelib_render::BOLT_BALL],
-                            color: c,
-                            force_a: (0.6 + 0.2 * ll.intensity).min(2.0) * dim,
-                            force_b: ll.ball_edge,
-                            width_a: ll.ball,
-                            width_b: ll.ball,
-                            screen: 0.0,
-                        });
+                    // (v411) Le projecteur de l'éditeur qu'elle est à cet instant : sa lumière,
+                    // ses rayons et sa boule, par le code des projecteurs de l'éditeur.
+                    let p = ll.projector(id, from, dir, color, dim);
+                    // (v401) Sa boule de lumière, à la lentille (sa page).
+                    if let Some(ball) = p.ball() {
+                        self.show.beams.push(ball.bolt());
                     }
                     self.show.beams.push(BoltSeg {
                         a: [from.x, from.y, from.z, minelib_render::BOLT_BULB],
@@ -1474,9 +1474,7 @@ impl Rig {
                     });
                     if lit {
                         lamps += 1;
-                        // (v401) Celle d'un projecteur de l'éditeur, de ses réglages : sans
-                        // ombres, elle s'arrête au mur touché (elle n'éclaire pas derrière).
-                        self.show.lights.push(ll.light(id, from, dir, c, dim, len));
+                        self.show.lights.push(p.to_dyn());
                     }
                 }
                 MachineKind::Laser => {
@@ -2537,7 +2535,9 @@ mod tests {
         // projecteur (dessinés seulement si le réglage général les montre : ici, le trait).
         assert!(l.kind == DynKind::Spot && !l.shadows && l.beam == 1.0);
         assert!(l.outer_deg == 11.0 && l.inner_deg == 6.0 && l.intensity > 0.0 && l.intensity <= 6.0, "{l:?}");
-        assert!((l.range - (a.distance(b) + 0.6)).abs() < 0.1, "{}", l.range);
+        // (v411) Jusqu'à sa portée, comme un projecteur de l'éditeur sans ombres (avant : arrêtée
+        // au mur, sa tache coupée).
+        assert_eq!(l.range, LYRE_REACH);
         assert!(rig.show.beams.iter().any(|b| b.a[3] == minelib_render::BOLT_BULB));
         // Son modèle : dans sa case, à un cheveu près (la tête penchée).
         assert!(!rig.show.model.is_empty());
@@ -2573,13 +2573,56 @@ mod tests {
         assert!(!rig.show.model.is_empty() && rig.show.beams.is_empty() && rig.show.lights.is_empty());
     }
 
+    /// (v411) « Ça doit être le même code par conception, si un changement est apporté à l'un ça
+    /// impacte l'autre » (Viendax, 29 novembre, 22 h 58) : la lumière, les rayons et la boule
+    /// d'une lyre sont ceux du projecteur de l'éditeur qu'elle est (`LyreLight::projector`),
+    /// faits par `PlacedLight::to_dyn` et `PlacedLight::ball` ; la lyre n'en fait pas d'autres.
+    #[test]
+    fn a_lyre_is_an_editor_projector_by_design() {
+        let src = include_str!("machines.rs");
+        let lyre = &src[src.find(concat!("MachineKind::Lyre", " => {")).unwrap()..];
+        let lyre = &lyre[..lyre.find(concat!("MachineKind::Laser", " => {")).unwrap()];
+        assert!(lyre.contains(".projector(") && lyre.contains("p.to_dyn()") && lyre.contains("p.ball()"));
+        assert!(!lyre.contains("DynLight {") && !lyre.contains("BOLT_BALL"), "une lumière à part");
+        // Le projecteur : celui de sa page, à sa lentille, tourné comme sa tête, de sa couleur,
+        // d'intensité celle de sa page × la musique ; rien d'autre ne change.
+        let ll = LyreLight {
+            angle: 30.0,
+            edge: 10.0,
+            intensity: 12.0,
+            range: 20.0,
+            shadows: true,
+            ball: 0.5,
+            ball_edge: 0.2,
+            near_source: 0.3,
+            ..Default::default()
+        };
+        let (from, dir) = (Vec3::new(1.0, 2.0, 3.0), Vec3::new(0.0, -0.6, 0.8));
+        let p = ll.projector(7, from, dir, [1.0, 0.5, 0.0], 0.5);
+        let mut want = ll.to_placed();
+        want.id = 7;
+        want.position = (from + dir * 0.05).to_array().map(f64::from);
+        want.direction = dir.to_array();
+        want.color = [1.0, 0.5, 0.0];
+        want.intensity = 6.0;
+        assert_eq!(p, want);
+        // Sa lumière et sa boule sont donc celles d'un projecteur posé dans l'éditeur ainsi.
+        let l = p.to_dyn();
+        assert_eq!((l.kind, l.outer_deg, l.inner_deg, l.range, l.shadows), (DynKind::Spot, 30.0, 20.0, 20.0, true));
+        assert!((l.intensity - 6.0).abs() < 1e-6 && (l.color[1] - 0.5f32.powf(2.2)).abs() < 1e-6);
+        let ball = p.ball().expect("sa boule");
+        assert!((ball.radius - 0.5).abs() < 1e-6 && (ball.edge - 0.2).abs() < 1e-6);
+        assert_eq!(ball.bolt().a[3], minelib_render::BOLT_BALL);
+        assert!(LyreLight::default().projector(7, from, dir, [1.0; 3], 1.0).ball().is_none());
+    }
+
     /// (v401) « La lyre doit faire des rayons comme un projecteur ; on peut régler les rayons
     /// individuellement depuis l'interface de la lyre » : par défaut, ses rayons (ceux d'un
-    /// projecteur) à la place du trait, et la même lumière qu'avant, arrêtée au mur ; chaque
-    /// lyre a ses réglages (le texte de sa case) : faisceau, intensité, portée, rayons, ombres
-    /// (elle ne s'arrête plus au mur), boule de lumière, saturation et valeur de sa couleur ;
-    /// le trait revient quand ses rayons ne sont pas dessinés (coupés sur sa page ou dans les
-    /// réglages des lumières, ou trop loin).
+    /// projecteur) à la place du trait, et la même lumière qu'avant (v411 : jusqu'à sa portée,
+    /// comme un projecteur de l'éditeur sans ombres) ; chaque lyre a ses réglages (le texte de
+    /// sa case) : faisceau, intensité, portée, rayons, ombres, boule de lumière, saturation et
+    /// valeur de sa couleur ; le trait revient quand ses rayons ne sont pas dessinés (coupés sur
+    /// sa page ou dans les réglages des lumières, ou trop loin).
     #[test]
     fn a_lyre_throws_rays_like_a_projector_set_on_its_page() {
         let mut w = world();
@@ -2601,7 +2644,8 @@ mod tests {
             rig.show
         };
         let line = |s: &Show| s.beams.iter().filter(|b| b.a[3] == minelib_render::BOLT_BEAM).count();
-        // Par défaut : ses rayons, pas de trait ; la lumière d'avant, arrêtée au mur.
+        // Par défaut : ses rayons, pas de trait ; la lumière d'avant. (v411) Sans ombres, plus
+        // arrêtée au mur : jusqu'à sa portée (sa tache entière), comme une lumière de l'éditeur.
         let s = run(&w, true, cam);
         assert_eq!(line(&s), 0);
         let l = &s.lights[0];
@@ -2609,7 +2653,7 @@ mod tests {
         assert!(l.outer_deg == 11.0 && l.inner_deg == 6.0 && l.intensity > 0.0 && l.intensity <= 6.0, "{l:?}");
         // (L'intensité suit la musique : `dim`, de 0 à 1.)
         let dim = l.intensity / 6.0;
-        assert!(l.range < 10.0, "arrêtée au mur : {}", l.range);
+        assert_eq!(l.range, LYRE_REACH, "jusqu'à sa portée, pas arrêtée au mur");
         assert!(s.beams.iter().any(|b| b.a[3] == minelib_render::BOLT_BULB));
         // Réglée sur sa page.
         let set = LyreLight {

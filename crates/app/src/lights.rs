@@ -91,6 +91,25 @@ pub struct Ball {
     pub edge: f32,
 }
 
+impl Ball {
+    /// (v411) Le segment lumineux qui la dessine (`BOLT_BALL` : l'éclat de la source, dessiné
+    /// comme un éclair, par-dessus l'image, caché par ce qui est devant) ; le même pour les
+    /// lumières de l'éditeur et les lyres (`machines::LyreLight::projector`).
+    pub fn bolt(&self) -> minelib_render::BoltSeg {
+        minelib_render::BoltSeg {
+            a: [self.at[0], self.at[1], self.at[2], minelib_render::BOLT_BALL],
+            b: [self.at[0], self.at[1], self.at[2], minelib_render::BOLT_BALL],
+            color: self.color,
+            force_a: self.force,
+            // (v258) Pour une boule : le fondu de ses bords (`BOLT_BALL`).
+            force_b: self.edge,
+            width_a: self.radius,
+            width_b: self.radius,
+            screen: 0.0,
+        }
+    }
+}
+
 /// Sorte de lumière.
 ///
 /// (v365) Une seule lumière, deux réglages de départ. Les deux sortes passent par le même
@@ -388,7 +407,20 @@ impl PlacedLight {
         (self.angle - self.edge).max(1.0).min(self.angle)
     }
 
-    /// Lumière pour le rendu. (v367) Sans gobo.
+    /// (v251) Sa boule de lumière, si elle en a une (`ball`) : à sa place, de sa couleur, d'une
+    /// force selon son intensité. (v411) La même pour une lyre (`machines::LyreLight::projector`).
+    pub fn ball(&self) -> Option<Ball> {
+        (self.ball > 0.0).then(|| Ball {
+            at: self.pos().to_array(),
+            radius: self.ball,
+            color: self.color.map(|c| c.powf(2.2)),
+            force: (0.6 + 0.2 * self.intensity).min(2.0),
+            edge: self.ball_edge,
+        })
+    }
+
+    /// Lumière pour le rendu. (v367) Sans gobo. (v411) La même pour une lyre
+    /// (`machines::LyreLight::projector`).
     pub fn to_dyn(&self) -> DynLight {
         let lin = self.color.map(|c| c.clamp(0.0, 1.0).powf(2.2));
         DynLight {
@@ -2001,17 +2033,9 @@ impl Lights {
         // 500 boules dessinées l'une sur l'autre.
         let mut placed: Vec<Ball> = Vec::new();
         let mut at: HashMap<([i32; 3], u32, u32), usize> = HashMap::new();
-        for l in self
-            .loaded()
-            .map(|i| &self.scene[i])
-            .filter(|l| l.on && l.ball > 0.0)
-        {
-            let b = Ball {
-                at: l.pos().to_array(),
-                radius: l.ball,
-                color: l.color.map(|c| c.powf(2.2)),
-                force: (0.6 + 0.2 * l.intensity).min(2.0),
-                edge: l.ball_edge,
+        for l in self.loaded().map(|i| &self.scene[i]).filter(|l| l.on) {
+            let Some(b) = l.ball() else {
+                continue;
             };
             match at.entry((spot_key(l.pos()), l.ball.to_bits(), l.ball_edge.to_bits())) {
                 std::collections::hash_map::Entry::Occupied(e) => {
