@@ -28,7 +28,8 @@ use std::time::{Duration, Instant};
 use glam::Vec3;
 use minelib_world::{registry, ChunkPos, World, CHUNK_SIZE};
 
-/// Les haut-parleurs à tant de blocs d'un micro allumé (ou d'une télé) les diffusent.
+/// Les haut-parleurs à tant de blocs d'un micro allumé le diffusent. (Ceux d'un écran :
+/// `TV_SPEAKER_REACH`.)
 pub const SPEAKER_REACH: f32 = 16.0;
 /// Portée d'un haut-parleur : deux fois celle de la voix (48 blocs).
 pub const RANGE: f32 = 96.0;
@@ -103,19 +104,24 @@ pub fn taps(mic: Vec3, ear: Vec3, right: Vec3, speakers: &[Vec3], volume: f32) -
     out
 }
 
-/// (v388) Portée du son d'un écran : « 48 blocs, comme la voix ». Par un haut-parleur à 16
-/// blocs de lui, deux fois plus (`RANGE`, depuis le haut-parleur).
+/// (v388) Portée du son d'un écran : « 48 blocs, comme la voix ». Par un haut-parleur à
+/// `TV_SPEAKER_REACH` blocs de lui, deux fois plus (`RANGE`, depuis le haut-parleur).
 pub const TV_RANGE: f32 = 48.0;
+/// (v394) « La télé dessert tous les blocs machine jusqu'à 32 blocs finalement, dont les
+/// enceintes » (Viendax, 29 novembre, 15 h 43) : les haut-parleurs à 32 blocs d'un écran
+/// diffusent son son (16 avant), comme les machines de soirée le suivent jusqu'à 32 blocs
+/// (`machines::HEAR`). Ceux d'un micro restent à 16 blocs (`SPEAKER_REACH`).
+pub const TV_SPEAKER_REACH: f32 = 32.0;
 
 /// (v388) Le son d'un écran en `tv`, entendu en `ear` (0 à 1) : le sien (droit jusqu'à 48
-/// blocs, comme la voix), et celui des haut-parleurs à 16 blocs de lui (droit jusqu'à 96 blocs
-/// de chacun). Comme dans la réalité, les énergies s'ajoutent (la racine de la somme des carrés),
+/// blocs, comme la voix), et celui des haut-parleurs à `TV_SPEAKER_REACH` blocs de lui (32
+/// depuis la v394 ; droit jusqu'à 96 blocs de chacun). Comme dans la réalité, les énergies s'ajoutent (la racine de la somme des carrés),
 /// jamais plus fort que l'écran tout près.
 pub fn tv_gain(ear: Vec3, tv: Vec3, speakers: &[Vec3]) -> f32 {
     let direct = (1.0 - ear.distance(tv) / TV_RANGE).max(0.0);
     let energy = speakers
         .iter()
-        .filter(|s| s.distance(tv) <= SPEAKER_REACH)
+        .filter(|s| s.distance(tv) <= TV_SPEAKER_REACH)
         .map(|s| (1.0 - ear.distance(*s) / RANGE).max(0.0).powi(2))
         .sum::<f32>()
         + direct * direct;
@@ -590,8 +596,12 @@ mod tests {
         let (one, both) = (tv_gain(ear(70.0), tv, &sp), tv_gain(ear(70.0), tv, &two));
         assert!((both / one - 2f32.sqrt()).abs() < 1e-4);
         assert!(tv_gain(ear(1.0), tv, &two) <= 1.0);
-        // À 20 blocs de l'écran : il ne le diffuse pas.
-        assert_eq!(tv_gain(ear(70.0), tv, &[Vec3::new(20.0, 0.0, 0.0)]), 0.0);
+        // (v394) Jusqu'à 32 blocs de l'écran, un haut-parleur le diffuse (16 avant) ; plus
+        // loin, non. Ceux d'un micro restent à 16 blocs.
+        assert!(tv_gain(ear(70.0), tv, &[Vec3::new(20.0, 0.0, 0.0)]) > 0.4);
+        assert!(tv_gain(ear(70.0), tv, &[Vec3::new(31.9, 0.0, 0.0)]) > 0.6);
+        assert_eq!(tv_gain(ear(70.0), tv, &[Vec3::new(32.2, 0.0, 0.0)]), 0.0);
+        assert!(taps(Vec3::ZERO, ear(70.0), Vec3::X, &[Vec3::new(20.0, 0.0, 0.0)], 0.5).is_empty());
     }
 
     /// (v388) Les haut-parleurs sont retrouvés dans les chunks chargés autour de la caméra

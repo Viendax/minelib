@@ -13431,7 +13431,7 @@ impl Session {
 
     /// (v388) Sonorisation, à chaque image : les haut-parleurs autour de soi (relevés deux fois
     /// par seconde) ; le son des écrans selon la distance (« 48 blocs, comme la voix », deux
-    /// fois plus loin par un haut-parleur à 16 blocs d'eux : `pa::tv_gain`) ; le micro qu'on
+    /// fois plus loin par un haut-parleur à 32 blocs d'eux, v394 : `pa::tv_gain`) ; le micro qu'on
     /// tient (dit aux autres par la voix) ; la voix des joueurs au micro allumé, que diffusent
     /// les haut-parleurs à 16 blocs d'eux, entendue d'ici comme en vrai (`pa::taps` : retard,
     /// direction, force, air, réverbération). Pas sa propre voix (pas de retour).
