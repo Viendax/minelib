@@ -192,7 +192,7 @@ pub struct Options {
     pub fps_team: u8,
     /// Langue de l'interface (code : « fr », « en »…).
     pub language: String,
-    /// (v370) Palier du contenu choisi (`palier=tout_public`, `12` ou `18`) : tout public par
+    /// (v370) Palier du contenu choisi (`palier=tout_public`, `12` ou `18`) : (v379) 12 ans par
     /// défaut ; le contrôle parental de la machine peut le borner (voir `parental` du jeu).
     pub palier: String,
 }
@@ -213,7 +213,7 @@ impl Default for Options {
             fps_color: 255,
             fps_team: 5,
             language: "fr".into(),
-            palier: "tout_public".into(),
+            palier: "12".into(),
             raytracing: false,
             point_torches: false,
             igpu: false,

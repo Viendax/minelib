@@ -2681,14 +2681,20 @@ impl Browser {
         // (v370) Tout public et 12 ans (`parental::web_ouvert`) : la liste blanche, YouTube en
         // mode restreint strict, aucune connexion à un compte, dans une session à part (pas
         // celle où un adulte se serait connecté à son compte).
-        let famille = filtre.starts_with("famille");
-        let en_ligne = filtre == "en_ligne" || filtre == "famille_en_ligne";
+        // (v379) 12 ans (`douze`) : pareil, mais un compte Google permis, dans sa propre session
+        // (ni celle de l'adulte, ni celle du tout public, où l'on ne se connecte jamais).
+        let douze = filtre.starts_with("douze");
+        let famille = filtre.starts_with("famille") || douze;
+        let compte = !filtre.starts_with("famille");
+        let en_ligne = filtre.ends_with("en_ligne");
         // (v261) La session d'Edge, à part de celle de l'ancien Chromium.
-        let base = match (cfg!(windows), famille) {
-            (true, false) => "ecrans-edge",
-            (true, true) => "ecrans-edge-famille",
-            (false, false) => "cef-cache",
-            (false, true) => "cef-cache-famille",
+        let base = match (cfg!(windows), famille, douze) {
+            (true, false, _) => "ecrans-edge",
+            (true, true, false) => "ecrans-edge-famille",
+            (true, true, true) => "ecrans-edge-12",
+            (false, false, _) => "cef-cache",
+            (false, true, false) => "cef-cache-famille",
+            (false, true, true) => "cef-cache-12",
         };
         let session = match cache {
             0 => base.to_string(),
@@ -2741,7 +2747,7 @@ impl Browser {
             .arg(data.join("filtres"))
             .arg("--restreint")
             .arg(if famille { "strict" } else { "non" })
-            .args(famille.then_some("--sans-compte"))
+            .args((!compte).then_some("--sans-compte"))
             // (v246) En solo, le site complet de YouTube, pas le lecteur embarqué (demande
             // du propriétaire).
             .args((!en_ligne).then_some("--site-complet"))

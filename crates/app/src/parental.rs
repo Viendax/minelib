@@ -10,11 +10,17 @@
 //! en tout public », des paliers (tout public, 12 ans, 18 ans), le code gardé sur la machine
 //! et protégé.
 //!
-//! - **Tout public** (par défaut) : la construction, sans gore (ni L'Évidé, ni sang, ni morts
+//! - **Tout public** (une option) : la construction, sans gore (ni L'Évidé, ni sang, ni morts
 //!   qui fondent) ; les écrans en liste blanche (YouTube en mode restreint strict, SafeSearch,
 //!   la liste « enfants » de l'UT1, Vikidia, la NASA), sans compte Google, dans une session du
 //!   navigateur à part (pas celle où un adulte se serait connecté).
-//! - **12 ans et plus** : en plus, le mode FPS (sans sang).
+//! - **12 ans et plus** (par défaut depuis la v379 : « le jeu est interdit aux moins de 12 ans
+//!   par défaut, tout public est une option ») : en plus, le mode FPS (sans sang), et (v379)
+//!   la connexion à un compte Google sur les écrans (« si 12 et plus peuvent se connecter sur
+//!   YouTube, fais-le ») : YouTube l'ouvre dès 13 ans, plus jeune avec l'accord d'un parent ;
+//!   en France on gère son compte seul à 15 ans, avant c'est un compte supervisé par un parent
+//!   (Family Link). Google applique lui-même ses règles d'âge ; les écrans restent en liste
+//!   blanche et en mode restreint strict, dans leur propre session.
 //! - **18 ans et plus** : tout (le web ouvert sauf les interdits, YouTube sans mode restreint,
 //!   L'Évidé, le sang).
 //!
@@ -42,10 +48,10 @@ pub const ARG: &str = "--controle-parental";
 /// Palier du contenu, du plus sûr au plus libre.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum Palier {
-    /// Par défaut : la construction sans gore, les écrans filtrés.
-    #[default]
+    /// Une option : la construction sans gore, les écrans filtrés, sans compte.
     ToutPublic,
-    /// En plus : le mode FPS, sans sang.
+    /// (v379) Par défaut. En plus : le mode FPS, sans sang ; un compte Google sur les écrans.
+    #[default]
     Douze,
     /// Tout.
     DixHuit,
@@ -80,6 +86,28 @@ impl Palier {
         }
     }
 
+    /// (v379) Son nom court (les trois côte à côte du formulaire du code).
+    pub fn court(self) -> &'static str {
+        match self {
+            Palier::ToutPublic => "Tout public",
+            Palier::Douze => "12 ans",
+            Palier::DixHuit => "18 ans",
+        }
+    }
+
+    /// (v379) Ce qu'il ouvre, en une ligne (la liste des paramètres avancés).
+    pub fn detail(self) -> &'static str {
+        match self {
+            Palier::ToutPublic => {
+                "La construction sans gore ; les écrans sur des sites pour enfants, sans compte."
+            }
+            Palier::Douze => {
+                "En plus : le mode FPS sans sang ; YouTube en mode restreint, avec un compte Google."
+            }
+            Palier::DixHuit => "Tout : L'Évidé, le sang, les écrans sur le web ouvert.",
+        }
+    }
+
     /// L'âge qu'il faut avoir (0 : aucun).
     pub fn age(self) -> u8 {
         match self {
@@ -89,22 +117,14 @@ impl Palier {
         }
     }
 
-    /// Le suivant, en boucle (le bouton des paramètres).
-    pub fn suivant(self) -> Palier {
-        match self {
-            Palier::ToutPublic => Palier::Douze,
-            Palier::Douze => Palier::DixHuit,
-            Palier::DixHuit => Palier::ToutPublic,
-        }
-    }
-
     fn from_u8(v: u8) -> Option<Palier> {
         Palier::TOUS.get(usize::from(v)).copied()
     }
 }
 
-/// Le palier en vigueur (celui choisi, borné par le verrou) : lu partout dans le jeu.
-static EFFECTIF: AtomicU8 = AtomicU8::new(0);
+/// Le palier en vigueur (celui choisi, borné par le verrou) : lu partout dans le jeu. (v379) 12
+/// ans avant d'être réglé, comme le défaut.
+static EFFECTIF: AtomicU8 = AtomicU8::new(Palier::Douze as u8);
 /// Le palier le plus haut que permet le verrou de ce PC (255 : pas de verrou).
 static VERROU_MAX: AtomicU8 = AtomicU8::new(u8::MAX);
 
@@ -142,9 +162,31 @@ pub fn fps() -> bool {
     effectif() >= Palier::Douze
 }
 
-/// Les écrans sur le web ouvert (liste noire), YouTube sans mode restreint, un compte.
+/// Les écrans sur le web ouvert (liste noire), YouTube sans mode restreint.
 pub fn web_ouvert() -> bool {
     effectif() >= Palier::DixHuit
+}
+
+/// (v379) La connexion à un compte Google (YouTube) sur les écrans : 12 ans et plus.
+pub fn compte() -> bool {
+    effectif() >= Palier::Douze
+}
+
+/// (v379) Le palier par défaut passe de tout public à 12 ans : un `palier=tout_public` écrit par
+/// les v370 à v378 (leur défaut, jamais vraiment choisi) devient 12 ans, une seule fois (la
+/// marque `contenu-v379` dans le dossier du jeu). Un contrôle parental borne toujours le
+/// palier. Rend vrai s'il a changé (les options sont à enregistrer).
+pub fn migrer_v379(palier: &mut String, dossier: &std::path::Path) -> bool {
+    let marque = dossier.join("contenu-v379");
+    if marque.exists() {
+        return false;
+    }
+    let _ = std::fs::write(&marque, "palier par défaut : 12 ans\n");
+    if palier.as_str() == Palier::ToutPublic.nom() {
+        *palier = Palier::Douze.nom().to_string();
+        return true;
+    }
+    false
 }
 
 /// Le palier le plus haut permis par le verrou de ce PC, s'il y en a un.
@@ -795,8 +837,7 @@ mod tests {
         for p in Palier::TOUS {
             assert_eq!(Palier::from_nom(p.nom()), Some(p));
         }
-        assert_eq!(Palier::default(), Palier::ToutPublic);
-        assert_eq!(Palier::DixHuit.suivant(), Palier::ToutPublic);
+        assert_eq!(Palier::default(), Palier::Douze);
         let aucun = Verrous::default();
         assert!(!aucun.actif());
         assert_eq!(borne(Palier::DixHuit, &aucun), Palier::DixHuit);
@@ -829,9 +870,9 @@ mod tests {
         assert_eq!(appliquer(Palier::DixHuit, &parent), Palier::Douze);
         // Ce qui ouvre quoi (pour ce fil d'essai).
         essai(Some(Palier::Douze));
-        assert!(fps() && !gore() && !web_ouvert());
+        assert!(fps() && !gore() && !web_ouvert() && compte());
         essai(Some(Palier::ToutPublic));
-        assert!(!fps() && !gore());
+        assert!(!fps() && !gore() && !compte());
         essai(None);
         assert!(fps() && gore() && web_ouvert());
         assert!(refus_avec("Le mode FPS", Palier::Douze, None).contains("12 ans et plus"));
@@ -839,6 +880,27 @@ mod tests {
             .contains("contrôle parental"));
         assert!(!refus_avec("L'Évidé", Palier::DixHuit, Some(Palier::DixHuit))
             .contains("contrôle parental"));
+    }
+
+    /// (v379) Le défaut passé à 12 ans : un ancien `palier=tout_public` (le défaut des v370 à
+    /// v378) devient 12 ans une seule fois ; ensuite, tout public choisi reste tout public.
+    #[test]
+    fn the_old_default_becomes_twelve_once() {
+        let dir = std::env::temp_dir().join(format!("minelib-contenu-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut p = "tout_public".to_string();
+        assert!(migrer_v379(&mut p, &dir));
+        assert_eq!(p, "12");
+        let mut p = "tout_public".to_string();
+        assert!(!migrer_v379(&mut p, &dir));
+        assert_eq!(p, "tout_public");
+        let dir2 = dir.join("autre");
+        std::fs::create_dir_all(&dir2).unwrap();
+        let mut p = "18".to_string();
+        assert!(!migrer_v379(&mut p, &dir2));
+        assert_eq!(p, "18");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

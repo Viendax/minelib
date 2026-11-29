@@ -4063,12 +4063,16 @@ impl Session {
         // propre compte, s'il s'y connecte) ; chacun voit ses pubs.
         let en_ligne = self.build.is_some() || self.net.is_some();
         // (v370) Tout public et 12 ans : la liste blanche, YouTube en mode restreint strict,
-        // pas de compte, une session du navigateur à part (`parental::web_ouvert`).
-        let mode = match (crate::parental::web_ouvert(), en_ligne) {
-            (false, false) => "famille",
-            (false, true) => "famille_en_ligne",
-            (true, true) => "en_ligne",
-            (true, false) => self.solo_filter(),
+        // une session du navigateur à part (`parental::web_ouvert`). (v379) À 12 ans, un compte
+        // Google permis (`douze`), dans sa propre session ; tout public, jamais (`famille`).
+        let ouvert = crate::parental::web_ouvert();
+        let mode = match (ouvert, crate::parental::compte(), en_ligne) {
+            (true, _, true) => "en_ligne",
+            (true, _, false) => self.solo_filter(),
+            (false, true, false) => "douze",
+            (false, true, true) => "douze_en_ligne",
+            (false, false, false) => "famille",
+            (false, false, true) => "famille_en_ligne",
         };
         self.displays.set_filter(mode);
         // Une page par écran : onglets ouverts et fermés avec les écrans.

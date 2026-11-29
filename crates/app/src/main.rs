@@ -596,7 +596,15 @@ impl Game {
         // (v325) Copies en ligne sans monde, ou à moitié faites.
         online_copies::tidy(&paths.root);
         let keys = keys::Bindings::load(&paths.root.join("keys.txt"));
-        let options = Options::load(&paths.options);
+        let mut options = Options::load(&paths.options);
+        // (v379) Le palier par défaut passe à 12 ans : l'ancien défaut (tout public) aussi, une
+        // fois (`parental::migrer_v379`).
+        if parental::migrer_v379(&mut options.palier, &minelib_assets::data_dir()) {
+            if let Err(e) = options.save(&paths.options) {
+                log::error!("options : {e:#}");
+            }
+            log::info!("contenu du jeu : 12 ans et plus, le nouveau défaut (avant : tout public)");
+        }
         // (v370) Le contenu du jeu : le palier choisi, borné par le contrôle parental de ce PC.
         let verrous = parental::lire();
         let palier = parental::appliquer(
@@ -4684,6 +4692,7 @@ impl Game {
             parental::effectif().libelle(),
             if self.parental.verrous.actif() { " (code)" } else { "" }
         );
+        // (v379) La page du contenu du jeu montre les trois paliers en liste.
         let open_parental = c.button(&label, cx, y, 300.0, true);
         y += 23.0 * s;
         c.text_center(
@@ -4982,35 +4991,36 @@ impl Game {
         let ds = (s / 2.0).floor().max(1.0);
         let cx = c.w / 2.0;
         let p = &mut self.parental;
-        c.text_center("Contenu du jeu", c.h * 0.12, s * 2.0, WHITE);
-        let mut y = c.h * 0.20;
+        c.text_center("Contenu du jeu", c.h * 0.10, s * 2.0, WHITE);
+        let mut y = c.h * 0.17;
         let choisi = Palier::from_nom(&self.options.palier).unwrap_or_default();
         let max = p.verrous.max();
         let shown = parental::borne(choisi, &p.verrous);
         let waiting = p.demande.is_some();
-        let cycle = c.button(
-            &format!("Contenu du jeu : {}", shown.libelle()),
-            cx,
-            y,
-            300.0,
-            !waiting,
-        );
-        y += 23.0 * s;
-        let mut lines = vec![
-            "Tout public : la construction, sans gore ; les écrans sur des sites pour enfants"
-                .to_string(),
-            "(YouTube en mode restreint, sans compte). 12 ans et plus : en plus, le mode FPS, sans sang."
-                .to_string(),
-            "18 ans et plus : tout (L'Évidé, le sang, les écrans sur le web ouvert).".to_string(),
-        ];
-        if let Some(m) = max {
-            lines.push(format!("Le contrôle parental de ce PC permet au plus : {}.", m.libelle()));
+        // (v379) Une liste des trois paliers, plus un bouton à cliquer trois fois (« une liste
+        // plutôt qu'un bouton à cliquer 3 fois ») : celui en vigueur en surbrillance ; ceux que
+        // le contrôle parental de ce PC ne permet pas, dits bloqués.
+        let row_w = 340.0 * s;
+        let x = cx - row_w / 2.0;
+        let mut picked = None;
+        for tier in Palier::TOUS {
+            let allowed = max.is_none_or(|m| tier <= m);
+            let title = if !allowed {
+                format!("{} (bloqué par le contrôle parental)", tier.libelle())
+            } else if tier == Palier::default() {
+                format!("{} (par défaut)", tier.libelle())
+            } else {
+                tier.libelle().to_string()
+            };
+            if c.list_row(x, y, row_w, 23.0 * s, &title, tier.detail(), tier == shown)
+                && allowed
+                && !waiting
+            {
+                picked = Some(tier);
+            }
+            y += 24.0 * s;
         }
-        for line in &lines {
-            c.text_center(line, y, ds, GREY);
-            y += 7.0 * ds;
-        }
-        y += 14.0 * s;
+        y += 12.0 * s;
         c.text_center("Contrôle parental ou scolaire", y, s, WHITE);
         y += 14.0 * s;
         let (mut set, mut change, mut remove) = (false, false, false);
@@ -5052,17 +5062,21 @@ impl Game {
             }
         }
         let mut send = false;
-        let mut cycle_max = false;
         if p.formulaire {
+            // (v379) Le palier le plus haut que permet le code : les trois côte à côte.
             y += 4.0 * s;
-            cycle_max = c.button(
-                &format!("Au plus : {}", p.max.libelle()),
-                cx,
-                y,
-                260.0,
-                !waiting,
-            );
-            y += 34.0 * s;
+            c.text_center("Le code permet au plus :", y, ds, GREY);
+            y += 10.0 * ds;
+            let cell = 112.0 * s;
+            for (i, tier) in Palier::TOUS.into_iter().enumerate() {
+                let cell_x = cx - 1.5 * cell + i as f32 * cell;
+                if c.list_row(cell_x + s, y, cell - 2.0 * s, 16.0 * s, tier.court(), "", tier == p.max)
+                    && !waiting
+                {
+                    p.max = tier;
+                }
+            }
+            y += 30.0 * s;
             let a = "*".repeat(p.code.len());
             if c.text_field("Code (4 à 8 chiffres)", &a, "", cx, y, 160.0, p.focus == 0, time) {
                 p.focus = 0;
@@ -5112,13 +5126,9 @@ impl Game {
         }
         y += 14.0 * s;
         let back = c.button("Retour", cx, (c.h * 0.88).max(y), 200.0, !waiting);
-        if cycle {
-            // Le suivant que le verrou permet ; monter se confirme (son âge).
-            let mut next = shown.suivant();
-            if max.is_some_and(|m| next > m) {
-                next = Palier::ToutPublic;
-            }
-            if next > choisi.min(shown) && next.age() > 0 {
+        if let Some(next) = picked.filter(|&t| t != shown) {
+            // Monter se confirme (son âge) ; descendre, non.
+            if next > shown && next.age() > 0 {
                 p.age = Some(next);
             } else {
                 self.set_palier(next);
@@ -5130,8 +5140,6 @@ impl Game {
             p.code.clear();
             p.code2.clear();
             p.mot = None;
-        } else if cycle_max {
-            p.max = p.max.suivant();
         } else if remove {
             p.demande = Some((
                 parental::Demande::Enlever,
@@ -5191,7 +5199,10 @@ impl Game {
                 "Et tout ce que permettent les 12 ans et plus (le mode FPS).",
             ]
         } else {
-            &["Le mode FPS : des armes contre d'autres joueurs, sans sang."]
+            &[
+                "Le mode FPS : des armes contre d'autres joueurs, sans sang ;",
+                "sur les écrans, la connexion à un compte Google (YouTube en mode restreint).",
+            ]
         };
         for line in lines {
             c.text_center(line, y, ds, GREY);
