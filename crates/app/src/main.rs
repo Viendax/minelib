@@ -6747,6 +6747,8 @@ impl GameLoop for Game {
                 }
                 if active && loading.is_none() {
                     s.draw_hud(&mut self.ui, sizef, input, self.show_debug);
+                    // (v401) La page d'une lyre : les réglages de sa lumière.
+                    s.machine_page_ui(&mut self.ui, sizef, input);
                     s.light_editor_ui(&mut self.ui, sizef, input, renderer.dyn_stats());
                 }
             }

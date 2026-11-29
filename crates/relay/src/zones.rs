@@ -64,6 +64,8 @@ enum LogKey {
     Light(u64),
     /// (v323) Couleurs des couches d'une pile de tapis : les dernières de chaque case.
     Carpet([i32; 3]),
+    /// (v401) Réglages d'une machine de soirée : les derniers de chaque case.
+    Machine([i32; 3]),
 }
 
 /// Ce que décrit une entrée (la suivante de même clé la remplace).
@@ -75,6 +77,7 @@ fn key_of(data: &[u8]) -> Option<LogKey> {
         Some(BuildMsg::Slot { pos, slot, .. }) => Some(LogKey::Slot(pos, slot)),
         Some(BuildMsg::Light { uid, .. }) => Some(LogKey::Light(uid)),
         Some(BuildMsg::Carpet { pos, .. }) => Some(LogKey::Carpet(pos)),
+        Some(BuildMsg::Machine { pos, .. }) => Some(LogKey::Machine(pos)),
         _ => None,
     }
 }

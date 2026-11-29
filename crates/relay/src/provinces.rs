@@ -4425,6 +4425,11 @@ pub(crate) fn to_zone(
         super::carpet_request(st, rid, id, chunk, m);
         return;
     }
+    // (v401) Réglages d'une machine de soirée posée dans la province : de même.
+    if let Some(m @ BuildMsg::MachinePut { .. }) = &msg {
+        super::machine_request(st, rid, id, chunk, m);
+        return;
+    }
     let sovereign = room.sov.get(&region).map(|sv| sv.primary);
     // Objets et coffres de la province (v139) : ce relais arbitre ; un joueur en survie
     // attend son sac (prêté par le relais du monde).

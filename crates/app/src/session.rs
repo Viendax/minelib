@@ -29,6 +29,9 @@ pub const REACH: f32 = 6.0;
 /// (v377) La page d'une machine de soirée se referme quand on s'éloigne à plus de tant de
 /// blocs de la machine.
 const MACHINE_PAGE_REACH: f32 = 9.0;
+/// (v401) Les réglages d'une lyre changés sur sa page partent en ligne au plus tant de fois par
+/// seconde (`Session::send_lyre_settings`).
+const LYRE_SEND_EVERY: f32 = 0.3;
 /// (v226) Portée d'un coup à un PNJ de la foule d'essai (blocs, depuis les yeux).
 const NPC_REACH: f32 = 4.5;
 /// (v227) Foule d'essai partagée en ligne : on entend crier un PNJ frappé par un autre à
@@ -1138,6 +1141,13 @@ pub struct Session {
     machine_look: f32,
     /// (v398) L'écran dont on regarde les couleurs à ce tour (un par image du jeu).
     machine_turn: usize,
+    /// (v401) Le panneau des réglages de la lumière d'une lyre, sur sa page
+    /// (`machine_page_ui`) : son onglet, le curseur qu'on tient.
+    lyre_panel: crate::light_editor::Editor,
+    /// (v401) La lyre dont les réglages viennent de changer sur sa page, à envoyer en ligne
+    /// (`send_lyre_settings`), et le temps avant le prochain envoi.
+    lyre_send: Option<[i32; 3]>,
+    lyre_send_in: f32,
     /// Dernier écran regardé ou touché (cible de `/yt`).
     screen_last: Option<u32>,
     /// Touche répétée dans le champ de texte d'un écran (effacer, flèches…).
@@ -1734,6 +1744,9 @@ impl Session {
             machine_listen: 0.0,
             machine_look: 0.0,
             machine_turn: 0,
+            lyre_panel: Default::default(),
+            lyre_send: None,
+            lyre_send_in: 0.0,
             screen_last: None,
             screen_repeat: None,
             screen_aim: None,
@@ -3781,6 +3794,7 @@ impl Session {
         {
             let _s = perf::scope("machines de soirée");
             self.update_machines(dt);
+            self.send_lyre_settings(dt);
         }
         // (v216) Météo, foudre, pluie, Foudre de Zeus tenue.
         {
@@ -3994,10 +4008,13 @@ impl Session {
         // En mode FPS la molette sert à sauter. Face à un écran vidéo, sa hitbox à portée,
         // elle ne change jamais l'objet tenu (v176) : elle fait défiler la page si celle-ci
         // peut défiler, sinon rien (voir `update_screens`).
+        // (v401) La page d'une machine ouverte : la molette est à elle (les curseurs des
+        // réglages d'une lyre), pas à la barre.
         if !self.inventory.open
             && input.scroll.abs() >= 1.0
             && self.game.mode != GameMode::Fps
             && self.screen_aim.is_none()
+            && self.machine_page.is_none()
         {
             // (v215) Lampe torche allumée en main : la molette règle son faisceau au lieu de
             // changer d'objet (vers le haut : plus serré, plus fort et plus loin ; vers le
@@ -5889,6 +5906,13 @@ impl Session {
                     if free && !self.player.overlaps_block([x, y, z]) {
                         self.dirty.extend(self.world.set(x, y, z, id));
                         self.use_selected();
+                        // (v401) Une machine neuve a ses réglages par défaut, chez tous : ceux
+                        // d'une machine d'avant à cette place sont oubliés, ici et en ligne (le
+                        // relais garde les derniers pour ceux qui arrivent).
+                        self.world.set_machine_data([x, y, z], &[]);
+                        if let Some(b) = self.build.as_mut() {
+                            b.send_machine([x, y, z], Vec::new());
+                        }
                     }
                     self.place_cooldown = 0.22;
                     return;
@@ -13656,7 +13680,7 @@ impl Session {
         let Some(cursor) = input.cursor else {
             return;
         };
-        let page = crate::machines::Page::new(self.screen_size);
+        let page = crate::machines::Page::new(self.screen_size, m.kind);
         let change = match page.pick(cursor) {
             Some(crate::machines::Pick::Preset(preset)) => Some(minelib_world::registry::Machine { preset, ..m }),
             Some(crate::machines::Pick::Color(color)) => Some(minelib_world::registry::Machine { color, ..m }),
@@ -14279,9 +14303,62 @@ impl Session {
             minelib_world::registry::machine_of(self.world.get(at[0], at[1], at[2])).map(|m| (at, m))
         }) {
             let (note, auto) = self.machine_note(at);
-            crate::machines::Page::new(size).draw(ui, m, input.cursor, note, auto);
+            crate::machines::Page::new(size, m.kind).draw(ui, m, input.cursor, note, auto);
         }
         self.chat.draw(ui, size);
+    }
+
+    /// (v401) La page d'une lyre : les réglages de sa lumière (`Editor::lyre_panel` : les
+    /// onglets Base, Rayons et Ombres de l'éditeur de lumières, sans couleur ni teinte), sous
+    /// ce qu'elle entend, par-dessus le HUD. Un réglage changé est gardé pour sa case
+    /// (`World::machine_data`, enregistré avec le monde) et part en ligne
+    /// (`send_lyre_settings`).
+    pub fn machine_page_ui(&mut self, ui: &mut Ui, size: (f32, f32), input: &Input) {
+        if self.hud_off() {
+            return;
+        }
+        let Some(at) = self.machine_page else {
+            return;
+        };
+        let Some(m) = minelib_world::registry::machine_of(self.world.get(at[0], at[1], at[2])) else {
+            return;
+        };
+        let page = crate::machines::Page::new(size, m.kind);
+        let Some(area) = page.light else {
+            return;
+        };
+        let before = self
+            .world
+            .machine_data(at)
+            .and_then(crate::machines::LyreLight::from_data)
+            .unwrap_or_default();
+        let mut l = before.to_placed();
+        let defaults = crate::machines::LyreLight::default().to_placed();
+        if self.lyre_panel.lyre_panel(ui, input, area, page.s, &mut l, &defaults) {
+            let after = crate::machines::LyreLight::from_placed(&l, &before);
+            if after != before {
+                self.world.set_machine_data(at, &after.to_data());
+                self.lyre_send = Some(at);
+            }
+        }
+    }
+
+    /// (v401) Les réglages d'une lyre changés sur sa page partent en ligne au plus tous les
+    /// `LYRE_SEND_EVERY` (le relais refuse des demandes trop serrées) : pendant qu'on glisse un
+    /// curseur, les derniers à chaque envoi, et les derniers à la fin.
+    fn send_lyre_settings(&mut self, dt: f32) {
+        self.lyre_send_in = (self.lyre_send_in - dt).max(0.0);
+        if self.lyre_send_in > 0.0 {
+            return;
+        }
+        let Some(at) = self.lyre_send.take() else {
+            return;
+        };
+        self.lyre_send_in = LYRE_SEND_EVERY;
+        let data = self.world.machine_data(at).map(<[u8]>::to_vec).unwrap_or_default();
+        if let Some(b) = self.build.as_mut() {
+            b.send_machine(at, data);
+        }
     }
 
     /// (v377) Pour la page d'une machine : ce qu'elle entend (une ligne) et ses couleurs
@@ -14416,6 +14493,8 @@ impl Session {
         };
         let daylight = self.daylight_shown;
         let ambient = |p: Vec3| sky_light(world, p, daylight);
+        // (v401) Les rayons des lyres : s'ils sont dessinés (le réglage général des lumières).
+        self.machines.rays = self.lights.settings.render.volumetric;
         self.machines.update(world, cam, dt, clock, &heard, &ambient, lights);
     }
 

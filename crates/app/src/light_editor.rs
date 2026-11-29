@@ -1892,9 +1892,26 @@ impl Editor {
                     DIM,
                 );
             }
+            _ => changed |= self.light_tab(p, l, false),
+        }
+        if changed {
+            lights.scene[i].sanitize();
+            lights.touch_scene();
+        }
+    }
+
+    /// Les réglages d'une lumière des onglets Base, Rayons et Ombres (l'onglet `self.tab`).
+    /// (v401) Aussi pour la page d'une lyre (`lyre`) : sans sa couleur ni sa teinte. Renvoie
+    /// vrai si un réglage a changé.
+    fn light_tab(&mut self, p: &mut P, l: &mut PlacedLight, lyre: bool) -> bool {
+        let (row, ts) = (p.row, p.ts);
+        let mut changed = false;
+        match self.tab {
+            Tab::Placement => {}
             Tab::Base => {
-                // Couleur : aperçu, couleurs proposées, teinte, saturation, valeur.
-                if p.visible(row) {
+                // Couleur : aperçu, couleurs proposées, teinte, saturation, valeur. (v401) Pour une
+                // lyre, ni couleur ni teinte (elle a les siennes) : la saturation et la valeur.
+                if !lyre && p.visible(row) {
                     let ty = p.y + (row - 8.0 * ts) / 2.0;
                     let x = p.x;
                     p.text(x, ty, GREY, "Couleur");
@@ -1914,7 +1931,9 @@ impl Editor {
                         }
                     }
                 }
-                p.y += row;
+                if !lyre {
+                    p.y += row;
+                }
                 let (h0, s0, v0) = rgb_to_hsv(l.color);
                 if s0 > 0.01 && v0 > 0.01 {
                     self.hue = h0;
@@ -1923,7 +1942,7 @@ impl Editor {
                 let (mut hue_moved, mut sat_moved, mut val_moved) = (false, false, false);
                 // Teinte : la barre montre l'arc-en-ciel (dessiné par-dessus le curseur), et
                 // un trait blanc marque la teinte choisie.
-                {
+                if !lyre {
                     let y = p.y;
                     let shown = p.visible(row);
                     if let Some(nh) = self.slider(p, 120, "Teinte", h, 0.0, 1.0, 1.0, "") {
@@ -2189,10 +2208,69 @@ impl Editor {
                 );
             }
         }
-        if changed {
-            lights.scene[i].sanitize();
-            lights.touch_scene();
+        changed
+    }
+
+    /// (v401) « La lyre doit faire des rayons comme un projecteur ; on peut régler les rayons
+    /// individuellement depuis l'interface de la lyre, sans les informations rayées en rouge »
+    /// (Viendax, 29 novembre, 15 h 50, sur une capture de ce panneau où étaient rayés le nom
+    /// de la lumière, « Ponctuelle / Projecteur », « Couleur » et « Teinte ») : sur la page
+    /// d'une lyre, dans `area` (x, y, largeur, hauteur), à l'échelle `s` de la page, les
+    /// onglets Base, Rayons et Ombres de ce panneau pour la lumière `l` de la lyre, et
+    /// « Réinitialiser » (ses réglages `defaults`). Renvoie vrai si un réglage a changé.
+    pub fn lyre_panel(
+        &mut self,
+        ui: &mut Ui,
+        input: &Input,
+        area: (f32, f32, f32, f32),
+        s: f32,
+        l: &mut PlacedLight,
+        defaults: &PlacedLight,
+    ) -> bool {
+        if !input.mouse_held(Mouse::Left) {
+            self.drag = None;
         }
+        let (x, y, w, h) = area;
+        let cursor = input.cursor;
+        let mut p = P {
+            ui,
+            cursor,
+            click: input.mouse_pressed(Mouse::Left) && !input.grabbed,
+            held: input.mouse_held(Mouse::Left),
+            wheel: if cursor.is_some_and(|(cx, cy)| cx >= x && cx < x + w && cy >= y && cy < y + h) {
+                input.scroll
+            } else {
+                0.0
+            },
+            ctrl: input.held(KeyCode::ControlLeft) || input.held(KeyCode::ControlRight),
+            ts: s,
+            row: 12.0 * s,
+            pad: 3.0 * s,
+            x,
+            w,
+            y,
+            clip: (y, y + h),
+        };
+        const TABS: [(&str, Tab); 3] = [("Base", Tab::Base), ("Rayons", Tab::Volume), ("Ombres", Tab::Shadows)];
+        if !TABS.iter().any(|t| t.1 == self.tab) {
+            self.tab = Tab::Base;
+        }
+        let cur = TABS.iter().position(|t| t.1 == self.tab);
+        let mut changed = false;
+        match p.buttons(&["Base", "Rayons", "Ombres", "Réinitialiser"], cur) {
+            Some(3) => {
+                *l = defaults.clone();
+                changed = true;
+            }
+            Some(k) => self.tab = TABS[k].1,
+            None => {}
+        }
+        p.y += p.pad;
+        changed |= self.light_tab(&mut p, l, true);
+        if changed {
+            l.sanitize();
+        }
+        changed
     }
 
     /// (v215) Réglages de toutes les lumières (préréglages, rayons, ombres, surfaces,
@@ -3178,5 +3256,47 @@ mod tests {
         editor_frame(&mut ed, &z, &mut lights, |_, _| {});
         assert!(lights.scene.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (v401) Le panneau d'une lyre, sur sa page : sans couleur ni teinte (la première ligne
+    /// de Base est la saturation), ses onglets, et « Réinitialiser » (ses réglages par défaut).
+    #[test]
+    fn the_panel_of_a_lyre_has_no_colour_nor_hue() {
+        let mut ed = Editor::default();
+        let (s, area) = (2.0, (100.0, 50.0, 900.0, 380.0));
+        let row = 12.0 * s;
+        let defaults = crate::machines::LyreLight::default().to_placed();
+        let mut l = defaults.clone();
+        let click = |at: (f32, f32)| {
+            let mut input = Input::default();
+            input.cursor = Some(at);
+            input.press_mouse(Mouse::Left);
+            input
+        };
+        let mut ui = Ui::default();
+        // La première ligne sous les onglets : la saturation (le bas de sa barre : 0 %).
+        let first = area.1 + row + 3.0 * s + row / 2.0;
+        let bar = area.0 + area.2 * LABEL + 1.0;
+        assert!(ed.lyre_panel(&mut ui, &click((bar, first)), area, s, &mut l, &defaults));
+        let (_, sat, val) = rgb_to_hsv(l.color);
+        assert!(sat < 0.01 && val > 0.99, "{:?}", l.color);
+        // La quatrième : la portée (au bout de sa barre : 128 blocs).
+        ed.drag = None;
+        let end = area.0 + area.2 - 1.0;
+        assert!(ed.lyre_panel(&mut ui, &click((end, first + 3.0 * row)), area, s, &mut l, &defaults));
+        assert!(l.reach() > crate::lights::REACH_MAX - 1.0, "{}", l.reach());
+        // Réinitialiser, au bout de la rangée des onglets.
+        ed.drag = None;
+        assert!(ed.lyre_panel(&mut ui, &click((end, area.1 + row / 2.0)), area, s, &mut l, &defaults));
+        assert_eq!(l, defaults);
+        // L'onglet Rayons (le deuxième) : sa première ligne coupe les rayons.
+        let mut input = Input::default();
+        input.cursor = Some((area.0 + area.2 * 0.22, area.1 + row / 2.0));
+        input.press_mouse(Mouse::Left);
+        ed.lyre_panel(&mut ui, &input, area, s, &mut l, &defaults);
+        assert_eq!(ed.tab, Tab::Volume);
+        assert!(l.volumetric);
+        assert!(ed.lyre_panel(&mut ui, &click((area.0 + 10.0, first)), area, s, &mut l, &defaults));
+        assert!(!l.volumetric);
     }
 }

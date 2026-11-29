@@ -870,12 +870,32 @@ pub enum BuildMsg {
     /// case), remise aux joueurs proches et à qui y arrive. Le jeu ne la prend que si elle va
     /// avec le bloc de la case (`World::carpet_layers`).
     Carpet { pos: [i32; 3], layers: Vec<u8> },
+    /// (v401) Réglages de la machine de soirée posée en `pos` (place absolue) : la lumière d'une
+    /// lyre (un texte court, `machines::LyreLight` dans le jeu ; vide : ses réglages par
+    /// défaut). Demande de qui les change sur sa page, à l'arbitre de son chunk, comme les
+    /// couleurs d'une pile de tapis. (En fin d'énumération : un jeu ou un relais d'avant ne
+    /// sait pas la lire et l'ignore.)
+    MachinePut { pos: [i32; 3], data: Vec<u8> },
+    /// (v401) Publiés par l'arbitre : gardés dans l'historique de la zone (les derniers de
+    /// chaque case), remis aux joueurs proches et à qui y arrive. Le jeu ne les prend que s'il
+    /// y a une machine là (`World::machine_data`).
+    Machine { pos: [i32; 3], data: Vec<u8> },
 }
 
 /// (v323) Couches d'une pile de tapis acceptées dans `BuildMsg::CarpetPut` : de 2 à 16 (une
 /// pile est un bloc de 16 tapis au plus), chacune une sorte de tapis (moins de 64).
 pub fn carpet_sane(layers: &[u8]) -> bool {
     (2..=16).contains(&layers.len()) && layers.iter().all(|&k| k < 64)
+}
+
+/// (v401) Taille au plus des réglages d'une machine (`BuildMsg::MachinePut`), en octets.
+pub const MACHINE_DATA_MAX: usize = 512;
+
+/// (v401) Des réglages de machine sensés : un texte (UTF-8) court, sans fin de ligne (ils sont
+/// gardés une ligne par machine).
+pub fn machine_data_sane(data: &[u8]) -> bool {
+    data.len() <= MACHINE_DATA_MAX
+        && std::str::from_utf8(data).is_ok_and(|t| !t.contains(['\n', '\r']))
 }
 
 pub const THOR_NOT_OP: u8 = 0;

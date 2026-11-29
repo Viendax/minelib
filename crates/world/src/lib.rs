@@ -19,7 +19,7 @@ pub mod registry;
 mod world;
 
 pub use block::BlockId;
-pub use world::{Light, Torch, World, LIGHT_RADIUS};
+pub use world::{Light, Torch, World, LIGHT_RADIUS, MACHINE_DATA_MAX};
 
 pub const CHUNK_SIZE: usize = 16;
 pub const CHUNK_HEIGHT: usize = 512;

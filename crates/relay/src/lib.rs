@@ -3715,6 +3715,42 @@ pub(crate) fn carpet_request(st: &mut State, rid: u64, id: u64, chunk: [i32; 2],
     );
 }
 
+/// (v401) Réglages d'une machine de soirée (la lumière d'une lyre) que le joueur vient de
+/// changer sur sa page (`BuildMsg::MachinePut`), à l'arbitre de son chunk : vérifiés comme les
+/// couleurs d'une pile de tapis (bien formés, à portée de vue de leur auteur, dans son budget
+/// de modifications, un texte court : `game::machine_data_sane`), ils sont publiés comme
+/// l'état d'un objet (gardés dans l'historique de la zone, les derniers de chaque case). Le
+/// relais ne connaît pas les blocs : le jeu ne les prend que s'il y a une machine là.
+pub(crate) fn machine_request(st: &mut State, rid: u64, id: u64, chunk: [i32; 2], m: &game::BuildMsg) {
+    let game::BuildMsg::MachinePut { pos, data } = m else {
+        return;
+    };
+    let well_formed =
+        [pos[0].div_euclid(16), pos[2].div_euclid(16)] == chunk && (0..256).contains(&pos[1]);
+    let near = st
+        .rooms
+        .get(&rid)
+        .and_then(|r| r.build.positions.get(&id))
+        .is_some_and(|h| proto::chunks_within(*h, chunk, zones::NEAR));
+    let calm = st
+        .conns
+        .get_mut(&id)
+        .is_some_and(|c| within_rate(&mut c.edit_rate, EDIT_RATE));
+    if !(well_formed && near && calm && game::machine_data_sane(data)) {
+        log::debug!("réglages de machine refusés en {pos:?}");
+        return;
+    }
+    publish_items(
+        st,
+        rid,
+        id,
+        vec![game::BuildMsg::Machine {
+            pos: *pos,
+            data: data.clone(),
+        }],
+    );
+}
+
 /// (v229) Demande de foudre (`BuildMsg::ThorAsk` : `/thor`, Foudre de Zeus), à l'arbitre de
 /// son chunk (le relais du monde, ou le relais de sa province) : seulement d'un OP du
 /// serveur, pas plus de `THOR_RATE` par seconde, rien d'absurde (`game::thor_sane`), pas plus
@@ -9365,6 +9401,14 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
                 let at = minelib_net::items::chunk_of_msg(m).unwrap_or(chunk);
                 if !provinces::delegated(st, rid, proto::region_of(at)) {
                     carpet_request(st, rid, id, chunk, m);
+                }
+                return None;
+            }
+            // (v401) Réglages d'une machine de soirée : de même.
+            if let Some(m @ game::BuildMsg::MachinePut { .. }) = &msg {
+                let at = minelib_net::items::chunk_of_msg(m).unwrap_or(chunk);
+                if !provinces::delegated(st, rid, proto::region_of(at)) {
+                    machine_request(st, rid, id, chunk, m);
                 }
                 return None;
             }
@@ -15544,6 +15588,104 @@ mod tests {
             game::BuildMsg::Carpet {
                 pos: [200, 70, 5],
                 layers: vec![3, 3, 7],
+            }
+        );
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (v401) Les réglages d'une machine de soirée (la lumière d'une lyre) changés en ligne :
+    /// publiés par le relais aux joueurs proches (par n'importe quel joueur, comme un bloc),
+    /// gardés dans l'historique de la zone (les derniers de chaque case : qui arrive reçoit
+    /// ceux d'après) ; trop longs, avec une fin de ligne, hors du chunk dit : rien.
+    #[test]
+    fn machine_settings_go_to_the_players_nearby_and_stay_for_newcomers() {
+        let dir = std::env::temp_dir().join(format!("minelib-machines-{}", rand::random::<u32>()));
+        ONE_FPS_PER_MACHINE.store(false, std::sync::atomic::Ordering::Relaxed);
+        let h = start(Config {
+            dir: dir.clone(),
+            bind: "127.0.0.1:0".into(),
+            pow_bits: 4,
+            name: "essai".into(),
+        })
+        .unwrap();
+        let addr = h.addr.to_string();
+        let login = |pseudo: &str| {
+            let c = Client::spawn(addr.clone(), Some(h.public));
+            c.send(Cmd::Register {
+                pseudo: pseudo.into(),
+                password: "motdepasse".into(),
+            });
+            let link = match wait(&c, |e| matches!(e, Event::Link(_))) {
+                Event::Link(l) => l,
+                _ => unreachable!(),
+            };
+            wait(&c, |e| matches!(e, Event::LoggedIn { .. }));
+            (c, link)
+        };
+        let next_machine = |c: &Client| loop {
+            if let Event::FromZone { peer, data, .. } =
+                wait(c, |e| matches!(e, Event::FromZone { .. }))
+            {
+                assert_eq!(peer, 0, "publié par le relais");
+                if let Some(m @ game::BuildMsg::Machine { .. }) = game::decode(&data) {
+                    return m;
+                }
+            }
+        };
+        let put = |pos: [i32; 3], data: &[u8]| {
+            game::encode(&game::BuildMsg::MachinePut {
+                pos,
+                data: data.to_vec(),
+            })
+        };
+        let (createur, clink) = login("Createur");
+        createur.send(Cmd::Host {
+            kind: 1,
+            name: "Monde".into(),
+            map: "monde".into(),
+            map_sig: [6; 32],
+            max_players: 0,
+            seed: 0,
+            terrain: 0,
+        });
+        let room = match wait(&createur, |e| matches!(e, Event::Hosted(_))) {
+            Event::Hosted(r) => r,
+            _ => unreachable!(),
+        };
+        transport::push(&clink, &Request::Position { chunk: [0, 0] });
+        let (eve, elink) = login("Eve");
+        eve.send(Cmd::Join(room));
+        wait(&eve, |e| matches!(e, Event::Joined { .. }));
+        transport::push(&elink, &Request::Position { chunk: [1, 0] });
+        std::thread::sleep(Duration::from_millis(100));
+        // Trop longs, avec une fin de ligne, hors du chunk dit : rien ; puis Eve (pas OP)
+        // règle une lyre, deux fois : le créateur, tout près, reçoit chaque fois ses réglages.
+        let long = vec![b'a'; game::MACHINE_DATA_MAX + 1];
+        for (chunk, pos, data) in [
+            ([1, 0], [20, 64, 3], &long[..]),
+            ([1, 0], [20, 64, 3], &b"{\"i\":1}\n"[..]),
+            ([0, 0], [20, 64, 3], &b"{\"i\":1}"[..]),
+        ] {
+            transport::push(&elink, &Request::ToZone { chunk, data: put(pos, data) });
+        }
+        for data in [b"{\"i\":2}".to_vec(), b"{\"i\":3}".to_vec()] {
+            transport::push(&elink, &Request::ToZone { chunk: [1, 0], data: put([20, 64, 3], &data) });
+            assert_eq!(
+                next_machine(&createur),
+                game::BuildMsg::Machine { pos: [20, 64, 3], data }
+            );
+        }
+        // Bob arrive : il reçoit les derniers réglages de la case, pas les premiers.
+        let (bob, blink) = login("Bob");
+        bob.send(Cmd::Join(room));
+        wait(&bob, |e| matches!(e, Event::Joined { .. }));
+        transport::push(&blink, &Request::Position { chunk: [0, 1] });
+        assert_eq!(
+            next_machine(&bob),
+            game::BuildMsg::Machine {
+                pos: [20, 64, 3],
+                data: b"{\"i\":3}".to_vec(),
             }
         );
         drop(h);

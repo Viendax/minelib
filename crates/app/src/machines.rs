@@ -699,6 +699,204 @@ fn palette_of(pixels: &[u8], w: u32, h: u32) -> Option<Palette> {
     choose(&picture(pixels, w, h, None, &[])?.patches, None)
 }
 
+/// (v401) « La lyre doit faire des rayons comme un projecteur ; on peut régler les rayons
+/// individuellement depuis l'interface de la lyre » (Viendax, 29 novembre, 15 h 50) : la
+/// lumière d'une lyre, réglée sur sa page comme un projecteur de l'éditeur de lumières (les
+/// onglets Base, Rayons, Ombres), sans sa couleur : celle de la lyre (sa couleur fixe, ou
+/// celles de la vidéo), que la saturation et la valeur nuancent. Chaque lyre a les siens
+/// (`World::machine_data`, en texte court) : enregistrés avec le monde (`machines.txt`),
+/// partagés en ligne (`BuildMsg::MachinePut`, `Machine`), les mêmes pour tous. Une lyre sans
+/// réglages a ceux-ci par défaut (`Default`) : rien n'est enregistré ni envoyé pour elle.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct LyreLight {
+    #[serde(rename = "i")]
+    pub intensity: f32,
+    /// Portée (blocs).
+    #[serde(rename = "p")]
+    pub range: f32,
+    /// Angle du faisceau (degrés, angle total ; 360 : tout autour) et douceur de son bord.
+    #[serde(rename = "a")]
+    pub angle: f32,
+    #[serde(rename = "e")]
+    pub edge: f32,
+    /// Boule de lumière à la lentille (rayon, blocs ; 0 : aucune) et fondu de ses bords.
+    #[serde(rename = "b")]
+    pub ball: f32,
+    #[serde(rename = "bf")]
+    pub ball_edge: f32,
+    /// La couleur de la lyre, nuancée : sa saturation et sa valeur (0 … 1 ; 1 : telle quelle).
+    #[serde(rename = "s")]
+    pub saturation: f32,
+    #[serde(rename = "v")]
+    pub value: f32,
+    /// Rayons volumétriques : allumés, force, densité, directivité, près de la source.
+    #[serde(rename = "r")]
+    pub volumetric: bool,
+    #[serde(rename = "f")]
+    pub beam: f32,
+    #[serde(rename = "d")]
+    pub density: f32,
+    #[serde(rename = "di")]
+    pub anisotropy: f32,
+    #[serde(rename = "ps")]
+    pub near_source: f32,
+    /// Ombres, leur douceur (0 : réglage général), entités ou blocs seulement.
+    #[serde(rename = "o")]
+    pub shadows: bool,
+    #[serde(rename = "od")]
+    pub bulb: f32,
+    #[serde(rename = "en")]
+    pub entities_only: bool,
+    #[serde(rename = "bl")]
+    pub blocks_only: bool,
+}
+
+impl Default for LyreLight {
+    /// Un projecteur serré comme le faisceau d'avant (11°, bord de 5°), d'intensité 6, à
+    /// 40 blocs, avec ses rayons (ceux d'un projecteur : jusqu'au bout de sa portée), sans
+    /// ombre.
+    fn default() -> Self {
+        Self {
+            intensity: 6.0,
+            range: LYRE_REACH,
+            angle: 11.0,
+            edge: 5.0,
+            ball: 0.0,
+            ball_edge: 0.0,
+            saturation: 1.0,
+            value: 1.0,
+            volumetric: true,
+            beam: 1.0,
+            density: 0.05,
+            anisotropy: 0.4,
+            near_source: 0.0,
+            shadows: false,
+            bulb: 0.0,
+            entities_only: false,
+            blocks_only: false,
+        }
+    }
+}
+
+impl LyreLight {
+    /// Ses réglages ramenés dans les bornes de ceux d'une lumière de l'éditeur.
+    pub fn sanitize(&mut self) {
+        let mut l = self.to_placed();
+        l.sanitize();
+        let keep = *self;
+        *self = Self::from_placed(&l, &keep);
+        let f = |v: f32, d: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { d };
+        self.saturation = f(keep.saturation, 1.0);
+        self.value = f(keep.value, 1.0);
+    }
+
+    /// Ses réglages lus du texte d'une machine (`World::machine_data`) ; illisibles : `None`.
+    pub fn from_data(data: &[u8]) -> Option<Self> {
+        let mut l: Self = serde_json::from_slice(data).ok()?;
+        l.sanitize();
+        Some(l)
+    }
+
+    /// Son texte (court, sur une ligne) ; vide pour les réglages par défaut.
+    pub fn to_data(self) -> Vec<u8> {
+        if self == Self::default() {
+            return Vec::new();
+        }
+        serde_json::to_vec(&self).unwrap_or_default()
+    }
+
+    /// En lumière de l'éditeur, pour son panneau : un projecteur (ou une lumière ponctuelle à
+    /// 360°) dont la couleur ne dit que la saturation et la valeur (sa teinte ne compte pas).
+    pub fn to_placed(self) -> crate::lights::PlacedLight {
+        use crate::lights::{Kind, PlacedLight};
+        let mut l = PlacedLight {
+            name: "Lyre".into(),
+            color: crate::light_editor::hsv_to_rgb(0.0, self.saturation, self.value),
+            intensity: self.intensity,
+            volumetric: self.volumetric,
+            beam: self.beam,
+            density: self.density,
+            anisotropy: self.anisotropy,
+            beam_fade: Some(self.near_source),
+            shadows: self.shadows,
+            bulb: self.bulb,
+            entities_only: self.entities_only,
+            blocks_only: self.blocks_only,
+            ball: self.ball,
+            ball_edge: self.ball_edge,
+            edge: self.edge,
+            ..PlacedLight::default()
+        };
+        if self.angle > crate::lights::ANGLE_MAX + 0.5 {
+            l.kind = Kind::Point;
+        } else {
+            l.kind = Kind::Spot;
+            l.angle = self.angle;
+        }
+        l.set_reach(self.range);
+        l
+    }
+
+    /// Ses réglages d'après le panneau (`to_placed` modifié) ; `before` : ceux d'avant (une
+    /// valeur nulle ne dit plus la saturation : elle est gardée).
+    pub fn from_placed(l: &crate::lights::PlacedLight, before: &Self) -> Self {
+        let (_, s, v) = crate::light_editor::rgb_to_hsv(l.color);
+        Self {
+            intensity: l.intensity,
+            range: l.reach(),
+            angle: l.beam_angle(),
+            edge: l.edge,
+            ball: l.ball,
+            ball_edge: l.ball_edge,
+            saturation: if v < 0.004 { before.saturation } else { s },
+            value: v,
+            volumetric: l.volumetric,
+            beam: l.beam,
+            density: l.density,
+            anisotropy: l.anisotropy,
+            near_source: l.beam_fade_shown(),
+            shadows: l.shadows,
+            bulb: l.bulb,
+            entities_only: l.entities_only,
+            blocks_only: l.blocks_only,
+        }
+    }
+
+    /// La couleur `c` (sRGB) de la lyre, nuancée par sa saturation et sa valeur.
+    pub fn tint(&self, c: [f32; 3]) -> [f32; 3] {
+        let [h, s, v] = hsv(c);
+        rgb_of(h, s * self.saturation, v * self.value)
+    }
+
+    /// Sa lumière (`id`, de `from` vers `dir`, de couleur `c` linéaire, `dim` de 0 à 1 selon
+    /// la musique) ; `len` : jusqu'au premier bloc plein dans l'axe (sans ombres, elle s'arrête
+    /// là : elle n'éclaire pas derrière lui).
+    pub fn light(&self, id: u64, from: Vec3, dir: Vec3, c: [f32; 3], dim: f32, len: f32) -> DynLight {
+        let all = self.angle > crate::lights::ANGLE_MAX + 0.5;
+        DynLight {
+            id,
+            kind: if all { DynKind::Point } else { DynKind::Spot },
+            pos: (from + dir * 0.05).to_array(),
+            dir: dir.to_array(),
+            color: c,
+            intensity: self.intensity * dim,
+            range: if self.shadows { self.range } else { (len + 0.6).min(self.range) },
+            outer_deg: self.angle,
+            inner_deg: (self.angle - self.edge).max(1.0).min(self.angle),
+            entities_only: self.entities_only,
+            blocks_only: self.blocks_only,
+            bulb: self.bulb,
+            shadows: self.shadows,
+            beam: if self.volumetric { self.beam } else { 0.0 },
+            density: self.density,
+            anisotropy: self.anisotropy,
+            beam_fade: Some(self.near_source),
+            ..Default::default()
+        }
+    }
+}
+
 /// Les couleurs d'une machine à cet instant (sRGB) et combien elle en a : sa couleur fixe ;
 /// en automatique, celles de la vidéo (`palette`, sinon `DEFAULT_PALETTE`) ; l'arc-en-ciel
 /// avance d'un cran à chaque temps fort.
@@ -951,7 +1149,27 @@ pub struct Rig {
     /// La phase de la figure de chaque machine qui suit de la musique : elle avance au tempo
     /// entendu, image après image (un tempo qui change ne la fait pas sauter).
     spin: HashMap<[i32; 3], f32>,
+    /// (v401) Les réglages de la lumière de chaque lyre, lus de leur texte quand il change
+    /// (`World::machine_data`).
+    lyre_lights: HashMap<[i32; 3], (Vec<u8>, LyreLight)>,
+    /// (v401) Les rayons volumétriques sont-ils dessinés (le réglage général) ? Sans eux, le
+    /// faisceau d'une lyre est son trait d'avant.
+    pub rays: bool,
     pub show: Show,
+}
+
+/// (v401) Les réglages de la lumière de la lyre en `pos` : ceux de son texte, relu seulement
+/// quand il change ; sans texte (ou illisible), ceux par défaut.
+fn lyre_light_of(cache: &mut HashMap<[i32; 3], (Vec<u8>, LyreLight)>, world: &World, pos: [i32; 3]) -> LyreLight {
+    let data = world.machine_data(pos).unwrap_or(&[]);
+    match cache.get(&pos) {
+        Some((d, l)) if d.as_slice() == data => *l,
+        _ => {
+            let l = LyreLight::from_data(data).unwrap_or_default();
+            cache.insert(pos, (data.to_vec(), l));
+            l
+        }
+    }
 }
 
 /// Un pavé d'un modèle : coins (seizièmes), couleur (sRGB), lumineux par lui-même.
@@ -1048,6 +1266,7 @@ impl Rig {
         self.found.sort_by(|a, b| near(a).total_cmp(&near(b)));
         self.heads.retain(|p, _| self.found.iter().any(|f| f.pos == *p));
         self.spin.retain(|p, _| self.found.iter().any(|f| f.pos == *p));
+        self.lyre_lights.retain(|p, _| self.found.iter().any(|f| f.pos == *p));
     }
 
     /// Une image : le modèle, les faisceaux et les lumières de chaque machine, dans `show`.
@@ -1105,6 +1324,7 @@ impl Rig {
             let id = u64::from(seed) << 8 | 0x4d00_0000_0000_0000;
             match f.machine.kind {
                 MachineKind::Lyre => {
+                    let ll = lyre_light_of(&mut self.lyre_lights, world, f.pos);
                     let (pan_to, tilt_to, dim) = if !h.playing {
                         (LYRE_REST.0, LYRE_REST.1, 0.0)
                     } else {
@@ -1118,7 +1338,8 @@ impl Rig {
                     // Sa couleur : en automatique, une machine sur deux prend la deuxième, et
                     // elles échangent à chaque temps fort.
                     let k = (seed as usize + sound.beats as usize) % pal.count.max(1);
-                    let color = pal.colors[k];
+                    // (v401) Nuancée par sa saturation et sa valeur (sa page).
+                    let color = ll.tint(pal.colors[k]);
                     let dim = if lights { dim } else { 0.0 };
                     if model {
                         emit(&mut self.show.model, base, &lyre_base(), light);
@@ -1130,9 +1351,30 @@ impl Rig {
                     }
                     let from = head.transform_point3(Vec3::new(0.0, LYRE_LENS + 0.1, 0.0));
                     let dir = head.transform_vector3(Vec3::Y).normalize_or_zero();
-                    let len = ray_len(world, from, dir, LYRE_REACH);
+                    // (v401) Jusqu'au premier bloc plein, à sa portée au plus.
+                    let len = ray_len(world, from, dir, ll.range);
                     let c = lin(color);
-                    self.show.beams.push(beam(from, from + dir * len, c, 0.8 * dim, 0.3 * dim, LYRE_HALF));
+                    // (v401) Ses rayons, comme ceux d'un projecteur (sa lumière, plus bas) ; le
+                    // trait d'avant quand ils ne sont pas dessinés : rayons coupés (sur sa page
+                    // ou dans les réglages), trop loin ou au-delà des lumières permises.
+                    let rays = lit && self.rays && ll.volumetric && ll.beam > 0.0;
+                    if !rays {
+                        self.show.beams.push(beam(from, from + dir * len, c, 0.8 * dim, 0.3 * dim, LYRE_HALF));
+                    }
+                    // (v401) Sa boule de lumière, à la lentille (sa page), comme celle d'une
+                    // lumière de l'éditeur.
+                    if ll.ball > 0.0 {
+                        self.show.beams.push(BoltSeg {
+                            a: [from.x, from.y, from.z, minelib_render::BOLT_BALL],
+                            b: [from.x, from.y, from.z, minelib_render::BOLT_BALL],
+                            color: c,
+                            force_a: (0.6 + 0.2 * ll.intensity).min(2.0) * dim,
+                            force_b: ll.ball_edge,
+                            width_a: ll.ball,
+                            width_b: ll.ball,
+                            screen: 0.0,
+                        });
+                    }
                     self.show.beams.push(BoltSeg {
                         a: [from.x, from.y, from.z, minelib_render::BOLT_BULB],
                         b: [dir.x, dir.y, dir.z, 0.25],
@@ -1145,22 +1387,9 @@ impl Rig {
                     });
                     if lit {
                         lamps += 1;
-                        self.show.lights.push(DynLight {
-                            id,
-                            kind: DynKind::Spot,
-                            pos: (from + dir * 0.05).to_array(),
-                            dir: dir.to_array(),
-                            color: c,
-                            intensity: 6.0 * dim,
-                            // Elle s'arrête au mur touché : sans carte d'ombre, elle
-                            // n'éclaire pas derrière lui.
-                            range: len + 0.6,
-                            outer_deg: 11.0,
-                            inner_deg: 6.0,
-                            shadows: false,
-                            beam: 0.0,
-                            ..Default::default()
-                        });
+                        // (v401) Celle d'un projecteur de l'éditeur, de ses réglages : sans
+                        // ombres, elle s'arrête au mur touché (elle n'éclaire pas derrière).
+                        self.show.lights.push(ll.light(id, from, dir, c, dim, len));
                     }
                 }
                 MachineKind::Laser => {
@@ -1431,13 +1660,22 @@ pub struct Page {
     pub presets: [(f32, f32, f32, f32); 6],
     pub colors: [(f32, f32, f32, f32); 9],
     pub close: (f32, f32, f32, f32),
+    /// (v401) Une lyre : la place des réglages de sa lumière, sous ce qu'elle entend
+    /// (`light_editor::Editor::lyre_panel`).
+    pub light: Option<(f32, f32, f32, f32)>,
 }
 
+/// (v401) Hauteur ajoutée à la page d'une lyre pour les réglages de sa lumière (pixels à
+/// l'échelle 1) : quinze lignes, la page tient toujours dans la fenêtre (332 sur 360).
+const LYRE_PANEL_H: f32 = 196.0;
+
 impl Page {
-    pub fn new(size: (f32, f32)) -> Self {
+    /// La page d'une machine de cette sorte dans une fenêtre de taille `size`.
+    pub fn new(size: (f32, f32), kind: MachineKind) -> Self {
         let s = (size.1 / 360.0).floor().max(1.0);
+        let extra = if kind == MachineKind::Lyre { LYRE_PANEL_H * s } else { 0.0 };
         // (Un nom de programme fait neuf lettres au plus, de 8 pixels : 72 par bouton.)
-        let (w, h) = (484.0 * s, 136.0 * s);
+        let (w, h) = (484.0 * s, 136.0 * s + extra);
         let (x, y) = (((size.0 - w) / 2.0).round(), ((size.1 - h) / 2.0).round());
         let (pad, gap) = (10.0 * s, 4.0 * s);
         let bw = (w - 2.0 * pad - 5.0 * gap) / 6.0;
@@ -1445,12 +1683,14 @@ impl Page {
         let cw = (w - 2.0 * pad - 8.0 * gap) / 9.0;
         let colors = std::array::from_fn(|i| (x + pad + i as f32 * (cw + gap), y + 78.0 * s, cw, 18.0 * s));
         let close = (x + w - pad - 64.0 * s, y + h - 26.0 * s, 64.0 * s, 16.0 * s);
+        let light = (extra > 0.0).then_some((x + pad, y + 120.0 * s, w - 2.0 * pad, h - 150.0 * s));
         Self {
             s,
             panel: (x, y, w, h),
             presets,
             colors,
             close,
+            light,
         }
     }
 
@@ -1537,6 +1777,11 @@ impl Page {
             }
         }
         ui.text(x + 10.0 * s, y + 106.0 * s, s, DIM, note);
+        // (v401) Une lyre : un filet au-dessus des réglages de sa lumière (dessinés ensuite,
+        // `Session::machine_page_ui`).
+        if let Some(r) = self.light {
+            ui.rect(r.0, r.1 - 5.0 * s, r.2, s, [0.2, 0.21, 0.27, 1.0]);
+        }
         let r = self.close;
         ui.rect(r.0, r.1, r.2, r.3, if hot(&r) { [0.2, 0.21, 0.27, 1.0] } else { [0.11, 0.115, 0.15, 1.0] });
         let tw = Ui::text_width("Fermer", s);
@@ -1986,7 +2231,10 @@ mod tests {
         assert!(beams[0].color[0] > 0.9 && beams[0].color[1] < 0.02);
         assert_eq!(rig.show.lights.len(), 1);
         let l = &rig.show.lights[0];
-        assert!(l.kind == DynKind::Spot && !l.shadows && l.beam == 0.0);
+        // (v401) La même lumière qu'avant (11°, bord de 5°, intensité 6), avec ses rayons de
+        // projecteur (dessinés seulement si le réglage général les montre : ici, le trait).
+        assert!(l.kind == DynKind::Spot && !l.shadows && l.beam == 1.0);
+        assert!(l.outer_deg == 11.0 && l.inner_deg == 6.0 && l.intensity > 0.0 && l.intensity <= 6.0, "{l:?}");
         assert!((l.range - (a.distance(b) + 0.6)).abs() < 0.1, "{}", l.range);
         assert!(rig.show.beams.iter().any(|b| b.a[3] == minelib_render::BOLT_BULB));
         // Son modèle : dans sa case, à un cheveu près (la tête penchée).
@@ -2021,6 +2269,126 @@ mod tests {
         // Sans lumières permises (partie classée) : le modèle, éteint.
         rig.update(&w, cam, 1.0 / 60.0, 5.0, &quiet, &day, false);
         assert!(!rig.show.model.is_empty() && rig.show.beams.is_empty() && rig.show.lights.is_empty());
+    }
+
+    /// (v401) « La lyre doit faire des rayons comme un projecteur ; on peut régler les rayons
+    /// individuellement depuis l'interface de la lyre » : par défaut, ses rayons (ceux d'un
+    /// projecteur) à la place du trait, et la même lumière qu'avant, arrêtée au mur ; chaque
+    /// lyre a ses réglages (le texte de sa case) : faisceau, intensité, portée, rayons, ombres
+    /// (elle ne s'arrête plus au mur), boule de lumière, saturation et valeur de sa couleur ;
+    /// le trait revient quand ses rayons ne sont pas dessinés (coupés sur sa page ou dans les
+    /// réglages des lumières, ou trop loin).
+    #[test]
+    fn a_lyre_throws_rays_like_a_projector_set_on_its_page() {
+        let mut w = world();
+        for x in -8..16 {
+            for y in 11..24 {
+                w.set(x, y, 10, BlockId::STONE);
+            }
+        }
+        let f = found(MachineKind::Lyre, 5, 2, 0);
+        // (Son bloc, pour que sa case garde des réglages.)
+        w.set(f.pos[0], f.pos[1], f.pos[2], registry::machine_block(f.machine));
+        let cam = Vec3::new(4.5, 12.0, 0.0);
+        let day = |_: Vec3| [1.0; 3];
+        let run = |w: &World, rays: bool, cam: Vec3| {
+            let mut rig = Rig { found: vec![f], rays, ..Default::default() };
+            for _ in 0..120 {
+                rig.update(w, cam, 1.0 / 60.0, 5.0, &playing, &day, true);
+            }
+            rig.show
+        };
+        let line = |s: &Show| s.beams.iter().filter(|b| b.a[3] == minelib_render::BOLT_BEAM).count();
+        // Par défaut : ses rayons, pas de trait ; la lumière d'avant, arrêtée au mur.
+        let s = run(&w, true, cam);
+        assert_eq!(line(&s), 0);
+        let l = &s.lights[0];
+        assert!(l.kind == DynKind::Spot && l.beam == 1.0 && !l.shadows && l.beam_fade == Some(0.0));
+        assert!(l.outer_deg == 11.0 && l.inner_deg == 6.0 && l.intensity > 0.0 && l.intensity <= 6.0, "{l:?}");
+        // (L'intensité suit la musique : `dim`, de 0 à 1.)
+        let dim = l.intensity / 6.0;
+        assert!(l.range < 10.0, "arrêtée au mur : {}", l.range);
+        assert!(s.beams.iter().any(|b| b.a[3] == minelib_render::BOLT_BULB));
+        // Réglée sur sa page.
+        let set = LyreLight {
+            angle: 30.0,
+            edge: 10.0,
+            intensity: 12.0,
+            range: 20.0,
+            shadows: true,
+            beam: 2.5,
+            density: 0.1,
+            near_source: 0.3,
+            ball: 0.5,
+            ball_edge: 0.2,
+            ..Default::default()
+        };
+        w.set_machine_data(f.pos, &set.to_data());
+        let s = run(&w, true, cam);
+        let l = &s.lights[0];
+        assert_eq!((l.outer_deg, l.inner_deg, l.shadows), (30.0, 20.0, true));
+        assert!((l.intensity - 12.0 * dim).abs() < 1e-3 && (l.range - 20.0).abs() < 1e-4, "{l:?}");
+        assert!((l.beam - 2.5).abs() < 1e-4 && (l.density - 0.1).abs() < 1e-4 && l.beam_fade == Some(0.3));
+        let ball = s.beams.iter().find(|b| b.a[3] == minelib_render::BOLT_BALL).unwrap();
+        assert!((ball.width_a - 0.5).abs() < 1e-4 && (ball.force_b - 0.2).abs() < 1e-4);
+        assert_eq!(line(&s), 0);
+        // Ses rayons coupés sur sa page : le trait revient.
+        w.set_machine_data(f.pos, &LyreLight { volumetric: false, ..set }.to_data());
+        assert_eq!(line(&run(&w, true, cam)), 1);
+        // Coupés dans les réglages des lumières, ou trop loin : le trait aussi.
+        w.set_machine_data(f.pos, &[]);
+        assert_eq!(line(&run(&w, false, cam)), 1);
+        let far = run(&w, true, cam + Vec3::X * 100.0);
+        assert!(far.lights.is_empty());
+        assert_eq!(line(&far), 1);
+        // Sa couleur (rouge) : sans saturation, blanche ; à la moitié de sa valeur, plus sombre.
+        w.set_machine_data(f.pos, &LyreLight { saturation: 0.0, ..Default::default() }.to_data());
+        let c = run(&w, true, cam).lights[0].color;
+        assert!((c[0] - c[1]).abs() < 1e-3 && (c[1] - c[2]).abs() < 1e-3 && c[0] > 0.9, "{c:?}");
+        w.set_machine_data(f.pos, &LyreLight { value: 0.5, ..Default::default() }.to_data());
+        let c = run(&w, true, cam).lights[0].color;
+        assert!((c[0] - 0.5f32.powf(2.2)).abs() < 0.02 && c[1] < 0.01, "{c:?}");
+    }
+
+    /// (v401) Les réglages d'une lyre : un texte court sur une ligne (rien pour ceux par
+    /// défaut), relu tel quel, les mêmes par son panneau (celui de l'éditeur de lumières),
+    /// ramenés dans les bornes de l'éditeur (un texte trafiqué ne fait pas une lumière
+    /// absurde) ; une valeur nulle ne lui fait pas perdre sa saturation.
+    #[test]
+    fn the_settings_of_a_lyre_are_a_short_text() {
+        assert!(LyreLight::default().to_data().is_empty());
+        let set = LyreLight {
+            angle: 360.0,
+            edge: 60.0,
+            intensity: 20.0,
+            range: 128.0,
+            shadows: true,
+            bulb: 2.0,
+            entities_only: true,
+            blocks_only: false,
+            beam: 5.0,
+            density: 0.5,
+            anisotropy: -0.95,
+            near_source: 1.0,
+            ball: 3.0,
+            ball_edge: 1.0,
+            saturation: 0.25,
+            value: 0.75,
+            volumetric: false,
+        };
+        let data = set.to_data();
+        assert!(!data.is_empty() && data.len() <= minelib_world::MACHINE_DATA_MAX && !data.contains(&b'\n'));
+        assert!(minelib_net::game::machine_data_sane(&data));
+        assert_eq!(LyreLight::from_data(&data), Some(set));
+        assert_eq!(LyreLight::from_placed(&set.to_placed(), &set), set);
+        let d = LyreLight::default();
+        assert_eq!(LyreLight::from_placed(&d.to_placed(), &d), d);
+        let dark = LyreLight { value: 0.0, saturation: 0.4, ..d };
+        assert_eq!(LyreLight::from_placed(&dark.to_placed(), &dark).saturation, 0.4);
+        let l = LyreLight::from_data(br#"{"i":1e9,"p":-5,"a":720,"e":-3,"s":7,"v":-1,"f":99,"zz":1}"#).unwrap();
+        assert_eq!((l.intensity, l.range, l.edge, l.saturation, l.value, l.beam), (20.0, 0.1, 0.0, 1.0, 0.0, 5.0));
+        assert!(l.angle >= 359.0);
+        assert_eq!(LyreLight::from_data(b"pas du json"), None);
     }
 
     /// Le laser : un éventail de rayons fins partis de sa fenêtre, vers son devant (tourné
@@ -2386,11 +2754,22 @@ mod tests {
     /// cliquent, sans se chevaucher, dans son cadre, à toutes les tailles de fenêtre.
     #[test]
     fn the_page_of_a_machine_has_its_programs_and_colours_on_one_page() {
-        for size in [(960.0f32, 540.0f32), (1280.0, 720.0), (1920.0, 1080.0), (2560.0, 1440.0), (800.0, 600.0)] {
-            let p = Page::new(size);
+        for (size, kind) in [(960.0f32, 540.0f32), (1280.0, 720.0), (1920.0, 1080.0), (2560.0, 1440.0), (800.0, 600.0), (1366.0, 768.0), (1920.0, 1079.0)]
+            .into_iter()
+            .flat_map(|size| MachineKind::ALL.map(|k| (size, k)))
+        {
+            let p = Page::new(size, kind);
             let mut rects: Vec<(f32, f32, f32, f32)> = p.presets.to_vec();
             rects.extend(p.colors);
             rects.push(p.close);
+            // (v401) Une lyre, et elle seule : la place des réglages de sa lumière, sur sa
+            // page, sous ce qu'elle entend, au-dessus de « Fermer », d'au moins douze lignes.
+            assert_eq!(p.light.is_some(), kind == MachineKind::Lyre);
+            if let Some(r) = p.light {
+                assert!(r.1 >= p.panel.1 + 116.0 * p.s && r.3 >= 12.0 * 12.0 * p.s, "{size:?} : {r:?}");
+                assert_eq!(p.pick((r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)), None);
+                rects.push(r);
+            }
             for (i, r) in rects.iter().enumerate() {
                 assert!(r.0 >= p.panel.0 && r.0 + r.2 <= p.panel.0 + p.panel.2, "{size:?} : {r:?}");
                 assert!(r.1 >= p.panel.1 && r.1 + r.3 <= p.panel.1 + p.panel.3);

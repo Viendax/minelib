@@ -735,7 +735,9 @@ pub fn moved_msg(m: &BuildMsg, origin: [i32; 3], to_abs: bool) -> BuildMsg {
         | BuildMsg::ChestTake { pos, .. }
         | BuildMsg::Slot { pos, .. }
         | BuildMsg::CarpetPut { pos, .. }
-        | BuildMsg::Carpet { pos, .. } => *pos = moved_block(*pos, origin, to_abs),
+        | BuildMsg::Carpet { pos, .. }
+        | BuildMsg::MachinePut { pos, .. }
+        | BuildMsg::Machine { pos, .. } => *pos = moved_block(*pos, origin, to_abs),
         BuildMsg::LightPut { chunk, light: t, .. } | BuildMsg::Light { chunk, light: t, .. } => {
             light(t);
             *chunk = moved_chunk(*chunk, origin, to_abs);
@@ -1989,6 +1991,22 @@ impl BuildNet {
         self.carpet_queue.push((req, 0.0));
     }
 
+    /// (v401) Les réglages de la machine en `pos` (place de la partie ; vides : ceux par
+    /// défaut) que le joueur vient de changer sur sa page : ils partent à l'arbitre de son
+    /// chunk, qui les publie aux autres joueurs et les garde pour ceux qui arrivent (comme les
+    /// couleurs d'une pile de tapis, par la même file).
+    pub fn send_machine(&mut self, pos: [i32; 3], data: Vec<u8>) {
+        if !game::machine_data_sane(&data) {
+            return;
+        }
+        let req = moved_msg(&BuildMsg::MachinePut { pos, data }, self.origin, true);
+        // (La même case une deuxième fois avant l'envoi : seulement les derniers.)
+        self.carpet_queue.retain(|(m, _)| {
+            !matches!((m, &req), (BuildMsg::MachinePut { pos: a, .. }, BuildMsg::MachinePut { pos: b, .. }) if a == b)
+        });
+        self.carpet_queue.push((req, 0.0));
+    }
+
     /// (v323) Couleurs de piles de tapis à envoyer : à l'arbitre de leur chunk s'il est prêt ;
     /// sinon elles attendent (`LIGHT_WAIT` s au plus, puis restent seulement chez nous).
     fn flush_carpets(&mut self, dt: f32) {
@@ -2736,7 +2754,10 @@ impl BuildNet {
         };
         match msg {
             // Les demandes ne vont qu'aux relais.
-            BuildMsg::Edit { .. } | BuildMsg::Signed(_) | BuildMsg::CarpetPut { .. } => Vec::new(),
+            BuildMsg::Edit { .. }
+            | BuildMsg::Signed(_)
+            | BuildMsg::CarpetPut { .. }
+            | BuildMsg::MachinePut { .. } => Vec::new(),
             BuildMsg::Set {
                 pos, block, seq, ..
             } => self.block_set(pos, block, seq, world),
@@ -2751,6 +2772,17 @@ impl BuildNet {
                 let l = world.local_block(pos);
                 world.set_carpet_layers(l, &layers);
                 vec![ChunkPos::containing(l[0], l[2])]
+            }
+            // (v401) Les réglages d'une machine (la lumière d'une lyre), publiés par l'arbitre de
+            // son chunk (jamais un joueur) : gardés pour sa case, pris s'il y a une machine
+            // (`World::machine_data`, quel que soit l'ordre où arrivent le bloc et eux). Rien à
+            // remailler.
+            BuildMsg::Machine { pos, data } => {
+                if peer == 0 && game::machine_data_sane(&data) {
+                    let l = world.local_block(pos);
+                    world.set_machine_data(l, &data);
+                }
+                Vec::new()
             }
             // Blocs regroupés : comme autant de modifications.
             BuildMsg::Cells(packet) => {
@@ -5510,6 +5542,9 @@ mod tests {
         // limite, au-dessus des blocs changés au hasard.
         let carpet_at = [proto::wrap_block(half as i64 + 3), 16, Z * 16 + 5];
         let carpet_layers = vec![14u8, 11, 4];
+        // (v401) Une lyre à côté, réglée sur sa page.
+        let lyre_at = [proto::wrap_block(half as i64 + 4), 16, Z * 16 + 5];
+        let lyre_light = br#"{"i":11.0,"a":25.0,"o":true}"#.to_vec();
         for step in 0..500 {
             let building = step < 250;
             for (i, b) in bots.iter_mut().enumerate() {
@@ -5579,6 +5614,12 @@ mod tests {
                 b.world.set(l[0], l[1], l[2], stack);
                 b.world.set_carpet_layers(l, &carpet_layers);
                 b.net.as_mut().unwrap().send_carpet(l, carpet_layers.clone());
+                // (v401) Sa lyre : le bloc, puis ses réglages.
+                let l = b.world.local_block(lyre_at);
+                let lyre = minelib_world::registry::registry().by_key("lyre").unwrap();
+                b.world.set(l[0], l[1], l[2], lyre);
+                b.world.set_machine_data(l, &lyre_light);
+                b.net.as_mut().unwrap().send_machine(l, lyre_light.clone());
             }
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -5591,6 +5632,16 @@ mod tests {
                 b.world.carpet_layers(l),
                 Some(carpet_layers.clone()),
                 "{} : couleurs de la pile de tapis",
+                b.name
+            );
+        }
+        // (v401) Les réglages de la lyre : chez tous, à sa place (chacun depuis son origine).
+        for b in &bots {
+            let l = b.world.local_block(lyre_at);
+            assert_eq!(
+                b.world.machine_data(l),
+                Some(&lyre_light[..]),
+                "{} : réglages de la lyre",
                 b.name
             );
         }

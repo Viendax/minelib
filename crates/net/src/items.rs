@@ -95,6 +95,10 @@ pub fn chunk_of_msg(m: &BuildMsg) -> Option<[i32; 2]> {
         BuildMsg::CarpetPut { pos, .. } | BuildMsg::Carpet { pos, .. } => {
             Some([pos[0].div_euclid(16), pos[2].div_euclid(16)])
         }
+        // (v401) Les réglages des machines aussi.
+        BuildMsg::MachinePut { pos, .. } | BuildMsg::Machine { pos, .. } => {
+            Some([pos[0].div_euclid(16), pos[2].div_euclid(16)])
+        }
         _ => None,
     }
 }

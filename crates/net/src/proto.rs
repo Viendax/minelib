@@ -76,6 +76,9 @@ use serde::{Deserialize, Serialize};
 /// (`Response::BuildMatch::origin`).
 /// (v323, toujours 75) Les couleurs des couches d'une pile de tapis posée en construction en
 /// ligne (`game::BuildMsg::CarpetPut`, `Carpet`, en fin d'énumération).
+/// (v401, toujours 75) Les réglages d'une machine de soirée (la lumière d'une lyre :
+/// `game::BuildMsg::MachinePut`, `Machine`, en fin d'énumération : un jeu ou un relais d'avant
+/// ne les lit pas et les laisse).
 /// (v325, toujours 75) `Host::wake`, `Hosted::world`, `Joined::world`, `ServerEntry::world`
 /// et `ServerEntry::creator`.
 /// (v326, toujours 75) `Host::replace`, `Host::code` et `Response::WorldLimit`.

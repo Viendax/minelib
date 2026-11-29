@@ -501,6 +501,7 @@ pub fn save_world(dir: &Path, d: &SaveData, world: &World) -> Result<()> {
     fs::write(dir.join("edits.bin"), bin)?;
     write_chunks_bin(dir, world)?;
     write_carpets(dir, world)?;
+    write_machines(dir, world)?;
     write_torches(dir, world)
 }
 
@@ -535,6 +536,46 @@ pub fn parse_carpet(line: &str) -> Option<([i32; 3], Vec<u8>)> {
 fn write_carpets(dir: &Path, world: &World) -> Result<()> {
     let mut lines: Vec<String> = world.carpets().map(|(p, l)| carpet_line(p, l)).collect();
     let path = dir.join(CARPETS_FILE);
+    if lines.is_empty() {
+        if path.exists() {
+            fs::remove_file(&path)?;
+        }
+        return Ok(());
+    }
+    lines.sort();
+    fs::write(path, lines.join("\n") + "\n")?;
+    Ok(())
+}
+
+/// (v401) Fichier des réglages des machines de soirée d'un monde (la lumière des lyres réglée
+/// sur leur page).
+pub const MACHINES_FILE: &str = "machines.txt";
+
+/// (v401) Ligne des réglages d'une machine : `x,y,z,texte` (le texte de
+/// `machines::LyreLight`, sur une ligne). `None` : un texte qui ne tient pas sur une ligne.
+pub fn machine_line(p: [i32; 3], data: &[u8]) -> Option<String> {
+    let t = std::str::from_utf8(data).ok()?;
+    let ok = !t.is_empty() && data.len() <= minelib_world::MACHINE_DATA_MAX && !t.contains(['\n', '\r']);
+    ok.then(|| format!("{},{},{},{t}", p[0], p[1], p[2]))
+}
+
+/// (v401) Lit une ligne de `machine_line`.
+pub fn parse_machine(line: &str) -> Option<([i32; 3], Vec<u8>)> {
+    let v: Vec<&str> = line.trim_end_matches(['\n', '\r']).splitn(4, ',').collect();
+    let [x, y, z, t] = v.as_slice() else {
+        return None;
+    };
+    if t.is_empty() || t.len() > minelib_world::MACHINE_DATA_MAX {
+        return None;
+    }
+    let p = [x.trim().parse().ok()?, y.trim().parse().ok()?, z.trim().parse().ok()?];
+    Some((p, t.as_bytes().to_vec()))
+}
+
+/// (v401) `machines.txt` : les réglages des machines (fichier supprimé s'il n'y en a plus).
+fn write_machines(dir: &Path, world: &World) -> Result<()> {
+    let mut lines: Vec<String> = world.machine_data_all().filter_map(|(p, d)| machine_line(p, d)).collect();
+    let path = dir.join(MACHINES_FILE);
     if lines.is_empty() {
         if path.exists() {
             fs::remove_file(&path)?;
@@ -940,6 +981,12 @@ pub fn load_world(dir: &Path) -> Result<(SaveData, World)> {
             world.load_carpet(p, layers);
         }
     }
+    // (v401) Les réglages des machines (la lumière des lyres).
+    if let Ok(text) = fs::read_to_string(dir.join(MACHINES_FILE)) {
+        for (p, data) in text.lines().filter_map(parse_machine) {
+            world.load_machine_data(p, data);
+        }
+    }
     Ok((data, world))
 }
 
@@ -1067,6 +1114,11 @@ mod tests {
             .unwrap();
         world.set(7, 150, 2, stack);
         world.set_carpet_layers([7, 150, 2], &[14, 0, 16]);
+        // (v401) Une lyre réglée sur sa page.
+        let lyre = minelib_world::registry::registry().by_key("lyre").unwrap();
+        world.set(8, 150, 2, lyre);
+        let settings = br#"{"i":9.0,"a":24.0}"#;
+        world.set_machine_data([8, 150, 2], settings);
         world.clock = 99.5;
         data.clock = world.clock;
         data.player = Some(PlayerState {
@@ -1096,6 +1148,15 @@ mod tests {
         );
         assert_eq!(parse_carpet("1,2,3,red red"), Some(([1, 2, 3], vec![14, 14])));
         assert_eq!(parse_carpet("1,2,3,rouge"), None);
+        // (v401) Les réglages de la lyre : relus pour sa case.
+        assert_eq!(w.machine_data([8, 150, 2]), Some(&settings[..]));
+        assert_eq!(
+            fs::read_to_string(w1.join(MACHINES_FILE)).unwrap(),
+            "8,150,2,{\"i\":9.0,\"a\":24.0}\n"
+        );
+        assert_eq!(parse_machine("1,-2,3,{\"i\":1}"), Some(([1, -2, 3], b"{\"i\":1}".to_vec())));
+        assert_eq!(parse_machine("1,2,3,"), None);
+        assert_eq!(machine_line([1, 2, 3], b"a\nb"), None);
         assert_eq!(d2.clock, 99.5);
         assert!(d2.player.unwrap().flying);
         let inv = d2.inventory.unwrap();

@@ -9,6 +9,8 @@ use crate::{BlockId, Chunk, ChunkPos, CHUNK_HEIGHT, CHUNK_SIZE};
 /// Portée de la lumière d'une torche (blocs). Doit rester < 16 : le maillage d'un
 /// chunk ne voit que ses 8 voisins.
 pub const LIGHT_RADIUS: i32 = 14;
+/// (v401) Taille au plus des réglages d'une machine (octets).
+pub const MACHINE_DATA_MAX: usize = 512;
 
 /// Torche posée : élément chimique éventuel et instant où elle a été allumée.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -82,6 +84,12 @@ pub struct World {
     /// pile d'une seule couleur n'en a pas : son bloc dit tout (hauteur et sorte du dessus).
     /// Gardées avec le monde (`tapis.txt`), comme les modifications.
     carpets: HashMap<ChunkPos, Arc<HashMap<u32, Vec<u8>>>>,
+    /// (v401) Réglages des machines de soirée qui en ont (la lumière d'une lyre : son texte,
+    /// voir `machines::LyreLight` dans le jeu), par chunk : index dans le chunk → texte. Gardés
+    /// avec le monde (`machines.txt`), à leur place absolue, comme les piles de tapis ; une
+    /// machine remplacée par une autre machine (un autre programme, une autre couleur) garde
+    /// les siens, une machine retirée les perd.
+    machine_data: HashMap<ChunkPos, Arc<HashMap<u32, Vec<u8>>>>,
 }
 
 impl World {
@@ -102,6 +110,7 @@ impl World {
             probes: HashMap::new(),
             fresh: None,
             carpets: HashMap::new(),
+            machine_data: HashMap::new(),
         }
     }
 
@@ -565,6 +574,60 @@ impl World {
         })
     }
 
+    // ------------------------------------------------------------ réglages des machines
+
+    /// (v401) Les réglages de la machine en `pos` (local), s'il y a une machine et qu'on lui en
+    /// a donné (`set_machine_data`).
+    pub fn machine_data(&self, pos: [i32; 3]) -> Option<&[u8]> {
+        let [x, y, z] = pos;
+        crate::registry::machine_of(self.get(x, y, z))?;
+        let (c, i) = Self::cell(self.abs_block(pos));
+        self.machine_data.get(&c)?.get(&i).map(Vec::as_slice)
+    }
+
+    /// (v401) Garde les réglages de la machine en `pos` (local) ; vides : oubliés (ses
+    /// réglages par défaut).
+    pub fn set_machine_data(&mut self, pos: [i32; 3], data: &[u8]) {
+        if data.is_empty() {
+            self.forget_machine_data(pos);
+            return;
+        }
+        let (c, i) = Self::cell(self.abs_block(pos));
+        Arc::make_mut(self.machine_data.entry(c).or_default()).insert(i, data.to_vec());
+    }
+
+    fn forget_machine_data(&mut self, pos: [i32; 3]) {
+        let (c, i) = Self::cell(self.abs_block(pos));
+        if let Some(m) = self.machine_data.get_mut(&c) {
+            if m.contains_key(&i) {
+                Arc::make_mut(m).remove(&i);
+                if m.is_empty() {
+                    self.machine_data.remove(&c);
+                }
+            }
+        }
+    }
+
+    /// (v401) Tous les réglages de machines : (case absolue, texte). Pour la sauvegarde.
+    pub fn machine_data_all(&self) -> impl Iterator<Item = ([i32; 3], &[u8])> + '_ {
+        self.machine_data.iter().flat_map(|(c, m)| {
+            let (ox, oz) = c.origin();
+            m.iter().map(move |(&i, v)| {
+                let (x, z, y) = (i % 16, (i / 16) % 16, i / 256);
+                ([ox + x as i32, y as i32, oz + z as i32], v.as_slice())
+            })
+        })
+    }
+
+    /// (v401) Recharge les réglages d'une machine enregistrés, à leur place absolue (avant ou
+    /// après que son chunk arrive).
+    pub fn load_machine_data(&mut self, pos: [i32; 3], data: Vec<u8>) {
+        if !data.is_empty() && data.len() <= MACHINE_DATA_MAX {
+            let (c, i) = Self::cell(pos);
+            Arc::make_mut(self.machine_data.entry(c).or_default()).insert(i, data);
+        }
+    }
+
     /// (v283) Recharge une pile de tapis enregistrée, à sa place absolue (avant ou après que
     /// son chunk arrive).
     pub fn load_carpet(&mut self, pos: [i32; 3], layers: Vec<u8>) {
@@ -736,6 +799,11 @@ impl World {
             )
         {
             self.forget_carpet([x, y, z]);
+        }
+        // (v401) Plus une machine : ses réglages sont oubliés (une autre machine à sa place,
+        // un autre programme, une autre couleur : ils restent).
+        if old != id && crate::registry::machine_of(id).is_none() {
+            self.forget_machine_data([x, y, z]);
         }
         // Une source de lumière à portée : la lumière change sur toute sa zone d'influence.
         // (v185) Sauf si ni l'ancien ni le nouveau bloc n'arrête la lumière (eau qui coule,
@@ -933,6 +1001,44 @@ mod tests {
         w2.set(p[0], p[1], p[2], BlockId::AIR);
         assert_eq!(w2.carpets().count(), 0);
         assert_eq!(w2.carpet_layers(p), None);
+    }
+
+    /// (v401) Les réglages d'une machine (la lumière d'une lyre) : gardés à sa place, avec une
+    /// autre machine à sa place (un autre programme, une autre couleur) ; vides ou machine
+    /// retirée : oubliés ; relus d'une sauvegarde avant que le chunk arrive ; pris seulement
+    /// s'il y a une machine là.
+    #[test]
+    fn machines_keep_their_settings_until_removed() {
+        use crate::registry::{machine_block, machine_of, registry};
+        let mut w = World::new(0);
+        w.insert_empty(ChunkPos { x: -1, z: 0 });
+        let p = [-3, 100, 5];
+        let lyre = registry().by_key("lyre").unwrap();
+        let m = machine_of(lyre).unwrap();
+        w.set(p[0], p[1], p[2], lyre);
+        assert_eq!(w.machine_data(p), None);
+        w.set_machine_data(p, b"{\"i\":3}");
+        assert_eq!(w.machine_data(p), Some(&b"{\"i\":3}"[..]));
+        assert_eq!(w.machine_data_all().next().unwrap(), (p, &b"{\"i\":3}"[..]));
+        // Un autre programme : la même machine, les mêmes réglages.
+        let other = machine_block(crate::registry::Machine { preset: 3, ..m });
+        assert_ne!(other, lyre);
+        w.set(p[0], p[1], p[2], other);
+        assert_eq!(w.machine_data(p), Some(&b"{\"i\":3}"[..]));
+        // Vides : oubliés.
+        w.set_machine_data(p, b"");
+        assert_eq!(w.machine_data_all().count(), 0);
+        // Relus d'une sauvegarde avant le chunk ; retirée : oubliés.
+        let mut w2 = World::new(0);
+        w2.load_machine_data(p, b"{\"i\":7}".to_vec());
+        w2.insert_empty(ChunkPos { x: -1, z: 0 });
+        assert_eq!(w2.machine_data(p), None, "pas encore de machine là");
+        w2.set(p[0], p[1], p[2], lyre);
+        assert_eq!(w2.machine_data(p), Some(&b"{\"i\":7}"[..]));
+        w2.set(p[0], p[1], p[2], BlockId::AIR);
+        assert_eq!(w2.machine_data_all().count(), 0);
+        w2.set(p[0], p[1], p[2], lyre);
+        assert_eq!(w2.machine_data(p), None, "une lyre neuve a ses réglages par défaut");
     }
 
     /// (v309) La même partie du monde comptée depuis une autre origine : les mêmes blocs

@@ -355,6 +355,18 @@ pub fn package(dir: &Path) -> Result<MapPackage> {
             .filter_map(crate::save::parse_carpet)
             .map(|(p, l)| format!("{CARPET_PREFIX}{}", crate::save::carpet_line(p, &l))),
     );
+    // CHANGEMENT DE CARTE (v401) : les réglages des machines de soirée (`machines.txt`, la
+    // lumière des lyres), avec les torches, préfixés « machine, » : ceux qui reçoivent la carte
+    // voient chaque lyre comme elle a été réglée. Une carte qui en a change de signature ; une
+    // carte sans en garde la sienne.
+    torches.extend(
+        fs::read_to_string(dir.join(crate::save::MACHINES_FILE))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(crate::save::parse_machine)
+            .filter_map(|(p, d)| crate::save::machine_line(p, &d))
+            .map(|l| format!("{MACHINE_PREFIX}{l}")),
+    );
     torches.sort();
     torches.dedup();
     Ok(MapPackage {
@@ -406,6 +418,9 @@ const DOOR_PREFIX: &str = "porte,";
 /// (v283) Préfixe des piles de tapis de plusieurs couleurs parmi les torches d'un paquet.
 const CARPET_PREFIX: &str = "tapis,";
 
+/// (v401) Préfixe des réglages des machines de soirée parmi les torches d'un paquet.
+const MACHINE_PREFIX: &str = "machine,";
+
 /// Signatures déjà calculées : (dossier) → (date des fichiers, signature).
 #[derive(Default)]
 pub struct SigCache {
@@ -423,6 +438,7 @@ pub(crate) fn stamp(dir: &Path) -> u64 {
         FILE,
         crate::lights::SCENE_FILE,
         crate::save::CARPETS_FILE,
+        crate::save::MACHINES_FILE,
     ]
     .iter()
     .filter_map(|f| fs::metadata(dir.join(f)).ok())
@@ -559,6 +575,7 @@ pub fn unpack(maps: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf> {
                 && !l.starts_with(LIGHT_PREFIX)
                 && !l.starts_with(DOOR_PREFIX)
                 && !l.starts_with(CARPET_PREFIX)
+                && !l.starts_with(MACHINE_PREFIX)
         })
         .partition(|l| l.starts_with("tete,"));
     let mut t = torches
@@ -587,6 +604,19 @@ pub fn unpack(maps: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf> {
         let _ = fs::remove_file(dir.join(crate::save::CARPETS_FILE));
     } else {
         fs::write(dir.join(crate::save::CARPETS_FILE), carpets.join("\n") + "\n")?;
+    }
+    // (v401) Les réglages des machines de soirée.
+    let machines: Vec<String> = p
+        .torches
+        .iter()
+        .filter_map(|l| l.strip_prefix(MACHINE_PREFIX))
+        .filter_map(crate::save::parse_machine)
+        .filter_map(|(pos, d)| crate::save::machine_line(pos, &d))
+        .collect();
+    if machines.is_empty() {
+        let _ = fs::remove_file(dir.join(crate::save::MACHINES_FILE));
+    } else {
+        fs::write(dir.join(crate::save::MACHINES_FILE), machines.join("\n") + "\n")?;
     }
     // (v258) Les portes posées pour la partie : dans les lignes du paquet.
     let mut fps = p.fps.clone();
@@ -1202,6 +1232,35 @@ mod tests {
         assert_eq!(lines, ["-2,71,9,moss blue black", "3,70,4,red white"]);
         let t = fs::read_to_string(copy.join("torches.txt")).unwrap_or_default();
         assert!(!t.contains(CARPET_PREFIX));
+        assert_eq!(package(&copy).unwrap().signature(), with.signature());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// (v401) Les réglages des machines (la lumière des lyres) partent avec la carte : une autre
+    /// signature (une carte sans en garde la sienne), les mêmes chez qui la reçoit.
+    #[test]
+    fn machine_settings_go_with_the_map() {
+        let root = std::env::temp_dir().join(format!("minelib-carte-machines-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = crate::save::create_world(&root, "Scène", 4).unwrap();
+        let bare = package(&dir).unwrap();
+        fs::write(
+            dir.join(crate::save::MACHINES_FILE),
+            "3,70,4,{\"i\":12.0,\"a\":30.0}\n-2,71,9,{\"o\":true}\n",
+        )
+        .unwrap();
+        let with = package(&dir).unwrap();
+        assert_ne!(with.signature(), bare.signature());
+        let copy = unpack(&root.join("maps"), "Copie", &with.to_bytes()).unwrap();
+        let mut lines: Vec<String> = fs::read_to_string(copy.join(crate::save::MACHINES_FILE))
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        lines.sort();
+        assert_eq!(lines, ["-2,71,9,{\"o\":true}", "3,70,4,{\"i\":12.0,\"a\":30.0}"]);
+        let t = fs::read_to_string(copy.join("torches.txt")).unwrap_or_default();
+        assert!(!t.contains(MACHINE_PREFIX));
         assert_eq!(package(&copy).unwrap().signature(), with.signature());
         let _ = fs::remove_dir_all(&root);
     }
