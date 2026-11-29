@@ -72,11 +72,12 @@ const PUB_REDIT_S: f32 = 1.0;
 const PUB_OUBLI_S: f32 = 3.0;
 /// (v390) « Au bout de x secondes de pub, la vidéo se lance quoi qu'il arrive pour ceux qui
 /// ont passé la pub » (le propriétaire, 29/11, 14 h 39 : il pensait à 20 s et demandait le
-/// mieux) : la pub d'un joueur fait attendre les autres au plus tant de secondes. 25 s : une
-/// pub qu'on ne peut pas passer dure jusqu'à 15 ou 20 s selon le pays (20 s en Europe), plus
-/// le temps qu'elle charge et que le jeu voie sa fin ; une pub qu'on peut passer se passe
-/// après 5 s ; deux pubs à la suite (2 × 15 ou 2 × 20 s) sont coupées.
-pub const PUB_MAX_S: f32 = 25.0;
+/// mieux) : la pub d'un joueur fait attendre les autres au plus tant de secondes. (v392) 22 s,
+/// son choix (15 h 31) après les 25 s proposés : une pub qu'on ne peut pas passer dure
+/// jusqu'à 15 ou 20 s selon le pays (20 s en Europe), plus le temps qu'elle charge et que le
+/// jeu voie sa fin ; une pub qu'on peut passer se passe après 5 s ; deux pubs à la suite
+/// (2 × 15 ou 2 × 20 s) sont coupées.
+pub const PUB_MAX_S: f32 = 22.0;
 /// Un écran est montré aux joueurs à moins de tant de blocs de lui.
 pub const RANGE: f32 = 64.0;
 /// Un écran annoncé plus loin que ça de celui qui l'annonce est refusé.
@@ -3051,7 +3052,7 @@ mod tests {
     /// qu'elle, et leurs temps partagés sont d'accord. Une pub plus courte se fait toujours
     /// attendre en entier, et la pub suivante de Bob fait de nouveau attendre.
     #[test]
-    fn une_longue_pub_ne_fait_attendre_que_25_s() {
+    fn une_longue_pub_ne_fait_attendre_que_22_s() {
         let (mut ps, id) = deux_devant(0.0);
         run(&mut ps, 3.0);
         let avant = ps[0].page(id).t;
