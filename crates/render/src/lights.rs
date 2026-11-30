@@ -2415,11 +2415,11 @@ pub(crate) fn light_pipes(
         bind_group_layouts: &[bake_bgl],
         push_constant_ranges: &[],
     });
-    let bake_shader = device.create_shader_module(wgpu::include_wgsl!("shaders/shadow_bake.wgsl"));
+    let bake_shader = crate::shader_module(device, wgpu::include_wgsl!("shaders/shadow_bake.wgsl"));
     // Volumétrique : la marche lit la scène (groupe 1) et les lumières (groupe 0 du monde) ;
     // la recomposition a son propre groupe.
     let src = with_dynlights(include_str!("shaders/volumetric.wgsl"));
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+    let shader = crate::shader_module(device, wgpu::ShaderModuleDescriptor {
         label: Some("volumétrique"),
         source: wgpu::ShaderSource::Wgsl(src.into()),
     });
@@ -2428,7 +2428,7 @@ pub(crate) fn light_pipes(
         bind_group_layouts: &[world_bgl, vl_bgl],
         push_constant_ranges: &[],
     });
-    let comp_shader = device.create_shader_module(wgpu::include_wgsl!("shaders/vl_composite.wgsl"));
+    let comp_shader = crate::shader_module(device, wgpu::include_wgsl!("shaders/vl_composite.wgsl"));
     let comp_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("volumétrique : recomposition"),
         bind_group_layouts: &[comp_bgl],
@@ -2437,7 +2437,7 @@ pub(crate) fn light_pipes(
     // Éclairage différé : lit le monde (groupe 0, lumières comprises) et ce que les
     // opaques ont laissé (groupe 1).
     let def_src = with_dynlights_glass(include_str!("shaders/dyn_deferred.wgsl"));
-    let def_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+    let def_shader = crate::shader_module(device, wgpu::ShaderModuleDescriptor {
         label: Some("éclairage différé"),
         source: wgpu::ShaderSource::Wgsl(def_src.into()),
     });

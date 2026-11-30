@@ -2452,8 +2452,13 @@ impl Session {
             crate::jobs::throttle(perf::last_unmeasured_ms(), !self.streamer.idle(), dt);
         }
         self.streamer.set_loading(self.loading.is_some());
+        // (v430) « Vise 175 FPS au plus bas » : les à-coups de 12 à 18 ms de « jeu : logique et
+        // physique » (un tiers des chutes de la scène de soirée, le 30 novembre) ne disaient pas
+        // d'où ils venaient. Ses grandes parties, mesurées à part (« jeu : dont … »).
+        let loaded_scope = perf::detail("jeu : dont chargement du monde");
         // (v220) Monde pas encore chargé : on n'y apparaît pas (voir `loading`).
         self.check_loaded(renderer);
+        drop(loaded_scope);
         // (v344) Mort en ligne : le relais n'a rien dit à temps (ou le placement promis n'est
         // pas venu), on réapparaît au point d'apparition du monde.
         if self
@@ -2908,10 +2913,14 @@ impl Session {
                 self.handle_hotbar(input);
             }
             // Éditeur de lumières ouvert : les écrans ne se touchent pas.
+            let screens_scope = perf::detail("jeu : dont écrans");
             self.update_screens(input, dt, chat_typing || editing, true);
+            drop(screens_scope);
             self.inventory.update(dt);
+            let sun_scope = perf::detail("jeu : dont torches et soleil");
             self.tick_torches(dt);
             self.update_sun(dt);
+            drop(sun_scope);
 
             let k = &self.keys;
             let fps_mode = self.game.mode == GameMode::Fps;
@@ -3229,6 +3238,7 @@ impl Session {
                 self.player.pos.x.floor() as i32,
                 self.player.pos.z.floor() as i32,
             );
+            let move_scope = perf::detail("jeu : dont déplacement du joueur");
             if self.loading.is_some() {
                 // (v220) Pas encore chargé : le joueur reste où il arrive (ni chute, ni
                 // poussée).
@@ -3238,6 +3248,7 @@ impl Session {
                 self.check_fall();
             }
             self.smooth_steps(dt);
+            drop(move_scope);
             if self.game.mode == GameMode::Fps {
                 self.update_fps(input, dt, renderer, typing);
             } else {
@@ -3382,6 +3393,7 @@ impl Session {
                 Some(Item::Zeus) => Some(minelib_net::poses::Held::Zeus),
                 _ => None,
             };
+            let build_scope = perf::detail("jeu : dont construction en ligne");
             if let Some(b) = &mut self.build {
                 if self.world.journal.is_none() {
                     self.world.journal = Some(Vec::new());
@@ -3408,6 +3420,8 @@ impl Session {
                 }
                 self.dirty.extend(dirty);
             }
+            drop(build_scope);
+            let net_scope = perf::detail("jeu : dont partie en ligne");
             if let Some(n) = &mut self.net {
                 let weapon = self.fps.held_weapon();
                 let nades = crate::netgame::NadeOut {
@@ -3659,9 +3673,12 @@ impl Session {
                 }
             }
             self.apply_net(net_locals);
+            drop(net_scope);
+            let voice_scope = perf::detail("jeu : dont voix et sono");
             self.update_voice(input, dt, typing);
             // (v388) Haut-parleurs, micro, son des écrans selon la distance.
             self.update_pa(dt);
+            drop(voice_scope);
             // (v377) La page d'une machine de soirée : ses clics, et la souris libre tant qu'elle
             // est ouverte (après les curseurs de volume de `update_voice` : ils ne sont pas pour
             // elle).

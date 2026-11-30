@@ -641,7 +641,7 @@ impl OverlayRenderer {
             bind_group_layouts: &[&bgl],
             push_constant_ranges: &[],
         });
-        let shader = device.create_shader_module(wgpu::include_wgsl!("shaders/text.wgsl"));
+        let shader = crate::shader_module(device, wgpu::include_wgsl!("shaders/text.wgsl"));
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("interface"),
             layout: Some(&layout),

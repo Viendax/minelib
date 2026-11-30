@@ -565,9 +565,9 @@ impl Taa {
             label: Some("copie TAA"),
             entries: &[tex_entry(0, float)],
         });
-        let taa_shader = device.create_shader_module(wgpu::include_wgsl!("shaders/taa.wgsl"));
+        let taa_shader = crate::shader_module(device, wgpu::include_wgsl!("shaders/taa.wgsl"));
         let present_shader =
-            device.create_shader_module(wgpu::include_wgsl!("shaders/present.wgsl"));
+            crate::shader_module(device, wgpu::include_wgsl!("shaders/present.wgsl"));
         let resolve = fullscreen(
             device,
             "TAA",
@@ -936,6 +936,23 @@ mod tests {
         assert!(shader.contains(&format!("uv * vec2<f32>({w}.0, {h}.0)")));
         assert!(shader.contains(&format!("vec2<i32>({}, {})", w - 1, h - 1)));
         assert!(shader.contains(&format!("let k = t.y * {w} + t.x;")));
+    }
+
+    /// (v430) Le voisinage 3 × 3 de l'anticrénelage, sans boucle ni tableau lu à un indice
+    /// variable : avec DXC (le compilateur de shaders depuis la v422), le tableau des neuf
+    /// profondeurs restait en mémoire au lieu des registres, et l'anticrénelage prenait deux fois
+    /// plus de temps. Les neuf voisins un à un, mêmes calculs dans le même ordre (comparé sur la
+    /// carte à l'ancienne version, entrées au hasard : mêmes pixels au bit près).
+    #[test]
+    fn the_taa_neighborhood_has_no_loop_and_no_local_array() {
+        let shader = include_str!("shaders/taa.wgsl");
+        let body = shader.split("fn fs_resolve").nth(1).expect("fs_resolve");
+        let body = body.split("\n}\n").next().unwrap_or(body);
+        assert!(!body.contains("for ("), "boucle dans fs_resolve");
+        assert!(!body.contains("array<"), "tableau dans fs_resolve");
+        assert_eq!(body.matches("hood_tap(h, p, size, vec2<i32>(").count(), 8);
+        assert_eq!(body.matches("h = hood_add(h, q4, d4, center);").count(), 1);
+        assert_eq!(body.matches("slope = slope_add(slope, d").count(), 9);
     }
 
     #[test]

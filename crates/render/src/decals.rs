@@ -102,7 +102,7 @@ impl Decals {
                 resource: clock.as_entire_binding(),
             }],
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let shader = crate::shader_module(device, wgpu::ShaderModuleDescriptor {
             label: Some("traces"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/decal.wgsl").into()),
         });

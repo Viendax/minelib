@@ -81,7 +81,7 @@ impl Flames {
                 },
             ],
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let shader = crate::shader_module(device, wgpu::ShaderModuleDescriptor {
             label: Some("flammes"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/flame.wgsl").into()),
         });

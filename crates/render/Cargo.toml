@@ -17,3 +17,7 @@ minelib-assets = { path = "../assets" }
 # (v420) Cache disque des shaders compilés pour DirectX 12 (aussi utilisé par vendor/wgpu-hal).
 minelib-shadercache = { path = "../shadercache" }
 
+# (v430) Comment Windows montre les images du jeu (composées par le bureau ou non) : la chaîne
+# d'images de wgpu (DirectX 12), lue avec la même version que wgpu-hal.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }

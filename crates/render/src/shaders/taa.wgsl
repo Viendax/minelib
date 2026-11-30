@@ -130,6 +130,46 @@ fn sample_history(uv: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(clamp(c, lo, hi), sc4.a);
 }
 
+/// (v430) Le voisinage 3 × 3 de `fs_resolve` en cours : sommes des couleurs et de leurs carrés
+/// (en YCoCg), leurs bornes, et le voisin le plus proche de la caméra.
+struct Hood {
+    m1: vec3<f32>,
+    m2: vec3<f32>,
+    cmin: vec3<f32>,
+    cmax: vec3<f32>,
+    best_depth: f32,
+    best: vec2<i32>,
+}
+
+/// (v430) `h` avec le pixel `q` de l'image courante, de profondeur `d` et de couleur vue `rgb`.
+fn hood_add(h: Hood, q: vec2<i32>, d: f32, rgb: vec3<f32>) -> Hood {
+    var o = h;
+    let c = to_ycocg(rgb);
+    o.m1 += c;
+    o.m2 += c * c;
+    o.cmin = min(o.cmin, c);
+    o.cmax = max(o.cmax, c);
+    if d > o.best_depth {
+        o.best_depth = d;
+        o.best = q;
+    }
+    return o;
+}
+
+/// (v430) `h` avec le voisin `p + off` de l'image courante (gardé dans l'image), de profondeur `d`.
+fn hood_tap(h: Hood, p: vec2<i32>, size: vec2<i32>, off: vec2<i32>, d: f32) -> Hood {
+    let q = clamp(p + off, vec2<i32>(0), size - 1);
+    return hood_add(h, q, d, seen(textureLoad(cur_color, q, 0).rgb, d));
+}
+
+/// (v430) La pente de `fs_resolve` avec un voisin de profondeur `d` : son écart à la profondeur
+/// `d_cur` du pixel, rapporté à la plus proche des deux, s'il est sur la même surface (écart de
+/// moins de moitié).
+fn slope_add(slope: f32, d: f32, d_cur: f32) -> f32 {
+    let r = abs(d - d_cur) / max(max(d, d_cur), 1e-7);
+    return select(slope, max(slope, r), r < 0.5);
+}
+
 /// Rapproche `c` de `center` jusqu'à ce qu'il entre dans la boîte [lo, hi].
 fn clip_box(c: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>, center: vec3<f32>) -> vec3<f32> {
     let half = max((hi - lo) * 0.5, vec3<f32>(1e-4));
@@ -165,38 +205,46 @@ fn fs_resolve(i: FsOut) -> @location(0) vec4<f32> {
     let g01 = textureGather(cur_depth, lin_sampler, (corner + vec2<f32>(0.0, 1.0)) / isize);
     let g11 = textureGather(cur_depth, lin_sampler, (corner + vec2<f32>(1.0, 1.0)) / isize);
     // Les neuf profondeurs, ligne par ligne (dy = -1, 0, 1 ; dx = -1, 0, 1).
-    var depths = array<f32, 9>(g00.w, g00.z, g10.z, g00.x, g00.y, g10.y, g01.x, g01.y, g11.y);
-    let d_cur = depths[4];
-    var m1 = vec3<f32>(0.0);
-    var m2 = vec3<f32>(0.0);
-    var cmin = vec3<f32>(1e9);
-    var cmax = vec3<f32>(-1e9);
+    //
+    // (v430) Sans tableau ni boucle : les neuf voisins un à un, mêmes calculs dans le même
+    // ordre (même image). Avec DXC (le compilateur de shaders de la carte depuis la v422), le
+    // tableau des neuf profondeurs, lu à un indice que la boucle faisait varier, restait en
+    // mémoire au lieu des registres : l'anticrénelage prenait deux fois plus de temps
+    // (0,44 → 0,9-1 ms par image sur la scène de soirée).
+    let d0 = g00.w;
+    let d1 = g00.z;
+    let d2 = g10.z;
+    let d3 = g00.x;
+    let d4 = g00.y;
+    let d5 = g10.y;
+    let d6 = g01.x;
+    let d7 = g01.y;
+    let d8 = g11.y;
+    let d_cur = d4;
     // (v268) Le pixel lui-même à profondeur égale (avant : le premier des neuf, celui d'en haut
     // à gauche, dont le mouvement passait à tout un ciel ou un mur plat).
-    var best_depth = d_cur;
-    var best = p;
-    var center = vec3<f32>(0.0);
-    // (v371) Part de la lumière sans profondeur (rayons, boules de lumière) dans ce pixel.
-    var lit = 0.0;
-    for (var k = 0; k < 9; k++) {
-        let q = clamp(p + vec2<i32>(k % 3 - 1, k / 3 - 1), vec2<i32>(0), size - 1);
-        let d = depths[k];
-        let texel = textureLoad(cur_color, q, 0);
-        let rgb = seen(texel.rgb, d);
-        if k == 4 {
-            center = rgb;
-            lit = light_share(texel);
-        }
-        let c = to_ycocg(rgb);
-        m1 += c;
-        m2 += c * c;
-        cmin = min(cmin, c);
-        cmax = max(cmax, c);
-        if d > best_depth {
-            best_depth = d;
-            best = q;
-        }
-    }
+    var h = Hood(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(1e9), vec3<f32>(-1e9), d_cur, p);
+    h = hood_tap(h, p, size, vec2<i32>(-1, -1), d0);
+    h = hood_tap(h, p, size, vec2<i32>(0, -1), d1);
+    h = hood_tap(h, p, size, vec2<i32>(1, -1), d2);
+    h = hood_tap(h, p, size, vec2<i32>(-1, 0), d3);
+    // Le pixel du milieu : sa couleur, et (v371) la part de la lumière sans profondeur (rayons,
+    // boules de lumière) dans ce pixel.
+    let q4 = clamp(p, vec2<i32>(0), size - 1);
+    let texel4 = textureLoad(cur_color, q4, 0);
+    let center = seen(texel4.rgb, d4);
+    let lit = light_share(texel4);
+    h = hood_add(h, q4, d4, center);
+    h = hood_tap(h, p, size, vec2<i32>(1, 0), d5);
+    h = hood_tap(h, p, size, vec2<i32>(-1, 1), d6);
+    h = hood_tap(h, p, size, vec2<i32>(0, 1), d7);
+    h = hood_tap(h, p, size, vec2<i32>(1, 1), d8);
+    let m1 = h.m1;
+    let m2 = h.m2;
+    let cmin = h.cmin;
+    let cmax = h.cmax;
+    let best_depth = h.best_depth;
+    let best = h.best;
     // Échelle réduite : couleur lue entre les pixels du monde, à l'endroit exact de ce pixel
     // d'écran (décalage sous-pixel annulé) ; sinon le pixel lui-même.
     var cur = center;
@@ -252,13 +300,17 @@ fn fs_resolve(i: FsOut) -> @location(0) vec4<f32> {
         // Et la pente de la surface ici (d'un pixel au voisin, sur la même surface : écart de
         // moins de moitié) : un sol vu de loin, presque à plat, change de profondeur de plus
         // de 5 % d'un pixel à l'autre ; sans elle, il aurait perdu son lissage en bougeant.
+        // (v430) Les neuf un à un, comme le voisinage plus haut.
         var slope = 0.0;
-        for (var k = 0; k < 9; k++) {
-            let r = abs(depths[k] - d_cur) / max(max(depths[k], d_cur), 1e-7);
-            if r < 0.5 {
-                slope = max(slope, r);
-            }
-        }
+        slope = slope_add(slope, d0, d_cur);
+        slope = slope_add(slope, d1, d_cur);
+        slope = slope_add(slope, d2, d_cur);
+        slope = slope_add(slope, d3, d_cur);
+        slope = slope_add(slope, d4, d_cur);
+        slope = slope_add(slope, d5, d_cur);
+        slope = slope_add(slope, d6, d_cur);
+        slope = slope_add(slope, d7, d_cur);
+        slope = slope_add(slope, d8, d_cur);
         let tol = 0.05 + slope + params.still.z * d_ref + 1.2 * params.still.w;
         // Ordre de `textureGather` : (x0, y1), (x1, y1), (x1, y0), (x0, y0).
         let w4 = vec4<f32>((1.0 - pf.x) * pf.y, pf.x * pf.y, pf.x * (1.0 - pf.y), (1.0 - pf.x) * (1.0 - pf.y));

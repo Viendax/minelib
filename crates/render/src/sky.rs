@@ -751,7 +751,7 @@ impl Sky {
                 },
             ],
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let shader = crate::shader_module(device, wgpu::ShaderModuleDescriptor {
             label: Some("ciel : nuages"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/sky_clouds.wgsl").into()),
         });

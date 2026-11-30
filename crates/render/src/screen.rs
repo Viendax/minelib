@@ -68,7 +68,7 @@ impl Screen {
         world_bgl: &wgpu::BindGroupLayout,
         surface: wgpu::TextureFormat,
     ) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let shader = crate::shader_module(device, wgpu::ShaderModuleDescriptor {
             label: Some("écran"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/screen.wgsl").into()),
         });

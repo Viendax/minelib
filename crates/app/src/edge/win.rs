@@ -47,7 +47,8 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
     D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
-use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -239,17 +240,60 @@ struct Gpu {
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
     winrt: IDirect3DDevice,
+    /// (v430) La carte graphique de ce périphérique (son nom, son LUID).
+    carte: (String, i64),
+}
+
+/// (v430) Le nom et le LUID d'une carte graphique.
+fn carte_de(a: &IDXGIAdapter) -> (String, i64) {
+    // SAFETY : appel documenté.
+    let Ok(d) = (unsafe { a.GetDesc() }) else {
+        return ("?".into(), 0);
+    };
+    let n = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+    let luid = (i64::from(d.AdapterLuid.HighPart) << 32) | i64::from(d.AdapterLuid.LowPart);
+    (String::from_utf16_lossy(&d.Description[..n]).trim().to_owned(), luid)
+}
+
+/// (v430) La carte graphique qui montre le bureau (celle d'un écran du bureau) : sur un PC
+/// portable, souvent la carte intégrée, où Windows compose l'écran et où Edge dessine ses pages
+/// par défaut.
+fn carte_du_bureau() -> Option<IDXGIAdapter1> {
+    // SAFETY : énumération documentée.
+    unsafe {
+        let f: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        for i in 0.. {
+            let Ok(a) = f.EnumAdapters1(i) else {
+                break;
+            };
+            for j in 0.. {
+                let Ok(o) = a.EnumOutputs(j) else {
+                    break;
+                };
+                if o.GetDesc().is_ok_and(|d| d.AttachedToDesktop.as_bool()) {
+                    return Some(a);
+                }
+            }
+        }
+    }
+    None
 }
 
 impl Gpu {
     fn new() -> windows::core::Result<Self> {
+        Self::sur(None)
+    }
+
+    /// (v430) Sur la carte `carte` (`None` : celle que Windows donne par défaut).
+    fn sur(carte: Option<&IDXGIAdapter1>) -> windows::core::Result<Self> {
         let mut device = None;
         let mut ctx = None;
         // SAFETY : création documentée ; repli sur WARP (logiciel) sans carte.
         unsafe {
+            let a: Option<IDXGIAdapter> = carte.and_then(|c| c.cast().ok());
             let r = D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
+                a.as_ref(),
+                if a.is_some() { D3D_DRIVER_TYPE_UNKNOWN } else { D3D_DRIVER_TYPE_HARDWARE },
                 HMODULE::default(),
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 None,
@@ -258,6 +302,9 @@ impl Gpu {
                 None,
                 Some(&mut ctx),
             );
+            if r.is_err() && carte.is_some() {
+                return Err(windows::core::Error::from(r.unwrap_err()));
+            }
             if r.is_err() {
                 D3D11CreateDevice(
                     None,
@@ -281,11 +328,16 @@ impl Gpu {
             }
         }
         let dxgi: IDXGIDevice = device.cast()?;
+        // SAFETY : appel documenté.
+        let carte = unsafe { dxgi.GetAdapter() }.map(|a| carte_de(&a)).unwrap_or(("?".into(), 0));
         // SAFETY : conversion documentée vers le périphérique WinRT de la capture.
         let winrt: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast()?;
-        Ok(Self { device, ctx, winrt })
+        Ok(Self { device, ctx, winrt, carte })
     }
 }
+
+/// (v430) Durée de chaque tour de l'essai des deux cartes (`Navigateur::gpu_bureau`).
+const ESSAI_CARTE: Duration = Duration::from_secs(20);
 
 /// La capture des images d'un onglet.
 struct Capture {
@@ -294,6 +346,18 @@ struct Capture {
     session: GraphicsCaptureSession,
     taille: SizeInt32,
     staging: Option<(ID3D11Texture2D, u32, u32)>,
+    /// (v430) Images données par Windows (toutes, même celles qu'une plus récente remplace), et
+    /// images copiées pour le jeu.
+    recues: u64,
+    copiees: u64,
+}
+
+/// (v430) Une capture remplacée (`Cmd::Recapture`, essai des deux cartes) s'arrête tout de suite.
+impl Drop for Capture {
+    fn drop(&mut self) {
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
+    }
 }
 
 impl Capture {
@@ -317,6 +381,8 @@ impl Capture {
             session,
             taille,
             staging: None,
+            recues: 0,
+            copiees: 0,
         })
     }
 
@@ -325,6 +391,7 @@ impl Capture {
         let mut derniere = None;
         while let Ok(f) = self.pool.TryGetNextFrame() {
             derniere = Some(f);
+            self.recues += 1;
         }
         let frame = derniere?;
         if let Ok(t) = frame.ContentSize() {
@@ -374,6 +441,7 @@ impl Capture {
                     px[y * ligne..(y + 1) * ligne].copy_from_slice(src);
                 }
                 gpu.ctx.Unmap(st, 0);
+                self.copiees += 1;
                 Ok((w, h, px))
             }
         })();
@@ -401,6 +469,9 @@ struct Onglet {
     /// La diffusion JPEG de secours est lancée.
     secours: bool,
     bilan: bool,
+    /// (v430) Dernier relevé de la capture (au journal toutes les 10 s) : quand, images reçues
+    /// et copiées jusque-là.
+    releve: (Instant, u64, u64),
 }
 
 /// Un onglet en cours de création.
@@ -419,6 +490,13 @@ struct Navigateur {
     racine: ContainerVisual,
     _cible: DesktopWindowTarget,
     gpu: Option<Gpu>,
+    /// (v430) Essai : la capture sur la carte du bureau (`carte_du_bureau`) quand ce n'est pas
+    /// celle par défaut (un PC portable : la carte intégrée montre l'écran, le jeu dessine sur
+    /// l'autre). Les deux tour à tour, `ESSAI_CARTE` chacune, au journal : laquelle fait le moins
+    /// travailler le bureau de Windows sur la carte du jeu.
+    gpu_bureau: Option<Gpu>,
+    /// (v430) La capture est sur `gpu_bureau`, depuis tel moment.
+    sur_bureau: (bool, Instant),
     filtre: Rc<Filtre>,
     out: Shared,
     etat: Partage,
@@ -579,7 +657,8 @@ impl Navigateur {
         cdp(&vue, "Page.enable", "{}");
         cdp(&vue, "Page.setInterceptFileChooserDialog", r#"{"enabled":true}"#);
         cdp(&vue, "Emulation.setFocusEmulationEnabled", r#"{"enabled":true}"#);
-        let capture = match self.gpu.as_ref() {
+        let actif = if self.sur_bureau.0 { self.gpu_bureau.as_ref() } else { self.gpu.as_ref() };
+        let capture = match actif {
             Some(gpu) => match Capture::new(gpu, &visuel, w, h) {
                 Ok(c) => Some(c),
                 Err(e) => {
@@ -604,6 +683,7 @@ impl Navigateur {
                 derniere: None,
                 secours: false,
                 bilan: false,
+                releve: (Instant::now(), 0, 0),
             },
         );
         if secours {
@@ -1084,7 +1164,8 @@ impl Navigateur {
                 // (v400) Plus d'image de la capture alors que la vidéo de la page joue (le jeu
                 // le voit) : une nouvelle capture du visuel de l'onglet, à sa taille.
                 Cmd::Recapture(id) => {
-                    if let (Some(gpu), Some(o)) = (self.gpu.as_ref(), self.onglets.get_mut(&id)) {
+                    let actif = if self.sur_bureau.0 { self.gpu_bureau.as_ref() } else { self.gpu.as_ref() };
+                    if let (Some(gpu), Some(o)) = (actif, self.onglets.get_mut(&id)) {
                         let (w, h) = match o.capture.as_ref() {
                             Some(c) => (c.taille.Width, c.taille.Height),
                             None => {
@@ -1157,12 +1238,48 @@ impl Navigateur {
     /// Les images des onglets : capture (la dernière de chacun, copiée à ses images par
     /// seconde), ou diffusion de secours.
     fn images(&mut self) {
-        let Some(gpu) = self.gpu.as_ref() else {
+        // (v430) Essai des deux cartes : bascule toutes les `ESSAI_CARTE`, captures refaites sur
+        // l'autre (les mêmes images).
+        if self.gpu_bureau.is_some() && self.sur_bureau.1.elapsed() >= ESSAI_CARTE && !self.onglets.is_empty() {
+            let vers = !self.sur_bureau.0;
+            let gpu = if vers { self.gpu_bureau.as_ref() } else { self.gpu.as_ref() };
+            if let Some(gpu) = gpu {
+                for (id, o) in self.onglets.iter_mut() {
+                    let Some(c) = o.capture.as_ref() else {
+                        continue;
+                    };
+                    let (w, h) = (c.taille.Width, c.taille.Height);
+                    match Capture::new(gpu, &o.visuel, w, h) {
+                        Ok(n) => o.capture = Some(n),
+                        Err(e) => eprintln!("{} onglet {id} : capture non refaite sur « {} » ({e})", heure(), gpu.carte.0),
+                    }
+                    o.releve = (Instant::now(), 0, 0);
+                }
+                eprintln!("{} capture des écrans : sur « {} » (essai)", heure(), gpu.carte.0);
+            }
+            self.sur_bureau = (vers, Instant::now());
+        }
+        let actif = if self.sur_bureau.0 { self.gpu_bureau.as_ref() } else { self.gpu.as_ref() };
+        let Some(gpu) = actif else {
             return;
         };
         let mut a_secourir = Vec::new();
         for (id, o) in self.onglets.iter_mut() {
             if let Some(cap) = o.capture.as_mut() {
+                // (v430) Toutes les 10 s : images données par Windows et copiées pour le jeu.
+                let dt = o.releve.0.elapsed().as_secs_f32();
+                if dt >= 10.0 {
+                    eprintln!(
+                        "{} onglet {id} : capture sur « {} » : {:.1} images/s de Windows, {:.1}/s copiées ({}×{})",
+                        heure(),
+                        gpu.carte.0,
+                        (cap.recues - o.releve.1) as f32 / dt,
+                        (cap.copiees - o.releve.2) as f32 / dt,
+                        cap.taille.Width,
+                        cap.taille.Height
+                    );
+                    o.releve = (Instant::now(), cap.recues, cap.copiees);
+                }
                 let du = proto::frame_due(&self.out, *id, o.derniere);
                 if let Some(image) = cap.prendre(gpu, du) {
                     o.images += 1;
@@ -1606,6 +1723,27 @@ pub fn main(opts: Options) -> i32 {
             None
         }
     };
+    // (v430) La carte de la capture, et celle du bureau si c'est une autre (voir
+    // `Navigateur::gpu_bureau`).
+    let gpu_bureau = gpu.as_ref().and_then(|g| {
+        let bureau = carte_du_bureau()?;
+        // SAFETY : appel documenté.
+        let (nom, luid) = carte_de(&bureau.cast().ok()?);
+        eprintln!("{} capture des écrans : carte « {} » ; bureau sur « {nom} »", heure(), g.carte.0);
+        if luid == g.carte.1 {
+            return None;
+        }
+        match Gpu::sur(Some(&bureau)) {
+            Ok(b) => {
+                eprintln!("{} capture des écrans : essai, tour à tour sur les deux cartes ({} s chacune)", heure(), ESSAI_CARTE.as_secs());
+                Some(b)
+            }
+            Err(e) => {
+                eprintln!("{} capture des écrans : carte du bureau impossible ({e})", heure());
+                None
+            }
+        }
+    });
     if !GraphicsCaptureSession::IsSupported().unwrap_or(false) {
         eprintln!("navigateur Edge : capture de Windows indisponible, diffusion JPEG");
     }
@@ -1727,6 +1865,8 @@ pub fn main(opts: Options) -> i32 {
         racine,
         _cible: cible,
         gpu,
+        gpu_bureau,
+        sur_bureau: (false, Instant::now()),
         filtre: Rc::new(filtre),
         out: out.clone(),
         etat: Rc::new(RefCell::new(Etat::default())),

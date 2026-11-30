@@ -44,7 +44,7 @@ pub struct Underwater {
 
 impl Underwater {
     pub fn new(device: &wgpu::Device, surface: wgpu::TextureFormat) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let shader = crate::shader_module(device, wgpu::ShaderModuleDescriptor {
             label: Some("sous l'eau"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/underwater.wgsl").into()),
         });

@@ -85,6 +85,26 @@ const VERTEX_ATTRS: [wgpu::VertexAttribute; 3] =
     wgpu::vertex_attr_array![0 => Float32x3, 1 => Uint32, 2 => Uint32];
 
 /// Disposition des sommets des blocs.
+/// (v430) Un module de shader du jeu, sans la borne de boucle que naga ajoute par défaut à
+/// chaque boucle (un compteur de 64 bits décompté et testé à chaque tour, contre les boucles sans
+/// fin des shaders venus d'ailleurs) : les compilateurs (DXC, FXC) ne savaient plus combien de
+/// tours faisaient même les plus simples (quatre lectures d'une ombre, les lumières d'une tuile,
+/// les pas de la marche des rayons ou du calcul des ombres), et le payaient à chaque tour. Mêmes
+/// calculs, mêmes images ; les accès restent vérifiés.
+pub(crate) fn shader_module(device: &wgpu::Device, desc: wgpu::ShaderModuleDescriptor<'_>) -> wgpu::ShaderModule {
+    // SAFETY : les shaders du jeu n'ont aucune boucle sans fin (chacune a sa borne : nombre de
+    // pas ou de lectures, bits d'un masque vidés un à un) ; vérification des accès gardée.
+    unsafe {
+        device.create_shader_module_trusted(
+            desc,
+            wgpu::ShaderRuntimeChecks {
+                bounds_checks: true,
+                force_loop_bounding: false,
+            },
+        )
+    }
+}
+
 pub(crate) fn world_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
     wgpu::VertexBufferLayout {
         array_stride: std::mem::size_of::<Vertex>() as u64,
@@ -951,6 +971,8 @@ pub struct Renderer {
     /// (v204) Images envoyées à la carte et pas encore attendues, la plus ancienne d'abord
     /// (voir `next_frame`).
     in_flight: std::collections::VecDeque<wgpu::SubmissionIndex>,
+    /// (v430) Images présentées (une sur `PRESENT_SAMPLE` : sorte de présentation au bilan).
+    present_samples: u64,
     /// (v204) Images envoyées, et images finies par la carte (comptées quand elle le dit).
     sent: u64,
     done: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -1637,7 +1659,7 @@ impl Renderer {
             bind_group_layouts: &[&bgl],
             push_constant_ranges: &[],
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let shader = crate::shader_module(&device, wgpu::ShaderModuleDescriptor {
             label: Some("monde"),
             source: wgpu::ShaderSource::Wgsl(
                 lights::without_dynlights(include_str!("shaders/world.wgsl")).into(),
@@ -1897,6 +1919,7 @@ impl Renderer {
             sky,
             ahead: None,
             in_flight: std::collections::VecDeque::new(),
+            present_samples: 0,
             sent: 0,
             done: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             queue_depth: gpu_queue_depth(),
@@ -2571,7 +2594,7 @@ impl Renderer {
             let t0 = std::time::Instant::now();
             device.push_error_scope(wgpu::ErrorFilter::Validation);
             device.push_error_scope(wgpu::ErrorFilter::Internal);
-            let world = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            let world = crate::shader_module(&device, wgpu::ShaderModuleDescriptor {
                 label: Some("monde (lumières, miroirs)"),
                 source: wgpu::ShaderSource::Wgsl(
                     lights::with_dynlights(include_str!("shaders/world.wgsl")).into(),
@@ -2797,6 +2820,44 @@ impl Renderer {
         match self.ahead.take() {
             Some(f) => Ok(f),
             None => self.surface.get_current_texture(),
+        }
+    }
+
+    /// (v430) « Vise 175 FPS au plus bas » : comment Windows montre les images du jeu, une sur
+    /// `PRESENT_SAMPLE` (`IDXGISwapChainMedia::GetFrameStatisticsMedia`) : composées par le
+    /// bureau (dwm, qui recopie chaque image avant de la montrer), sur un plan de l'écran (sans
+    /// copie), ou directement. Au bilan, en images par seconde de chaque sorte.
+    fn note_present_mode(&mut self) {
+        self.present_samples = self.present_samples.wrapping_add(1);
+        if self.present_samples % PRESENT_SAMPLE != 0 {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            use windows::core::Interface;
+            use windows::Win32::Graphics::Dxgi::*;
+            // SAFETY : la chaîne d'images de wgpu, seulement lue.
+            let sc = unsafe {
+                self.surface
+                    .as_hal::<wgpu::hal::api::Dx12, _, _>(|s| s.and_then(|s| s.swap_chain()))
+            };
+            let Some(sc) = sc else {
+                return;
+            };
+            let mut st = DXGI_FRAME_STATISTICS_MEDIA::default();
+            // SAFETY : appel documenté, structure à sa taille.
+            let mode = sc
+                .cast::<IDXGISwapChainMedia>()
+                .and_then(|m| unsafe { m.GetFrameStatisticsMedia(&mut st) })
+                .map(|()| st.CompositionMode);
+            let name = match mode {
+                Ok(DXGI_FRAME_PRESENTATION_MODE_COMPOSED) => "présentation : composée par Windows",
+                Ok(DXGI_FRAME_PRESENTATION_MODE_OVERLAY) => "présentation : plan de l'écran",
+                Ok(DXGI_FRAME_PRESENTATION_MODE_NONE) => "présentation : directe",
+                Ok(_) => "présentation : composition ratée",
+                Err(_) => "présentation : sorte inconnue",
+            };
+            perf::count(name, PRESENT_SAMPLE);
         }
     }
 
@@ -4742,6 +4803,7 @@ impl Renderer {
         }
         self.note_stall("la présentation de l'image", presented);
         self.marker(Marker::PresentEnd);
+        self.note_present_mode();
         if let Some(t) = &mut self.gpu_timer {
             // (v316) Toutes les images relues, pas seulement la dernière (`after_submit`).
             for g in t.after_submit(&self.device).into_iter().flatten() {
@@ -5156,6 +5218,9 @@ fn world_group(
 /// la carte qui finit l'image d'avant (elle fait la cadence), et Windows qui donne l'image
 /// suivante de la fenêtre (ses jetons : `swap_latency`).
 const WAIT_GPU: &str = "rendu : attente de la carte (image d'avant)";
+
+/// (v430) Une image présentée sur 16 : sa sorte de présentation (`Renderer::note_present_mode`).
+const PRESENT_SAMPLE: u64 = 16;
 const WAIT_WINDOW: &str = "rendu : attente de la fenêtre (image suivante, Windows)";
 
 /// (v316) Jetons de la chaîne d'images de Windows : combien d'images le jeu peut avoir

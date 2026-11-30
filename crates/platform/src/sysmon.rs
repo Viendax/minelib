@@ -49,6 +49,10 @@ pub struct SysStats {
     /// sur les images du jeu (« entre deux images » des bilans, à-coups dans les passes).
     pub gpu3d_self: Option<f32>,
     pub gpu3d_others: Vec<(u32, f32)>,
+    /// (v430) Le moteur 3D des autres cartes graphiques (sur un PC portable, la carte intégrée
+    /// qui montre l'image : bureau de Windows, navigateur des écrans) : (carte, numéro de
+    /// processus, %), ce jeu compris.
+    pub gpu3d_elsewhere: Vec<(String, u32, f32)>,
 }
 
 pub struct SysMonitor {
@@ -170,6 +174,11 @@ struct GpuShare {
     own: f64,
     others: std::collections::HashMap<u32, f64>,
     names: std::collections::HashMap<u32, String>,
+    /// (v430) Les autres cartes : (carte, processus) → somme des %.
+    elsewhere: std::collections::HashMap<(String, u32), f64>,
+    /// (v430) Compositions et rafraîchissements du bureau de Windows à la dernière mesure.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    dwm_last: Option<(u64, u64, std::time::Instant)>,
 }
 
 impl GpuShare {
@@ -184,16 +193,23 @@ impl GpuShare {
         for (pid, v) in &s.gpu3d_others {
             *self.others.entry(*pid).or_default() += f64::from(*v);
         }
+        for (card, pid, v) in &s.gpu3d_elsewhere {
+            *self.elsewhere.entry((card.clone(), *pid)).or_default() += f64::from(*v);
+        }
         if self.samples < Self::EVERY {
             return;
         }
         let n = f64::from(self.samples);
         let mut list: Vec<(u32, f64)> = self.others.drain().map(|(p, v)| (p, v / n)).collect();
         list.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let mut elsewhere: Vec<((String, u32), f64)> = self.elsewhere.drain().map(|(k, v)| (k, v / n)).collect();
+        elsewhere.sort_by(|a, b| b.1.total_cmp(&a.1));
         let unknown: Vec<Pid> = list
             .iter()
-            .filter(|(p, _)| !self.names.contains_key(p))
-            .map(|(p, _)| Pid::from_u32(*p))
+            .map(|(p, _)| *p)
+            .chain(elsewhere.iter().map(|((_, p), _)| *p))
+            .filter(|p| !self.names.contains_key(p))
+            .map(Pid::from_u32)
             .collect();
         if !unknown.is_empty() {
             sys.refresh_processes_specifics(
@@ -223,9 +239,60 @@ impl GpuShare {
             total,
             if shown.is_empty() { String::new() } else { format!(" ({})", shown.join(", ")) }
         );
+        // (v430) Les autres cartes (sur un portable, l'intégrée qui montre l'image) : la part de
+        // chaque programme sur leur moteur 3D. Une carte qui montre l'image et qui est pleine
+        // fait attendre la présentation des images du jeu.
+        let me = sysinfo::get_current_pid().ok().map(|p| p.as_u32());
+        let mut cards: Vec<String> = elsewhere.iter().map(|((c, _), _)| c.clone()).collect();
+        cards.sort();
+        cards.dedup();
+        for card in cards {
+            let rows: Vec<(u32, f64)> = elsewhere.iter().filter(|((c, _), _)| *c == card).map(|((_, p), v)| (*p, *v)).collect();
+            let sum: f64 = rows.iter().map(|(_, v)| v).sum();
+            if sum < 0.5 {
+                continue;
+            }
+            let parts: Vec<String> = rows
+                .iter()
+                .filter(|(_, v)| *v >= 0.5)
+                .take(6)
+                .map(|(p, v)| {
+                    let who = if Some(*p) == me { "ce jeu" } else { self.names.get(p).map_or("?", String::as_str) };
+                    format!("{who} {v:.0} %")
+                })
+                .collect();
+            log::info!(
+                "autre carte graphique « {card} », moteur 3D (moyenne sur {} s) : {sum:.0} %{}",
+                self.samples,
+                if parts.is_empty() { String::new() } else { format!(" ({})", parts.join(", ")) }
+            );
+        }
+        self.log_dwm();
         self.samples = 0;
         self.own = 0.0;
     }
+
+    /// (v430) Le bureau de Windows : combien de fois par seconde il a composé l'écran (une image
+    /// qui bouge sur l'écran, une vidéo, un curseur : il recompose), et l'écran.
+    #[cfg(windows)]
+    fn log_dwm(&mut self) {
+        let Some((frames, refreshes, hz)) = gpu::dwm_timing() else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        if let Some((f0, r0, t0)) = self.dwm_last {
+            let dt = now.duration_since(t0).as_secs_f64().max(1e-3);
+            log::info!(
+                "bureau de Windows (dwm) : {:.0} compositions/s, écran à {hz:.0} Hz ({:.0} rafraîchissements/s)",
+                frames.saturating_sub(f0) as f64 / dt,
+                refreshes.saturating_sub(r0) as f64 / dt,
+            );
+        }
+        self.dwm_last = Some((frames, refreshes, now));
+    }
+
+    #[cfg(not(windows))]
+    fn log_dwm(&mut self) {}
 }
 
 // ------------------------------------------------------------------ Windows
@@ -243,6 +310,34 @@ mod gpu {
         adapter_for: Option<String>,
         vram_total: Option<u64>,
         pdh: Option<Pdh>,
+        /// (v430) Nom de chaque carte, par son LUID (`luid_key`).
+        names: HashMap<String, String>,
+        /// (v430) Les cartes et leurs écrans déjà au journal.
+        listed: bool,
+    }
+
+    /// (v430) Un LUID de carte écrit comme dans les compteurs de Windows (« 0x00000000_0x0000d1f3 »,
+    /// en minuscules : les compteurs l'écrivent en majuscules).
+    pub(super) fn luid_key(high: u32, low: u32) -> String {
+        format!("0x{high:08x}_0x{low:08x}")
+    }
+
+    /// (v430) Le bureau de Windows (dwm) : compositions et rafraîchissements de l'écran depuis
+    /// son démarrage, et la fréquence de l'écran (Hz).
+    pub fn dwm_timing() -> Option<(u64, u64, f64)> {
+        use windows::Win32::Graphics::Dwm::{DwmGetCompositionTimingInfo, DWM_TIMING_INFO};
+        let mut t = DWM_TIMING_INFO {
+            cbSize: std::mem::size_of::<DWM_TIMING_INFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY : appel documenté, structure à sa taille.
+        unsafe { DwmGetCompositionTimingInfo(windows::Win32::Foundation::HWND::default(), &mut t) }.ok()?;
+        let hz = if t.rateRefresh.uiDenominator > 0 {
+            f64::from(t.rateRefresh.uiNumerator) / f64::from(t.rateRefresh.uiDenominator)
+        } else {
+            0.0
+        };
+        Some((t.cFrame, t.cRefresh, hz))
     }
 
     impl GpuProbe {
@@ -252,6 +347,8 @@ mod gpu {
                 adapter_for: None,
                 vram_total: None,
                 pdh: Pdh::open(),
+                names: HashMap::new(),
+                listed: false,
             }
         }
 
@@ -272,6 +369,12 @@ mod gpu {
             if let Some(p) = &mut self.pdh {
                 p.sample(pid, s);
             }
+            // (v430) Les autres cartes, par leur nom.
+            for (card, _, _) in s.gpu3d_elsewhere.iter_mut() {
+                if let Some(n) = self.names.get(card.as_str()) {
+                    *card = n.clone();
+                }
+            }
         }
 
         /// Choisit l'adaptateur DXGI dont le nom correspond au GPU du rendu,
@@ -282,6 +385,7 @@ mod gpu {
                 return;
             };
             let mut best: Option<(bool, u64, IDXGIAdapter1)> = None;
+            let mut listed = Vec::new();
             for i in 0.. {
                 let Ok(a) = (unsafe { factory.EnumAdapters1(i) }) else {
                     break;
@@ -298,6 +402,28 @@ mod gpu {
                     .position(|&c| c == 0)
                     .unwrap_or(desc.Description.len());
                 let name = String::from_utf16_lossy(&desc.Description[..len]);
+                // (v430) Son nom pour les compteurs, et les écrans du bureau branchés sur elle
+                // (sur un portable, souvent la carte intégrée seule : les images de la carte du
+                // jeu y sont recopiées).
+                self.names.insert(
+                    luid_key(desc.AdapterLuid.HighPart as u32, desc.AdapterLuid.LowPart),
+                    name.trim().to_owned(),
+                );
+                let mut screens = 0;
+                for j in 0.. {
+                    let Ok(o) = (unsafe { a.EnumOutputs(j) }) else {
+                        break;
+                    };
+                    if unsafe { o.GetDesc() }.is_ok_and(|d| d.AttachedToDesktop.as_bool()) {
+                        screens += 1;
+                    }
+                }
+                listed.push(format!(
+                    "{} ({} Mo, {} écran(s) du bureau)",
+                    name.trim(),
+                    desc.DedicatedVideoMemory >> 20,
+                    screens
+                ));
                 let matches = gpu_name.is_some_and(|g| g.contains(name.trim()) || name.contains(g));
                 let vram = desc.DedicatedVideoMemory as u64;
                 let better = match &best {
@@ -311,6 +437,10 @@ mod gpu {
             if let Some((_, vram, a)) = best {
                 self.vram_total = Some(vram);
                 self.adapter = a.cast::<IDXGIAdapter3>().ok();
+            }
+            if !self.listed && !listed.is_empty() {
+                self.listed = true;
+                log::info!("cartes graphiques : {}", listed.join(" ; "));
             }
         }
     }
@@ -469,6 +599,18 @@ mod gpu {
             .collect();
         others.sort_by(|a, b| b.1.total_cmp(&a.1));
         s.gpu3d_others = others;
+        // (v430) Les autres cartes : par LUID écrit comme `luid_key` (nommées ensuite).
+        let key = |l: &str| -> Option<String> {
+            let (h, lo) = l.split_once('_')?;
+            let h = u32::from_str_radix(h.trim_start_matches("0x").trim_start_matches("0X"), 16).ok()?;
+            let lo = u32::from_str_radix(lo.trim_start_matches("0x").trim_start_matches("0X"), 16).ok()?;
+            Some(luid_key(h, lo))
+        };
+        s.gpu3d_elsewhere = per
+            .iter()
+            .filter(|((_, l), v)| *l != luid && **v > 0.0)
+            .filter_map(|((p, l), v)| Some((key(l)?, *p, v.min(100.0) as f32)))
+            .collect();
     }
 
     impl Drop for Pdh {

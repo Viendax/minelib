@@ -132,7 +132,7 @@ impl RainRenderer {
                 },
             ],
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let shader = crate::shader_module(device, wgpu::ShaderModuleDescriptor {
             label: Some("pluie"),
             source: wgpu::ShaderSource::Wgsl(source().into()),
         });

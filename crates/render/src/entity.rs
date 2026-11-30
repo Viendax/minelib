@@ -239,7 +239,7 @@ impl Players {
         surface: wgpu::TextureFormat,
     ) -> Self {
         let src = crate::lights::without_dynlights(&players_wgsl());
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let shader = crate::shader_module(device, wgpu::ShaderModuleDescriptor {
             label: Some("joueurs"),
             source: wgpu::ShaderSource::Wgsl(src.into()),
         });
@@ -787,7 +787,7 @@ impl EntityPipes {
         surface: wgpu::TextureFormat,
     ) -> Self {
         let src = crate::lights::without_dynlights(&entity_wgsl());
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let shader = crate::shader_module(device, wgpu::ShaderModuleDescriptor {
             label: Some("entités"),
             source: wgpu::ShaderSource::Wgsl(src.into()),
         });

@@ -146,7 +146,7 @@ pub(crate) fn arm_lit_pipeline(
         include_str!("shaders/viewmodel_arm.wgsl"),
         include_str!("shaders/viewmodel_arm_lit.wgsl")
     ));
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+    let shader = crate::shader_module(device, wgpu::ShaderModuleDescriptor {
         label: Some("bras (lumières)"),
         source: wgpu::ShaderSource::Wgsl(src.into()),
     });
@@ -164,7 +164,7 @@ impl ViewModel {
         world_bgl: &wgpu::BindGroupLayout,
         format: wgpu::TextureFormat,
     ) -> Self {
-        let shader = device.create_shader_module(wgpu::include_wgsl!("shaders/viewmodel.wgsl"));
+        let shader = crate::shader_module(device, wgpu::include_wgsl!("shaders/viewmodel.wgsl"));
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("main"),
             bind_group_layouts: &[world_bgl],
@@ -238,7 +238,7 @@ impl ViewModel {
             mapped_at_creation: false,
         });
         let arm_shader =
-            device.create_shader_module(wgpu::include_wgsl!("shaders/viewmodel_arm.wgsl"));
+            crate::shader_module(device, wgpu::include_wgsl!("shaders/viewmodel_arm.wgsl"));
         let arm_pipeline = arm_pipeline(device, &layout, &arm_shader, "fs_arm", format);
         let arm_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("bras (sommets)"),

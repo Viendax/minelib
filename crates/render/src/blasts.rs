@@ -86,7 +86,7 @@ impl Blasts {
                 },
             ],
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let shader = crate::shader_module(device, wgpu::ShaderModuleDescriptor {
             label: Some("explosions"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/blast.wgsl").into()),
         });

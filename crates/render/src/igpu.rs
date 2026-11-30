@@ -110,7 +110,7 @@ pub fn benchmark(kind: wgpu::DeviceType) -> Option<IgpuReport> {
     let copy_gbs = (8 * 2 * SIZE) as f32 / t.elapsed().as_secs_f32() / 1e9;
 
     // Calcul : 2^20 fils × 1024 itérations × 4 opérations.
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+    let shader = crate::shader_module(&device, wgpu::ShaderModuleDescriptor {
         label: Some("iGPU (calcul)"),
         source: wgpu::ShaderSource::Wgsl(
             format!(
