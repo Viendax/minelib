@@ -73,8 +73,9 @@ static MACHINE: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
 
 /// Empreinte du matériel de ce PC (`minelib_net::hw::stable` : carte mère, BIOS, processeur,
 /// installation de Windows), lue une fois. Sous Windows la lecture passe par PowerShell (une
-/// seconde environ ; 3 s chez Viendax) : `warm_machine` la fait d'avance, hors du fil des
-/// images.
+/// seconde environ pensait-on ; 3 à 4,7 s chez Viendax) : `warm_machine` la fait d'avance,
+/// hors du fil des images, et (v425) la connexion automatique ne l'attend plus sur ce fil
+/// (`Accounts::auto_login_soon`).
 fn machine_digest() -> &'static [u8; 32] {
     MACHINE.get_or_init(|| {
         use sha2::{Digest, Sha256};
@@ -92,11 +93,6 @@ fn machine_digest() -> &'static [u8; 32] {
 fn machine_ready() -> bool {
     MACHINE.get().is_some()
 }
-
-/// (v424) Au plus ce temps à remettre la connexion automatique en attendant l'empreinte du PC
-/// (`Accounts::poll`) : au-delà (fil de lecture refusé, PowerShell bloqué), elle est attendue
-/// comme avant.
-const AUTO_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// Lit le matériel d'avance (au lancement, pendant que le jeu cherche son relais).
 fn warm_machine() {
@@ -191,6 +187,156 @@ fn session_key_of(relay_dir: &std::path::Path, machine: Option<&[u8; 32]>) -> [u
         h.update(m);
     }
     h.finalize().into()
+}
+
+// (v425) Les fichiers de connexion de ce PC, lus et écrits comme avant (mêmes chemins, même
+// clé), mais aussi hors d'`Accounts` : la connexion automatique les ouvre sur son propre fil
+// (`Accounts::auto_login_soon`).
+
+/// Compte gardé sur ce PC pour la connexion automatique, à côté de `relay_dir` (chiffré avec
+/// une clé propre à ce PC et à cette session Windows : le fichier copié sur un autre PC ne
+/// s'ouvre pas).
+fn session_file(relay_dir: &std::path::Path) -> PathBuf {
+    relay_dir.with_file_name("comptes").join("session")
+}
+
+/// Jeton d'appareil de confiance d'un compte (2FA déjà faite sur ce PC), chiffré comme la
+/// session.
+fn device_file(relay_dir: &std::path::Path, pseudo: &str) -> PathBuf {
+    relay_dir
+        .with_file_name("comptes")
+        .join(format!("{}.appareil", pseudo.to_lowercase()))
+}
+
+/// Coffre du compte gardé sur ce PC (chiffré par le mot de passe).
+fn backup_file(relay_dir: &std::path::Path, pseudo: &str) -> PathBuf {
+    relay_dir
+        .with_file_name("comptes")
+        .join(format!("{}.coffre", pseudo.to_lowercase()))
+}
+
+/// (v345) Relais officiels (leurs clés) où ce compte a déjà déménagé avec sa double
+/// authentification, ou où il l'avait déjà : rien à y refaire.
+fn moved_file(relay_dir: &std::path::Path, pseudo: &str) -> PathBuf {
+    relay_dir
+        .with_file_name("comptes")
+        .join(format!("{}.demenage", pseudo.to_lowercase()))
+}
+
+/// La clé des fichiers de connexion de ce PC (`session`, `<pseudo>.appareil`) : tirée du
+/// matériel de cette machine (`machine_digest`, qui l'attend s'il n'est pas encore lu), des
+/// noms de la session Windows et du dossier du jeu. Copiés sur un autre PC, même avec les
+/// mêmes noms d'utilisateur et de machine, ces fichiers ne s'ouvrent pas.
+fn session_key_in(relay_dir: &std::path::Path) -> [u8; 32] {
+    session_key_of(relay_dir, Some(machine_digest()))
+}
+
+/// Ouvre un fichier de connexion. Un fichier d'avant (clé sans le matériel) s'ouvre encore
+/// une fois : `true`, à réécrire avec la clé d'aujourd'hui.
+fn open_login_file(relay_dir: &std::path::Path, sealed: &[u8]) -> Option<(Vec<u8>, bool)> {
+    if let Ok(plain) = crypto::open(&session_key_in(relay_dir), sealed) {
+        return Some((plain, false));
+    }
+    let plain = crypto::open(&session_key_of(relay_dir, None), sealed).ok()?;
+    Some((plain, true))
+}
+
+fn remember_in(relay_dir: &std::path::Path, pseudo: &str, password: &str) {
+    let p = session_file(relay_dir);
+    if let Some(d) = p.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let plain = format!("{pseudo}\n{password}");
+    let _ = std::fs::write(p, crypto::seal(&session_key_in(relay_dir), plain.as_bytes()));
+}
+
+fn remembered_in(relay_dir: &std::path::Path) -> Option<(String, String)> {
+    let sealed = std::fs::read(session_file(relay_dir)).ok()?;
+    let (plain, old) = open_login_file(relay_dir, &sealed)?;
+    let text = String::from_utf8(plain).ok()?;
+    let (pseudo, password) = text.split_once('\n')?;
+    if old {
+        remember_in(relay_dir, pseudo, password);
+    }
+    Some((pseudo.to_string(), password.to_string()))
+}
+
+fn device_in(relay_dir: &std::path::Path, pseudo: &str) -> Option<[u8; 32]> {
+    let sealed = std::fs::read(device_file(relay_dir, pseudo)).ok()?;
+    let (plain, old) = open_login_file(relay_dir, &sealed)?;
+    if old {
+        if let Ok(token) = <[u8; 32]>::try_from(plain.as_slice()) {
+            keep_device_in(relay_dir, pseudo, &token);
+        }
+    }
+    plain.try_into().ok()
+}
+
+fn keep_device_in(relay_dir: &std::path::Path, pseudo: &str, token: &[u8; 32]) {
+    let p = device_file(relay_dir, pseudo);
+    if let Some(d) = p.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let _ = std::fs::write(p, crypto::seal(&session_key_in(relay_dir), token));
+}
+
+/// (v345) Ce que le relais de ce PC garde de ce compte, pour qu'il déménage entier (2FA
+/// comprise) vers un relais officiel. Seulement s'il y a des relais officiels où il n'a pas
+/// déjà déménagé, et que ce PC tient le compte avec sa double authentification. Le client ne
+/// l'envoie qu'à l'un d'eux (`minelib_net::client::MoveHome`).
+fn move_home_in(relay_dir: &std::path::Path, pseudo: &str) -> Option<minelib_net::client::MoveHome> {
+    let done = std::fs::read_to_string(moved_file(relay_dir, pseudo)).unwrap_or_default();
+    let official: Vec<[u8; 32]> = minelib_p2p::official()
+        .iter()
+        .map(|a| a.noise)
+        .filter(|k| !done.lines().any(|l| l.trim() == crypto::hex(k)))
+        .collect();
+    if official.is_empty() {
+        return None;
+    }
+    let export = minelib_relay::export_account(relay_dir, pseudo)?;
+    Some(minelib_net::client::MoveHome {
+        totp: export.totp?,
+        devices: export.devices,
+        official,
+    })
+}
+
+/// (v425) Ce qu'il faut pour la connexion automatique, lu sur ce PC : ce que lisait
+/// `Accounts::auto_login` sur le fil des images (compte gardé, coffre, jeton d'appareil,
+/// déménagement), désormais lisible sur un autre fil.
+struct AutoLogin {
+    pseudo: String,
+    password: String,
+    backup: Option<Vec<u8>>,
+    device: Option<[u8; 32]>,
+    home: Option<minelib_net::client::MoveHome>,
+}
+
+impl AutoLogin {
+    /// Attend l'empreinte du PC si elle n'est pas encore lue. `None` : rien de gardé, ou un
+    /// fichier qui ne s'ouvre pas sur ce PC.
+    fn read(relay_dir: &std::path::Path) -> Option<Self> {
+        let (pseudo, password) = remembered_in(relay_dir)?;
+        Some(Self {
+            backup: std::fs::read(backup_file(relay_dir, &pseudo)).ok(),
+            device: device_in(relay_dir, &pseudo),
+            home: move_home_in(relay_dir, &pseudo),
+            pseudo,
+            password,
+        })
+    }
+
+    /// La demande de connexion, la même que celle d'`Accounts::auto_login`.
+    fn login(&self) -> Cmd {
+        Cmd::Login {
+            pseudo: self.pseudo.clone(),
+            password: self.password.clone(),
+            totp: None,
+            backup: self.backup.clone(),
+            device: self.device,
+        }
+    }
 }
 
 /// (v341) Le lien avec le relais du monde passe-t-il par TURN ? Faux sans tunnel (relais
@@ -736,14 +882,14 @@ pub struct Accounts {
     lan_before: bool,
     /// La connexion automatique du lancement a été tentée.
     auto_tried: bool,
-    /// (v424) Depuis quand elle attend l'empreinte du PC (`poll`), la recherche du relais déjà
-    /// lancée.
-    auto_wait: Option<std::time::Instant>,
     /// Connexion automatique en cours ; essais ratés faute de relais joignable, et moment
     /// du prochain essai (silencieux : le joueur n'a rien fait de mal).
     auto_pending: bool,
     auto_fails: u8,
     auto_next: Option<std::time::Instant>,
+    /// (v425) Connexion automatique préparée sur son fil (`auto_login_soon`) : ce qu'il a lu
+    /// des fichiers de connexion (pseudo, mot de passe ; `None` : rien de lisible).
+    auto_files: Option<std::sync::mpsc::Receiver<Option<(String, String)>>>,
     /// Monde de construction en ligne : où est son relais de secours, et le certificat de
     /// la clé du compte pour y entrer si le relais du monde tombe.
     standby: Option<proto::StandbyAt>,
@@ -870,10 +1016,10 @@ impl Accounts {
             lan_before: false,
             sent: None,
             auto_tried: false,
-            auto_wait: None,
             auto_pending: false,
             auto_fails: 0,
             auto_next: None,
+            auto_files: None,
             standby: None,
             cert: None,
             taking_over: None,
@@ -900,81 +1046,50 @@ impl Accounts {
         }
     }
 
-    /// Compte gardé sur ce PC pour la connexion automatique (chiffré avec une clé propre
-    /// à cette session Windows : le fichier copié sur un autre PC ne s'ouvre pas).
+    /// Compte gardé sur ce PC pour la connexion automatique (voir `session_file`).
     fn session_path(&self) -> PathBuf {
-        self.relay_dir.with_file_name("comptes").join("session")
+        session_file(&self.relay_dir)
     }
 
-    /// La clé des fichiers de connexion de ce PC (`session`, `<pseudo>.appareil`) : tirée du
-    /// matériel de cette machine (`machine_digest`), des noms de la session Windows et du
-    /// dossier du jeu. Copiés sur un autre PC, même avec les mêmes noms d'utilisateur et de
-    /// machine, ces fichiers ne s'ouvrent pas.
+    /// La clé des fichiers de connexion de ce PC (voir `session_key_in`).
     fn session_key(&self) -> [u8; 32] {
-        session_key_of(&self.relay_dir, Some(machine_digest()))
-    }
-
-    /// Ouvre un fichier de connexion. Un fichier d'avant (clé sans le matériel) s'ouvre encore
-    /// une fois : `true`, à réécrire avec la clé d'aujourd'hui.
-    fn open_login_file(&self, sealed: &[u8]) -> Option<(Vec<u8>, bool)> {
-        if let Ok(plain) = crypto::open(&self.session_key(), sealed) {
-            return Some((plain, false));
-        }
-        let plain = crypto::open(&session_key_of(&self.relay_dir, None), sealed).ok()?;
-        Some((plain, true))
+        session_key_in(&self.relay_dir)
     }
 
     fn remember(&self, pseudo: &str, password: &str) {
-        let p = self.session_path();
-        if let Some(d) = p.parent() {
-            let _ = std::fs::create_dir_all(d);
-        }
-        let plain = format!("{pseudo}\n{password}");
-        let _ = std::fs::write(p, crypto::seal(&self.session_key(), plain.as_bytes()));
+        remember_in(&self.relay_dir, pseudo, password);
     }
 
     fn remembered(&self) -> Option<(String, String)> {
-        let sealed = std::fs::read(self.session_path()).ok()?;
-        let (plain, old) = self.open_login_file(&sealed)?;
-        let text = String::from_utf8(plain).ok()?;
-        let (pseudo, password) = text.split_once('\n')?;
-        if old {
-            self.remember(pseudo, password);
-        }
-        Some((pseudo.to_string(), password.to_string()))
+        remembered_in(&self.relay_dir)
     }
 
-    /// Jeton d'appareil de confiance d'un compte (2FA déjà faite sur ce PC), chiffré comme
-    /// la session.
-    fn device_path(&self, pseudo: &str) -> PathBuf {
-        self.relay_dir
-            .with_file_name("comptes")
-            .join(format!("{}.appareil", pseudo.to_lowercase()))
-    }
-
+    /// Jeton d'appareil de confiance d'un compte (voir `device_in`).
     fn device(&self, pseudo: &str) -> Option<[u8; 32]> {
-        let sealed = std::fs::read(self.device_path(pseudo)).ok()?;
-        let (plain, old) = self.open_login_file(&sealed)?;
-        if old {
-            if let Ok(token) = <[u8; 32]>::try_from(plain.as_slice()) {
-                self.keep_device(pseudo, &token);
-            }
-        }
-        plain
-            .try_into()
-            .ok()
+        device_in(&self.relay_dir, pseudo)
     }
 
     fn keep_device(&self, pseudo: &str, token: &[u8; 32]) {
-        let p = self.device_path(pseudo);
-        if let Some(d) = p.parent() {
-            let _ = std::fs::create_dir_all(d);
-        }
-        let _ = std::fs::write(p, crypto::seal(&self.session_key(), token));
+        keep_device_in(&self.relay_dir, pseudo, token);
     }
 
     /// Au lancement : reconnecte le compte gardé sur ce PC, s'il y en a un.
     fn auto_login(&mut self) {
+        // (v425) Une connexion automatique déjà en préparation (`auto_login_soon`) : la
+        // sienne suffit.
+        if self.auto_files.is_some() {
+            return;
+        }
+        // (v425) Rien de gardé sur ce PC : pas besoin de l'empreinte du PC pour le savoir.
+        if !self.session_path().exists() {
+            return;
+        }
+        // (v425) L'empreinte du PC pas encore lue : elle ne s'attend plus ici (voir
+        // `auto_login_soon`).
+        if !machine_ready() {
+            self.auto_login_soon();
+            return;
+        }
         let Some((pseudo, password)) = self.remembered() else {
             return;
         };
@@ -991,6 +1106,79 @@ impl Accounts {
             device,
         });
         self.busy = None;
+    }
+
+    /// (v425) Connexion automatique sans attendre l'empreinte du PC sur le fil des images.
+    /// Elle passe par PowerShell sous Windows : plus de 4 s chez Viendax, pendant lesquelles
+    /// rien ne démarrait (ni la fenêtre, ni la carte graphique, ni la recherche du relais),
+    /// et la connexion au compte ne partait qu'après. Maintenant le relais est cherché tout
+    /// de suite (`Cmd::Warm`), et un fil attend l'empreinte, ouvre les fichiers de connexion
+    /// (les mêmes, avec la même clé) et demande la connexion au compte aussitôt, sans
+    /// attendre une image : pendant la préparation du rendu, le fil des images ne tourne pas.
+    /// `poll` reprend ce qu'il a lu (`auto_files`) avant toute réponse du relais à sa demande.
+    fn auto_login_soon(&mut self) {
+        self.read_auto_with(|dir| AutoLogin::read(&dir));
+    }
+
+    /// (v425) `auto_login_soon`, avec `read` pour lire les fichiers de connexion (essais : une
+    /// lecture lente).
+    fn read_auto_with(
+        &mut self,
+        read: impl FnOnce(PathBuf) -> Option<AutoLogin> + Send + 'static,
+    ) {
+        // (Comme `send` pour une connexion : plus d'ancien message ; et rien à cliquer en
+        // attendant, comme pendant la connexion elle-même.)
+        self.error = None;
+        self.info = None;
+        self.busy = Some("Connexion au compte…".into());
+        let client = self.client();
+        client.send(Cmd::Warm);
+        let cmds = client.sender();
+        let dir = self.relay_dir.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("connexion automatique".into())
+            .spawn(move || {
+                let auto = read(dir);
+                log::info!(
+                    "connexion automatique : fichiers de connexion {} à {:.2} s depuis le début du processus",
+                    if auto.is_some() { "lus" } else { "illisibles" },
+                    crate::boot_s()
+                );
+                // Ce qui a été lu part d'abord au jeu, puis la demande au relais : le jeu le
+                // sait avant d'en lire la réponse.
+                let cmd = auto.as_ref().map(|a| a.login());
+                let home = auto.as_ref().and_then(|a| a.home.clone());
+                let _ = tx.send(auto.map(|a| (a.pseudo, a.password)));
+                if let Some(cmd) = cmd {
+                    let _ = cmds.send(Cmd::MoveHome(home));
+                    let _ = cmds.send(cmd);
+                }
+            });
+        match spawned {
+            Ok(_) => self.auto_files = Some(rx),
+            // (Pas de fil : comme avant, sur ce fil.)
+            Err(_) => {
+                self.busy = None;
+                if let Some(auto) = AutoLogin::read(&self.relay_dir) {
+                    self.take_auto(Some((auto.pseudo.clone(), auto.password.clone())));
+                    self.client().send(Cmd::MoveHome(auto.home.clone()));
+                    self.client().send(auto.login());
+                }
+            }
+        }
+    }
+
+    /// (v425) Ce que le fil de la connexion automatique a lu : la connexion en cours, comme
+    /// celle que lançait `auto_login` (gardée sur ce PC si elle réussit).
+    fn take_auto(&mut self, read: Option<(String, String)>) {
+        self.auto_files = None;
+        self.busy = None;
+        if let Some((pseudo, password)) = read {
+            self.auto_pending = true;
+            self.pseudo = pseudo.clone();
+            self.sent = Some((pseudo, password));
+        }
     }
 
     /// Les amitiés confirmées de ce compte, relais par relais, gardées sur ce PC (scellées
@@ -1044,11 +1232,9 @@ impl Accounts {
         }
     }
 
-    /// Coffre du compte gardé sur ce PC (chiffré par le mot de passe).
+    /// Coffre du compte gardé sur ce PC (voir `backup_file`).
     fn backup_path(&self, pseudo: &str) -> PathBuf {
-        self.relay_dir
-            .with_file_name("comptes")
-            .join(format!("{}.coffre", pseudo.to_lowercase()))
+        backup_file(&self.relay_dir, pseudo)
     }
 
     /// (v344) Marque de ce PC : ce compte a la double authentification (sur un relais).
@@ -1074,34 +1260,14 @@ impl Accounts {
         self.totp_path(pseudo).exists()
     }
 
-    /// (v345) Relais officiels (leurs clés) où ce compte a déjà déménagé avec sa double
-    /// authentification, ou où il l'avait déjà : rien à y refaire.
+    /// (v345) Relais officiels où ce compte a déjà déménagé (voir `moved_file`).
     fn moved_path(&self, pseudo: &str) -> PathBuf {
-        self.relay_dir
-            .with_file_name("comptes")
-            .join(format!("{}.demenage", pseudo.to_lowercase()))
+        moved_file(&self.relay_dir, pseudo)
     }
 
-    /// (v345) Ce que le relais de ce PC garde de ce compte, pour qu'il déménage entier
-    /// (2FA comprise) vers un relais officiel. Seulement s'il y a des relais officiels où il
-    /// n'a pas déjà déménagé, et que ce PC tient le compte avec sa double authentification.
-    /// Le client ne l'envoie qu'à l'un d'eux (`minelib_net::client::MoveHome`).
+    /// (v345) De quoi faire déménager le compte vers un relais officiel (voir `move_home_in`).
     fn move_home_for(&self, pseudo: &str) -> Option<minelib_net::client::MoveHome> {
-        let done = std::fs::read_to_string(self.moved_path(pseudo)).unwrap_or_default();
-        let official: Vec<[u8; 32]> = minelib_p2p::official()
-            .iter()
-            .map(|a| a.noise)
-            .filter(|k| !done.lines().any(|l| l.trim() == crypto::hex(k)))
-            .collect();
-        if official.is_empty() {
-            return None;
-        }
-        let export = minelib_relay::export_account(&self.relay_dir, pseudo)?;
-        Some(minelib_net::client::MoveHome {
-            totp: export.totp?,
-            devices: export.devices,
-            official,
-        })
+        move_home_in(&self.relay_dir, pseudo)
     }
 
     pub fn logged_in(&self) -> bool {
@@ -1111,7 +1277,9 @@ impl Accounts {
     /// La connexion automatique du lancement est-elle finie (connecté, code 2FA demandé,
     /// refusée, ou pas de compte gardé) ?
     pub fn auto_settled(&self) -> bool {
-        self.auto_tried && (self.account.is_some() || self.need_totp || self.sent.is_none())
+        self.auto_tried
+            && self.auto_files.is_none()
+            && (self.account.is_some() || self.need_totp || self.sent.is_none())
     }
 
     fn local_relay(&self) -> Option<SocketAddr> {
@@ -1196,34 +1364,14 @@ impl Accounts {
 
     pub fn poll(&mut self) {
         self.passkey_upkeep();
-        // (v424) Une connexion gardée sur ce PC s'ouvre avec la clé liée à son matériel, lu par
-        // PowerShell sur un fil dès le lancement (`warm_machine`, 3 s chez Viendax). Plutôt que
-        // de l'attendre ici (le jeu, sa fenêtre et son rendu restaient en plan pendant ce
-        // temps), on y revient à chaque image (8 s au plus : `AUTO_WAIT_MAX`), et la recherche
-        // du relais, elle, commence tout de suite. La fenêtre attend toujours la connexion
-        // (`auto_settled` : faux tant que `auto_tried` l'est).
-        let defer = !self.auto_tried
-            && cfg!(not(test))
-            && !machine_ready()
-            && self.account.is_none()
-            && (self.auto_wait.is_some() || self.client.is_none())
-            && self.session_path().exists()
-            && self.auto_wait.is_none_or(|t| t.elapsed() < AUTO_WAIT_MAX);
-        if defer && self.auto_wait.is_none() {
-            self.auto_wait = Some(std::time::Instant::now());
-            // Connexion automatique en cours : un relais injoignable d'ici là est réessayé en
-            // silence, comme pendant elle (`Event::Offline`, `auto_next`).
-            self.auto_pending = true;
-            let _ = self.client();
-        }
-        if !self.auto_tried && !defer {
+        if !self.auto_tried {
             self.auto_tried = true;
-            // (v424) Déjà remise par un relais injoignable pendant l'attente (`auto_next`) :
-            // c'est ce nouvel essai qui se connectera.
-            if self.account.is_none()
-                && self.auto_next.is_none()
-                && (self.client.is_none() || self.auto_wait.is_some())
-            {
+            // (v425) La connexion gardée sur ce PC s'ouvre avec la clé liée à son matériel, lu
+            // par PowerShell (3 à 4,7 s chez Viendax) : elle ne l'attend plus ici, ni ne
+            // l'attend d'image en image (pendant la préparation du rendu, il n'y a pas
+            // d'image) ; voir `auto_login_soon`. La fenêtre attend toujours la connexion
+            // (`auto_settled`).
+            if self.account.is_none() && self.client.is_none() {
                 self.auto_login();
             }
             // Essais : `MINELIB_TEST_ACCOUNT=pseudo:motdepasse` crée ce compte au premier
@@ -1232,7 +1380,7 @@ impl Accounts {
                 .ok()
                 .as_deref()
                 .and_then(|v| v.split_once(':'))
-                .filter(|_| self.sent.is_none())
+                .filter(|_| self.sent.is_none() && self.auto_files.is_none())
             {
                 self.sent = Some((p.to_string(), w.to_string()));
                 self.send(Cmd::Register {
@@ -1324,6 +1472,16 @@ impl Accounts {
             }
             if !events.is_empty() {
                 self.last_heard = now;
+            }
+        }
+        // (v425) Ce que le fil de la connexion automatique a lu (`auto_login_soon`), repris
+        // après les réponses du relais déjà arrivées et avant de les lire : il l'envoie au jeu
+        // avant sa demande au relais, donc une réponse à cette demande ne passe jamais avant.
+        if let Some(rx) = &self.auto_files {
+            match rx.try_recv() {
+                Ok(read) => self.take_auto(read),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.take_auto(None),
             }
         }
         // L'autre relais (partie d'un relais fédéré) n'a pas voulu de nous : retour au
@@ -3319,12 +3477,26 @@ mod move_tests {
             .unwrap()..];
         let moved = &moved[..moved.find("Event::AccountCopied").unwrap()];
         assert!(moved.contains("self.moved_path(&pseudo)") && moved.contains("crypto::hex(&key)"));
+        // (v425) Ce que calculait `move_home_for` est dans `move_home_in` (aussi pour le fil
+        // de la connexion automatique).
         let f = &src[src.find("    fn move_home_for(").unwrap()..];
         let f = &f[..f.find("\n    }\n").unwrap()];
+        assert!(f.contains("move_home_in(&self.relay_dir, pseudo)"), "{f}");
+        let f = &src[src.find("\nfn move_home_in(").unwrap()..];
+        let f = &f[..f.find("\n}\n").unwrap()];
         assert!(
             f.contains("minelib_p2p::official()") && f.contains("export.totp?"),
             "{f}"
         );
+        // (v425) La connexion automatique lancée par son fil : de quoi déménager d'abord, puis
+        // la connexion.
+        let f = &src[src.find("    fn read_auto_with(").unwrap()..];
+        let f = &f[..f.find("\n    }\n").unwrap()];
+        let (home, login) = (
+            f.find("cmds.send(Cmd::MoveHome(home))").unwrap(),
+            f.find("cmds.send(cmd)").unwrap(),
+        );
+        assert!(home < login, "{f}");
     }
 }
 
@@ -3458,5 +3630,150 @@ mod login_file_tests {
         assert!(crypto::open(&a.session_key(), &now).is_ok());
         assert_eq!(a.remembered(), Some(("Fox".into(), "secret".into())));
         let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    /// (v425) Un relais local où `pseudo` est inscrit, et le joueur de ce PC (`Accounts`) qui
+    /// le garde pour la connexion automatique (`session` : le fichier de connexion écrit).
+    fn auto_setup(
+        tag: &str,
+        pseudo: &str,
+        session: bool,
+    ) -> (std::path::PathBuf, minelib_relay::Handle, Accounts) {
+        let root = std::env::temp_dir().join(format!("minelib-{tag}-{}", rand::random::<u32>()));
+        let h = minelib_relay::start(minelib_relay::Config {
+            dir: root.join("relais"),
+            bind: "127.0.0.1:0".into(),
+            pow_bits: 4,
+            name: "essai".into(),
+        })
+        .unwrap();
+        let c = Client::spawn(h.addr.to_string(), Some(h.public));
+        c.send(Cmd::Register {
+            pseudo: pseudo.into(),
+            password: "motdepasse".into(),
+        });
+        let t = std::time::Instant::now();
+        loop {
+            match c.poll() {
+                Some(Event::LoggedIn { .. }) => break,
+                Some(Event::Error(m) | Event::Offline(m)) => panic!("inscription : {m}"),
+                _ => {}
+            }
+            assert!(t.elapsed() < Duration::from_secs(30), "inscription trop longue");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let relay_dir = root.join("joueur").join("relais");
+        if session {
+            remember_in(&relay_dir, pseudo, "motdepasse");
+        }
+        let mut acc = Accounts::new(
+            h.addr.to_string(),
+            &crypto::hex(&h.public),
+            relay_dir,
+            String::new(),
+        );
+        // (La connexion automatique du lancement : c'est elle qu'on lance à la main.)
+        acc.auto_tried = true;
+        (root, h, acc)
+    }
+
+    /// (v425) La connexion automatique ne fait pas attendre le fil des images : le relais est
+    /// joint pendant que les fichiers de connexion se lisent (ici lentement, comme l'empreinte
+    /// du PC par PowerShell chez Viendax), et la connexion au compte part dès qu'ils sont lus,
+    /// sans qu'une seule image passe (`poll` n'est jamais appelé : pendant la préparation du
+    /// rendu, le fil des images ne tourne pas).
+    #[test]
+    fn the_automatic_login_goes_on_without_the_frame_thread() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let _seul = DOSSIER.lock().unwrap_or_else(|e| e.into_inner());
+        let (root, h, mut acc) = auto_setup("auto-sans-image", "Lent", true);
+        let read = std::sync::Arc::new(AtomicBool::new(false));
+        let r = read.clone();
+        let t = std::time::Instant::now();
+        acc.read_auto_with(move |dir| {
+            std::thread::sleep(Duration::from_millis(1500));
+            let got = AutoLogin::read(&dir);
+            r.store(true, Ordering::SeqCst);
+            got
+        });
+        assert!(t.elapsed() < Duration::from_millis(500), "le fil des images a attendu");
+        assert!(!acc.auto_settled(), "connexion automatique pas encore finie");
+        assert!(acc.busy.is_some(), "rien à cliquer en attendant");
+        // Ce que dit le fil du relais, lu directement (sans `poll`).
+        let (mut joined_early, mut logged) = (false, false);
+        while !logged {
+            while let Some(e) = acc.client.as_ref().unwrap().poll() {
+                match e {
+                    Event::Relay { .. } => joined_early |= !read.load(Ordering::SeqCst),
+                    Event::LoggedIn { pseudo, .. } => {
+                        assert_eq!(pseudo, "Lent");
+                        logged = true;
+                    }
+                    Event::Error(m) | Event::Offline(m) => panic!("connexion : {m}"),
+                    _ => {}
+                }
+            }
+            assert!(t.elapsed() < Duration::from_secs(30), "pas connecté");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(joined_early, "relais pas joint pendant la lecture des fichiers");
+        drop(acc);
+        drop(h);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// (v425) Ce que le fil a lu devient la connexion en cours, comme avant : une fois
+    /// connecté, la connexion automatique est finie, et le compte reste gardé sur ce PC (le
+    /// même fichier, qui s'ouvre toujours avec la clé de ce PC).
+    #[test]
+    fn the_automatic_login_read_on_its_thread_ends_like_before() {
+        let _seul = DOSSIER.lock().unwrap_or_else(|e| e.into_inner());
+        let (root, h, mut acc) = auto_setup("auto-comme-avant", "Matinal", true);
+        acc.read_auto_with(|dir| AutoLogin::read(&dir));
+        assert!(!acc.auto_settled());
+        let t = std::time::Instant::now();
+        while !acc.logged_in() {
+            acc.poll();
+            assert!(t.elapsed() < Duration::from_secs(30), "pas connecté");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(acc.auto_settled());
+        assert!(acc.error.is_none() && acc.busy.is_none());
+        assert_eq!(acc.login_secret, Some(("Matinal".into(), "motdepasse".into())));
+        assert_eq!(acc.pseudo, "Matinal");
+        assert_eq!(acc.remembered(), Some(("Matinal".into(), "motdepasse".into())));
+        drop(acc);
+        drop(h);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// (v425) Un compte gardé qui ne s'ouvre pas sur ce PC (fichier venu d'ailleurs) : la
+    /// connexion automatique finit sans connexion ni message, et rien ne reste affiché (le
+    /// relais joint d'avance n'annonce rien).
+    #[test]
+    fn an_unreadable_saved_login_ends_quietly() {
+        let _seul = DOSSIER.lock().unwrap_or_else(|e| e.into_inner());
+        let (root, h, mut acc) = auto_setup("auto-illisible", "Ailleurs", false);
+        let file = acc.session_path();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, crypto::seal(&[9; 32], b"Ailleurs\nmotdepasse")).unwrap();
+        acc.read_auto_with(|dir| AutoLogin::read(&dir));
+        let t = std::time::Instant::now();
+        while !acc.auto_settled() {
+            acc.poll();
+            assert!(t.elapsed() < Duration::from_secs(30), "jamais finie");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // (Le temps que le relais joint d'avance ait tout dit.)
+        for _ in 0..100 {
+            acc.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!acc.logged_in());
+        assert!(acc.error.is_none() && acc.busy.is_none());
+        assert!(acc.sent.is_none());
+        drop(acc);
+        drop(h);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

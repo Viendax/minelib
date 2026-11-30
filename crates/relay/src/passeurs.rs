@@ -943,11 +943,13 @@ impl Fast {
     }
 }
 
-pub(crate) fn set_own_node(st: &mut State, node: [u8; 32]) {
+/// `hw` : les empreintes de la machine de ce relais (`minelib_net::hw::fingerprints_for` de
+/// sa clé), lues avant de prendre l'état (voir `Handle::set_own_node`).
+pub(crate) fn set_own_node(st: &mut State, node: [u8; 32], hw: Vec<[u8; 32]>) {
     if !st.fast.own_nodes.contains(&node) {
         st.fast.own_nodes.push(node);
     }
-    st.fast.own_hw = minelib_net::hw::fingerprints_for(&st.id.noise_public);
+    st.fast.own_hw = hw;
     // (Ce qui a été dit avant ne le concerne pas.)
     st.fast.log_seen = minelib_net::fast::tunnel_log(u64::MAX).1;
 }

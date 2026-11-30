@@ -42,13 +42,30 @@ fn kept(mut out: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     out
 }
 
-/// Tous les composants, dans l'ordre, vides compris.
+/// Tous les composants, dans l'ordre, vides compris. (v425) Lus une seule fois par
+/// lancement, puis gardés : sous Windows, PowerShell y met plusieurs secondes (plus de 4 s
+/// chez Viendax, 30 novembre), et le jeu en avait besoin trois fois de suite au démarrage
+/// (clé des fichiers de connexion, relais de ce PC, connexion au compte). Les mêmes valeurs.
 fn raw() -> Vec<Vec<u8>> {
+    static RAW: std::sync::OnceLock<Vec<Vec<u8>>> = std::sync::OnceLock::new();
+    RAW.get_or_init(read).clone()
+}
+
+/// (v425) Combien de fois la machine a été lue (essais : une seule par programme).
+#[cfg(test)]
+static READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Lit les composants de la machine (voir `raw`).
+fn read() -> Vec<Vec<u8>> {
+    #[cfg(test)]
+    READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut out: Vec<Vec<u8>> = Vec::new();
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const NO_WINDOW: u32 = 0x0800_0000;
+        // (Le script ne change pas : les mêmes valeurs, donc la même clé des fichiers de
+        // connexion et les mêmes empreintes pour les relais.)
         let script = "$ErrorActionPreference='SilentlyContinue';\
             (Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Cryptography').MachineGuid;\
             '|';(Get-CimInstance Win32_ComputerSystemProduct).UUID;\
@@ -59,6 +76,7 @@ fn raw() -> Vec<Vec<u8>> {
             '|';(Get-CimInstance Win32_LogicalDisk -Filter \"DeviceID='C:'\").VolumeSerialNumber;\
             '|';(Get-CimInstance Win32_NetworkAdapter -Filter 'PhysicalAdapter=True' | \
                  Where-Object MACAddress | Select-Object -First 1).MACAddress";
+        let t0 = std::time::Instant::now();
         let text = std::process::Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", script])
             .creation_flags(NO_WINDOW)
@@ -66,6 +84,11 @@ fn raw() -> Vec<Vec<u8>> {
             .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
             .unwrap_or_default();
         out.extend(text.split('|').map(|p| p.trim().as_bytes().to_vec()));
+        // (v425) Au journal : ce que coûte cette lecture sur ce PC.
+        log::info!(
+            "empreinte du PC lue en {:.2} s (PowerShell, une fois pour tout le lancement)",
+            t0.elapsed().as_secs_f32()
+        );
     }
     #[cfg(not(windows))]
     {
@@ -120,5 +143,18 @@ mod tests {
             salted(&[2; 32], 0, b"x"),
             "salé par relais"
         );
+    }
+
+    /// (v425) La machine n'est lue qu'une fois par programme, et tout le reste reprend ces
+    /// valeurs : les mêmes à chaque appel.
+    #[test]
+    fn the_machine_is_read_once_per_launch() {
+        let stable_first = stable();
+        let all = components();
+        let fingerprints = fingerprints_for(&[7; 32]);
+        assert_eq!(stable(), stable_first);
+        assert_eq!(components(), all);
+        assert_eq!(fingerprints_for(&[7; 32]), fingerprints);
+        assert_eq!(READS.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 }

@@ -799,8 +799,13 @@ impl Handle {
     /// (v320) Le nœud iroh `node` sert ce relais (`Node::serve`, dans ce programme) : ses
     /// joueurs y viennent ensuite par des passeurs (voir `passeurs::own_assign`).
     pub fn set_own_node(&self, node: [u8; 32]) {
+        // (v425) L'empreinte de la machine (PowerShell sous Windows : plusieurs secondes tant
+        // que le jeu ne l'a pas encore lue) se lit avant de prendre l'état du relais. Avant,
+        // elle se lisait avec : le relais qui démarrait ne répondait à personne pendant ce
+        // temps, pas même à la connexion au compte du joueur de ce PC.
+        let hw = minelib_net::hw::fingerprints_for(&self.public);
         let mut st = self.state.lock().unwrap();
-        passeurs::set_own_node(&mut st, node);
+        passeurs::set_own_node(&mut st, node, hw);
     }
 
     /// (v352) Le nœud de ce relais sert aussi ses cartes (`minelib_p2p::cartes`), sans les
@@ -11809,6 +11814,102 @@ mod tests {
             assert!(t.elapsed() < Duration::from_secs(30));
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// (v425) Un relais et un compte inscrit (pour les essais de `Cmd::Warm`).
+    fn relay_with(dir: &std::path::Path, pseudo: &str) -> Handle {
+        let h = start(Config {
+            dir: dir.to_path_buf(),
+            bind: "127.0.0.1:0".into(),
+            pow_bits: 4,
+            name: "essai".into(),
+        })
+        .unwrap();
+        let c = Client::spawn(h.addr.to_string(), Some(h.public));
+        c.send(Cmd::Register {
+            pseudo: pseudo.into(),
+            password: "motdepasse".into(),
+        });
+        wait(&c, |e| matches!(e, Event::LoggedIn { .. }));
+        h
+    }
+
+    /// (v425) Le relais joint d'avance (`Cmd::Warm`, pendant que le jeu lit encore ses
+    /// fichiers de connexion) n'est plus cherché pour la connexion au compte : une seule
+    /// recherche, et aucune étape annoncée tant que le jeu n'a rien demandé.
+    #[test]
+    fn a_relay_joined_ahead_is_not_searched_again_for_the_login() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = std::env::temp_dir().join(format!("minelib-avance-{}", rand::random::<u32>()));
+        let h = relay_with(&dir, "Avance");
+        let searches = Arc::new(AtomicUsize::new(0));
+        let (addr, key, n) = (h.addr.to_string(), h.public, searches.clone());
+        let c = Client::spawn_resolved(Box::new(move || {
+            n.fetch_add(1, Ordering::SeqCst);
+            Ok((addr.clone(), Some(key)))
+        }));
+        c.send(Cmd::Warm);
+        let t = Instant::now();
+        loop {
+            match c.poll() {
+                Some(Event::Relay { key: k, .. }) => {
+                    assert_eq!(k, h.public);
+                    break;
+                }
+                Some(e @ (Event::Progress(_) | Event::Error(_) | Event::Offline(_))) => {
+                    panic!("rien ne devait être dit au jeu : {e:?}")
+                }
+                _ => {}
+            }
+            assert!(t.elapsed() < Duration::from_secs(30), "relais pas joint");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        c.send(Cmd::Login {
+            pseudo: "Avance".into(),
+            password: "motdepasse".into(),
+            totp: None,
+            backup: None,
+            device: None,
+        });
+        wait(&c, |e| matches!(e, Event::LoggedIn { .. }));
+        assert_eq!(searches.load(Ordering::SeqCst), 1, "relais cherché de nouveau");
+        drop(c);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// (v425) Un relais introuvable d'avance ne fait aucune erreur pour le joueur : la
+    /// connexion au compte le cherche de nouveau, et dit ses erreurs comme avant.
+    #[test]
+    fn a_relay_not_found_ahead_says_nothing_and_the_login_searches_again() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = std::env::temp_dir().join(format!("minelib-avance2-{}", rand::random::<u32>()));
+        let h = relay_with(&dir, "Avance2");
+        let searches = Arc::new(AtomicUsize::new(0));
+        let (addr, key, n) = (h.addr.to_string(), h.public, searches.clone());
+        let c = Client::spawn_resolved(Box::new(move || {
+            if n.fetch_add(1, Ordering::SeqCst) == 0 {
+                anyhow::bail!("pas encore de relais");
+            }
+            Ok((addr.clone(), Some(key)))
+        }));
+        c.send(Cmd::Warm);
+        let t = Instant::now();
+        while searches.load(Ordering::SeqCst) == 0 || t.elapsed() < Duration::from_millis(300) {
+            assert!(c.poll().is_none(), "rien ne devait être dit au jeu");
+            assert!(t.elapsed() < Duration::from_secs(30));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        c.send(Cmd::Login {
+            pseudo: "Avance2".into(),
+            password: "motdepasse".into(),
+            totp: None,
+            backup: None,
+            device: None,
+        });
+        wait(&c, |e| matches!(e, Event::LoggedIn { .. }));
+        assert_eq!(searches.load(Ordering::SeqCst), 2);
+        drop(c);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Des centaines de joueurs connectés : le relais du monde les sert sur quelques fils

@@ -89,6 +89,12 @@ pub enum Cmd {
         /// Jeton d'appareil de confiance pour ce compte (pas de 2FA).
         device: Option<[u8; 32]>,
     },
+    /// (v425) Cherche le relais et s'y présente (bonjour), sans compte, pendant que le jeu
+    /// prépare la connexion automatique (fichiers de connexion liés au matériel de ce PC,
+    /// lu par PowerShell sous Windows) : la connexion au compte qui suit n'a plus à le
+    /// chercher. Rien si une connexion est déjà ouverte. Une erreur n'est pas dite au jeu :
+    /// la connexion au compte réessaie, et dit les siennes comme avant.
+    Warm,
     /// Connexion de garant au relais qui a repris le monde du joueur, avec le certificat de
     /// la clé de son compte (voir `Request::GarantLogin`).
     GarantLogin {
@@ -944,6 +950,12 @@ impl Client {
         let _ = self.tx.send(cmd);
     }
 
+    /// (v425) De quoi envoyer des commandes à ce fil depuis un autre fil (la connexion
+    /// automatique, qui attend l'empreinte du PC sans faire attendre les images).
+    pub fn sender(&self) -> Sender<Cmd> {
+        self.tx.clone()
+    }
+
     pub fn poll(&self) -> Option<Event> {
         self.rx.try_recv().ok()
     }
@@ -1224,6 +1236,11 @@ struct Worker {
     near: Option<crate::fast::Near>,
     link_turn: Option<bool>,
     link_at: Instant,
+    /// (v425) Moment où la connexion au compte a été demandée (`Cmd::Login`) : sa durée au
+    /// journal quand le relais l'accepte.
+    login_at: Option<Instant>,
+    /// (v425) Relais en train d'être joint d'avance (`Cmd::Warm`).
+    warming: bool,
 }
 
 /// Passeur tenu par une connexion au relais. Il est gardé quand le jeu cesse de s'annoncer
@@ -1302,6 +1319,8 @@ impl Worker {
             near: None,
             link_turn: None,
             link_at: Instant::now(),
+            login_at: None,
+            warming: false,
         }
     }
 
@@ -1604,6 +1623,11 @@ impl Worker {
     }
 
     fn emit(&self, e: Event) {
+        // (v425) Relais joint d'avance (`Cmd::Warm`) : pas d'étape à afficher, le jeu n'a
+        // rien demandé (sinon elle resterait affichée si aucune connexion ne suivait).
+        if self.warming && matches!(e, Event::Progress(_)) {
+            return;
+        }
         let _ = self.out.send(e);
     }
 
@@ -2119,9 +2143,7 @@ impl Worker {
     fn connect_once(&mut self) -> Result<()> {
         if self.addr.is_empty() && self.resolve.is_some() {
             {
-                let _ = self
-                    .out
-                    .send(Event::Progress("Recherche d'un relais en ligne…"));
+                self.emit(Event::Progress("Recherche d'un relais en ligne…"));
                 let Some(r) = &mut self.resolve else {
                     unreachable!()
                 };
@@ -2274,6 +2296,9 @@ impl Worker {
         ) {
             self.close_fast();
         }
+        // (v425) Durée au journal : seulement pour la connexion au compte en cours de
+        // traitement (`Cmd::Login` la note), jamais pour une demande d'avant.
+        self.login_at = None;
         match cmd {
             Cmd::Register { pseudo, password } => {
                 if !proto::valid_pseudo(&pseudo) {
@@ -2523,6 +2548,26 @@ impl Worker {
                     r => self.unexpected(r),
                 }
             }
+            Cmd::Warm => {
+                if self.chan.is_some() {
+                    return Ok(());
+                }
+                let t = Instant::now();
+                self.warming = true;
+                let joined = self.connect_once();
+                self.warming = false;
+                match joined {
+                    Ok(()) => log::info!(
+                        "relais « {} » joint d'avance, en {:.2} s : la connexion au compte ne le cherche plus",
+                        self.relay_name,
+                        t.elapsed().as_secs_f32()
+                    ),
+                    Err(e) => log::info!(
+                        "relais cherché d'avance : {e:#} (la connexion au compte réessaie)"
+                    ),
+                }
+                Ok(())
+            }
             Cmd::Login {
                 pseudo,
                 password,
@@ -2530,6 +2575,10 @@ impl Worker {
                 backup,
                 device,
             } => {
+                self.login_at = Some(Instant::now());
+                // (v425) La connexion ouverte d'avance (`Cmd::Warm`) est refaite, comme
+                // toujours : le relais est déjà connu (même adresse, même clé vérifiée), il
+                // n'est plus cherché.
                 self.chan = None;
                 let home = self.move_home.take();
                 // Les clés du compte se calculent (une seconde environ) pendant qu'on
@@ -4039,6 +4088,13 @@ impl Worker {
                 self.emit(Event::Identity(id.clone()));
                 if let Some(c) = &self.chan {
                     self.emit(Event::Link(c.pusher()));
+                }
+                if let Some(t) = self.login_at.take() {
+                    log::info!(
+                        "compte « {pseudo} » connecté au relais « {} », {:.2} s après la demande",
+                        self.relay_name,
+                        t.elapsed().as_secs_f32()
+                    );
                 }
                 self.emit(Event::LoggedIn {
                     pseudo,
