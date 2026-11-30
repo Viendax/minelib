@@ -5576,7 +5576,7 @@ impl Game {
             "c'est plus rapide, mais chacun verra l'adresse IP locale des autres (192.168…), et tout",
             "appareil branché sur ce réseau (invités compris) verra qu'un relais du jeu tourne ici.",
             "Les joueurs du dehors n'en voient rien de plus. À choisir sur chacun de tes PC.",
-            "Tu peux revenir à « par le réseau » ici à tout moment.",
+            "Pris en compte au prochain lancement ; tu peux revenir à « par le réseau » ici.",
         ] {
             c.text_center(line, y, ds, GREY);
             y += 7.0 * ds;

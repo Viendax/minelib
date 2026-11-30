@@ -852,16 +852,23 @@ fn become_relay(
         }
     }
     let port = minelib_net::DEFAULT_PORT;
+    // (v429) En mode réseau, le relais n'écoute que sur ce PC (127.0.0.1) : le jeu de ce PC
+    // le joint en local, tous les autres par le nœud du jeu (tunnels, sans adresse IP). Avant,
+    // il écoutait sur toutes les cartes réseau du PC : un appareil de la maison qui
+    // connaissait son adresse pouvait le joindre en direct, même sans annonce. En mode local,
+    // comme avant (les PC de la maison le joignent en direct).
+    let lan = minelib_net::lan::enabled();
+    let host = if lan { "0.0.0.0" } else { "127.0.0.1" };
     let h = minelib_relay::start(minelib_relay::Config {
         dir: dir.to_path_buf(),
-        bind: format!("0.0.0.0:{port}"),
+        bind: format!("{host}:{port}"),
         pow_bits: 20,
         name: "Relais d'un joueur".into(),
     })
     .or_else(|_| {
         minelib_relay::start(minelib_relay::Config {
             dir: dir.to_path_buf(),
-            bind: "0.0.0.0:0".into(),
+            bind: format!("{host}:0"),
             pow_bits: 20,
             name: "Relais d'un joueur".into(),
         })
@@ -871,8 +878,11 @@ fn become_relay(
         h.addr,
         t0.elapsed().as_secs_f32()
     );
-    // (v427) L'annonce ne part qu'en mode local (`minelib_net::lan::announce`).
-    minelib_net::lan::announce(h.addr.port(), h.public);
+    // (v427) L'annonce ne part qu'en mode local (`minelib_net::lan::announce`). (v429) Et
+    // seulement pour un relais joignable du réseau local (mode local choisi au lancement).
+    if lan {
+        minelib_net::lan::announce(h.addr.port(), h.public);
+    }
     let mine = SocketAddr::from(([127, 0, 0, 1], h.addr.port()));
     let public = h.public;
     *BECAME.lock().unwrap() = Some((mine, public));
@@ -1678,17 +1688,25 @@ impl Accounts {
                         key = Some(lan_key);
                         self.lan_relay = true;
                     } else {
-                        // Sinon ce PC en devient un, visible du réseau local.
+                        // Sinon ce PC en devient un, visible du réseau local. (v429) En mode
+                        // local seulement : en mode réseau, il n'écoute que sur ce PC.
+                        let lan = minelib_net::lan::enabled();
                         let cfg = minelib_relay::Config {
                             dir: self.relay_dir.clone(),
-                            bind: format!("0.0.0.0:{}", addr.port()),
+                            bind: format!(
+                                "{}:{}",
+                                if lan { "0.0.0.0" } else { "127.0.0.1" },
+                                addr.port()
+                            ),
                             pow_bits: 20,
                             name: "Relais local".into(),
                         };
                         match minelib_relay::start(cfg) {
                             Ok(h) => {
                                 log::info!("relais intégré lancé sur {}", h.addr);
-                                minelib_net::lan::announce(h.addr.port(), h.public);
+                                if lan {
+                                    minelib_net::lan::announce(h.addr.port(), h.public);
+                                }
                                 self.embedded = Some(h);
                             }
                             Err(e) => log::warn!("relais intégré : {e:#}"),

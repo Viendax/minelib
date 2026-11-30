@@ -11999,6 +11999,230 @@ mod tests {
         h
     }
 
+    /// (v429) Sur le vrai réseau (serveurs relais d'iroh ; à lancer à la main avec
+    /// `--ignored --nocapture`) : deux PC, chacun son relais, servi par le nœud du jeu (sans
+    /// transport IP, comme dans le jeu). Foxy ouvre un monde sur le sien (B) et le quitte : il
+    /// s'endort chez B. La liste du relais de Fox (A) le montre, venue par un vrai tunnel,
+    /// sans adresse. Fox y passe par le nœud de son jeu : son compte y est recopié avec son
+    /// coffre, et il réveille le monde. Puis B s'éteint : A ne donne plus ses mondes. Rien
+    /// n'est inscrit dans la liste publique des relais : chacun connaît l'autre comme un
+    /// relais où l'on a joué (`federated_servers_with`).
+    #[test]
+    #[ignore]
+    fn real_network_two_pc_relays_see_and_wake_each_others_worlds() {
+        let t0 = Instant::now();
+        let say = |m: &str| println!("[{:6.1} s] {m}", t0.elapsed().as_secs_f32());
+        // Pseudos à part : sur le vrai réseau, ceux des vrais joueurs sont pris (les pseudos
+        // sont uniques entre relais fédérés, et ces deux relais en demandent aux vrais).
+        let n: u16 = rand::random();
+        let (foxy_name, fox_name) = (format!("EssaiB{n:04x}"), format!("EssaiA{n:04x}"));
+        let world_name = format!("Monde d'essai {n:04x}");
+        // Comme `wait`, avec le délai du vrai réseau.
+        let wait_net = |c: &Client, what: &str, pred: &dyn Fn(&Event) -> bool| -> Event {
+            let t = Instant::now();
+            loop {
+                if let Some(e) = c.poll() {
+                    if pred(&e) {
+                        return e;
+                    }
+                    if let Event::Error(m) = &e {
+                        panic!("{what} : erreur « {m} »");
+                    }
+                }
+                assert!(t.elapsed() < Duration::from_secs(120), "{what} : délai dépassé");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let dir = std::env::temp_dir().join(format!("minelib-vrai-{}", rand::random::<u32>()));
+        let relay = |name: &str| {
+            start(Config {
+                dir: dir.join(name),
+                bind: "127.0.0.1:0".into(),
+                pow_bits: 4,
+                name: format!("Relais d'essai {name}"),
+            })
+            .unwrap()
+        };
+        let (ha, hb) = (relay("A"), relay("B"));
+        let game_node = || -> &'static minelib_p2p::Node {
+            Box::leak(Box::new(
+                minelib_p2p::Node::start_game(rand::random()).expect("nœud du jeu"),
+            ))
+        };
+        let (na, nb, nf) = (game_node(), game_node(), game_node());
+        na.serve(ha.addr);
+        ha.set_own_node(na.id());
+        nb.serve(hb.addr);
+        hb.set_own_node(nb.id());
+        let ad = |n: &minelib_p2p::Node, key: [u8; 32], name: &str| minelib_p2p::Ad {
+            node: n.id(),
+            noise: key,
+            name: name.into(),
+            since: minelib_p2p::now(),
+            seen: minelib_p2p::now(),
+        };
+        let (ad_a, ad_b) = (ad(na, ha.public, "PC de Fox"), ad(nb, hb.public, "PC de Foxy"));
+        ha.set_whois(federated_whois_with(na, ha.public, vec![ad_b.clone()]));
+        ha.set_peer_servers(federated_servers_with(na, ha.public, vec![ad_b]));
+        hb.set_whois(federated_whois_with(nb, hb.public, vec![ad_a.clone()]));
+        hb.set_peer_servers(federated_servers_with(nb, hb.public, vec![ad_a]));
+        say("deux relais, chacun servi par un nœud du jeu sans transport IP");
+        // Foxy, sur le PC de B : un monde, qu'il quitte.
+        let foxy = Client::spawn(hb.addr.to_string(), Some(hb.public));
+        foxy.send(Cmd::Register {
+            pseudo: foxy_name.clone(),
+            password: "motdepasse".into(),
+        });
+        wait_net(&foxy, "Foxy sur B", &|e| matches!(e, Event::LoggedIn { .. }));
+        let map = game::MapPackage {
+            seed: 5,
+            generator: "flat".into(),
+            ..Default::default()
+        }
+        .to_bytes();
+        let sig = game::signature(&map);
+        foxy.send(Cmd::UploadMap {
+            sig,
+            name: "monde".into(),
+            bytes: map,
+            fps: false,
+        });
+        wait_net(&foxy, "carte", &|e| matches!(e, Event::MapUploaded(_)));
+        foxy.send(Cmd::Host {
+            kind: 1,
+            name: world_name.clone(),
+            map: "monde".into(),
+            map_sig: sig,
+            max_players: 0,
+            seed: 5,
+            terrain: 0,
+        });
+        wait_net(&foxy, "monde ouvert", &|e| matches!(e, Event::Hosted(_)));
+        foxy.send(Cmd::Leave);
+        let t = Instant::now();
+        loop {
+            foxy.send(Cmd::Servers(1));
+            if let Event::Servers(list) =
+                wait_net(&foxy, "liste de B", &|e| matches!(e, Event::Servers(_)))
+            {
+                if list.iter().any(|e| e.asleep && e.name == world_name) {
+                    break;
+                }
+            }
+            assert!(t.elapsed() < Duration::from_secs(20), "le monde ne s'endort pas");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        say("le monde de Foxy dort chez B");
+        // Fox, sur le PC de A ; son coffre, comme le jeu le garde sur ce PC.
+        let fox = Client::spawn(ha.addr.to_string(), Some(ha.public));
+        fox.send(Cmd::Register {
+            pseudo: fox_name.clone(),
+            password: "motdepasse".into(),
+        });
+        let mut vault = None;
+        let mut logged = false;
+        let t = Instant::now();
+        while vault.is_none() || !logged {
+            match fox.poll() {
+                Some(Event::AccountBackup { vault: v, .. }) => vault = Some(v),
+                Some(Event::LoggedIn { .. }) => logged = true,
+                Some(Event::Error(m)) => panic!("Fox sur A : {m}"),
+                _ => std::thread::sleep(Duration::from_millis(5)),
+            }
+            assert!(t.elapsed() < Duration::from_secs(120), "Fox sur A : délai dépassé");
+        }
+        say("Fox inscrit sur A (pseudo demandé à B par le réseau)");
+        // La liste de A montre le monde de Foxy : venue de B par un tunnel, sans adresse.
+        let t = Instant::now();
+        let found = loop {
+            fox.send(Cmd::Servers(1));
+            if let Event::Servers(list) =
+                wait_net(&fox, "liste de A", &|e| matches!(e, Event::Servers(_)))
+            {
+                if let Some(e) = list
+                    .into_iter()
+                    .find(|e| e.relay_key == hb.public && e.name == world_name)
+                {
+                    break e;
+                }
+            }
+            assert!(
+                t.elapsed() < Duration::from_secs(120),
+                "le monde de Foxy n'arrive pas dans la liste de A"
+            );
+            std::thread::sleep(Duration::from_secs(1));
+        };
+        say(&format!(
+            "la liste de A montre le monde de Foxy (en {:.1} s)",
+            t.elapsed().as_secs_f32()
+        ));
+        assert!(found.asleep, "endormi");
+        assert!(found.relay_addr.is_empty(), "aucune adresse dans la liste");
+        assert_eq!(found.relay_node, nb.id(), "le nœud de B, pour y passer");
+        // Fox y passe par le nœud de son jeu (comme `go_elsewhere`) : son compte y est
+        // recopié avec son coffre, puis il réveille le monde.
+        let tun = nf.tunnel(found.relay_node).unwrap();
+        let fox_b = Client::spawn(tun.to_string(), Some(hb.public));
+        fox_b.send(Cmd::Login {
+            pseudo: fox_name.clone(),
+            password: "motdepasse".into(),
+            totp: None,
+            backup: vault,
+            device: None,
+        });
+        wait_net(&fox_b, "Fox sur B", &|e| matches!(e, Event::LoggedIn { .. }));
+        say("Fox est passé sur B par le réseau, son compte recopié");
+        fox_b.send(Cmd::WakeKept(found.world.clone()));
+        match wait_net(&fox_b, "réveil", &|e| matches!(e, Event::Joined { .. })) {
+            Event::Joined { host, map_sig, .. } => {
+                assert_eq!(host, fox_name, "il en devient l'hôte");
+                assert_eq!(map_sig, sig);
+            }
+            _ => unreachable!(),
+        }
+        say("Fox a réveillé le monde de Foxy sur B");
+        // Jamais en direct : par les serveurs relais d'iroh (ou des passeurs).
+        assert_ne!(minelib_p2p::node_direct(nb.id()), Some(true), "lien direct vers B");
+        say(&format!(
+            "chemin vers B : {}",
+            match minelib_p2p::node_direct(nb.id()) {
+                Some(false) => "serveurs relais d'iroh, sans adresse IP",
+                Some(true) => "direct",
+                None => "pas de tunnel suivi",
+            }
+        ));
+        // B s'éteint : A ne donne plus ses mondes.
+        fox_b.send(Cmd::Leave);
+        std::thread::sleep(Duration::from_millis(500));
+        drop(fox_b);
+        drop(foxy);
+        hb.stop();
+        let t = Instant::now();
+        let mut gone = 0;
+        while gone < 2 {
+            fox.send(Cmd::Servers(1));
+            if let Event::Servers(list) =
+                wait_net(&fox, "liste de A", &|e| matches!(e, Event::Servers(_)))
+            {
+                if list.iter().any(|e| e.relay_key == hb.public) {
+                    gone = 0;
+                } else {
+                    gone += 1;
+                }
+            }
+            assert!(
+                t.elapsed() < Duration::from_secs(120),
+                "A donne encore les mondes de B éteint"
+            );
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        say(&format!(
+            "B éteint : A ne donne plus ses mondes (en {:.1} s)",
+            t.elapsed().as_secs_f32()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// (v425) Le relais joint d'avance (`Cmd::Warm`, pendant que le jeu lit encore ses
     /// fichiers de connexion) n'est plus cherché pour la connexion au compte : une seule
     /// recherche, et aucune étape annoncée tant que le jeu n'a rien demandé.
