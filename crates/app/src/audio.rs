@@ -717,56 +717,69 @@ pub fn found() {
         return;
     }
     let seed = ((jitter() + 1.0) * 1e6) as u32 | 1;
-    let (pcm, rate) = synth::found(seed);
-    if let Some(tx) = sender() {
-        if let Ok(tx) = tx.lock() {
-            let _ = tx.send(Cmd {
-                file: "",
-                volume: FOUND_VOLUME,
-                delay: 0.0,
-                speed: 1.0,
-                voice: None,
-                reopen: false,
-                pcm: Some((pcm, rate)),
-                rain: None,
-                crackle: None,
-                weather: false,
-                pa: None,
-            });
-        }
-    }
+    // (v???) Calculé sur le fil des sons calculés (`synth_then`), plus sur celui des images.
+    synth_then(move || synth::found(seed), FOUND_VOLUME, 1.0, 0.0);
 }
 
 /// (v226) Volume du petit air du personnage caché trouvé.
 const FOUND_VOLUME: f32 = 0.4;
 
-/// (v247) Un son calculé, joué une fois à `volume` (× le volume du jeu), à la vitesse
-/// `speed` (hauteur et durée).
-fn play_pcm(pcm: Vec<i16>, rate: u32, volume: f32, speed: f32) {
-    play_pcm_after(pcm, rate, volume, speed, 0.0);
-}
-
-/// (v281) Le même, qui part dans `delay` secondes.
-fn play_pcm_after(pcm: Vec<i16>, rate: u32, volume: f32, speed: f32, delay: f32) {
+/// (v247) Un son calculé, joué une fois à `volume` (× le volume du jeu), à la vitesse `speed`
+/// (hauteur et durée), (v281) dans `delay` secondes.
+///
+/// (v???) « Vise 175 FPS au plus bas » : il est calculé sur un fil à part (grognement et morsure
+/// de L'Évidé, coup et décharge de l'éclair, seau, souffle, grésillement, petit air), puis
+/// envoyé à la sortie du son comme avant. Sur le fil des images, la voix de L'Évidé (une à deux
+/// secondes d'échantillons, trois filtres et plusieurs sinus à chacun) prenait 8 à 25 ms d'un
+/// coup, toutes les 6 à 14 s par monstre : la plupart des chutes de la scène de soirée la nuit
+/// (« jeu : dont gore » au journal du 30 novembre, 6 h 53). Le tirage du son (graine, hauteur)
+/// reste fait ici, dans le même ordre ; rien n'est calculé pour un son qui ne s'entendrait pas
+/// (mêmes conditions qu'avant). Le délai compte le temps du calcul.
+fn synth_then(make: impl FnOnce() -> (Vec<i16>, u32) + Send + 'static, volume: f32, speed: f32, delay: f32) {
     if master() <= 0.0 || volume <= 0.0 || muet() {
         return;
     }
-    if let Some(tx) = sender() {
-        if let Ok(tx) = tx.lock() {
-            let _ = tx.send(Cmd {
-                file: "",
-                volume,
-                delay,
-                speed,
-                voice: None,
-                reopen: false,
-                pcm: Some((pcm, rate)),
-                rain: None,
-                crackle: None,
-                weather: false,
-                pa: None,
-            });
+    let Some(tx) = sender().and_then(|tx| tx.lock().ok().map(|t| t.clone())) else {
+        return;
+    };
+    let asked = std::time::Instant::now();
+    let job = move || {
+        let (pcm, rate) = make();
+        let _ = tx.send(Cmd {
+            file: "",
+            volume,
+            delay: (delay - asked.elapsed().as_secs_f32()).max(0.0),
+            speed,
+            voice: None,
+            reopen: false,
+            pcm: Some((pcm, rate)),
+            rain: None,
+            crackle: None,
+            weather: false,
+            pa: None,
+        });
+    };
+    type Job = Box<dyn FnOnce() + Send>;
+    static WORKER: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
+    let worker = WORKER.get_or_init(|| {
+        let (wtx, wrx) = channel::<Job>();
+        std::thread::Builder::new()
+            .name("sons calculés".into())
+            .spawn(move || {
+                minelib_platform::lower_thread_priority();
+                for job in wrx {
+                    job();
+                }
+            })
+            .ok()
+            .map(|_| Mutex::new(wtx))
+    });
+    match worker.as_ref().and_then(|w| w.lock().ok()) {
+        Some(w) => {
+            let _ = w.send(Box::new(job));
         }
+        // Pas de fil (refusé par le système) : calculé ici, comme avant.
+        None => job(),
     }
 }
 
@@ -784,8 +797,8 @@ fn fresh_seed() -> u32 {
 /// (`synth::arc_blast`), tirée à chaque fois. `distance` : blocs entre son bout et nos
 /// oreilles (le nôtre en entier ; celui d'un autre joueur, au loin, s'entend moins : `arc_gain`).
 pub fn zeus_arc(distance: f32) {
-    let (pcm, rate) = synth::arc_blast(fresh_seed());
-    play_pcm(pcm, rate, ARC_VOLUME * arc_gain(distance), 2f32.powf(1.5 * jitter() / 12.0));
+    let seed = fresh_seed();
+    synth_then(move || synth::arc_blast(seed), ARC_VOLUME * arc_gain(distance), 2f32.powf(1.5 * jitter() / 12.0), 0.0);
 }
 
 /// (v281) « Le son actuel, mets-le 10 % plus fort et joue-le quand on touche un joueur, un PNJ
@@ -803,9 +816,9 @@ pub fn zeus_arc_hit(distance: f32, delay: f32) {
 }
 
 fn zeus_hit_at(distance: f32, delay: f32, boost: f32) {
-    let (pcm, rate) = synth::crack(fresh_seed());
+    let seed = fresh_seed();
     let volume = HIT_VOLUME * boost * arc_gain(distance);
-    play_pcm_after(pcm, rate, volume, 2f32.powf(1.5 * jitter() / 12.0), delay);
+    synth_then(move || synth::crack(seed), volume, 2f32.powf(1.5 * jitter() / 12.0), delay);
 }
 
 /// (v281) Ce qu'il reste d'un éclair de la Foudre de Zeus entendu à `d` blocs : tout jusqu'à
@@ -844,8 +857,8 @@ const ARC_VOLUME: f32 = 0.6;
 /// (v281) Seau qui se remplit (`fill`) ou qu'on vide, d'eau ou de lave (`lava`) :
 /// `synth::bucket`, tiré à chaque fois (jamais deux fois le même).
 pub fn bucket(fill: bool, lava: bool) {
-    let (pcm, rate) = synth::bucket(fresh_seed(), fill, lava);
-    play_pcm(pcm, rate, BUCKET_VOLUME, 2f32.powf(1.5 * jitter() / 12.0));
+    let seed = fresh_seed();
+    synth_then(move || synth::bucket(seed, fill, lava), BUCKET_VOLUME, 2f32.powf(1.5 * jitter() / 12.0), 0.0);
 }
 
 /// (v281) Volume du seau.
@@ -855,15 +868,15 @@ const BUCKET_VOLUME: f32 = 0.45;
 /// 40 % » ; calculée à chaque fois (`synth::squelch`) : jamais deux fois la même. `distance` :
 /// blocs entre la morsure et nos oreilles.
 pub fn jelly_bite(distance: f32) {
-    let (pcm, rate) = synth::squelch(fresh_seed());
-    play_pcm(pcm, rate, JELLY_BITE_VOLUME * mob_gain(distance), 2f32.powf(2.0 * jitter() / 12.0));
+    let seed = fresh_seed();
+    synth_then(move || synth::squelch(seed), JELLY_BITE_VOLUME * mob_gain(distance), 2f32.powf(2.0 * jitter() / 12.0), 0.0);
 }
 
 /// (v269) La voix de L'Évidé : « un grognement ou un rire, assez régulièrement, à 80 % » ;
 /// calculée à chaque fois (`synth::growl`).
 pub fn evide_voice(distance: f32) {
-    let (pcm, rate) = synth::growl(fresh_seed());
-    play_pcm(pcm, rate, EVIDE_VOICE_VOLUME * mob_gain(distance), 2f32.powf(1.5 * jitter() / 12.0));
+    let seed = fresh_seed();
+    synth_then(move || synth::growl(seed), EVIDE_VOICE_VOLUME * mob_gain(distance), 2f32.powf(1.5 * jitter() / 12.0), 0.0);
 }
 
 /// (v269) Volumes de la morsure gélatineuse et de la voix de L'Évidé, tout près.
@@ -883,8 +896,8 @@ pub fn mob_gain(d: f32) -> f32 {
 /// (v247) « Mets un son quand on lâche les objets aussi » : un petit souffle d'objet lancé
 /// (`synth::toss`), tiré à chaque fois.
 pub fn toss() {
-    let (pcm, rate) = synth::toss(fresh_seed());
-    play_pcm(pcm, rate, TOSS_VOLUME, 2f32.powf(2.0 * jitter() / 12.0));
+    let seed = fresh_seed();
+    synth_then(move || synth::toss(seed), TOSS_VOLUME, 2f32.powf(2.0 * jitter() / 12.0), 0.0);
 }
 
 /// (v247) Volume du souffle d'un objet lancé.
@@ -893,8 +906,8 @@ const TOSS_VOLUME: f32 = 0.3;
 /// (v247) Un objet tombé dans la lave brûle : grésillement et petits craquements
 /// (`synth::sizzle`), tirés à chaque fois ; `gain` : selon la distance.
 pub fn burn(gain: f32) {
-    let (pcm, rate) = synth::sizzle(fresh_seed());
-    play_pcm(pcm, rate, BURN_VOLUME * gain.clamp(0.0, 1.0), 2f32.powf(2.0 * jitter() / 12.0));
+    let seed = fresh_seed();
+    synth_then(move || synth::sizzle(seed), BURN_VOLUME * gain.clamp(0.0, 1.0), 2f32.powf(2.0 * jitter() / 12.0), 0.0);
 }
 
 /// (v247) Volume d'un objet qui brûle dans la lave, tout près.

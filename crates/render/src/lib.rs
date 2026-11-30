@@ -2829,11 +2829,8 @@ impl Renderer {
     /// copie), ou directement. Au bilan, en images par seconde de chaque sorte.
     fn note_present_mode(&mut self) {
         self.present_samples = self.present_samples.wrapping_add(1);
-        if self.present_samples % PRESENT_SAMPLE != 0 {
-            return;
-        }
         #[cfg(windows)]
-        {
+        if self.present_samples.is_multiple_of(PRESENT_SAMPLE) {
             use windows::core::Interface;
             use windows::Win32::Graphics::Dxgi::*;
             // SAFETY : la chaîne d'images de wgpu, seulement lue.
@@ -2855,7 +2852,16 @@ impl Renderer {
                 Ok(DXGI_FRAME_PRESENTATION_MODE_OVERLAY) => "présentation : plan de l'écran",
                 Ok(DXGI_FRAME_PRESENTATION_MODE_NONE) => "présentation : directe",
                 Ok(_) => "présentation : composition ratée",
-                Err(_) => "présentation : sorte inconnue",
+                // (v???) Toujours le cas sur le PC de Viendax, en fenêtre (« sorte inconnue »
+                // 300 fois par seconde au bilan, 30 novembre) : l'erreur de DXGI une fois au
+                // journal, pour savoir laquelle.
+                Err(e) => {
+                    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        log::info!("présentation : statistiques de DXGI indisponibles ({e})");
+                    }
+                    "présentation : statistiques indisponibles"
+                }
             };
             perf::count(name, PRESENT_SAMPLE);
         }
@@ -5220,6 +5226,7 @@ fn world_group(
 const WAIT_GPU: &str = "rendu : attente de la carte (image d'avant)";
 
 /// (v430) Une image présentée sur 16 : sa sorte de présentation (`Renderer::note_present_mode`).
+#[cfg_attr(not(windows), allow(dead_code))]
 const PRESENT_SAMPLE: u64 = 16;
 const WAIT_WINDOW: &str = "rendu : attente de la fenêtre (image suivante, Windows)";
 

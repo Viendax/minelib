@@ -2465,6 +2465,7 @@ impl Session {
         // (v220) Monde pas encore chargé : on n'y apparaît pas (voir `loading`).
         self.check_loaded(renderer);
         drop(loaded_scope);
+        let dz_2462 = perf::detail("jeu : dont réapparition et tours"); // (v???) à-coups de la logique
         // (v344) Mort en ligne : le relais n'a rien dit à temps (ou le placement promis n'est
         // pas venu), on réapparaît au point d'apparition du monde.
         if self
@@ -2476,6 +2477,7 @@ impl Session {
         }
         // (v309) Passé la limite de la carte bouclée : dit au tchat.
         self.watch_laps();
+        drop(dz_2462);
         // Test des touches : il lit le clavier et la souris, le jeu ne reçoit rien.
         let quiet;
         let input = if self.key_test.is_some() {
@@ -2501,6 +2503,7 @@ impl Session {
             self.start_bots();
         }
         // Minimap : grille autour du joueur, sites de la carte.
+        let dz_2498 = perf::detail("jeu : dont carte radar"); // (v???) à-coups de la logique
         if self.net.is_some() {
             if !self.radar_map {
                 self.radar.set_map(&fps_map_of(&self.dir, &self.world));
@@ -2509,6 +2512,7 @@ impl Session {
             }
             self.radar.update(&self.world, self.player.pos);
         }
+        drop(dz_2498);
         // Couleur préférée : envoyée une fois qu'on est dans la partie.
         if let Some(n) = &mut self.net {
             let me = n.me();
@@ -2537,6 +2541,7 @@ impl Session {
             self.displays.couper_son(false);
         }
         if active {
+            let dz_2534 = perf::detail("jeu : dont tchat et éditeur"); // (v???) à-coups de la logique
             // Tchat : saisie, puis ouverture par `t` ou `/` (jamais par-dessus l'inventaire).
             // Clavier dans la page d'un écran (champ de texte visé) : ni tchat ni commandes.
             let screen_keys = self.typing_on_screen();
@@ -2609,6 +2614,8 @@ impl Session {
                 );
             }
             let editing = self.light_editor.open;
+            drop(dz_2534);
+            let dz_2606 = perf::detail("jeu : dont blessures et manches"); // (v???) à-coups de la logique
             self.hurt = (self.hurt - dt).max(0.0);
             self.dazzle = (self.dazzle - dt / DAZZLE_S).max(0.0);
             // (v269) Les morceaux mangés par L'Évidé reviennent en cinq minutes.
@@ -2650,6 +2657,7 @@ impl Session {
             if !self.round_running() {
                 self.fps.expire_traces();
             }
+            drop(dz_2606);
             // (v408) Au journal à part (« jeu : dont effets, corps et sang »).
             let dead_scope = perf::detail("jeu : dont effets, corps et sang");
             if self.game.mode != GameMode::Fps {
@@ -2717,6 +2725,7 @@ impl Session {
                 self.fallen.clear();
             }
             drop(dead_scope);
+            let dz_2714 = perf::detail("jeu : dont repas"); // (v???) à-coups de la logique
             // (v272) Notre bouchée : on se plie vers le morceau visé, là où il est maintenant ;
             // au bout de `EAT_IN` secondes on le mange si notre bouche le touche, sinon rien
             // (« si la bouche se décolle avant, ça ne mange pas, dans les deux sens ») ; puis
@@ -2802,6 +2811,8 @@ impl Session {
             // (v370) L'Évidé (il mange la chair jusqu'aux organes) : 18 ans et plus. Sous ce
             // palier, ceux du monde attendent, ni menés ni dessinés ; ceux des autres et leurs
             // morsures ne sont pas pris (`evides_skip`).
+            drop(dz_2714);
+            let dz_2799 = perf::detail("jeu : dont gore"); // (v???) à-coups de la logique
             if self.net.is_none() && !crate::parental::gore() {
                 self.evides_skip();
             } else if self.net.is_none() {
@@ -2885,11 +2896,20 @@ impl Session {
                 let night = self.game.mode != GameMode::Fps
                     && self.time_h >= 0.0
                     && crate::daytime::daylight(self.time_h) < 0.15;
-                for ev in self.evides.update(&self.world, dt, &preys, night) {
+                let dz_ev1 = perf::detail("jeu : dont Évidés, leurs pas"); // (v???) à-coups de la logique
+                let events = self.evides.update(&self.world, dt, &preys, night);
+                drop(dz_ev1);
+                let dz_ev2 = perf::detail("jeu : dont Évidés, leurs bruits et gouttes"); // (v???) à-coups de la logique
+                for ev in events {
                     self.evide_event(ev, &names);
                 }
+                drop(dz_ev2);
+                let dz_ev3 = perf::detail("jeu : dont Évidés en ligne"); // (v???) à-coups de la logique
                 self.evides_online(dt);
+                drop(dz_ev3);
             }
+            drop(dz_2799);
+            let dz_2887 = perf::detail("jeu : dont pings, légende, touches"); // (v???) à-coups de la logique
             for p in &mut self.pings {
                 p.1 += dt;
             }
@@ -2918,16 +2938,20 @@ impl Session {
                 self.handle_keys(input);
                 self.handle_hotbar(input);
             }
+            drop(dz_2887);
             // Éditeur de lumières ouvert : les écrans ne se touchent pas.
             let screens_scope = perf::detail("jeu : dont écrans");
             self.update_screens(input, dt, chat_typing || editing, true);
             drop(screens_scope);
+            let dz_2919 = perf::detail("jeu : dont inventaire"); // (v???) à-coups de la logique
             self.inventory.update(dt);
+            drop(dz_2919);
             let sun_scope = perf::detail("jeu : dont torches et soleil");
             self.tick_torches(dt);
             self.update_sun(dt);
             drop(sun_scope);
 
+            let dz_2925 = perf::detail("jeu : dont caméra et touches"); // (v???) à-coups de la logique
             let k = &self.keys;
             let fps_mode = self.game.mode == GameMode::Fps;
             let zooming =
@@ -3244,6 +3268,7 @@ impl Session {
                 self.player.pos.x.floor() as i32,
                 self.player.pos.z.floor() as i32,
             );
+            drop(dz_2925);
             let move_scope = perf::detail("jeu : dont déplacement du joueur");
             if self.loading.is_some() {
                 // (v220) Pas encore chargé : le joueur reste où il arrive (ni chute, ni
@@ -3255,6 +3280,7 @@ impl Session {
             }
             self.smooth_steps(dt);
             drop(move_scope);
+            let dz_3252 = perf::detail("jeu : dont FPS, têtes, cadres, fluides"); // (v???) à-coups de la logique
             if self.game.mode == GameMode::Fps {
                 self.update_fps(input, dt, renderer, typing);
             } else {
@@ -3399,6 +3425,7 @@ impl Session {
                 Some(Item::Zeus) => Some(minelib_net::poses::Held::Zeus),
                 _ => None,
             };
+            drop(dz_3252);
             let build_scope = perf::detail("jeu : dont construction en ligne");
             if let Some(b) = &mut self.build {
                 if self.world.journal.is_none() {
@@ -3685,6 +3712,7 @@ impl Session {
             // (v388) Haut-parleurs, micro, son des écrans selon la distance.
             self.update_pa(dt);
             drop(voice_scope);
+            let dz_3682 = perf::detail("jeu : dont page des machines et main"); // (v???) à-coups de la logique
             // (v377) La page d'une machine de soirée : ses clics, et la souris libre tant qu'elle
             // est ouverte (après les curseurs de volume de `update_voice` : ils ne sont pas pour
             // elle).
@@ -3712,6 +3740,7 @@ impl Session {
             // (v165, essai) Foule simulée en solo, hors mode FPS. (v185) Seulement si on l'a
             // demandée (`/npc stresstest true`), et sans message à l'arrivée.
             // (v227) En construction en ligne, un OP la mène aussi pour les joueurs proches.
+            drop(dz_3682);
             // (v408) Au journal à part (« jeu : dont foule d'essai ») : ce qu'elle coûte.
             let crowd_scope = perf::detail("jeu : dont foule d'essai");
             let solo = self.build.is_none() && self.net.is_none();
@@ -3724,6 +3753,7 @@ impl Session {
             }
             self.update_shared_crowds(dt);
             drop(crowd_scope);
+            let dz_3721 = perf::detail("jeu : dont marches et lumière de la main"); // (v???) à-coups de la logique
             // (Avec leur pose : l'anticrénelage temporel a besoin de celle de l'image
             // d'avant, voir `Walk`.)
             // (v191) Des milliers de joueurs : leur pseudo n'est plus recopié à chaque
@@ -3835,6 +3865,7 @@ impl Session {
                     }
                 }
             }
+            drop(dz_3721);
             self.autosave -= dt;
             if self.autosave <= 0.0 {
                 self.autosave = AUTOSAVE_S;
@@ -3852,6 +3883,7 @@ impl Session {
         // sans rien viser ni toucher. Avant, tout s'arrêtait : les autres perdaient nos
         // écrans (leur page se fermait, puis se rouvrait sur une pub), et au retour, tout ce
         // qui s'était passé arrivait d'un coup (une vidéo finie relancée).
+        let dz_3849 = perf::detail("jeu : dont hors jeu et crépitements"); // (v???) à-coups de la logique
         if !active {
             self.update_screens(input, dt, true, false);
             // (v355) Les sons venus pendant le menu (le monde continue en ligne) partent tout
@@ -3862,6 +3894,7 @@ impl Session {
         }
         // (v220) Éclair tenu : son crépitement (arrêté en pause).
         self.update_crackles(active);
+        drop(dz_3849);
         drop(logic);
         if !self.dirty.is_empty() {
             self.vox_dirty = true;

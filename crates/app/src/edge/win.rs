@@ -255,6 +255,32 @@ fn carte_de(a: &IDXGIAdapter) -> (String, i64) {
     (String::from_utf16_lossy(&d.Description[..n]).trim().to_owned(), luid)
 }
 
+/// (v???) Une carte graphique (matérielle) autre que celle de LUID `luid` : sur le PC portable de
+/// Viendax, l'écran est branché sur la RTX (journal du 30 novembre, 6 h 26 : « 1 écran(s) du
+/// bureau » pour elle, 0 pour l'Intel), si bien que la carte du bureau était celle de la capture
+/// et que l'essai des deux cartes ne se faisait pas. L'autre carte est l'Intel, où Edge dessine
+/// ses pages par défaut.
+fn autre_carte(luid: i64) -> Option<IDXGIAdapter1> {
+    // SAFETY : énumération documentée.
+    unsafe {
+        let f: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        for i in 0.. {
+            let Ok(a) = f.EnumAdapters1(i) else {
+                break;
+            };
+            let Ok(d) = a.GetDesc1() else {
+                continue;
+            };
+            let l = (i64::from(d.AdapterLuid.HighPart) << 32) | i64::from(d.AdapterLuid.LowPart);
+            // Pas la carte logicielle de Windows (`DXGI_ADAPTER_FLAG_SOFTWARE`).
+            if l != luid && d.Flags & 2 == 0 {
+                return Some(a);
+            }
+        }
+    }
+    None
+}
+
 /// (v430) La carte graphique qui montre le bureau (celle d'un écran du bureau) : sur un PC
 /// portable, souvent la carte intégrée, où Windows compose l'écran et où Edge dessine ses pages
 /// par défaut.
@@ -492,8 +518,9 @@ struct Navigateur {
     gpu: Option<Gpu>,
     /// (v430) Essai : la capture sur la carte du bureau (`carte_du_bureau`) quand ce n'est pas
     /// celle par défaut (un PC portable : la carte intégrée montre l'écran, le jeu dessine sur
-    /// l'autre). Les deux tour à tour, `ESSAI_CARTE` chacune, au journal : laquelle fait le moins
-    /// travailler le bureau de Windows sur la carte du jeu.
+    /// l'autre) ; (v???) sinon sur l'autre carte (`autre_carte`). Les deux tour à tour,
+    /// `ESSAI_CARTE` chacune, au journal : laquelle fait le moins travailler le bureau de
+    /// Windows sur la carte du jeu.
     gpu_bureau: Option<Gpu>,
     /// (v430) La capture est sur `gpu_bureau`, depuis tel moment.
     sur_bureau: (bool, Instant),
@@ -1177,6 +1204,10 @@ impl Navigateur {
                         match Capture::new(gpu, &o.visuel, w, h) {
                             Ok(c) => {
                                 o.capture = Some(c);
+                                // (v???) Compteurs du relevé repartis de zéro avec la nouvelle capture
+                                // (sinon « 1844365472091340800 images/s » : soustraction de deux
+                                // compteurs de captures différentes).
+                                o.releve = (Instant::now(), 0, 0);
                                 eprintln!("{} onglet {id} : capture recréée ({avant} images jusque-là), le jeu n'en recevait plus", heure());
                             }
                             Err(e) => eprintln!("{} onglet {id} : capture non recréée ({e})", heure()),
@@ -1273,8 +1304,8 @@ impl Navigateur {
                         "{} onglet {id} : capture sur « {} » : {:.1} images/s de Windows, {:.1}/s copiées ({}×{})",
                         heure(),
                         gpu.carte.0,
-                        (cap.recues - o.releve.1) as f32 / dt,
-                        (cap.copiees - o.releve.2) as f32 / dt,
+                        cap.recues.saturating_sub(o.releve.1) as f32 / dt,
+                        cap.copiees.saturating_sub(o.releve.2) as f32 / dt,
                         cap.taille.Width,
                         cap.taille.Height
                     );
@@ -1730,9 +1761,10 @@ pub fn main(opts: Options) -> i32 {
         // SAFETY : appel documenté.
         let (nom, luid) = carte_de(&bureau.cast().ok()?);
         eprintln!("{} capture des écrans : carte « {} » ; bureau sur « {nom} »", heure(), g.carte.0);
-        if luid == g.carte.1 {
-            return None;
-        }
+        // (v???) Le bureau sur la carte de la capture : l'essai se fait sur l'autre carte.
+        let bureau = if luid == g.carte.1 { autre_carte(luid)? } else { bureau };
+        let (nom, _) = carte_de(&bureau.cast().ok()?);
+        eprintln!("{} capture des écrans : l'autre carte de l'essai est « {nom} »", heure());
         match Gpu::sur(Some(&bureau)) {
             Ok(b) => {
                 eprintln!("{} capture des écrans : essai, tour à tour sur les deux cartes ({} s chacune)", heure(), ESSAI_CARTE.as_secs());

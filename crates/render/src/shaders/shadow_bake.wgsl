@@ -233,7 +233,6 @@ fn glass_face(o: vec3<f32>, d: vec3<f32>, t: f32, axis: i32, step: vec3<i32>, pa
 /// verre est ignoré (il n'arrête jamais la lumière).
 fn shadow_march(o: vec3<f32>, d: vec3<f32>, max_t: f32, skip_start: bool, tint: bool) -> March {
     var cell = vec3<i32>(floor(o));
-    let start = cell;
     let step = vec3<i32>(sign(d));
     let inv = 1.0 / max(abs(d), vec3<f32>(1e-6));
     var t_max = (select(vec3<f32>(cell), vec3<f32>(cell) + 1.0, d > vec3<f32>(0.0)) - o) * sign(d) * inv;
@@ -283,8 +282,14 @@ fn shadow_march(o: vec3<f32>, d: vec3<f32>, max_t: f32, skip_start: bool, tint: 
         if raw == 0xffffu {
             break; // hors de la grille : rien de connu au-delà
         }
+        // (v???) Une case vide (de l'air), hors d'un amas de verre : le reste de la boucle n'y
+        // fait rien. La plupart des cases du rayon d'une lyre (40 à 73 blocs de portée).
+        if (raw & 4095u) == 0u && !(tint && in_glass) {
+            continue;
+        }
         var id = raw & 4095u;
-        let at_start = all(cell == start);
+        // (v???) La case de départ est la première (le rayon ne repasse jamais par une case).
+        let at_start = i == 0;
         let own = skip_start && at_start;
         var pal = vec4<u32>(0u);
         var shp = vec4<u32>(0u);
