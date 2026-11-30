@@ -62,8 +62,9 @@ fn fluid_edit(old: BlockId, new: BlockId) -> bool {
 /// qui héberge le relais qui cassait en premier, bien avant le nombre de joueurs.
 const POS_EVERY: f32 = 0.1;
 const POS_CROWD: f32 = 1.0 / 60.0;
-/// (v275) Avec peu de voisins (`POS_CLOSE` au plus) : voir `pos_every`.
-const POS_FASTEST: f32 = 1.0 / 256.0;
+/// (v275) Avec peu de voisins (`POS_CLOSE` au plus) : voir `pos_every`. (v435) Aussi la
+/// cadence des PNJ connectés (`crowdlink`).
+pub(crate) const POS_FASTEST: f32 = 1.0 / 256.0;
 /// (v341) Le plus rapide quand nos positions passent par TURN (notre lien avec le relais
 /// qui les reçoit, ou les routes directes de nos voisins) : 128 par seconde, comme les
 /// parties FPS par TURN. Chaque octet par TURN compte deux fois dans le quota du mois ; par
@@ -80,7 +81,7 @@ const POS_RELAY_DIRECT: f32 = 1.0 / 16.0;
 /// (v333) Tant qu'une position d'un joueur est venue directement il y a moins de ce temps,
 /// celles du relais (plus vieilles, et plus rares) ne comptent pas pour lui.
 const DIRECT_FRESH: f32 = 0.25;
-const POS_CLOSE: usize = minelib_net::transport::POS_CLOSE_256;
+pub(crate) const POS_CLOSE: usize = minelib_net::transport::POS_CLOSE_256;
 /// Voisins au plus pour 128 positions par seconde, et l'intervalle de ce palier.
 const POS_NEAR: usize = minelib_net::transport::POS_NEAR_128;
 const POS_NEAR_EVERY: f32 = 1.0 / 128.0;
@@ -128,7 +129,7 @@ fn pos_fastest(turn: bool) -> f32 {
 /// entre deux de celles-ci (`Request::NearbyClose`, 256 par seconde en tout) : le relais
 /// ne les remet qu'aux 3 voisins les plus proches. Chacun reçoit alors au plus
 /// `POS_BUDGET` positions comme avant, plus 768 de ses 3 voisins proches.
-fn pos_every(others: usize, slow: bool) -> f32 {
+pub(crate) fn pos_every(others: usize, slow: bool) -> f32 {
     if !slow && (1..=POS_CLOSE).contains(&others) {
         return POS_FASTEST;
     }
@@ -466,6 +467,11 @@ pub struct BuildNet {
     pub evide_eats: Vec<(String, u16, u8, [u8; 3], String, u8)>,
     /// (v227) Notre foule d'essai a été refusée par le relais (pas OP, trop de paquets).
     pub crowd_denied: bool,
+    /// (v435) Nos PNJ connectés ont été refusés par le relais (`game::CROWD_LINK_NOT_OP`…).
+    pub crowd_link_denied: Option<u8>,
+    /// (v435) Reçus du relais depuis la dernière fois qu'on l'a demandé (`take_heard`) :
+    /// positions de PNJ connectés, octets des paquets de positions (tous les joueurs).
+    link_heard: (u64, u64),
     /// (v140) Tout ce qu'on avait en vue au dernier passage était servi par des relais de
     /// province où l'on est entré ; province dite au relais du monde avec la dernière
     /// position qu'il a reçue.
@@ -858,6 +864,8 @@ impl BuildNet {
             evide_bites: Vec::new(),
             evide_eats: Vec::new(),
             crowd_denied: false,
+            crowd_link_denied: None,
+            link_heard: (0, 0),
             was_deep: false,
             root_province: None,
             dozing: false,
@@ -1865,6 +1873,52 @@ impl BuildNet {
                 data: game::encode(&msg),
             },
         );
+    }
+
+    /// (v435) Ce que nos PNJ connectés viennent d'envoyer (`crowdlink`) : au relais du monde
+    /// (lui seul les prend), en places absolues. Pas encore placé dans le monde : rien.
+    pub fn send_crowd_link(
+        &self,
+        normal: &[crate::crowdlink::Sent],
+        close: &[crate::crowdlink::Sent],
+    ) {
+        let Some(chunk) = self.chunk else {
+            return;
+        };
+        let origin = self.origin;
+        let pack = |list: &[crate::crowdlink::Sent]| {
+            let mut entries: Vec<(u64, Option<&str>, minelib_net::poses::Pose)> = list
+                .iter()
+                .map(|s| {
+                    let pose = minelib_net::poses::Pose {
+                        pos: abs_place(origin, s.pos),
+                        yaw: s.yaw,
+                        pitch: s.pitch,
+                        crouch: 0.0,
+                        speed: s.speed,
+                        ping: Some(s.ping),
+                        held: 0,
+                    };
+                    (u64::from(s.npc), None, pose)
+                })
+                .collect();
+            // (Celles d'un même PNJ dans l'ordre : le relais les traite ainsi.)
+            minelib_net::poses::pack_poses_in_order(&mut entries)
+        };
+        let msg = BuildMsg::CrowdLink {
+            normal: pack(normal),
+            close: pack(close),
+        };
+        self.send(Request::Nearby {
+            chunk,
+            data: game::encode(&msg),
+        });
+    }
+
+    /// (v435) Reçus du relais depuis la dernière fois : positions de PNJ connectés, octets des
+    /// paquets de positions.
+    pub fn take_heard(&mut self) -> (u64, u64) {
+        std::mem::take(&mut self.link_heard)
     }
 
     /// (v227) Coup au PNJ `id` de la foule d'essai que mène `owner`, depuis nos yeux en `from` :
@@ -2878,7 +2932,8 @@ impl BuildNet {
             | BuildMsg::ChestTake { .. }
             | BuildMsg::LightPut { .. }
             | BuildMsg::ThorAsk { .. }
-            | BuildMsg::ZeusAsk { .. } => Vec::new(),
+            | BuildMsg::ZeusAsk { .. }
+            | BuildMsg::CrowdLink { .. } => Vec::new(),
             // (v227) Foule d'essai d'un OP, coups à la nôtre, refus de la nôtre : remis par un
             // relais (jamais par un joueur, `peer` 0).
             BuildMsg::Crowd { owner, data } => {
@@ -2898,6 +2953,12 @@ impl BuildNet {
             BuildMsg::CrowdDenied => {
                 if peer == 0 {
                     self.crowd_denied = true;
+                }
+                Vec::new()
+            }
+            BuildMsg::CrowdLinkDenied { why } => {
+                if peer == 0 {
+                    self.crowd_link_denied = Some(why);
                 }
                 Vec::new()
             }
@@ -2985,9 +3046,15 @@ impl BuildNet {
                         .and_then(|i| self.provinces.get(&pkey(i)))
                         .map(|c| c.serial)
                 });
+                // (v435) Ce qu'on reçoit de positions (PNJ connectés, et en tout), avec ce
+                // qu'ajoutent le message et le chiffrement.
+                self.link_heard.1 += packet.len() as u64 + 24;
                 for (id, name, pose) in
                     minelib_net::poses::unpack_poses(&packet).unwrap_or_default()
                 {
+                    if id & game::CROWD_LINK_BIT != 0 {
+                        self.link_heard.0 += 1;
+                    }
                     if let Some(n) = name {
                         if self.names.len() >= NAMES_MAX {
                             self.names.clear();
@@ -8951,6 +9018,94 @@ mod tests {
                 )
             ]
         );
+    }
+
+    /// (v435) Nos PNJ connectés partent au relais du monde avec nos positions, en places
+    /// absolues, sans pseudo, dans l'ordre ; ils nous reviennent comme d'autres joueurs (le
+    /// nom que dit le relais), comptés ; un refus est retenu.
+    #[test]
+    fn connected_npcs_leave_with_our_positions_and_come_back_as_players() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut b = BuildNet::new(tx, "Moi".into(), false);
+        let mut w = World::new(0);
+        let sent = |npc: u16, x: f32| crate::crowdlink::Sent {
+            npc,
+            pos: Vec3::new(x, 64.0, -20.0),
+            yaw: 1.0,
+            pitch: 0.0,
+            speed: 4.0,
+            ping: 80,
+        };
+        // Pas encore placé : rien ne part.
+        b.send_crowd_link(&[sent(0, 40.0)], &[]);
+        assert!(rx.try_recv().is_err());
+        let _ = b.update(
+            &mut w,
+            Vec3::new(40.0, 64.0, -20.0),
+            (0.0, 0.0),
+            0.0,
+            0.0,
+            0.0,
+            0.05,
+        );
+        while rx.try_recv().is_ok() {}
+        b.set_origin([1600, 0, 0]);
+        b.send_crowd_link(
+            &[sent(3, 40.0), sent(1, 41.0), sent(3, 42.0)],
+            &[sent(1, 41.5)],
+        );
+        let mut got = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            if let transport::Inbound::Push(bytes) = m {
+                if let Some(Request::Nearby { data, .. }) = game::decode::<Request>(&bytes) {
+                    got.push(game::decode::<BuildMsg>(&data).unwrap());
+                }
+            }
+        }
+        let [BuildMsg::CrowdLink { normal, close }] = got.as_slice() else {
+            panic!("{got:?}");
+        };
+        let normal = minelib_net::poses::unpack_poses(normal).unwrap();
+        let xs: Vec<(u64, f64, bool)> = normal
+            .iter()
+            .map(|(id, n, p)| (*id, p.pos[0], n.is_none()))
+            .collect();
+        assert_eq!(
+            xs,
+            vec![(1, 1641.0, true), (3, 1640.0, true), (3, 1642.0, true)]
+        );
+        assert_eq!(minelib_net::poses::unpack_poses(close).unwrap().len(), 1);
+        // Revenus par le relais (son numéro de PNJ connecté, le nom qu'il leur donne).
+        let bot = game::CROWD_LINK_BIT | 5 << 9 | 3;
+        let mut entries = vec![(
+            bot,
+            Some("PNJ 3"),
+            minelib_net::poses::Pose {
+                pos: [1641.0, 64.0, -20.0],
+                yaw: 0.0,
+                pitch: 0.0,
+                crouch: 0.0,
+                speed: 4.0,
+                ping: Some(80),
+                held: 0,
+            },
+        )];
+        let packet = minelib_net::poses::pack_poses(&mut entries);
+        b.receive(0, [0, 0], &game::encode(&BuildMsg::Poses(packet)), &mut w);
+        assert!(b.others.contains_key("PNJ 3"));
+        let (bots, bytes) = b.take_heard();
+        assert_eq!(bots, 1);
+        assert!(bytes > 0);
+        assert_eq!(b.take_heard(), (0, 0));
+        b.receive(
+            0,
+            [0, 0],
+            &game::encode(&BuildMsg::CrowdLinkDenied {
+                why: game::CROWD_LINK_NOT_OP,
+            }),
+            &mut w,
+        );
+        assert_eq!(b.crowd_link_denied, Some(game::CROWD_LINK_NOT_OP));
     }
 
     #[test]

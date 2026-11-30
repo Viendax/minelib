@@ -204,6 +204,11 @@ pub const HELP: &[Help] = &[
         forms: &[
             ("/npc stresstest [on|off]", "foule d'essai (4 000 PNJ ; Pistache s'y cache)"),
             ("/npc reflets [on|off]", "joueurs reflétés dans l'eau"),
+            (
+                "/npc reseau <nombre> [mediocre] [pertes=%] [retard=ms] [gigue=ms] [ips=n] | off",
+                "PNJ de la foule qui passent par le relais comme de vrais joueurs (OP, relais de \
+                 ce PC ; mesures au journal)",
+            ),
         ],
     },
     Help {

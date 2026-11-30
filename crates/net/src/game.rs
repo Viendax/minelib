@@ -880,7 +880,35 @@ pub enum BuildMsg {
     /// chaque case), remis aux joueurs proches et à qui y arrive. Le jeu ne les prend que s'il
     /// y a une machine là (`World::machine_data`).
     Machine { pos: [i32; 3], data: Vec<u8> },
+    /// (PNJ connectés) Les positions que les PNJ connectés de la foule d'essai d'un OP
+    /// viennent d'envoyer (`/npc reseau`), au relais du monde, avec les siennes
+    /// (`Request::Nearby`) : chacune comme la position d'un vrai joueur, pour tous
+    /// (`normal`, `Request::Nearby`) ou pour ses voisins les plus proches (`close`,
+    /// `Request::NearbyClose`). Deux paquets de `poses::pack_poses` dont le numéro est celui
+    /// du PNJ dans la foule (moins de `CROWD_LINK_MAX`), sans pseudo : le relais donne le sien.
+    /// Le même numéro peut revenir (une ligne imitée qui rend ses positions par paquets).
+    /// (En fin d'énumération : un jeu ou un relais d'avant ne sait pas la lire et l'ignore.)
+    CrowdLink { normal: Vec<u8>, close: Vec<u8> },
+    /// (PNJ connectés) Refusés par le relais, au seul demandeur : `why` (`CROWD_LINK_NOT_OP`,
+    /// `CROWD_LINK_NOT_LOCAL`, `CROWD_LINK_TAKEN`, `CROWD_LINK_NOT_HERE`). Ses PNJ connectés
+    /// redeviennent des PNJ de sa foule.
+    CrowdLinkDenied { why: u8 },
 }
+
+/// (PNJ connectés) PNJ connectés d'un OP, au plus (`BuildMsg::CrowdLink`).
+pub const CROWD_LINK_MAX: usize = 500;
+/// (PNJ connectés) Bit des numéros que le relais donne aux PNJ connectés dans ses paquets de
+/// positions (`BuildMsg::Poses`) : jamais celui d'un vrai joueur.
+pub const CROWD_LINK_BIT: u64 = 1 << 62;
+/// (PNJ connectés) Taille d'un `CrowdLink`, au plus (octets, les deux paquets ensemble).
+pub const CROWD_LINK_MAX_BYTES: usize = 48 * 1024;
+/// (PNJ connectés) Raisons d'un `CrowdLinkDenied` : pas OP de ce serveur ; connexion qui ne
+/// vient pas du PC du relais (ou par un tunnel) ; un autre OP en mène déjà dans ce monde ;
+/// pas sur le relais du monde (relais de région, de province, partie FPS, chunk inconnu).
+pub const CROWD_LINK_NOT_OP: u8 = 1;
+pub const CROWD_LINK_NOT_LOCAL: u8 = 2;
+pub const CROWD_LINK_TAKEN: u8 = 3;
+pub const CROWD_LINK_NOT_HERE: u8 = 4;
 
 /// (v323) Couches d'une pile de tapis acceptées dans `BuildMsg::CarpetPut` : de 2 à 16 (une
 /// pile est un bloc de 16 tapis au plus), chacune une sorte de tapis (moins de 64).

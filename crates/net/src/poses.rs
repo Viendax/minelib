@@ -174,6 +174,21 @@ pub fn pack_poses(entries: &mut Vec<(u64, Option<&str>, Pose)>) -> Vec<u8> {
     entries.retain(|e| e.2.sane());
     entries.truncate(POSES_MAX);
     entries.sort_unstable_by_key(|e| e.0);
+    pack_sorted(entries)
+}
+
+/// (v435) Comme `pack_poses`, mais celles d'un même numéro restent dans l'ordre où elles sont
+/// données (`unpack_poses` les rend dans cet ordre) : les PNJ connectés d'un OP en rendent
+/// parfois plusieurs d'un coup (une ligne imitée qui les retenait), que le relais traite dans
+/// l'ordre comme celles d'un vrai joueur.
+pub fn pack_poses_in_order(entries: &mut Vec<(u64, Option<&str>, Pose)>) -> Vec<u8> {
+    entries.retain(|e| e.2.sane());
+    entries.truncate(POSES_MAX);
+    entries.sort_by_key(|e| e.0);
+    pack_sorted(entries)
+}
+
+fn pack_sorted(entries: &[(u64, Option<&str>, Pose)]) -> Vec<u8> {
     let fixed = |v: f64| (v * STEP).round() as i64;
     let base = entries.first().map_or([0; 3], |e| e.2.pos.map(fixed));
     let mut out = Vec::with_capacity(16 + entries.len() * 12);
@@ -297,6 +312,34 @@ pub fn unpack_poses(data: &[u8]) -> Option<Vec<(u64, Option<String>, Pose)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (v435) Celles d'un même numéro gardent leur ordre (`pack_poses_in_order`) ; les numéros
+    /// sont rangés.
+    #[test]
+    fn poses_of_one_player_keep_their_order() {
+        let at = |x: f64| Pose {
+            pos: [x, 64.0, 0.0],
+            yaw: 0.0,
+            pitch: 0.0,
+            crouch: 0.0,
+            speed: 0.0,
+            ping: None,
+            held: 0,
+        };
+        let mut e: Vec<(u64, Option<&str>, Pose)> = vec![
+            (7, None, at(1.0)),
+            (3, None, at(9.0)),
+            (7, None, at(2.0)),
+            (7, None, at(3.0)),
+            (3, None, at(8.0)),
+        ];
+        let got: Vec<(u64, f64)> = unpack_poses(&pack_poses_in_order(&mut e))
+            .unwrap()
+            .into_iter()
+            .map(|(id, _, p)| (id, p.pos[0]))
+            .collect();
+        assert_eq!(got, vec![(3, 9.0), (3, 8.0), (7, 1.0), (7, 2.0), (7, 3.0)]);
+    }
 
     fn rnd(seed: &mut u64) -> u64 {
         *seed ^= *seed << 13;

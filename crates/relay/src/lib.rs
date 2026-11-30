@@ -23,6 +23,7 @@ pub mod passeur_seul;
 mod passeurs;
 mod partage;
 mod place;
+mod pnj;
 mod proprio;
 mod provinces;
 mod registry;
@@ -1834,6 +1835,8 @@ struct State {
     evides: HashMap<u64, minelib_net::evide::Watch>,
     evide_seen: HashMap<u64, [f64; 3]>,
     evide_clock: Instant,
+    /// (v435) PNJ connectés de la foule d'essai des OP (`pnj`).
+    pnj: pnj::Pnj,
     /// Passeurs de la voie rapide des parties FPS, et parties qu'ils portent.
     fast: passeurs::Fast,
     /// (v287) Santé du relais sur la minute en cours (`Health`).
@@ -2029,6 +2032,7 @@ pub fn start(cfg: Config) -> Result<Handle> {
         evides: HashMap::new(),
         evide_seen: HashMap::new(),
         evide_clock: Instant::now(),
+        pnj: pnj::Pnj::default(),
         whois: whois.clone(),
         peer_servers: peer_servers.clone(),
         shard_from: shard_from.clone(),
@@ -2179,6 +2183,8 @@ pub fn start(cfg: Config) -> Result<Handle> {
                         passeurs::greet_all(&mut st);
                         journaux::upkeep(&mut st);
                         health_report(&mut st);
+                        // (v435) PNJ connectés : partis, OP parti.
+                        pnj::upkeep(&mut st);
                     }
                 });
                 let Ok(listener) = tokio::net::TcpListener::from_std(listener) else {
@@ -11175,6 +11181,11 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
                 }
                 return None;
             }
+            // (v435) Les positions des PNJ connectés d'un OP (`pnj`).
+            if let Some(game::BuildMsg::CrowdLink { normal, close }) = msg {
+                pnj::request(st, my_room, id, pseudo, normal, close);
+                return None;
+            }
             // (v312) Ses Évidés, une morsure, une bouchée : surveillés avant d'être publiés.
             if let Some(
                 m @ (game::BuildMsg::Evide { .. }
@@ -11252,6 +11263,9 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
                 for m in near {
                     if let Some(c) = st.conns.get(&m) {
                         transport::push_pose(&c.tx, &pose);
+                    } else {
+                        // (v435) Un PNJ connecté : dans sa file (`pnj`).
+                        st.pnj.to_bot(m, &pose);
                     }
                 }
                 // Modifications pas encore reçues (foule : elles ne sont poussées qu'à une
@@ -11289,6 +11303,8 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
             for m in room.build.closest(id, chunk, |_| true) {
                 if let Some(c) = st.conns.get(&m) {
                     transport::push_pose(&c.tx, &pose);
+                } else {
+                    st.pnj.to_bot(m, &pose);
                 }
             }
             return None;

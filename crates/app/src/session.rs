@@ -1267,6 +1267,10 @@ pub struct Session {
     crowd_probe: Option<std::time::Instant>,
     /// (v227) Foules d'essai menées par d'autres joueurs (OP), par pseudo de celui qui la mène.
     remote_crowds: HashMap<String, crate::crowd::RemoteCrowd>,
+    /// (v435) `/npc reseau` : nos PNJ connectés (ils passent par le relais comme de vrais
+    /// joueurs), et ceux voulus en attendant que la foule soit lancée en ligne.
+    crowd_link: Option<crate::crowdlink::Link>,
+    crowd_link_want: Option<crate::crowdlink::Settings>,
     /// (v231) `/amis` vient d'être tapé : la liste reçue va dans le tchat.
     pub friends_said: bool,
     /// (v232) Monde ouvert en mode FPS par « Cartes FPS → Jouer contre des bots » : le mode
@@ -1827,6 +1831,8 @@ impl Session {
             crowd_out: None,
             crowd_probe: None,
             remote_crowds: HashMap::new(),
+            crowd_link: None,
+            crowd_link_want: None,
             friends_said: false,
             saved_mode: None,
             water_mirror_on: true,
@@ -5240,8 +5246,40 @@ impl Session {
             self.remote_crowds.clear();
             self.crowd_out = None;
             self.crowd_probe = None;
+            self.crowd_link = None;
+            self.crowd_link_want = None;
             return;
         };
+        // (v435) Nos PNJ connectés refusés par le relais : ils redeviennent des PNJ de la foule.
+        if let Some(why) = b.crowd_link_denied.take() {
+            if let (Some(mut l), Some(c)) = (self.crowd_link.take(), self.crowd.as_mut()) {
+                l.release(c);
+            }
+            self.crowd_link = None;
+            self.crowd_link_want = None;
+            let text = match why {
+                minelib_net::game::CROWD_LINK_NOT_OP => {
+                    "PNJ connectés refusés : réservés aux OP de ce serveur."
+                }
+                minelib_net::game::CROWD_LINK_NOT_LOCAL => {
+                    "PNJ connectés refusés : seulement sur le relais de ce PC (un monde servi par \
+                     ton propre PC, sans tunnel)."
+                }
+                minelib_net::game::CROWD_LINK_TAKEN => {
+                    "PNJ connectés refusés : un autre OP en mène déjà dans ce monde."
+                }
+                _ => {
+                    "PNJ connectés refusés : seulement dans un monde de construction servi par le \
+                      relais du monde."
+                }
+            };
+            self.chat.say(text, chat::RED);
+        }
+        // (La foule partie, ses PNJ connectés avec elle.)
+        if self.crowd.is_none() {
+            self.crowd_link = None;
+        }
+        let heard = b.take_heard();
         if std::mem::take(&mut b.crowd_denied) && self.crowd_out.take().is_some() {
             self.crowd_on = false;
             self.crowd = None;
@@ -5282,6 +5320,24 @@ impl Session {
             }
             if let Some(p) = out.take(c, me, dt) {
                 b.send_crowd(minelib_net::crowd::pack(&p));
+            }
+            // (v435) Ce que nos PNJ connectés envoient (leurs lignes imitées), au relais du
+            // monde ; ce qu'on en reçoit, compté.
+            if let Some(link) = self.crowd_link.as_mut() {
+                for (normal, close) in link.update(c, me, dt) {
+                    b.send_crowd_link(&normal, &close);
+                }
+                link.heard(heard);
+                // Rien ne revient : ce relais ne les prend pas.
+                if link.unanswered() {
+                    link.release(c);
+                    self.crowd_link = None;
+                    self.chat.say(
+                        "PNJ connectés arrêtés : le relais ne les renvoie pas (relais d'avant la \
+                         v435, ou monde qui n'est pas servi par le relais de ce PC).",
+                        chat::RED,
+                    );
+                }
             }
         }
         for (owner, data) in b.take_crowds() {
@@ -5329,6 +5385,19 @@ impl Session {
         self.crowd_on = true;
         self.crowd = None;
         self.crowd_out = Some(crate::crowd::Outbox::new());
+        // (v435) `/npc reseau` attendait la foule : ses PNJ connectés partent avec elle.
+        if let Some(want) = self.crowd_link_want.take() {
+            self.crowd_link = Some(crate::crowdlink::Link::new(want));
+            self.chat.say(
+                format!(
+                    "PNJ connectés : les {} premiers PNJ de la foule passent par le relais comme \
+                     de vrais joueurs ({}). Mesures au journal toutes les 10 s.",
+                    want.count,
+                    want.line_text()
+                ),
+                chat::YELLOW,
+            );
+        }
         self.chat.say(
             format!(
                 "Essai de foule : jusqu'à {} joueurs simulés autour de toi en 2 minutes, vus \
@@ -5350,6 +5419,96 @@ impl Session {
         }
         self.crowd_on = false;
         self.crowd = None;
+        self.crowd_link = None;
+        self.crowd_link_want = None;
+    }
+
+    /// (v435) `/npc reseau <nombre> [réglages]` : les premiers PNJ de notre foule d'essai
+    /// passent par le relais du monde comme de vrais joueurs (`crowdlink`) ; `off` : ils
+    /// redeviennent des PNJ de la foule ; seule : où l'on en est. En construction en ligne, OP
+    /// d'un monde servi par le relais de ce PC (le relais le vérifie).
+    fn npc_network(&mut self, words: &[&str]) {
+        let first = words.first().map(|w| w.to_lowercase());
+        if first.is_none() {
+            let text = match (&self.crowd_link, &self.crowd_link_want) {
+                (Some(l), _) => format!(
+                    "PNJ connectés : {} ({}). Mesures au journal toutes les 10 s.",
+                    l.linked(),
+                    l.settings.line_text()
+                ),
+                (None, Some(w)) => {
+                    format!("PNJ connectés : {} attendus (la foule se lance).", w.count)
+                }
+                (None, None) => "PNJ connectés : aucun. /npc reseau <nombre> [mediocre] \
+                                 [pertes=%] [retard=ms] [gigue=ms] [ips=n]"
+                    .into(),
+            };
+            self.chat.say(text, chat::YELLOW);
+            return;
+        }
+        if first.as_deref().and_then(chat::switch) == Some(false) {
+            if let (Some(mut l), Some(c)) = (self.crowd_link.take(), self.crowd.as_mut()) {
+                l.release(c);
+            }
+            self.crowd_link = None;
+            self.crowd_link_want = None;
+            self.chat.say(
+                "PNJ connectés arrêtés : ils redeviennent des PNJ de la foule.",
+                chat::YELLOW,
+            );
+            return;
+        }
+        let settings = match crate::crowdlink::Settings::parse(words) {
+            Ok(s) => s,
+            Err(e) => {
+                self.chat.say(
+                    format!(
+                        "/npc reseau : {e}. Exemple : /npc reseau 300 mediocre, ou /npc reseau \
+                         200 pertes=2 retard=40 gigue=30 ips=144"
+                    ),
+                    chat::RED,
+                );
+                return;
+            }
+        };
+        if self.build.is_none() {
+            self.chat.say(
+                "PNJ connectés : seulement en construction en ligne, dans un monde servi par le \
+                 relais de ce PC.",
+                chat::RED,
+            );
+            return;
+        }
+        if self.crowd_out.is_some() {
+            match (self.crowd_link.as_mut(), self.crowd.as_mut()) {
+                (Some(l), Some(c)) => l.set(c, settings),
+                _ => self.crowd_link = Some(crate::crowdlink::Link::new(settings)),
+            }
+            self.chat.say(
+                format!(
+                    "PNJ connectés : les {} premiers PNJ de la foule passent par le relais comme \
+                     de vrais joueurs ({}). Mesures au journal toutes les 10 s.",
+                    settings.count,
+                    settings.line_text()
+                ),
+                chat::YELLOW,
+            );
+            return;
+        }
+        // La foule n'est pas encore lancée en ligne : elle se lance (le relais dit si l'on est
+        // OP), les PNJ connectés avec elle.
+        self.crowd_link_want = Some(settings);
+        if !self
+            .crowd_probe
+            .is_some_and(|t| t.elapsed().as_secs_f32() < 5.0)
+        {
+            self.crowd_probe = Some(std::time::Instant::now());
+            self.relay_cmds.push(minelib_net::client::Cmd::ServerAdmin {
+                action: minelib_net::proto::SERVER_LIST,
+                pseudo: String::new(),
+                reason: String::new(),
+            });
+        }
     }
 
     fn handle_blocks(&mut self, input: &Input, dt: f32) {
@@ -7512,7 +7671,7 @@ impl Session {
         let near = |feet: Vec3| (at - (feet + Vec3::Y * ARC_BODY)).length() < 1.0;
         self.crowd
             .as_ref()
-            .is_some_and(|c| c.npcs.iter().any(|n| !n.hidden && near(n.pos)))
+            .is_some_and(|c| c.npcs.iter().any(|n| !n.hidden && !n.linked && near(n.pos)))
             || self
                 .remote_crowds
                 .values()
@@ -12322,6 +12481,12 @@ impl Session {
             // `/npc reflets on|off` : les joueurs reflétés dans l'eau, allumés par défaut.
             "npc" => {
                 let sub = arg.map(str::to_lowercase);
+                // (v435) `/npc reseau <nombre> [réglages]` : PNJ connectés (`crowdlink`).
+                if matches!(sub.as_deref(), Some("reseau" | "réseau" | "network")) {
+                    let words: Vec<&str> = parts.collect();
+                    self.npc_network(&words);
+                    return;
+                }
                 // (v357) Sans true|false : bascule.
                 let value = match parts.next() {
                     Some(w) => chat::switch(w),
@@ -12380,7 +12545,8 @@ impl Session {
                     }
                     _ => self.chat.say(
                         "Utilisation : /npc stresstest [on|off], /npc reflets [on|off] (seules : \
-                         basculent)",
+                         basculent), /npc reseau <nombre> [mediocre] [pertes=%] [retard=ms] \
+                         [gigue=ms] [ips=n] | off",
                         chat::RED,
                     ),
                 }
@@ -13686,9 +13852,12 @@ impl Session {
             } else {
                 Vec::new()
             };
+            // (v435) Pas les PNJ connectés (« PNJ 12 », jamais un pseudo valable) : personne ne
+            // les entend, ils prendraient la place de vrais joueurs.
             let mut by_dist: Vec<(f32, f32, u64)> = b
                 .others
                 .values()
+                .filter(|o| minelib_net::proto::valid_pseudo(&o.pseudo))
                 .map(|o| {
                     let d = (o.pos - me).length();
                     let s = pa.iter().map(|s| s.distance(o.pos)).fold(f32::INFINITY, f32::min);
@@ -14109,7 +14278,12 @@ impl Session {
             );
         }
         if let Some(c) = &self.crowd {
-            near.extend(c.npcs.iter().map(|n| (n.name.as_str(), n.pos)));
+            near.extend(
+                c.npcs
+                    .iter()
+                    .filter(|n| !n.linked)
+                    .map(|n| (n.name.as_str(), n.pos)),
+            );
         }
         // (v227) Et ceux des foules des autres OP.
         for rc in self.remote_crowds.values() {
@@ -15305,7 +15479,8 @@ impl Session {
             }));
         }
         if let Some(c) = &self.crowd {
-            others.extend(c.npcs.iter().map(|n| Other {
+            // (v435) Un PNJ connecté nous revient comme un autre joueur : dessiné avec eux.
+            others.extend(c.npcs.iter().filter(|n| !n.linked).map(|n| Other {
                 pseudo: &n.name,
                 pos: n.pos,
                 yaw: n.yaw,

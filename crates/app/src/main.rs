@@ -89,6 +89,7 @@ mod chat;
 mod cmdhelp;
 mod corpse;
 mod crowd;
+mod crowdlink;
 mod cs;
 mod daytime;
 mod debug;

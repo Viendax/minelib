@@ -140,6 +140,10 @@ pub struct Npc {
     /// (v238) En l'air sur un saut : un mur devant l'arrête sans lui ôter son élan (il
     /// passe dessus une fois assez haut).
     jumping: bool,
+    /// (v435) PNJ connecté (`crowdlink`) : ses positions passent par le relais comme celles
+    /// d'un vrai joueur, et il nous revient comme un autre joueur. Il n'est plus dessiné ni
+    /// visé ici (il avance toujours ici : c'est son « jeu »).
+    pub linked: bool,
 }
 
 pub struct Crowd {
@@ -205,6 +209,40 @@ impl Crowd {
             #[cfg(test)]
             tries: 0,
         }
+    }
+
+    /// (v435) Essais d'autres modules (`crowdlink`) : une foule de PNJ debout aux places `at`,
+    /// qui ne grandit plus.
+    #[cfg(test)]
+    pub(crate) fn standing(at: &[Vec3]) -> Crowd {
+        let mut c = Crowd::new();
+        c.t = f32::NEG_INFINITY;
+        for (k, &pos) in at.iter().enumerate() {
+            c.npcs.push(Npc {
+                name: format!("Pnj{k}"),
+                pos,
+                yaw: 0.0,
+                pitch: 0.0,
+                speed: 0.0,
+                turn_in: 100.0,
+                cell: (pos.x.floor() as i32, pos.z.floor() as i32),
+                walk: crate::session::Walk::new(pos),
+                skin: None,
+                covered: false,
+                push: Vec3::ZERO,
+                air: 0.0,
+                hurt: 0.0,
+                hidden: false,
+                num: k as u32,
+                heard_hurt: false,
+                hp: NPC_HP,
+                top: pos.y,
+                swim: false,
+                jumping: false,
+                linked: false,
+            });
+        }
+        c
     }
 
     /// Nombre de joueurs voulu après `t` secondes d'essai.
@@ -319,6 +357,7 @@ impl Crowd {
             top: y,
             swim: false,
             jumping: false,
+            linked: false,
         })
     }
 
@@ -401,11 +440,12 @@ impl Crowd {
         match found {
             Some(m) => {
                 let name = std::mem::take(&mut n.name);
-                let (num, skin) = (n.num, n.skin.take());
+                let (num, skin, linked) = (n.num, n.skin.take(), n.linked);
                 *n = Npc {
                     name,
                     num,
                     skin,
+                    linked,
                     ..m
                 };
             }
@@ -528,8 +568,13 @@ impl Crowd {
             // Trop loin : il revient près du joueur.
             if let Some(m) = self.spawn(world, center) {
                 let name = std::mem::take(&mut self.npcs[i].name);
-                let num = self.npcs[i].num;
-                self.npcs[i] = Npc { name, num, ..m };
+                let (num, linked) = (self.npcs[i].num, self.npcs[i].linked);
+                self.npcs[i] = Npc {
+                    name,
+                    num,
+                    linked,
+                    ..m
+                };
                 self.changed.push(i as u16);
                 // (v194) Il repart d'ailleurs : sa marche aussi, sinon il arriverait en
                 // courant (et laisserait une traînée d'anticrénelage sur tout le chemin).
@@ -597,6 +642,11 @@ impl Crowd {
 }
 
 impl Npc {
+    /// (v435) Sa vitesse au sol (blocs/s), dite avec ses positions de PNJ connecté.
+    pub fn ground_speed(&self) -> f32 {
+        self.speed
+    }
+
     /// (v226) Coup reçu de celui dont les yeux sont en `from` : un bond en arrière, le rouge,
     /// puis la fuite, droit devant lui, loin du coup.
     fn knock(&mut self, from: Vec3) {
@@ -657,6 +707,7 @@ impl Npc {
             top: pos.y,
             swim: false,
             jumping: false,
+            linked: false,
         };
         n.set(world, s);
         n
@@ -717,8 +768,9 @@ fn aimed_in(npcs: &[Npc], eye: Vec3, dir: Vec3, reach: f32) -> Option<(usize, f3
     let h = crate::player::HALF_WIDTH;
     let mut best: Option<(usize, f32)> = None;
     for (i, n) in npcs.iter().enumerate() {
-        // Loin du rayon : écarté sans calcul (des milliers par image, clic tenu).
-        if (n.pos - eye).length_squared() > (reach + 2.0) * (reach + 2.0) {
+        // Loin du rayon : écarté sans calcul (des milliers par image, clic tenu). (v435) Un PNJ
+        // connecté se vise comme un autre joueur (on ne voit que lui).
+        if n.linked || (n.pos - eye).length_squared() > (reach + 2.0) * (reach + 2.0) {
             continue;
         }
         let min = n.pos - Vec3::new(h, 0.0, h);

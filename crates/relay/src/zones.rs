@@ -258,6 +258,12 @@ pub struct Build {
     /// (v350) Monde gardé par le relais (`gardes`) : chaque nouvelle entrée lui part aussi,
     /// écrite sur le disque à chaque entretien (voir `take_journal`).
     journal: Option<Vec<Entry>>,
+    /// (PNJ connectés, `crate::pnj`) Le chunk de chaque PNJ connecté d'un OP, et les mêmes par
+    /// chunk. À part des joueurs : seuls `nearby` et `closest` les voient (leurs positions
+    /// vont et viennent comme celles d'une foule), rien d'autre (régions, fréquentation,
+    /// modifications à remettre, provinces).
+    bots: HashMap<u64, [i32; 2]>,
+    bots_by_chunk: HashMap<[i32; 2], Vec<u64>>,
 }
 
 /// Le monde fermé, ses zones endormies partent avec lui.
@@ -581,6 +587,53 @@ impl Build {
         self.indexed = self.positions.len();
     }
 
+    /// (PNJ connectés) Note le chunk d'un PNJ connecté (`None` : parti, ses comptes de
+    /// positions avec lui).
+    pub fn bot_place(&mut self, id: u64, chunk: Option<[i32; 2]>) {
+        let old = match chunk {
+            Some(c) => self.bots.insert(id, c),
+            None => self.bots.remove(&id),
+        };
+        if old == chunk {
+            return;
+        }
+        if let Some(o) = old {
+            if let Some(v) = self.bots_by_chunk.get_mut(&o) {
+                v.retain(|&m| m != id);
+                if v.is_empty() {
+                    self.bots_by_chunk.remove(&o);
+                }
+            }
+        }
+        match chunk {
+            Some(c) => self.bots_by_chunk.entry(c).or_default().push(id),
+            None => {
+                self.pos_count.remove(&id);
+                self.pos_tokens.remove(&id);
+                self.wide_tokens.remove(&id);
+                self.mid_tokens.remove(&id);
+            }
+        }
+    }
+
+    /// (PNJ connectés) PNJ connectés notés ici (essais).
+    #[cfg(test)]
+    pub fn bot_count(&self) -> usize {
+        self.bots.len()
+    }
+
+    /// Ceux qui sont au chunk `c` pour `nearby` et `closest` : les joueurs, puis les PNJ
+    /// connectés (toujours après eux : sans PNJ, rien ne change).
+    fn members_at(&self, c: [i32; 2]) -> Option<std::borrow::Cow<'_, [u64]>> {
+        use std::borrow::Cow;
+        match (self.by_chunk.get(&c), self.bots_by_chunk.get(&c)) {
+            (Some(p), None) => Some(Cow::Borrowed(p.as_slice())),
+            (None, Some(b)) => Some(Cow::Borrowed(b.as_slice())),
+            (Some(p), Some(b)) => Some(Cow::Owned(p.iter().chain(b).copied().collect())),
+            (None, None) => None,
+        }
+    }
+
     /// Ce joueur peut-il encore envoyer une position maintenant (`POS_MAX_HZ` par
     /// seconde, lissé) ? Sinon elle n'est pas diffusée.
     pub fn pos_due(&mut self, id: u64) -> bool {
@@ -637,9 +690,10 @@ impl Build {
         // Les joueurs des autres relais de la région ne « partent » jamais d'ici : leurs
         // compteurs s'accumulaient sans fin. Quand il y en a bien plus que de joueurs
         // présents, on ne garde que ceux des présents (les autres repartent de zéro).
-        if self.pos_count.len() > 4 * self.positions.len() + 4096 {
-            let here = &self.positions;
-            self.pos_count.retain(|id, _| here.contains_key(id));
+        if self.pos_count.len() > 4 * (self.positions.len() + self.bots.len()) + 4096 {
+            let (here, bots) = (&self.positions, &self.bots);
+            self.pos_count
+                .retain(|id, _| here.contains_key(id) || bots.contains_key(id));
         }
         let n = self.pos_count.entry(id).or_insert(0);
         *n = n.wrapping_add(1);
@@ -661,7 +715,7 @@ impl Build {
                     if dx.abs().max(dz.abs()) != d {
                         continue;
                     }
-                    let Some(members) = self.by_chunk.get(&step(chunk, dx, dz)) else {
+                    let Some(members) = self.members_at(step(chunk, dx, dz)) else {
                         continue;
                     };
                     let room = limit - out.len();
@@ -707,7 +761,7 @@ impl Build {
                     if dx.abs().max(dz.abs()) != d {
                         continue;
                     }
-                    let Some(members) = self.by_chunk.get(&step(chunk, dx, dz)) else {
+                    let Some(members) = self.members_at(step(chunk, dx, dz)) else {
                         continue;
                     };
                     if members.is_empty() {
@@ -1891,5 +1945,53 @@ mod tests {
         assert_eq!(crowd.listeners([3, 3], 0).len(), 4999);
         crowd.left(7);
         assert_eq!(crowd.listeners([3, 3], 0).len(), 4998);
+    }
+
+    /// (PNJ connectés) Les PNJ connectés d'un OP sont vus de `nearby` et de `closest` (après
+    /// les joueurs de leur chunk), de personne d'autre : ni régions, ni modifications à
+    /// remettre, ni fréquentation, ni foule d'essai. Partis, plus rien d'eux ni de leurs
+    /// comptes.
+    #[test]
+    fn connected_npcs_are_only_seen_by_the_position_searches() {
+        let mut b = Build::default();
+        b.moved(1, [0, 0], &|_| true);
+        b.moved(2, [0, 0], &|_| true);
+        let bot = |n: u64| (1 << 62) | n;
+        for n in 0..3 {
+            b.bot_place(bot(n), Some([0, 0]));
+        }
+        b.bot_place(bot(9), Some([1, 0]));
+        assert_eq!(b.bot_count(), 4);
+        let near = b.nearby(1, [0, 0], 1);
+        assert_eq!(&near[..1], &[2], "les joueurs d'abord");
+        for n in [0, 1, 2, 9] {
+            assert!(near.contains(&bot(n)), "{near:?}");
+        }
+        let close = b.closest(1, [0, 0], |_| true);
+        assert_eq!(close, vec![2, bot(0), bot(1)]);
+        let from_bot = b.nearby(bot(0), [0, 0], 1);
+        assert!(from_bot.contains(&1) && from_bot.contains(&2) && from_bot.contains(&bot(9)));
+        assert!(!from_bot.contains(&bot(0)), "pas à lui-même");
+        // Personne d'autre ne les voit.
+        assert_eq!(b.listeners([0, 0], 0), {
+            let mut v = b.listeners([0, 0], 0);
+            v.retain(|&m| m < 1 << 62);
+            v
+        });
+        assert_eq!(b.listeners([0, 0], 0).len(), 2);
+        assert_eq!(b.within([0, 0], 4, 0).len(), 2);
+        assert_eq!(b.region_counts().values().sum::<u32>(), 2);
+        assert!(b.crowded().all(|(_, m)| m.iter().all(|&id| id < 1 << 62)));
+        assert_eq!(b.positions.len(), 2);
+        // Partis : plus vus, leurs comptes de positions oubliés.
+        assert!(b.pos_due(bot(0)));
+        for n in [0, 1, 2, 9] {
+            b.bot_place(bot(n), None);
+        }
+        assert_eq!(b.bot_count(), 0);
+        assert!(!b.pos_tokens.contains_key(&bot(0)));
+        assert!(!b.pos_count.contains_key(&bot(0)));
+        assert_eq!(b.nearby(1, [0, 0], 1), vec![2]);
+        assert_eq!(b.closest(1, [0, 0], |_| true), vec![2]);
     }
 }
