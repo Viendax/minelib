@@ -317,9 +317,19 @@ pub(super) fn compile_dxc(
 ) -> Result<crate::dx12::CompiledShader, crate::PipelineError> {
     profiling::scope!("compile_dxc");
 
-    let source_name = source_name.and_then(|cstr| cstr.to_str().ok());
+    // (minelib) Le nom du shader (son étiquette, pour les messages d'erreur) n'est donné à DXC
+    // que réduit à un nom de fichier simple : DXC 1.9 refuse de lire la source sous un nom avec
+    // des espaces, des deux-points ou des accents (« error reading 'ciel : nuages' », chez
+    // Viendax le 30 novembre, v420 ; corrigé en v422). FXC le garde tel quel.
+    let source_name = source_name.and_then(|cstr| cstr.to_str().ok()).map(|name| {
+        let simple: String = name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        format!("{simple}.hlsl")
+    });
 
-    let source_name = source_name.map(OPCWSTR::new);
+    let source_name = source_name.as_deref().map(OPCWSTR::new);
     let raw_ep = OPCWSTR::new(raw_ep);
     let full_stage = OPCWSTR::new(full_stage);
 

@@ -30,6 +30,10 @@ des pipelines différents. Avec FXC, chez Viendax : 25 s avant d'ouvrir la fenê
   partagent pas entre fils, et wgpu-hal 25 en gardait un seul exemplaire pour tout le device ;
   le jeu crée ses pipelines sur plusieurs fils à la fois. Chaque compilation crée maintenant son
   compilateur et son validateur (`DxcContainer::tools`), relâchés à la fin.
+- **Nom des shaders pour DXC** (`src/dx12/shader_compilation.rs`, v422) : l'étiquette du
+  shader, donnée à DXC comme nom de sa source, réduite à des lettres, chiffres et `_` suivis de
+  `.hlsl` : DXC 1.9 refusait de lire la source sous un nom avec des espaces, des deux-points ou
+  des accents (« error reading 'ciel : nuages' », v420).
 - **Refus de DXC notés** (`src/dx12/device.rs`) : un shader refusé par DXC, ou un pipeline
   refusé par le pilote (`E_INVALIDARG`) quand son code vient de DXC, est noté par
   `minelib_shadercache::note_failure` (fichier `echec_dxc.txt` du cache) : le jeu repasse à FXC
