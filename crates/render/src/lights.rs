@@ -1395,12 +1395,37 @@ fn pack_light(
 }
 
 /// (v251) Du verre (un cube de 8 de `bricks`, coin monde) à la portée de la lumière `l` ?
+///
+/// (v433) « Vise 175 FPS au plus bas » : un projecteur, seulement si du verre est dans la
+/// pyramide de sa carte (le cône qui la contient, jusqu'aux coins de sa case : `tan_half`
+/// × √2, et un centième de radian de plus). Les lyres de la scène de soirée (portée 40 à 73
+/// blocs) avaient toutes une carte de teinte pour du verre loin de leur faisceau (neuf sur dix
+/// dans sa scène) : vide, elle était refaite à chaque image, lue à chaque pas de leurs rayons et
+/// à chaque point éclairé. Sans verre dans sa pyramide, sa carte ne contiendrait que des zéros
+/// (`fs_tint`) : sur les surfaces, la même couleur, exactement ; dans les rayons, la même au
+/// dernier bit près (les quatre poids de `dl_tint` font 1 à l'arrondi près).
 fn glass_near(bricks: &[[i32; 3]], l: &DynLight) -> bool {
     let p = Vec3::from(l.pos);
     let r = l.range.max(0.05) + 0.5;
+    let (kind, tan_half) = shadow_shape(l);
+    let cone = (kind == 1).then(|| (unit_dir(l.dir), (tan_half * std::f32::consts::SQRT_2).atan()));
     bricks.iter().any(|b| {
         let lo = Vec3::new(b[0] as f32, b[1] as f32, b[2] as f32);
-        p.clamp(lo, lo + Vec3::splat(8.0)).distance_squared(p) <= r * r
+        if p.clamp(lo, lo + Vec3::splat(8.0)).distance_squared(p) > r * r {
+            return false;
+        }
+        let Some((d, ang)) = cone else {
+            return true;
+        };
+        // La sphère qui contient la case de 8 blocs, vue de la lumière : son bord dans le cône ?
+        let rad = 4.0 * 3f32.sqrt() + 0.1;
+        let v = lo + Vec3::splat(4.0) - p;
+        let dist = v.length();
+        if dist <= rad {
+            return true;
+        }
+        let a = (v.dot(d) / dist).clamp(-1.0, 1.0).acos();
+        a - (rad / dist).min(1.0).asin() <= ang + 0.01
     })
 }
 
@@ -5525,6 +5550,30 @@ mod tests {
     /// (v380) Une lumière du jeu (`wait_for_map`) le dit au shader (`tint.w`) : là où elle
     /// n'apporte qu'une petite part de la lumière, son ombre et sa teinte au plus simple ; une
     /// lumière posée dans l'éditeur, jamais.
+    /// (v433) La carte de teinte d'un projecteur : seulement pour du verre dans la pyramide de sa
+    /// carte (jusqu'aux coins de sa case), pas pour du verre ailleurs dans sa portée.
+    #[test]
+    fn a_spot_gets_a_tint_map_only_for_glass_in_its_pyramid() {
+        let spot = DynLight {
+            kind: DynKind::Spot,
+            pos: [0.0, 20.0, 0.0],
+            dir: [0.0, -1.0, 0.0],
+            range: 40.0,
+            outer_deg: 11.0,
+            ..Default::default()
+        };
+        // Sous elle, dans son faisceau : oui.
+        assert!(glass_near(&[[-4, 0, -4]], &spot));
+        // Dans sa portée, loin de son faisceau : non.
+        assert!(!glass_near(&[[26, 0, -4]], &spot));
+        assert!(!glass_near(&[[-4, 30, -4]], &spot));
+        // Une lumière ponctuelle : toute sa portée, comme avant.
+        let point = DynLight { kind: DynKind::Point, ..spot };
+        assert!(glass_near(&[[26, 0, -4]], &point));
+        // Hors de sa portée : non.
+        assert!(!glass_near(&[[-4, -40, -4]], &spot));
+    }
+
     /// (v431) Les projecteurs dont le cône ne passe sûrement pas par le point sont écartés avant
     /// `dl_one`, dans les deux tours des lumières (éclairage différé, et avec le mouvement des
     /// ombres des joueurs) : avec une marge sur le cosinus, seulement ceux dont `dl_one` trouve
