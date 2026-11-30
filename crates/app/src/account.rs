@@ -404,6 +404,64 @@ fn known_relays(dir: &std::path::Path) -> Vec<minelib_p2p::Ad> {
         .unwrap_or_default()
 }
 
+/// (v426) Au bout de ce temps sans réponse, un relais déjà utilisé n'est plus attendu au
+/// lancement : il est toujours essayé, sans l'attendre, et redevient attendu dès qu'il répond
+/// (« oublier les relais morts », Viendax, 30 novembre ; chez lui, deux relais déjà utilisés
+/// éteints faisaient attendre 4 à 6,7 s à chaque lancement).
+const SILENT_FORGET_S: u64 = 3 * 24 * 3600;
+
+/// (v426) Relais déjà utilisés qui ne répondent plus (`relais_connus_muets`, à côté de
+/// `relais_connus`) : leur nœud iroh, et depuis quand (s, époque Unix). Un relais en sort dès
+/// qu'il répond.
+fn silent_relays(dir: &std::path::Path) -> Vec<([u8; 32], u64)> {
+    std::fs::read_to_string(dir.with_file_name("relais_connus_muets"))
+        .map(|t| {
+            t.lines()
+                .filter_map(|l| {
+                    let (node, since) = l.trim().split_once(' ')?;
+                    let node: [u8; 32] = crypto::unhex(node)?.try_into().ok()?;
+                    Some((node, since.trim().parse().ok()?))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// (v426) Les relais déjà utilisés qui ne répondent plus depuis `SILENT_FORGET_S`, au moment
+/// `now`.
+fn long_silent(dir: &std::path::Path, now: u64) -> Vec<[u8; 32]> {
+    silent_relays(dir)
+        .into_iter()
+        .filter(|&(_, since)| now.saturating_sub(since) >= SILENT_FORGET_S)
+        .map(|(node, _)| node)
+        .collect()
+}
+
+/// (v426) Un seul fil à la fois écrit `relais_connus_muets` (chaque relais essayé a le sien).
+static SILENT_FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// (v426) Le relais `node` a répondu (`answered`) ou non, au moment `now` : retenu pour
+/// `silent_relays`, seulement s'il fait partie des relais déjà utilisés. Le premier silence
+/// compte (un relais muet depuis trois jours le reste, même essayé chaque jour).
+fn note_relay_answer(dir: &std::path::Path, node: [u8; 32], answered: bool, now: u64) {
+    let _one = SILENT_FILE.lock().unwrap_or_else(|e| e.into_inner());
+    let known: Vec<[u8; 32]> = known_relays(dir).iter().map(|a| a.node).collect();
+    let mut list = silent_relays(dir);
+    let before = list.clone();
+    list.retain(|(n, _)| known.contains(n) && !(answered && *n == node));
+    if !answered && known.contains(&node) && !list.iter().any(|(n, _)| *n == node) {
+        list.push((node, now));
+    }
+    if list == before {
+        return;
+    }
+    let text: String = list
+        .iter()
+        .map(|(n, since)| format!("{} {since}\n", crypto::hex(n)))
+        .collect();
+    let _ = std::fs::write(dir.with_file_name("relais_connus_muets"), text);
+}
+
 /// Le relais joint par le tunnel iroh à ce lancement (pour le retenir si le compte s'y
 /// connecte : voir `remember_relay`).
 static CHOSEN: std::sync::Mutex<Option<minelib_p2p::Ad>> = std::sync::Mutex::new(None);
@@ -492,10 +550,13 @@ fn pinned_relays(
 /// iroh, puis poignée de main chiffrée avec la clé annoncée), le premier qui répond est
 /// pris, le relais déjà connu d'abord s'il répond aussi vite. Un relais éteint dont
 /// l'annonce traîne encore est écarté en quelques secondes, sans erreur pour le joueur.
+/// (v426) Ce que chacun a fait (répondu ou non) est retenu pour les relais déjà utilisés
+/// (`note_relay_answer`, dans `dir`), même s'il répond après que le jeu a choisi.
 fn reachable_relay(
     node: &'static minelib_p2p::Node,
     ads: Vec<minelib_p2p::Ad>,
     known: Option<[u8; 32]>,
+    dir: &std::path::Path,
 ) -> Option<(SocketAddr, minelib_p2p::Ad)> {
     const WAIT: Duration = Duration::from_secs(4);
     if ads.is_empty() {
@@ -505,6 +566,7 @@ fn reachable_relay(
     let n = ads.len();
     for ad in ads {
         let tx = tx.clone();
+        let dir = dir.to_path_buf();
         std::thread::spawn(move || {
             // (v314) Il doit aussi parler le protocole de ce jeu : un relais resté dans une
             // autre version est écarté ici, pas découvert après coup.
@@ -531,6 +593,13 @@ fn reachable_relay(
                     crypto::hex(&ad.node[..8])
                 );
             }
+            // (Une autre version du jeu répond : il n'est pas muet.)
+            note_relay_answer(
+                &dir,
+                ad.node,
+                found.is_some() || other_version,
+                minelib_p2p::now(),
+            );
             let _ = tx.send(found.map(|a| (a, ad)));
         });
     }
@@ -560,6 +629,27 @@ fn reachable_relay(
         }
     }
     first
+}
+
+/// Relais de la liste du DHT à essayer : ni un relais déjà essayé sans succès (`failed`), ni
+/// soi-même (ce nœud, ou une ancienne annonce de ce PC, reconnue à la clé `mine` de son
+/// propre relais), ni (v426) un relais déjà joint directement (`pinned`) ; quatre au plus.
+fn listed_candidates(
+    list: Vec<minelib_p2p::Ad>,
+    failed: &[[u8; 32]],
+    me: [u8; 32],
+    mine: Option<[u8; 32]>,
+    pinned: &[[u8; 32]],
+) -> Vec<minelib_p2p::Ad> {
+    list.into_iter()
+        .filter(|a| {
+            !failed.contains(&a.node)
+                && a.node != me
+                && Some(a.noise) != mine
+                && !pinned.contains(&a.node)
+        })
+        .take(4)
+        .collect()
 }
 
 /// (v409) Attente d'un relais sur ce PC (voir `auto_relay`).
@@ -606,10 +696,18 @@ fn auto_relay(
         let hit = node(&dir2).and_then(|n| {
             let mine = minelib_relay::public_key(&dir2);
             let pinned = pinned_relays(&dir2, n.id(), mine, &tried);
-            reachable_relay(n, pinned, None)
+            reachable_relay(n, pinned, None, &dir2)
         });
         let _ = pin_tx.send(hit);
     });
+    // (v426) Les relais joints directement qu'on attend : pas les relais déjà utilisés qui ne
+    // répondent plus depuis trois jours (`long_silent`). Ceux-là sont quand même essayés
+    // (ci-dessus), à chaque lancement, et redeviennent attendus dès qu'ils répondent ; la
+    // liste du DHT, elle, ne les attend pas.
+    let silent = long_silent(dir, minelib_p2p::now());
+    let mut wait_pinned = pinned_relays(dir, [0; 32], minelib_relay::public_key(dir), failed)
+        .iter()
+        .any(|a| !silent.contains(&a.node));
     if let Ok(Some((lan, key))) = lan_rx.recv() {
         // (v314) Sauf s'il est d'une autre version du jeu (il répond, mais pas à notre
         // bonjour) : on cherche plus loin.
@@ -638,7 +736,12 @@ fn auto_relay(
         *CHOSEN.lock().unwrap() = Some(ad);
         Some((addr.to_string(), Some(key)))
     };
-    if let Some(found) = pinned(Duration::from_millis(2500).saturating_sub(t0.elapsed())) {
+    let first_wait = if wait_pinned {
+        Duration::from_millis(2500).saturating_sub(t0.elapsed())
+    } else {
+        Duration::ZERO
+    };
+    if let Some(found) = pinned(first_wait) {
         return Ok(found);
     }
     // Le DHT répond en 2 à 3 secondes ; au-delà (réseau filtré), on fait sans.
@@ -666,18 +769,28 @@ fn auto_relay(
         // Ni un relais déjà essayé sans succès, ni soi-même : ce nœud, ou une ancienne
         // annonce de ce PC (reconnue à la clé de son propre relais).
         let mine = minelib_relay::public_key(dir);
-        let ads: Vec<minelib_p2p::Ad> = list
-            .into_iter()
-            .filter(|a| !failed.contains(&a.node) && a.node != node.id() && Some(a.noise) != mine)
-            .take(4)
+        // (v426) Ni un relais que le fil des relais connus essaie déjà (ci-dessus) : il n'est
+        // pas essayé une seconde fois par la liste (chez Viendax, le même relais éteint faisait
+        // attendre 4 s de plus). Annoncé dans la liste (il y était il y a moins d'une
+        // demi-heure), il est attendu, même muet depuis longtemps.
+        let pinned_nodes: Vec<[u8; 32]> = pinned_relays(dir, node.id(), mine, failed)
+            .iter()
+            .map(|a| a.node)
             .collect();
+        wait_pinned |= list.iter().any(|a| pinned_nodes.contains(&a.node));
+        let ads = listed_candidates(list, failed, node.id(), mine, &pinned_nodes);
         for a in &ads {
             failed.push(a.node);
         }
         // (v279) Un relais officiel ou déjà utilisé qui répond pendant qu'on essaie ceux
         // de la liste passe avant eux.
-        let listed = reachable_relay(node, ads, known);
-        if let Some(found) = pinned(Duration::from_millis(1500)) {
+        let listed = reachable_relay(node, ads, known, dir);
+        let last_wait = if wait_pinned {
+            Duration::from_millis(1500)
+        } else {
+            Duration::ZERO
+        };
+        if let Some(found) = pinned(last_wait) {
             return Ok(found);
         }
         if let Some((addr, ad)) = listed {
@@ -3446,6 +3559,70 @@ mod relay_tests {
         assert_eq!((back.len(), back[0].node, back[0].noise), (1, [5; 32], [105; 32]));
         *CHOSEN.lock().unwrap() = None;
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// (v426) Un relais déjà utilisé qui ne répond plus est retenu depuis son premier silence ;
+    /// au bout de trois jours il n'est plus attendu, et il le redevient dès qu'il répond. Un
+    /// relais qu'on n'a jamais utilisé n'est pas retenu, ni un relais oublié de `relais_connus`.
+    #[test]
+    fn a_known_relay_silent_for_three_days_is_no_longer_waited_for() {
+        let root = std::env::temp_dir().join(format!("minelib-muets-{}", rand::random::<u32>()));
+        let dir = root.join("relais");
+        std::fs::create_dir_all(&dir).unwrap();
+        let ad = |n: u8| minelib_p2p::Ad {
+            node: [n; 32],
+            noise: [n.wrapping_add(100); 32],
+            name: format!("Relais {n}"),
+            since: 0,
+            seen: 0,
+        };
+        let write_known = |l: &[minelib_p2p::Ad]| {
+            std::fs::write(dir.with_file_name("relais_connus"), minelib_p2p::format_relays(l))
+                .unwrap()
+        };
+        write_known(&[ad(1), ad(2)]);
+        let t0 = 1_800_000_000u64;
+        let day = 24 * 3600;
+        note_relay_answer(&dir, [1; 32], false, t0);
+        note_relay_answer(&dir, [1; 32], false, t0 + day);
+        note_relay_answer(&dir, [9; 32], false, t0);
+        assert_eq!(silent_relays(&dir), vec![([1; 32], t0)], "depuis le premier silence");
+        assert!(long_silent(&dir, t0 + 3 * day - 1).is_empty());
+        assert_eq!(long_silent(&dir, t0 + 3 * day), vec![[1; 32]]);
+        // Il répond : de nouveau attendu.
+        note_relay_answer(&dir, [1; 32], true, t0 + 4 * day);
+        assert!(silent_relays(&dir).is_empty());
+        // Muet puis oublié de `relais_connus` : sa ligne part aussi.
+        note_relay_answer(&dir, [2; 32], false, t0);
+        write_known(&[ad(1)]);
+        note_relay_answer(&dir, [1; 32], true, t0);
+        assert!(silent_relays(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// (v426) Un relais déjà joint directement (relais déjà utilisés, invitations, officiels)
+    /// n'est pas essayé une seconde fois par la liste du DHT ; le reste ne change pas (ni un
+    /// relais déjà essayé, ni soi-même, quatre au plus).
+    #[test]
+    fn a_relay_tried_directly_is_not_tried_again_from_the_list() {
+        let ad = |n: u8| minelib_p2p::Ad {
+            node: [n; 32],
+            noise: [n.wrapping_add(100); 32],
+            name: format!("Relais {n}"),
+            since: 0,
+            seen: 0,
+        };
+        let list: Vec<minelib_p2p::Ad> = (1..=8).map(ad).collect();
+        let nodes = |l: Vec<minelib_p2p::Ad>| l.iter().map(|a| a.node[0]).collect::<Vec<u8>>();
+        let picked = listed_candidates(list.clone(), &[[2; 32]], [3; 32], Some([104; 32]), &[[5; 32]]);
+        assert_eq!(nodes(picked), vec![1, 6, 7, 8]);
+        assert_eq!(nodes(listed_candidates(list, &[], [0; 32], None, &[])), vec![1, 2, 3, 4]);
+        // Et `auto_relay` n'attend les relais joints directement que s'il y en a un à attendre.
+        let src = include_str!("account.rs");
+        let f = &src[src.find("\nfn auto_relay(").unwrap()..];
+        let f = &f[..f.find("\n}\n").unwrap()];
+        assert!(f.contains("pinned(first_wait)") && f.contains("pinned(last_wait)"), "{f}");
+        assert!(f.contains("listed_candidates(list, failed, node.id(), mine, &pinned_nodes)"));
     }
 }
 

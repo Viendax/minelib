@@ -6964,6 +6964,13 @@ impl GameLoop for Game {
 
     fn on_shown(&mut self) {
         let shown = boot_s();
+        // (v426) La connexion au compte a pu finir pendant l'image même où la fenêtre
+        // s'affiche (elle n'est notée qu'au début d'une image) : notée ici. Sinon le journal
+        // disait « compte à - », et le fichier du lanceur « pas finie », alors que la fenêtre
+        // l'avait attendue.
+        if self.boot.account.is_none() && self.accounts.auto_settled() {
+            self.boot.account = Some(shown);
+        }
         let at = |t: Option<f32>| t.map_or("-".to_string(), |t| format!("{t:.2} s"));
         log::info!(
             "fenêtre affichée après {} images, {:.1} s ({}) ; depuis le début du processus : rendu prêt à {}, compte à {}, fenêtre à {shown:.2} s",
