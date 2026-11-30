@@ -14,4 +14,6 @@ font8x8.workspace = true
 winit.workspace = true
 minelib-world = { path = "../world" }
 minelib-assets = { path = "../assets" }
+# (v420) Cache disque des shaders compilés pour DirectX 12 (aussi utilisé par vendor/wgpu-hal).
+minelib-shadercache = { path = "../shadercache" }
 

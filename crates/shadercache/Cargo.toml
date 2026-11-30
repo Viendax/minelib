@@ -1,0 +1,10 @@
+[package]
+name = "minelib-shadercache"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Cache disque des shaders compilés pour DirectX 12 (utilisé par vendor/wgpu-hal)"
+
+[dependencies]
+blake3 = "1"
+log.workspace = true

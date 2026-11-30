@@ -62,6 +62,8 @@ pub use lights::{
     bounding_sphere, shadow_layout, DynKind, DynLight, DynSettings, DynState, DynStats, GoboImage,
     VoxelBricks, GOBO_SIZE, MAX_DYN_LIGHTS, MAX_GOBOS, SHADOW_QUALITY, SHADOW_QUALITY_NAMES,
 };
+/// (v420) Cache disque des shaders compilés pour DirectX 12 (le jeu le configure au lancement).
+pub use minelib_shadercache as shadercache;
 pub use overlay::{set_translator, tr, Line, Overlay, Ui};
 pub use rain::{Rain, TOPS_N as RAIN_TOPS_N};
 pub use screen::ScreenAnchor;
@@ -1090,6 +1092,8 @@ pub struct Renderer {
     /// Type de la carte qui dessine (dédiée, intégrée, logicielle…).
     pub device_type: wgpu::DeviceType,
     pub backend: String,
+    /// (v420) Le compilateur des shaders : « DXC » ou « FXC » sous DirectX 12, « naga » sinon.
+    pub shader_compiler: &'static str,
 }
 
 /// (v228) Carte voulue pour le rendu : la partie graphique intégrée au processeur (moins de
@@ -1102,17 +1106,144 @@ pub fn prefer_integrated(on: bool) {
     PREFER_INTEGRATED.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// (v420) dxcompiler.dll, le compilateur de shaders récent de Microsoft (DXC), prêt sur le
+/// disque (le jeu l'extrait de lui-même : `minelib::dxc`) ; pas donné : FXC, celui de Windows.
+static DXC_DLL: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// (v420) Le compilateur DXC à utiliser sous DirectX 12 (à donner avant `Renderer::new`).
+/// « Raccourcir l'attente elle-même, en passant au compilateur plus récent de Microsoft
+/// (DXC) » (Viendax, 29 novembre 2026, 23 h 12) : avec FXC, 25 s avant d'ouvrir la fenêtre et
+/// plus d'une minute de compilations en tâche de fond chez lui ; mesuré dans le cloud, DXC
+/// compile tous les shaders du jeu (125 points d'entrée) en 22 s sur un seul cœur.
+pub fn set_dxc(dll: std::path::PathBuf) {
+    let _ = DXC_DLL.set(dll);
+}
+
+/// (v420) Le compilateur des shaders que donne `desc` sous DirectX 12.
+fn shader_compiler_name(desc: &wgpu::InstanceDescriptor) -> &'static str {
+    match desc.backend_options.dx12.shader_compiler {
+        wgpu::Dx12Compiler::Fxc => "FXC",
+        _ => "DXC",
+    }
+}
+
+/// (v420) Le cache des shaders depuis le lancement, pour le journal : « 40 trouvés dans le
+/// cache, 3 compilés ».
+fn cache_note() -> String {
+    let (hits, misses) = minelib_shadercache::counts();
+    if minelib_shadercache::dir().is_none() {
+        return "sans cache".into();
+    }
+    format!("cache : {hits} trouvés, {misses} compilés")
+}
+
+/// (v420) Ce que le rendu prépare sans la carte graphique (images du pack décodées, icônes
+/// des blocs de l'inventaire) : lancé sur deux fils dès `Renderer::new`, pendant que la carte,
+/// son device et ses shaders se préparent ; attendu là où il sert (`get`), une fois pour tous
+/// les essais d'API.
+struct Prep<'scope> {
+    textures: Joined<'scope, textures::BlockTextures>,
+    atlas: Joined<'scope, textures::GuiAtlas>,
+}
+
+impl<'scope> Prep<'scope> {
+    fn spawn<'env>(sc: &'scope std::thread::Scope<'scope, 'env>, pack: &'env ResourcePack) -> Self {
+        Self {
+            textures: Joined::spawn(sc, "rendu : textures des blocs", move || {
+                textures::load_block_textures(pack)
+            }),
+            atlas: Joined::spawn(sc, "rendu : atlas de l'interface", move || {
+                textures::build_gui_atlas(pack, &overlay::font_bitmap())
+            }),
+        }
+    }
+}
+
+/// (v420) Un calcul lancé sur un fil, attendu la première fois qu'il sert (`get`).
+struct Joined<'scope, T> {
+    handle: std::sync::Mutex<Option<std::thread::ScopedJoinHandle<'scope, T>>>,
+    value: std::sync::OnceLock<T>,
+    started: std::time::Instant,
+    name: &'static str,
+}
+
+impl<'scope, T: Send + 'scope> Joined<'scope, T> {
+    fn spawn<'env>(
+        sc: &'scope std::thread::Scope<'scope, 'env>,
+        name: &'static str,
+        f: impl FnOnce() -> T + Send + 'scope,
+    ) -> Self {
+        let handle = std::thread::Builder::new()
+            .name(name.into())
+            .spawn_scoped(sc, f)
+            .expect("fil de préparation du rendu");
+        Self {
+            handle: std::sync::Mutex::new(Some(handle)),
+            value: std::sync::OnceLock::new(),
+            started: std::time::Instant::now(),
+            name,
+        }
+    }
+
+    /// Le résultat, en l'attendant s'il le faut (un fil qui a planté fait planter ici, comme
+    /// quand ce calcul était fait sur place).
+    fn get(&self) -> &T {
+        self.value.get_or_init(|| {
+            let h = self
+                .handle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .expect("calcul attendu une seule fois");
+            let waited = std::time::Instant::now();
+            let v = h.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+            log::info!(
+                "  préparation du rendu : {} prêt en {:.2} s (attendu {:.2} s)",
+                self.name.trim_start_matches("rendu : "),
+                self.started.elapsed().as_secs_f32(),
+                waited.elapsed().as_secs_f32()
+            );
+            v
+        })
+    }
+}
+
 impl Renderer {
     pub fn new(window: Arc<Window>, pack: &ResourcePack) -> Result<Self> {
-        pollster::block_on(Self::new_async(window, pack))
+        // (v420) Le travail du processeur (images du pack, icônes) commence tout de suite, sur
+        // deux fils, pendant que la carte se prépare (`Prep`).
+        std::thread::scope(|sc| {
+            let prep = Prep::spawn(sc, pack);
+            pollster::block_on(Self::new_async(window, pack, &prep))
+        })
     }
 
     /// Essaie chaque API graphique tour à tour : si les shaders ne compilent pas avec l'une
     /// (pilote, compilateur DirectX), on passe à la suivante au lieu de planter.
-    async fn new_async(window: Arc<Window>, pack: &ResourcePack) -> Result<Self> {
+    async fn new_async(window: Arc<Window>, pack: &ResourcePack, prep: &Prep<'_>) -> Result<Self> {
         let mut attempts = Vec::new();
         if cfg!(windows) && std::env::var_os("WGPU_BACKEND").is_none() {
             let base = wgpu::InstanceDescriptor::from_env_or_default();
+            // (v420) DirectX 12 avec DXC d'abord (`set_dxc`), sauf si `WGPU_DX12_COMPILER` dit
+            // autre chose ; s'il échoue (DLL refusée, carte sans DXIL, shaders refusés), avec
+            // FXC comme avant.
+            if let Some(dll) = DXC_DLL
+                .get()
+                .filter(|_| std::env::var_os("WGPU_DX12_COMPILER").is_none())
+            {
+                let dll = dll.to_string_lossy().into_owned();
+                let mut d = base.clone();
+                d.backends = wgpu::Backends::DX12;
+                // dxil.dll n'est plus nécessaire : depuis DXC 1.8.2505, dxcompiler.dll valide
+                // et signe lui-même le code (essayé le 29 novembre dans le cloud : tous les shaders
+                // du jeu compilés et signés).
+                d.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::DynamicDxc {
+                    dxc_path: dll.clone(),
+                    dxil_path: dll,
+                    max_shader_model: wgpu::DxcShaderModel::V6_5,
+                };
+                attempts.push(d);
+            }
             attempts.push(wgpu::InstanceDescriptor {
                 backends: wgpu::Backends::DX12,
                 ..base.clone()
@@ -1127,10 +1258,11 @@ impl Renderer {
         let mut last_err = anyhow::anyhow!("aucun GPU compatible trouvé");
         for desc in attempts {
             let backends = desc.backends;
-            match Self::try_backends(window.clone(), pack, desc).await {
+            let compiler = shader_compiler_name(&desc);
+            match Self::try_backends(window.clone(), pack, desc, prep).await {
                 Ok(r) => return Ok(r),
                 Err(e) => {
-                    log::error!("rendu impossible avec {backends:?} : {e:#}");
+                    log::error!("rendu impossible avec {backends:?} ({compiler}) : {e:#}");
                     last_err = e;
                 }
             }
@@ -1142,8 +1274,15 @@ impl Renderer {
         window: Arc<Window>,
         pack: &ResourcePack,
         desc: wgpu::InstanceDescriptor,
+        prep: &Prep<'_>,
     ) -> Result<Self> {
         let size = window.inner_size();
+        // (v420) Le temps de chaque étape de la préparation du rendu, pour gratter le lancement.
+        let setup = std::time::Instant::now();
+        // (v420) Les compilations du fil principal (ici, et plus tard en jeu) n'attendent pas de
+        // place derrière celles de tâche de fond (`shadercache::compile_slot`).
+        minelib_shadercache::set_urgent(true);
+        let compiler = shader_compiler_name(&desc);
         // Sous Windows : DirectX 12 d'abord (Reflex et Anti-Lag 2 passent par lui),
         // puis Vulkan / les autres API si le GPU ou le pilote refuse DX12.
         let attempts = [desc];
@@ -1211,13 +1350,36 @@ impl Renderer {
             }
         }
         let (surface, adapter, device, queue) = found.ok_or(last_err)?;
+        let info = adapter.get_info();
+        // (v420) Une carte intégrée sans DXIL n'est pas proposée avec DXC : la partie intégrée
+        // demandée (`prefer_integrated`) passe alors par FXC, comme avant.
+        if compiler == "DXC"
+            && PREFER_INTEGRATED.load(std::sync::atomic::Ordering::Relaxed)
+            && info.device_type != wgpu::DeviceType::IntegratedGpu
+        {
+            anyhow::bail!(
+                "partie graphique intégrée pas proposée avec DXC ({})",
+                info.name
+            );
+        }
         // Erreurs de création (shaders, pipelines) récupérées ici plutôt qu'un plantage.
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         device.push_error_scope(wgpu::ErrorFilter::Internal);
-        let info = adapter.get_info();
         let adapter_name = info.name.clone();
         let backend = format!("{:?}", info.backend);
-        log::info!("GPU : {adapter_name} ({backend})");
+        // (v420) Le compilateur des shaders (DirectX 12 : DXC ou FXC).
+        let shader_compiler = if info.backend == wgpu::Backend::Dx12 {
+            compiler
+        } else {
+            "naga"
+        };
+        log::info!(
+            "GPU : {adapter_name} ({backend}), shaders : {shader_compiler} ; carte prête en {:.2} s",
+            setup.elapsed().as_secs_f32()
+        );
+        // (v420) Les durées attendues des compilations (écran de chargement) : celles de ce
+        // compilateur.
+        compile_time::set_dxc(shader_compiler == "DXC");
 
         let caps = surface.get_capabilities(&adapter);
         let format = caps
@@ -1402,11 +1564,12 @@ impl Renderer {
             mipmap_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let block_tex = textures::load_block_textures(pack);
+        // (v420) Décodées sur un fil depuis `Renderer::new` (`Prep`).
+        let block_tex = prep.textures.get();
         let voxels = rt::Voxels::new(&device);
-        voxels.upload_palette(&queue, &block_tex);
-        let block_view = upload_block_texture(&device, &queue, &block_tex);
-        let layer_means = layer_means(&block_tex);
+        voxels.upload_palette(&queue, block_tex);
+        let block_view = upload_block_texture(&device, &queue, block_tex);
+        let layer_means = layer_means(block_tex);
         let refl = reflections::Reflections::new(&device, (1, 1));
         let mut dyn_gpu = lights::DynGpu::new(&device, &queue);
         dyn_gpu.bind_bake(&device, &voxels, &block_view, &block_sampler);
@@ -1480,6 +1643,10 @@ impl Renderer {
                 lights::without_dynlights(include_str!("shaders/world.wgsl")).into(),
             ),
         });
+        log::info!(
+            "  préparation du rendu : shader du monde prêt à {:.2} s",
+            setup.elapsed().as_secs_f32()
+        );
 
         // Reflets (raytracing à son propre rythme) : shader lourd, compilé sur un fil à part
         // sans retarder l'ouverture du jeu. Les pipelines du monde sans anticrénelage ne
@@ -1490,8 +1657,9 @@ impl Renderer {
                 let t0 = std::time::Instant::now();
                 let p = reflect_pipeline(&device, &layout, &shader);
                 log::info!(
-                    "shader des reflets compilé en {:.1} s (en tâche de fond)",
-                    t0.elapsed().as_secs_f32()
+                    "shader des reflets compilé en {:.1} s (en tâche de fond ; {})",
+                    t0.elapsed().as_secs_f32(),
+                    cache_note()
                 );
                 p
             })
@@ -1512,8 +1680,9 @@ impl Renderer {
                 let t0 = std::time::Instant::now();
                 let p = planar::Pipes::new(&device, &layout, &shader, format);
                 log::info!(
-                    "shaders des miroirs compilés en {:.1} s (en tâche de fond)",
-                    t0.elapsed().as_secs_f32()
+                    "shaders des miroirs compilés en {:.1} s (en tâche de fond ; {})",
+                    t0.elapsed().as_secs_f32(),
+                    cache_note()
                 );
                 p
             })
@@ -1534,50 +1703,155 @@ impl Renderer {
                 blend,
             )
         };
-        // (v203) Comme celui de l'anticrénelage : après les opaques, là où rien n'a été
-        // dessiné (voir `draw_opaque`).
-        let sky_pipeline = make(
-            "ciel",
-            "vs_sky",
-            "fs_sky",
-            wgpu::CompareFunction::GreaterEqual,
-            None,
-        );
-        let outline_pipeline = make(
-            "contour",
-            "vs_outline",
-            "fs_outline",
-            wgpu::CompareFunction::GreaterEqual,
-            Some(wgpu::BlendState::ALPHA_BLENDING),
-        );
-
-        let atlas = textures::build_gui_atlas(pack, &overlay::font_bitmap());
-        let overlay =
-            overlay::OverlayRenderer::new(&device, &queue, config.format, DEPTH_FORMAT, &atlas);
-
-        let viewmodel = viewmodel::ViewModel::new(&device, &bgl, config.format);
-        let underwater = underwater::Underwater::new(&device, config.format);
-        let entities = entity::Entities::new(&device, &bgl, config.format);
-        let screen = screen::Screen::new(&device, &bgl, config.format);
-        let smokes = smoke::Smokes::new(&device, &queue, &bgl, config.format);
         let scene_depth = bolts::SceneDepth::new(&device);
-        let bolts = bolts::Bolts::new(&device, &bgl, &scene_depth.layout, config.format);
-        let rain = rain::RainRenderer::new(&device, &bgl, &scene_depth.layout, config.format);
-        let decals = decals::Decals::new(&device, &bgl, &scene_depth.layout, config.format);
-        let flames = flames::Flames::new(
-            &device,
-            &bgl,
-            &scene_depth.layout,
-            (&sky.noise_view, &sky.noise_sampler),
-            config.format,
-        );
-        let blasts = blasts::Blasts::new(
-            &device,
-            &bgl,
-            &scene_depth.layout,
-            (&sky.noise_view, &sky.noise_sampler),
-            config.format,
-        );
+        // (v420) L'anticrénelage, toujours actif, et ses shaders lourds (ceux du monde) : lancés
+        // dès que le shader du monde existe (avant : à la fin de cette préparation, 25 s plus
+        // tard chez Viendax avec FXC). « Chargement des shaders dès que le jeu peut commencer à
+        // le faire sans risquer un crash » (29 novembre 2026, 23 h 18). Puis les pipelines de ce
+        // qui se dessine dès les menus et en jeu, chacun sur un fil, en même temps (DXC et FXC
+        // compilent un shader à la fois par fil) : la fenêtre s'ouvre plus tôt. Leurs erreurs
+        // vont dans les portées d'erreurs ouvertes plus haut, comme avant ; un fil qui plante
+        // fait planter ici, comme avant. (Pile de 64 Mo pour chaque fil : `RUST_MIN_STACK`,
+        // posé par le jeu au lancement.)
+        let timed = |name: &str, t: std::time::Instant| {
+            let ms = t.elapsed().as_secs_f32() * 1000.0;
+            if ms >= 50.0 {
+                log::info!("  préparation du rendu : {name} : {ms:.0} ms");
+            }
+        };
+        let (
+            taa,
+            (sky_pipeline, outline_pipeline),
+            overlay,
+            viewmodel,
+            underwater,
+            entities,
+            screen,
+            smokes,
+            bolts,
+            rain,
+            decals,
+            flames,
+            blasts,
+        ) = std::thread::scope(|sc| {
+            macro_rules! par {
+                ($name:expr, $e:expr) => {
+                    std::thread::Builder::new()
+                        .name(format!("rendu : {}", $name))
+                        .spawn_scoped(sc, || {
+                            // Ce qu'il faut pour ouvrir la fenêtre : sans attendre de place.
+                            minelib_shadercache::set_urgent(true);
+                            let t = std::time::Instant::now();
+                            let out = $e;
+                            timed($name, t);
+                            out
+                        })
+                        .expect("fil de préparation du rendu")
+                };
+            }
+            let taa = par!(
+                "anticrénelage",
+                taa::Taa::new(&device, &layout, &shader, config.format)
+            );
+            // (v203) Ciel : comme celui de l'anticrénelage, après les opaques, là où rien n'a
+            // été dessiné (voir `draw_opaque`).
+            let sky_outline = par!("ciel et contour", {
+                (
+                    make(
+                        "ciel",
+                        "vs_sky",
+                        "fs_sky",
+                        wgpu::CompareFunction::GreaterEqual,
+                        None,
+                    ),
+                    make(
+                        "contour",
+                        "vs_outline",
+                        "fs_outline",
+                        wgpu::CompareFunction::GreaterEqual,
+                        Some(wgpu::BlendState::ALPHA_BLENDING),
+                    ),
+                )
+            });
+            // L'atlas de l'interface : décodé sur un fil depuis `Renderer::new` (`Prep`).
+            let overlay = par!(
+                "interface",
+                overlay::OverlayRenderer::new(
+                    &device,
+                    &queue,
+                    config.format,
+                    DEPTH_FORMAT,
+                    prep.atlas.get(),
+                )
+            );
+            let viewmodel = par!(
+                "main",
+                viewmodel::ViewModel::new(&device, &bgl, config.format)
+            );
+            let underwater = par!(
+                "sous l'eau",
+                underwater::Underwater::new(&device, config.format)
+            );
+            let entities = par!(
+                "entités",
+                entity::Entities::new(&device, &bgl, config.format)
+            );
+            let screen = par!("écrans", screen::Screen::new(&device, &bgl, config.format));
+            let smokes = par!(
+                "fumées",
+                smoke::Smokes::new(&device, &queue, &bgl, config.format)
+            );
+            let bolts = par!(
+                "éclairs",
+                bolts::Bolts::new(&device, &bgl, &scene_depth.layout, config.format)
+            );
+            let rain = par!(
+                "pluie",
+                rain::RainRenderer::new(&device, &bgl, &scene_depth.layout, config.format)
+            );
+            let decals = par!(
+                "traces",
+                decals::Decals::new(&device, &bgl, &scene_depth.layout, config.format)
+            );
+            let flames = par!(
+                "flammes",
+                flames::Flames::new(
+                    &device,
+                    &bgl,
+                    &scene_depth.layout,
+                    (&sky.noise_view, &sky.noise_sampler),
+                    config.format,
+                )
+            );
+            let blasts = par!(
+                "explosions",
+                blasts::Blasts::new(
+                    &device,
+                    &bgl,
+                    &scene_depth.layout,
+                    (&sky.noise_view, &sky.noise_sampler),
+                    config.format,
+                )
+            );
+            fn done<T>(h: std::thread::ScopedJoinHandle<'_, T>) -> T {
+                h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
+            }
+            (
+                done(taa),
+                done(sky_outline),
+                done(overlay),
+                done(viewmodel),
+                done(underwater),
+                done(entities),
+                done(screen),
+                done(smokes),
+                done(bolts),
+                done(rain),
+                done(decals),
+                done(flames),
+                done(blasts),
+            )
+        });
         let indirect = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("dessins indirects"),
             size: 20 * 4096,
@@ -1601,7 +1875,7 @@ impl Renderer {
             "mesure du temps GPU : {}",
             if gpu_timer.is_some() { "oui" } else { "non" }
         );
-        let mut r = Self {
+        let r = Self {
             gpu_timer,
             cull_order: Vec::new(),
             cull_cmds: Vec::new(),
@@ -1627,7 +1901,8 @@ impl Renderer {
             done: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             queue_depth: gpu_queue_depth(),
             capture: capture::Capture::default(),
-            taa: None,
+            // (v420) Créé plus haut, dès le shader du monde (toujours actif).
+            taa: Some(taa),
             world_layout: layout,
             world_shader: shader,
             overlay,
@@ -1698,14 +1973,26 @@ impl Renderer {
             extra_triangles: 0,
             adapter_name,
             device_type: info.device_type,
+            shader_compiler,
         };
-        // L'anticrénelage est toujours actif : ses pipelines sont créés ici, sous contrôle.
-        r.set_antialiasing(true);
+        // L'anticrénelage est toujours actif : ses pipelines sont créés plus haut, sous
+        // contrôle (v420 : dès le shader du monde).
         let internal = r.device.pop_error_scope().await;
         let validation = r.device.pop_error_scope().await;
         if let Some(e) = internal.or(validation) {
-            anyhow::bail!("{} : {e}", r.backend);
+            // (v420) Les compilations en tâche de fond de cet essai (shaders lourds) peuvent
+            // encore finir sur ce device abandonné : leurs erreurs au journal, sans faire
+            // planter leur fil (le gestionnaire par défaut de wgpu panique).
+            r.device.on_uncaptured_error(Box::new(|e| {
+                log::warn!("essai de rendu abandonné : {e}");
+            }));
+            anyhow::bail!("{} ({shader_compiler}) : {e}", r.backend);
         }
+        log::info!(
+            "rendu préparé en {:.2} s (shaders : {shader_compiler} ; {})",
+            setup.elapsed().as_secs_f32(),
+            cache_note()
+        );
         Ok(r)
     }
 
@@ -2258,8 +2545,9 @@ impl Renderer {
                 return Err(e.to_string());
             }
             log::info!(
-                "shaders des lumières compilés en {:.1} s (en tâche de fond)",
-                t0.elapsed().as_secs_f32()
+                "shaders des lumières compilés en {:.1} s (en tâche de fond ; {})",
+                t0.elapsed().as_secs_f32(),
+                cache_note()
             );
             // (v295) Pour la barre de l'écran de chargement des prochains lancements.
             compile_time::record(compile_time::LIGHTS, t0.elapsed().as_secs_f32());
@@ -2297,8 +2585,9 @@ impl Renderer {
                 return Err(e.to_string());
             }
             log::info!(
-                "miroirs éclairés par les lumières compilés en {:.1} s (en tâche de fond)",
-                t0.elapsed().as_secs_f32()
+                "miroirs éclairés par les lumières compilés en {:.1} s (en tâche de fond ; {})",
+                t0.elapsed().as_secs_f32(),
+                cache_note()
             );
             Ok(pipeline)
         })
@@ -2617,6 +2906,26 @@ impl Renderer {
             Some(t) => t.heavy.try_get().is_some(),
             None => true,
         }
+    }
+
+    /// (v420) Les shaders lancés au démarrage sont-ils tous prêts : ceux du monde, des reflets,
+    /// des miroirs, et ceux des lumières s'ils sont lancés ? Pour le journal du lancement, et
+    /// pour que le jeu sache que DXC a fini ses compilations du démarrage (`minelib::dxc`).
+    pub fn startup_shaders_ready(&self) -> bool {
+        self.world_ready()
+            && self.reflect_pipeline.try_get().is_some()
+            && self.planar_pipes.try_get().is_some()
+            && self.water_mirror_pipe.try_get().is_some()
+            && self.lit.as_ref().is_none_or(|l| l.try_get().is_some())
+            && self
+                .planar_lit
+                .as_ref()
+                .is_none_or(|l| l.try_get().is_some())
+    }
+
+    /// (v420) Le cache des shaders depuis le lancement, pour le journal du jeu.
+    pub fn shader_cache_note(&self) -> String {
+        cache_note()
     }
 
     /// Attend la fin de la compilation des shaders lourds (essais, captures).

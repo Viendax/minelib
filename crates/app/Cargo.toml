@@ -31,6 +31,9 @@ rand = "0.8"
 minelib-relay = { path = "../relay" }
 # QR code de la double authentification (MIT / Apache-2.0).
 qrcode = { version = "0.14", default-features = false }
+# (v420) dxcompiler.dll (DXC), compressé dans le jeu (zstd) : décompressé au premier lancement
+# (MIT, déjà pris par le lanceur).
+ruzstd = "0.9"
 
 # Fenêtre « Ouvrir » de Windows pour choisir un skin (MIT).
 [target.'cfg(windows)'.dependencies]

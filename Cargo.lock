@@ -3111,6 +3111,7 @@ dependencies = [
  "rand 0.8.8",
  "rfd",
  "rodio",
+ "ruzstd",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3246,10 +3247,19 @@ dependencies = [
  "glam",
  "log",
  "minelib-assets",
+ "minelib-shadercache",
  "minelib-world",
  "pollster",
  "wgpu",
  "winit",
+]
+
+[[package]]
+name = "minelib-shadercache"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "log",
 ]
 
 [[package]]
@@ -6648,8 +6658,6 @@ dependencies = [
 [[package]]
 name = "wgpu-hal"
 version = "25.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f968767fe4d3d33747bbd1473ccd55bf0f6451f55d733b5597e67b5deab4ad17"
 dependencies = [
  "android_system_properties",
  "arrayvec",
@@ -6673,6 +6681,7 @@ dependencies = [
  "libloading",
  "log",
  "metal",
+ "minelib-shadercache",
  "naga",
  "ndk-sys 0.5.0+25.2.9519653",
  "objc",

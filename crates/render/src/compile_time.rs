@@ -10,6 +10,7 @@
 //! « shaders du monde (TAA) compilés en 66.2 s »).
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 /// Fichier des durées (dossier des données du jeu).
@@ -25,8 +26,32 @@ const KEEP: usize = 5;
 /// lumières le 24 novembre).
 pub const DEFAULT_S: f32 = 60.0;
 
+/// (v420) Sans mesure d'un lancement précédent, avec DXC : ses compilations prennent quelques
+/// secondes (22 s pour tous les shaders du jeu sur un seul cœur, dans le cloud), et presque rien
+/// une fois leur code gardé sur le disque (`minelib_shadercache`).
+pub const DEFAULT_DXC_S: f32 = 8.0;
+
 /// Une écriture à la fois (les deux compilations finissent sur des fils à part).
 static WRITING: Mutex<()> = Mutex::new(());
+
+/// (v420) Le rendu compile-t-il avec DXC (`Renderer::new`) ? Chaque compilateur garde ses
+/// durées (« monde dxc = … » à côté de « monde = … ») : une minute avec FXC chez Viendax,
+/// quelques secondes avec DXC.
+static DXC: AtomicBool = AtomicBool::new(false);
+
+/// (v420) Voir `DXC`.
+pub(crate) fn set_dxc(on: bool) {
+    DXC.store(on, Ordering::Relaxed);
+}
+
+/// (v420) Le nom des durées de `name` pour le compilateur du rendu (voir `DXC`).
+fn keyed(name: &str) -> String {
+    if DXC.load(Ordering::Relaxed) {
+        format!("{name} dxc")
+    } else {
+        name.to_string()
+    }
+}
 
 /// Durées gardées pour `name` dans le texte du fichier (lignes « nom = 66.2 67.5 … »).
 fn durations(text: &str, name: &str) -> Vec<f32> {
@@ -40,11 +65,15 @@ fn durations(text: &str, name: &str) -> Vec<f32> {
 }
 
 /// Durée attendue d'après le texte du fichier : moyenne des dernières mesures de `name`,
-/// sinon `DEFAULT_S`.
+/// sinon `DEFAULT_S` (`DEFAULT_DXC_S` pour celles de DXC).
 fn expected_in(text: &str, name: &str) -> f32 {
     let d = durations(text, name);
     if d.is_empty() {
-        DEFAULT_S
+        if name.ends_with(" dxc") {
+            DEFAULT_DXC_S
+        } else {
+            DEFAULT_S
+        }
     } else {
         d.iter().sum::<f32>() / d.len() as f32
     }
@@ -71,9 +100,10 @@ pub fn expected_at(dir: &Path, name: &str) -> f32 {
     expected_in(&std::fs::read_to_string(dir.join(FILE)).unwrap_or_default(), name)
 }
 
-/// Durée attendue (s) de la compilation `name` (dossier des données du jeu).
+/// Durée attendue (s) de la compilation `name` (dossier des données du jeu ; celles du
+/// compilateur du rendu, voir `DXC`).
 pub fn expected(name: &str) -> f32 {
-    expected_at(&minelib_assets::data_dir(), name)
+    expected_at(&minelib_assets::data_dir(), &keyed(name))
 }
 
 /// Garde la durée d'une compilation qui vient de finir, dans le dossier `dir`.
@@ -95,7 +125,7 @@ pub fn record(name: &str, secs: f32) {
     if cfg!(test) {
         return;
     }
-    record_at(&minelib_assets::data_dir(), name, secs);
+    record_at(&minelib_assets::data_dir(), &keyed(name), secs);
 }
 
 /// (v413) Part déjà faite (0 à 0,99), estimée, d'une compilation lancée il y a `elapsed` s et
@@ -146,6 +176,21 @@ mod tests {
         // Un fichier abîmé ne gêne pas.
         std::fs::write(dir.join(FILE), "monde = abc -3 70\nn'importe quoi\n").unwrap();
         assert_eq!(expected_at(&dir, WORLD), 70.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (v420) Les durées de DXC sont gardées à part de celles de FXC (une minute contre
+    /// quelques secondes) ; sans mesure, la valeur par défaut de DXC.
+    #[test]
+    fn dxc_durations_are_kept_apart_from_fxc() {
+        let dir = std::env::temp_dir().join(format!("minelib_durees_dxc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        record_at(&dir, WORLD, 68.0);
+        record_at(&dir, &format!("{WORLD} dxc"), 2.5);
+        assert_eq!(expected_at(&dir, WORLD), 68.0);
+        assert_eq!(expected_at(&dir, &format!("{WORLD} dxc")), 2.5);
+        assert_eq!(expected_at(&dir, &format!("{LIGHTS} dxc")), DEFAULT_DXC_S);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

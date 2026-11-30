@@ -1,9 +1,10 @@
 [workspace]
 resolver = "2"
-members = ["crates/platform", "crates/render", "crates/world", "crates/assets", "crates/net", "crates/relay", "crates/p2p", "crates/app", "crates/launcher"]
+members = ["crates/platform", "crates/render", "crates/world", "crates/assets", "crates/net", "crates/relay", "crates/p2p", "crates/app", "crates/launcher", "crates/shadercache"]
 # Navigateur des écrans vidéo (Chromium/CEF, ≈ 300 Mo) : programme à part, hors des builds
-# et de la CI du jeu.
-exclude = ["crates/browser"]
+# et de la CI du jeu. (v420) wgpu-hal retouché (vendor/wgpu-hal) : une dépendance, pas un
+# membre.
+exclude = ["crates/browser", "vendor/wgpu-hal"]
 
 [workspace.package]
 version = "0.1.0"
@@ -29,3 +30,9 @@ opt-level = 2 # dépendances optimisées même en debug (génération/maillage p
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# (v420) wgpu-hal 25.0.2 avec un cache disque des shaders compilés pour DirectX 12, d'un
+# lancement à l'autre (crates/shadercache), et DXC sur plusieurs fils : voir
+# vendor/wgpu-hal/MINELIB.md.
+[patch.crates-io]
+wgpu-hal = { path = "vendor/wgpu-hal" }

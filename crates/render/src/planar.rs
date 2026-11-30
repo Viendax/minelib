@@ -695,29 +695,45 @@ impl Pipes {
                 blend,
             )
         };
-        Self {
-            block: mk(
-                "miroir : blocs",
-                "fs_block_mirror",
-                Some(wgpu::Face::Back),
-                true,
-                None,
-            ),
-            reflective: mk(
-                "miroir : blocs qui reflètent",
-                "fs_block_mirror_reflect",
-                Some(wgpu::Face::Back),
-                true,
-                None,
-            ),
-            translucent: mk(
-                "miroir : translucides",
-                "fs_block_translucent_mirror",
-                None,
-                false,
-                Some(wgpu::BlendState::ALPHA_BLENDING),
-            ),
-        }
+        // (v420) Les trois en même temps, chacun sur un fil (84 s à la suite chez Viendax avec
+        // FXC) ; un fil qui plante fait planter ici, comme avant.
+        std::thread::scope(|sc| {
+            let block = sc.spawn(|| {
+                mk(
+                    "miroir : blocs",
+                    "fs_block_mirror",
+                    Some(wgpu::Face::Back),
+                    true,
+                    None,
+                )
+            });
+            let reflective = sc.spawn(|| {
+                mk(
+                    "miroir : blocs qui reflètent",
+                    "fs_block_mirror_reflect",
+                    Some(wgpu::Face::Back),
+                    true,
+                    None,
+                )
+            });
+            let translucent = sc.spawn(|| {
+                mk(
+                    "miroir : translucides",
+                    "fs_block_translucent_mirror",
+                    None,
+                    false,
+                    Some(wgpu::BlendState::ALPHA_BLENDING),
+                )
+            });
+            let done = |h: std::thread::ScopedJoinHandle<'_, wgpu::RenderPipeline>| {
+                h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
+            };
+            Self {
+                block: done(block),
+                reflective: done(reflective),
+                translucent: done(translucent),
+            }
+        })
     }
 }
 

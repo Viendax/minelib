@@ -93,6 +93,7 @@ mod cs;
 mod daytime;
 mod debug;
 mod drops;
+mod dxc;
 mod edge;
 mod equip;
 mod filtres;
@@ -614,6 +615,8 @@ struct BootTimes {
     /// Connexion automatique au compte finie (connecté, code demandé, refusée, ou pas de
     /// compte gardé).
     account: Option<f32>,
+    /// (v420) Tous les shaders lancés au démarrage prêts (`Renderer::startup_shaders_ready`).
+    shaders: Option<f32>,
 }
 
 /// Ce que le jeu écrit pour le lanceur quand sa fenêtre apparaît (`MINELIB_READY_FILE`) :
@@ -716,6 +719,7 @@ impl Game {
         );
         // (v231) Invisible pour ses amis : redit au relais à chaque connexion.
         accounts.invisible = options.invisible;
+        log::info!("démarrage : jeu préparé à {:.2} s", boot_s());
         Ok(Self {
             accounts,
             after_login: Screen::Title,
@@ -6315,7 +6319,18 @@ impl GameLoop for Game {
         // (v228) La carte choisie dans les paramètres graphiques.
         minelib_render::prefer_integrated(self.options.igpu);
         self.igpu_at_start = self.options.igpu;
-        match Renderer::new(window, &pack) {
+        log::info!("démarrage : fenêtre créée à {:.2} s", boot_s());
+        // (v420) DXC, prêt sur le disque depuis le début du jeu (`dxc::start`) : essayé d'abord
+        // (FXC sinon) ; le témoin de ses compilations du démarrage est posé (`dxc::compiling`).
+        if let Some(dll) = dxc::ready() {
+            minelib_render::set_dxc(dll);
+            dxc::compiling();
+        }
+        let renderer = Renderer::new(window, &pack);
+        if !renderer.as_ref().is_ok_and(|r| r.shader_compiler == "DXC") {
+            dxc::finished();
+        }
+        match renderer {
             Ok(mut r) => {
                 r.set_low_latency(self.options.low_latency);
                 r.set_raytracing(self.options.raytracing);
@@ -6426,6 +6441,20 @@ impl GameLoop for Game {
         // (v409) Moment où la connexion automatique au compte s'est finie.
         if self.boot.account.is_none() && self.accounts.auto_settled() {
             self.boot.account = Some(boot_s());
+        }
+        // (v420) Moment où tous les shaders lancés au démarrage sont prêts (au journal, pour
+        // mesurer le lancement) : DXC a fini ses compilations du démarrage (`dxc::finished`).
+        if self.boot.shaders.is_none() {
+            if let Some(r) = self.renderer.as_ref().filter(|r| r.startup_shaders_ready()) {
+                let t = boot_s();
+                self.boot.shaders = Some(t);
+                log::info!(
+                    "shaders du démarrage prêts à {t:.2} s depuis le début du processus (shaders : {} ; {})",
+                    r.shader_compiler,
+                    r.shader_cache_note()
+                );
+                dxc::finished();
+            }
         }
         // (v355) Fenêtre en arrière-plan : ses bruitages se taisent (réglage, oui par défaut).
         crate::audio::set_background(!input.focused());
@@ -7262,6 +7291,13 @@ pub static AmdPowerXpressRequestHighPerformance: u32 = 1;
 fn main() -> anyhow::Result<()> {
     // (v409) Début du processus : les durées du démarrage en partent.
     let _ = boot_s();
+    // (v420) Pile de 64 Mo (réservés, pris seulement s'ils servent) pour chaque fil du jeu,
+    // comme celle du fil principal (`crates/app/build.rs`) : les fils qui compilent les shaders
+    // (DXC, FXC) n'en manquent jamais, même sur les plus gros (« sans risquer un crash »). Avant
+    // le premier fil lancé (la valeur est lue une fois).
+    if std::env::var_os("RUST_MIN_STACK").is_none() {
+        std::env::set_var("RUST_MIN_STACK", (64usize << 20).to_string());
+    }
     // (v261) Le navigateur des écrans (Edge), lancé par le jeu : rien d'autre du jeu.
     {
         let mut args = std::env::args();
@@ -7363,13 +7399,20 @@ fn main() -> anyhow::Result<()> {
             let _ = std::fs::write(&crash_path, &msg);
         }));
     }
+    // (v420) DXC et le cache des shaders, préparés sur un fil pendant que le jeu se prépare
+    // (`dxc`) : prêts quand le rendu est créé.
+    dxc::start();
     // Thread du jeu et du rendu : priorité haute, il passe avant les tâches de fond.
     minelib_platform::raise_thread_priority();
     // Plantage hors Rust (pilote…) : rapport ajouté au journal.
     minelib_platform::install_native_crash_handler(log_path.clone());
     let result = Game::new().and_then(|g| minelib_platform::run("Minelib", g));
     match &result {
-        Ok(()) => log::info!("fermeture normale"),
+        Ok(()) => {
+            // (v420) Fermé normalement : les compilations de DXC n'ont rien fait planter.
+            dxc::finished();
+            log::info!("fermeture normale")
+        }
         Err(e) => {
             log::error!("erreur fatale : {e:?}");
             let _ = std::fs::write(&crash_path, format!("erreur fatale : {e:?}\n"));
@@ -7431,6 +7474,7 @@ mod boot_tests {
         let boot = BootTimes {
             renderer: Some(1.234),
             account: Some(4.5),
+            shaders: None,
         };
         let text = ready_text(&boot, 4.61, 3, true);
         assert_eq!(

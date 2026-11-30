@@ -487,8 +487,9 @@ impl Taa {
                 let t0 = std::time::Instant::now();
                 let out = build_heavy(&device, &layout, &shader);
                 log::info!(
-                    "shaders du monde (TAA) compilés en {:.1} s (en tâche de fond)",
-                    t0.elapsed().as_secs_f32()
+                    "shaders du monde (TAA) compilés en {:.1} s (en tâche de fond ; {})",
+                    t0.elapsed().as_secs_f32(),
+                    crate::cache_note()
                 );
                 // (v295) Pour la barre de l'écran de chargement des prochains lancements.
                 crate::compile_time::record(
