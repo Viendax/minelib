@@ -18,7 +18,10 @@
   descendent d'un rang (vues comprises) ; × la retire. Partir sur un autre site met celle en
   cours en pause : un clic sur elle la reprend là où elle en était. (v300) Un clic sur celle
   en cours la met en pause, un autre la reprend. (v302) Finie, un clic la relance ; × sur
-  celle en cours (s'il y a une suivante) la retire et lance la suivante.
+  celle en cours (s'il y a une suivante) la retire et lance la suivante. (v441) Le × de celle
+  en cours est toujours là (« je dois pouvoir supprimer la vidéo en cours de lecture quoi
+  qu'il arrive ») : sans suivante, plus rien en cours, et la playlist ne montre plus que les
+  vues (le rang de celle en cours vaut alors la longueur de la playlist).
 
   Le jeu lui dit tout par `__mlb.etat({f, c, p, e, i, h, r, l})` : la playlist (numéros), le
   rang de celle en cours, si elle est en pause, (v302) finie, si la page de l'écran la montre, les pages où
@@ -73,8 +76,6 @@ h2{font-size:18px;margin:4px 4px 12px;flex:none}
   color:#f1f1f1;font-size:11px;cursor:pointer;padding:0}
 .v .fl button:disabled{opacity:.25;cursor:default}
 .v .x{flex:none;height:26px;border-radius:50%;font-size:16px}
-.v.cours .x{visibility:hidden}
-.v.cours.saute .x{visibility:visible}
 #vide,#solo{color:#aaa;font-size:14px;line-height:1.4;margin:4px}
 </style>
 </head>
@@ -128,8 +129,7 @@ const montre=()=>{const l=$('liste');const haut=l.scrollTop;l.textContent='';
   liste.forEach((v,i)=>{info(v);const o=infos[v]||{titre:'',image:''};
     const d=document.createElement('div');
     const rep=i===cour;
-    d.className='v'+(i<cour?' lu':i===cour?' cours':'')+(i===cour&&(pause||finie)?' pause':'')+(rep?' reprendre':'')
-      +(i===cour&&cour<liste.length-1?' saute':'');
+    d.className='v'+(i<cour?' lu':i===cour?' cours':'')+(i===cour&&(pause||finie)?' pause':'')+(rep?' reprendre':'');
     const im=document.createElement('div');im.className='im';
     const img=document.createElement(o.image?'img':'div');img.className='img';
     if(o.image){img.src=o.image;img.alt='';}im.append(img);
@@ -145,7 +145,8 @@ const montre=()=>{const l=$('liste');const haut=l.scrollTop;l.textContent='';
     const h=bouton('','▲','Monter',()=>ordre({monte:i,v:v}));h.disabled=i===0;
     const b=bouton('','▼','Descendre',()=>ordre({descend:i,v:v}));b.disabled=i===liste.length-1;
     fl.append(h,b);
-    const x=bouton('x','×',i===cour?'Retirer et passer à la suivante':'Retirer',()=>ordre({retire:i,v:v}));
+    const x=bouton('x','×',i!==cour?'Retirer':i<liste.length-1?'Retirer et passer à la suivante'
+      :'Retirer et arrêter la vidéo',()=>ordre({retire:i,v:v}));
     d.append(im,t,fl,x);
     if(i!==cour)d.addEventListener('click',()=>ordre({joue:i,v:v}));
     else d.addEventListener('click',()=>ordre({bascule:i,v:v}));
@@ -154,18 +155,19 @@ const montre=()=>{const l=$('liste');const haut=l.scrollTop;l.textContent='';
   vide.textContent='Rien à suivre. Cherche une vidéo et clique dessus : elle se mettra ici.';
   vide.hidden=cour>=0&&cour<liste.length-1;l.append(vide);
   // De quoi mettre celle en cours en haut, les vues au-dessus (on remonte pour les voir).
+  // (v441) Plus rien en cours après les vues : « Rien à suivre » à sa place.
   const fin=document.createElement('div');l.append(fin);
-  const c=l.querySelector('.v.cours');
+  const c=l.querySelector('.v.cours')||(cour>=liste.length&&liste.length?vide:null);
   if(c)fin.style.height=Math.max(0,l.clientHeight-(fin.offsetTop-c.offsetTop))+'px';
   if(recale){l.scrollTop=c?c.offsetTop:0;recale=false;}else l.scrollTop=haut;};
 montre();
 window.__mlb={
   etat:e=>{if(!e||typeof e!=='object')return;
     const f=Array.isArray(e.f)?e.f.slice(0,61).map(v=>ok(v)?v:''):[];
-    const c=Number.isInteger(e.c)&&e.c>=0&&e.c<f.length?e.c:-1;
+    const c=Number.isInteger(e.c)&&e.c>=0&&e.c<=f.length?e.c:-1;
     const p=e.p===true,a=e.i!==false,fe=e.e===true;
     const cle=c+'|'+p+'|'+a+'|'+fe+'|'+f.join(',');
-    if(cle!==vu){vu=cle;liste=f;cour=c;pause=p;ici=a;finie=fe;const id=c>=0?f[c]:null;
+    if(cle!==vu){vu=cle;liste=f;cour=c;pause=p;ici=a;finie=fe;const id=c>=0&&c<f.length?f[c]:c>=0&&f.length?'':null;
       if(id!==courId){courId=id;recale=true;}montre();}
     const h=e.h|0;
     $('retour').disabled=!(h&1);

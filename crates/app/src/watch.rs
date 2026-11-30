@@ -44,6 +44,10 @@
 //!   la pub dure encore les rejoint au même moment de la vidéo quand elle finit (il saute ce
 //!   qu'il a manqué). Son temps partagé reprend lui aussi au bout de ce temps, et il dit aux
 //!   autres que sa pub ne les retient plus : tous restent d'accord sur le temps de la vidéo.
+//! - **(v441) La vidéo en cours se retire toujours de la playlist** (demande de Viendax,
+//!   « quoi qu'il arrive ») : sans suivante, plus rien en cours sur l'écran, pour tous (un
+//!   numéro vide, [`Video::arretee`]) ; les vues restent, et chaque page qui montrait une
+//!   vidéo revient à l'accueil. Un jeu d'avant refuse ce numéro vide et l'ignore.
 
 use std::collections::{HashMap, HashSet};
 
@@ -115,7 +119,9 @@ const MAX_T: f32 = 360_000.0;
 /// Vidéo partagée d'un écran.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Video {
-    /// Numéro de la vidéo YouTube (11 caractères).
+    /// Numéro de la vidéo YouTube (11 caractères). (v441) Vide : plus rien en cours sur
+    /// l'écran (la vidéo en cours retirée de la playlist sans suivante, voir
+    /// [`Video::arretee`]) ; la playlist n'a plus que les vues.
     pub id: String,
     /// Temps de la vidéo (secondes) quand le message part.
     pub t: f32,
@@ -138,8 +144,19 @@ impl Video {
         (self.seq, self.by.as_str()) > (o.seq, o.by.as_str())
     }
 
+    /// (v441) Plus rien en cours sur l'écran : « je dois pouvoir supprimer la vidéo en cours
+    /// de lecture quoi qu'il arrive par la playlist » (Viendax, 30 novembre, 20 h 01). Le ×
+    /// de la vidéo en cours la retire même sans suivante : l'écran garde ses vues, sans file,
+    /// et chaque page qui montrait une vidéo revient à l'accueil (voir `Party::update`).
+    /// Partagé comme une vidéo (même rang `seq`, puis `by`) : un geste plus récent (une vidéo
+    /// lancée) l'emporte, et un jeu d'avant le refuse (`valid_id` d'un numéro vide) et
+    /// l'ignore ; `MAGIC` ne change pas.
+    pub fn arretee(&self) -> bool {
+        self.id.is_empty()
+    }
+
     fn valid(&self) -> bool {
-        valid_id(&self.id)
+        (valid_id(&self.id) || (self.arretee() && self.queue.is_empty()))
             && self.t.is_finite()
             && (0.0..=MAX_T).contains(&self.t)
             && self.seq < SEQ_MAX
@@ -150,11 +167,23 @@ impl Video {
     }
 
     /// (v291) La playlist entière (vues, en cours, à suivre) et le rang de celle en cours.
+    /// (v441) Plus rien en cours : les vues seules, et un rang juste après elles (hors de la
+    /// liste, aucune n'y est).
     fn liste(&self) -> (Vec<String>, usize) {
         let mut l = self.lus.clone();
-        l.push(self.id.clone());
+        if !self.arretee() {
+            l.push(self.id.clone());
+        }
         l.extend(self.queue.iter().cloned());
         (l, self.lus.len())
+    }
+
+    /// (v441) Plus rien en cours : la playlist `l` (montée, descendue, une vue retirée)
+    /// redevient les vues.
+    fn set_vues(&mut self, l: Vec<String>) {
+        self.lus = l;
+        self.queue.clear();
+        self.rogne();
     }
 
     /// (v291) Remet la playlist `l`, la vidéo en cours au rang `pos` (les vues avant, les
@@ -339,6 +368,10 @@ struct Track {
     auto_ignoree: Option<String>,
     /// (v355) …et à mettre en pause dans la page, dès qu'elle y joue (pas pendant une pub).
     auto_pause: bool,
+    /// (v441) Plus rien en cours sur l'écran : la vidéo que montrait la page, envoyée à
+    /// l'accueil. Le temps qu'elle la quitte, ce qu'elle en dit n'en refait pas la vidéo de
+    /// l'écran (oublié dès qu'elle montre autre chose).
+    retiree: Option<String>,
 }
 
 /// (v354) Un nouveau venu redevient un joueur comme les autres après tant de secondes de
@@ -373,6 +406,7 @@ impl Track {
             en_phase: 0.0,
             auto_ignoree: None,
             auto_pause: false,
+            retiree: None,
         }
     }
 
@@ -643,6 +677,11 @@ impl Party {
                 t.duree = page.d.min(MAX_T);
                 t.duree_de.clone_from(&t.video.id);
             }
+            // (v441) La page a quitté la vidéo retirée (elle est à l'accueil, ou ailleurs) :
+            // plus rien à ignorer.
+            if t.retiree.is_some() && page.video != t.retiree {
+                t.retiree = None;
+            }
         }
         // (v253) La vidéo partagée est finie ici : la suivante de la file, pour tous.
         if page.ended
@@ -721,8 +760,13 @@ impl Party {
             if let Some(t) = self.tracks.get_mut(&id) {
                 let ailleurs = page.video.as_ref().is_some_and(|v| *v != t.video.id);
                 // (v355) Pas la lecture automatique du site (mise en pause plus haut) : rouverte,
-                // la vidéo finie repartait de sa fin, et le site relançait la suivante.
-                if ailleurs && t.applied_video.is_some() && t.auto_ignoree != page.video {
+                // la vidéo finie repartait de sa fin, et le site relançait la suivante. (v441) Ni
+                // la vidéo retirée, que la page quitte déjà pour l'accueil.
+                if ailleurs
+                    && t.applied_video.is_some()
+                    && t.auto_ignoree != page.video
+                    && t.retiree != page.video
+                {
                     log::info!(
                         "regarder ensemble : écran {id}, page partie sur une autre vidéo sans droit : {} rouverte",
                         t.video.id
@@ -760,7 +804,12 @@ impl Party {
         };
         if Some(&v) != shared.as_ref() {
             // (v354) La vidéo que la page a lancée toute seule après la fin, et qu'on ignore.
-            if self.tracks.get(&id).is_some_and(|t| t.auto_ignoree.as_ref() == Some(&v)) {
+            // (v441) Ou la vidéo retirée, que la page montre encore le temps d'aller à l'accueil.
+            if self
+                .tracks
+                .get(&id)
+                .is_some_and(|t| t.auto_ignoree.as_ref() == Some(&v) || t.retiree.as_ref() == Some(&v))
+            {
                 return;
             }
             // Une autre vidéo ouverte sur cette page (clic, vidéo suivante, `/yt`). (v300) Aussi
@@ -818,8 +867,8 @@ impl Party {
         let avant = self.tracks.get(&id).map(|t| &t.video);
         let mut lus = avant.map(|v| v.lus.clone()).unwrap_or_default();
         // (v302) Glisser d'un Short à l'autre ne remplit pas la playlist de Shorts vus : seul
-        // le dernier reste (celui en cours).
-        if let Some(v) = avant.filter(|v| v.id != video && !(v.short && short)) {
+        // le dernier reste (celui en cours). (v441) Plus rien en cours : rien n'y passe.
+        if let Some(v) = avant.filter(|v| v.id != video && !v.arretee() && !(v.short && short)) {
             lus.push(v.id.clone());
         }
         let mut video = Video {
@@ -932,7 +981,8 @@ impl Party {
     ///   tous ; celles d'avant comptent comme vues, celles d'après sont à suivre ;
     /// - `{"monte":rang,"v":vidéo}`, `{"descend":rang,"v":vidéo}` (les flèches) : échangée
     ///   avec sa voisine, vues comprises ; celle en cours continue ;
-    /// - `{"retire":rang,"v":vidéo}` : retirée (pas celle en cours).
+    /// - `{"retire":rang,"v":vidéo}` : retirée ; (v302) celle en cours : la suivante se lance
+    ///   à sa place ; (v441) sans suivante, plus rien en cours (`Video::arretee`).
     ///
     /// (v257) `cote` : l'ordre vient de la recherche à côté du lecteur (un autre onglet) ; la
     /// page du lecteur n'a pas bougé, rien n'est rouvert quand la vidéo va dans la file.
@@ -972,6 +1022,10 @@ impl Party {
             let Some(t) = self.tracks.get(&id) else {
                 return Some(Act::Open(id, watch_url(&vid, 0.0)));
             };
+            // (v441) Plus rien en cours (la vidéo en cours retirée) : la cliquée se lance.
+            if t.video.arretee() {
+                return self.lance(id, vid, me, "le site");
+            }
             if t.video.short || t.video.paused || self.fini(id) {
                 if t.video.id == vid {
                     // Déjà celle de l'écran : elle reprend, la page y revient.
@@ -1088,8 +1142,16 @@ impl Party {
             Geste::Retire => {
                 if i == pos {
                     // (v302) Celle en cours retirée : la suivante se lance à sa place (elle ne
-                    // va pas dans les vues). Sans suivante, on ne la retire pas.
+                    // va pas dans les vues). (v441) Sans suivante aussi, « quoi qu'il arrive »
+                    // (en lecture, en pause, finie, un Short, la page ailleurs) : plus rien en
+                    // cours, pour tous ; les vues restent (`Video::arretee`).
                     if video.queue.is_empty() {
+                        video.id.clear();
+                        video.t = 0.0;
+                        video.paused = true;
+                        video.short = false;
+                        log::info!("regarder ensemble : écran {id}, {vid} retirée, plus rien en cours");
+                        self.give(id, video);
                         return None;
                     }
                     video.id = video.queue.remove(0);
@@ -1107,7 +1169,12 @@ impl Party {
                 log::info!("regarder ensemble : écran {id}, {vid} retirée de la playlist");
             }
         }
-        video.set_liste(l, pos);
+        // (v441) Plus rien en cours : la playlist reste faite des vues seules.
+        if video.arretee() {
+            video.set_vues(l);
+        } else {
+            video.set_liste(l, pos);
+        }
         self.put(id, video);
         None
     }
@@ -1133,6 +1200,10 @@ impl Party {
         }
         let t = self.tracks.get(&id)?;
         let mut video = t.at_now();
+        // (v441) Plus rien en cours (la vidéo en cours retirée) : la cliquée se lance.
+        if video.arretee() {
+            return self.lance(id, vid, me, "la recherche");
+        }
         if video.id == vid {
             // Déjà celle en cours : la page y revient (et elle reprend, si en pause).
             return self.geste(id, Geste::Reprend, video.lus.len(), &vid, me);
@@ -1165,7 +1236,11 @@ impl Party {
     fn lance(&mut self, id: u32, vid: String, me: &str, d_ou: &str) -> Option<Act> {
         let t = self.tracks.get(&id)?;
         let mut video = t.at_now();
-        video.lus.push(std::mem::replace(&mut video.id, vid.clone()));
+        let avant = std::mem::replace(&mut video.id, vid.clone());
+        // (v441) Plus rien en cours : rien ne passe dans les vues.
+        if !avant.is_empty() {
+            video.lus.push(avant);
+        }
         if let Some(k) = video.queue.iter().position(|v| *v == vid) {
             video.queue.remove(k);
         }
@@ -1195,7 +1270,7 @@ impl Party {
 
     /// (v302) La page de l'écran `id` dit-elle que la vidéo partagée est finie ?
     fn fini(&self, id: u32) -> bool {
-        let Some(t) = self.tracks.get(&id) else { return false };
+        let Some(t) = self.tracks.get(&id).filter(|t| !t.video.arretee()) else { return false };
         // (v353) Ou la vidéo partagée est au bout (sa durée est connue) : un clic la relance
         // depuis le début, pas à la fin (le lecteur repartait de zéro, en boucle). (v395) Ou le
         // site est passé tout seul à une autre vidéo après sa fin (`auto_ignoree`).
@@ -1545,8 +1620,26 @@ impl Party {
                 t.abandon = 0.0;
                 t.recale_n = 0;
                 if t.applied_video.as_deref() != Some(t.video.id.as_str()) {
-                    // Nouvelle vidéo : ouverte, même si la page était ailleurs.
                     t.applied_video = Some(t.video.id.clone());
+                    // (v441) Plus rien en cours (la vidéo en cours retirée sans suivante) : une
+                    // page qui montre une vidéo la quitte pour l'accueil (sinon elle continuait,
+                    // et un geste dessus la rendait à l'écran) ; une page ailleurs (Google, une
+                    // recherche) y reste. Rien à attendre d'elle.
+                    if t.video.arretee() {
+                        t.settle = 0.0;
+                        t.guess = false;
+                        t.fine = false;
+                        if let Some(v) = page.and_then(|p| p.video.clone()) {
+                            log::info!(
+                                "regarder ensemble : écran {id}, plus rien en cours (par {}) : la page quitte {v} pour l'accueil",
+                                t.video.by
+                            );
+                            acts.push(Act::Open(id, crate::screen::HOME_URL.to_string()));
+                            t.retiree = Some(v);
+                        }
+                        continue;
+                    }
+                    // Nouvelle vidéo : ouverte, même si la page était ailleurs.
                     log::info!(
                         "regarder ensemble : écran {id}, vidéo {} donnée par {} ouverte à {:.1} s",
                         t.video.id,
@@ -1751,7 +1844,7 @@ impl Party {
 pub struct Liste<'a> {
     /// Les vues, de la plus ancienne à la dernière.
     pub lus: &'a [String],
-    /// Celle en cours.
+    /// Celle en cours. (v441) Vide : plus rien en cours (`Video::arretee`).
     pub id: &'a str,
     /// Celles à suivre.
     pub queue: &'a [String],
@@ -2659,15 +2752,33 @@ mod tests {
         p.observe(id, &page(x), A, true);
         assert_eq!(liste(&p), (s(&[b]), x.to_string(), s(&[a, c, d])));
         // (v302) × sur celle en cours : la suivante se lance à sa place, sans passer dans les
-        // vues ; sans suivante, rien.
+        // vues ; (v441) sans suivante, plus rien en cours (elle ne va pas non plus dans les
+        // vues), et la page quitte la vidéo pour l'accueil.
         p.update(6.0, &[ecran], &[]);
         p.order(id, &format!(r#"{{"retire":1,"v":"{x}"}}"#), A, false);
         assert_eq!(liste(&p), (s(&[b]), a.to_string(), s(&[c, d])));
         let acts = p.update(0.05, &[ecran], &[]);
         assert!(acts.iter().any(|y| matches!(y, Act::Open(_, u) if u.contains(a))), "{acts:?}");
         p.order(id, &joue(3, d), A, false);
+        assert_eq!(liste(&p), (s(&[b, a, c]), d.to_string(), s(&[])));
         p.order(id, &format!(r#"{{"retire":3,"v":"{d}"}}"#), A, false);
-        assert_eq!(liste(&p).1, d, "pas de suivante : rien");
+        assert_eq!(liste(&p), (s(&[b, a, c]), String::new(), s(&[])), "plus rien en cours");
+        assert!(p.tracks[&id].video.valid() && !p.liste(id).unwrap().fini);
+        let acts = p.update(0.05, &[ecran], &[]);
+        assert_eq!(acts, vec![Act::Open(id, crate::screen::HOME_URL.to_string())]);
+        assert!(p.update(0.05, &[ecran], &[]).is_empty(), "une seule fois");
+        // Les vues se rangent et se retirent encore ; rien ne se met en pause ni ne reprend.
+        p.order(id, &format!(r#"{{"descend":0,"v":"{b}"}}"#), A, false);
+        assert_eq!(liste(&p), (s(&[a, b, c]), String::new(), s(&[])));
+        p.order(id, &format!(r#"{{"retire":2,"v":"{c}"}}"#), A, false);
+        assert_eq!(liste(&p), (s(&[a, b]), String::new(), s(&[])));
+        for o in [format!(r#"{{"bascule":2,"v":"{d}"}}"#), format!(r#"{{"retire":2,"v":"{d}"}}"#)] {
+            assert_eq!(p.order(id, &o, A, false), None);
+            assert_eq!(liste(&p), (s(&[a, b]), String::new(), s(&[])), "{o}");
+        }
+        // Un clic sur une vue la relance (les suivantes à suivre).
+        p.order(id, &joue(0, a), A, false);
+        assert_eq!(liste(&p), (s(&[]), a.to_string(), s(&[b])));
         // Jamais plus de MAX_LISTE : les plus anciennes vues s'en vont.
         let mut v = p.tracks[&id].video.clone();
         let (l, _) = v.liste();
@@ -2678,8 +2789,127 @@ mod tests {
         v.set_liste(grande, pos);
         assert_eq!(v.lus.len() + v.queue.len(), MAX_LISTE);
         assert!(v.valid());
-        assert_eq!(v.id, b);
-        assert_eq!(v.queue, s(&[a, c, d]));
+        assert_eq!(v.id, a);
+        assert_eq!(v.queue, s(&[b]));
+    }
+
+    /// (v441) « Sur la télé je dois pouvoir supprimer la vidéo en cours de lecture quoi qu'il
+    /// arrive par la playlist » (Viendax, 30 novembre, 20 h 01). Le × de la vidéo en cours la
+    /// retire même sans suivante : en lecture, en pause, finie, un Short, la page partie
+    /// ailleurs, et chez celui qui ne l'a pas lancée. Plus rien en cours chez tous ; les vues
+    /// restent (sans elle) ; chaque page qui la montrait revient à l'accueil et ne la rend pas
+    /// à l'écran ; une page ailleurs y reste. Puis une vidéo cliquée sur le site se lance pour
+    /// tous, et un nouveau venu reçoit l'écran sans vidéo. Un jeu d'avant refuse le numéro vide
+    /// (il ignore cet état).
+    #[test]
+    fn la_video_en_cours_se_retire_quoi_qu_il_arrive() {
+        let s = screen_at(0);
+        let id = s.id();
+        let mut ps = vec![
+            Player::new(A, Vec3::new(0.0, 65.0, 6.0)),
+            Player::new(B, Vec3::new(3.0, 65.0, 8.0)),
+            Player::new("Carol", Vec3::new(500.0, 65.0, 6.0)),
+        ];
+        ps[0].local.push(s);
+        ps[0].party.screens_changed();
+        run(&mut ps, 1.0);
+        let accueil = crate::screen::HOME_URL;
+        // Y déjà vue.
+        ps[0].page(id).act(&Act::Open(id, watch_url(Y, 0.0)));
+        run(&mut ps, 6.0);
+        // Le × de la vidéo en cours, de chez `qui` (rang juste après les vues).
+        let retire = |ps: &mut [Player], qui: usize, v: &str| {
+            let l = ps[qui].party.liste(id).unwrap();
+            assert_eq!((l.id, l.queue.len()), (v, 0), "{v} en cours, rien à suivre");
+            let o = format!(r#"{{"retire":{},"v":"{v}"}}"#, l.lus.len());
+            let name = ps[qui].name;
+            assert_eq!(ps[qui].party.order(id, &o, name, false), None);
+            let l = ps[qui].party.liste(id).unwrap();
+            assert_eq!((l.lus, l.id), (&[Y.to_string()][..], ""), "aussitôt chez {name}");
+        };
+        let rien = |ps: &[Player], cas: &str| {
+            for p in ps.iter().take(2) {
+                let l = p.party.liste(id).unwrap();
+                assert_eq!((l.lus, l.id, l.queue.len()), (&[Y.to_string()][..], "", 0), "{cas} : {}", p.name);
+            }
+        };
+        let cas: [(&str, usize); 6] =
+            [("lecture", 0), ("pause", 0), ("finie", 0), ("short", 0), ("ailleurs", 0), ("par Bob", 1)];
+        for (cas, qui) in cas {
+            let url = if cas == "short" { short_url(X) } else { watch_url(X, 0.0) };
+            for page in ps.iter_mut().filter_map(|p| p.pages.get_mut(&id)) {
+                page.duree = if cas == "finie" { 8.0 } else { 0.0 };
+            }
+            ps[0].page(id).act(&Act::Open(id, url));
+            run(&mut ps, 6.0);
+            let chez_bob = &ps[1].pages[&id];
+            assert_eq!(chez_bob.video().as_deref(), Some(X), "{cas} : Bob suit");
+            assert_eq!(is_short(&chez_bob.url), cas == "short", "{cas} : {}", chez_bob.url);
+            let l = ps[0].party.liste(id).unwrap();
+            assert_eq!((l.lus, l.id), (&[Y.to_string()][..], X), "{cas}");
+            match cas {
+                "pause" => {
+                    ps[0].party.order(id, &format!(r#"{{"bascule":1,"v":"{X}"}}"#), A, false);
+                    run(&mut ps, 2.0);
+                    assert!(ps[1].page(id).paused && ps[0].party.liste(id).unwrap().pause);
+                }
+                "finie" => {
+                    run(&mut ps, 4.0);
+                    assert!(ps[0].page(id).ended && ps[0].party.liste(id).unwrap().fini);
+                }
+                "ailleurs" => {
+                    ps[0].page(id).url = "https://www.google.com/search?q=chat".into();
+                    run(&mut ps, 2.0);
+                }
+                _ => {}
+            }
+            retire(&mut ps, qui, X);
+            if cas == "lecture" {
+                // Le temps d'aller à l'accueil, la page dit encore la vidéo retirée (la fin d'une
+                // pub, puis elle joue) : elle ne la rend pas à l'écran.
+                run(&mut ps, 0.05);
+                for (pub_, t) in [(true, 3.0), (false, 20.0)] {
+                    let u = watch_url(X, 0.0);
+                    let j = format!(r#"{{"u":"{u}","t":{t},"p":false,"a":{pub_},"e":false}}"#);
+                    ps[0].party.observe(id, &j, A, true);
+                }
+                assert_eq!(ps[0].party.liste(id).unwrap().id, "");
+            }
+            run(&mut ps, 2.0);
+            rien(&ps, cas);
+            // Les pages qui la montraient sont à l'accueil ; celle partie ailleurs y reste.
+            for (k, p) in ps.iter().enumerate().take(2) {
+                let voulue = if cas == "ailleurs" && k == 0 { "https://www.google.com/search?q=chat" } else { accueil };
+                assert_eq!(p.pages[&id].url, voulue, "{cas} : {}", p.name);
+            }
+            // Rien ne revient ensuite.
+            run(&mut ps, 5.0);
+            rien(&ps, cas);
+        }
+        // Bob clique Z sur le site : elle se lance pour tous, Y reste vue.
+        let z = "zzzzzzzzzzz";
+        assert_eq!(ps[1].party.order(id, &format!(r#"{{"clic":"{z}"}}"#), B, false), None);
+        run(&mut ps, 6.0);
+        for p in ps.iter_mut().take(2) {
+            let l = p.party.liste(id).unwrap();
+            assert_eq!((l.lus, l.id, l.queue.len()), (&[Y.to_string()][..], z, 0), "{}", p.name);
+            assert_eq!(p.page(id).video().as_deref(), Some(z), "{}", p.name);
+        }
+        // Retirée de nouveau ; Carol arrive : l'écran, sans vidéo, et sa page reste à l'accueil.
+        retire(&mut ps, 0, z);
+        run(&mut ps, 2.0);
+        ps[2].pos = Vec3::new(-3.0, 65.0, 8.0);
+        run(&mut ps, 4.0);
+        let l = ps[2].party.liste(id).expect("Carol a l'écran d'Alice");
+        assert_eq!((l.lus, l.id), (&[Y.to_string()][..], ""));
+        assert_eq!(ps[2].page(id).url, accueil);
+        // Le numéro vide, sans file : refusé par un jeu d'avant (`valid_id`), seul état sans
+        // numéro permis ici.
+        assert!(!valid_id(""));
+        let mut v = ps[0].party.tracks[&id].video.clone();
+        assert!(v.arretee() && v.valid());
+        v.queue.push(X.to_string());
+        assert!(!v.valid(), "plus rien en cours avec une suivante");
     }
 
     /// (v300) La première vidéo lue est dans la playlist même si elle a attendu le regard

@@ -4198,10 +4198,13 @@ impl Session {
     /// Écrans vidéo : chargement (première image), une page par écran et point visé par le
     /// réticule. On n'agit sur un écran qu'en le visant, sa hitbox à portée de main
     /// (`REACH`). Sur un écran, « utiliser » le touche (tactile), « casser » le casse
-    /// (l'objet revient, hors créatif) et « copier le bloc » met l'objet en main ; accroupi,
-    /// « utiliser » l'ignore et pose le bloc tenu devant (voir `handle_blocks`). En mode
-    /// FPS, la touche « utiliser » le touche ; on ne le casse pas. Un clic dans un champ de
-    /// texte de la page y envoie le clavier tant que le réticule reste sur l'écran.
+    /// (l'objet revient, hors créatif) et « copier le bloc » met l'objet en main. (v441)
+    /// Accroupi aussi, « utiliser » touche sa page (« shift ne doit pas me gêner quand je
+    /// clique sur une vidéo pour la mettre en pause », Viendax, 30 novembre) : la touche pour
+    /// s'accroupir ne fait rien à un écran, et aucun bloc ne se pose à travers lui (voir
+    /// `handle_blocks`). En mode FPS, la touche « utiliser » le touche ; on ne le casse pas.
+    /// Un clic dans un champ de texte de la page y envoie le clavier tant que le réticule
+    /// reste sur l'écran.
     ///
     /// En construction en ligne, les écrans des joueurs proches sont montrés aussi, et les
     /// vidéos YouTube partagées (voir `crate::watch`) ; seul leur propriétaire les casse.
@@ -4321,12 +4324,7 @@ impl Session {
                     None => self.break_screen(i),
                 }
                 self.screen_broke = true;
-            } else if near
-                && !peut
-                && self.keys.pressed(input, use_key)
-                && uv[0] >= 0.0
-                && (fps || !self.keys.held(input, Action::Sneak))
-            {
+            } else if near && !peut && self.keys.pressed(input, use_key) && uv[0] >= 0.0 {
                 if let Some(owner) = owner {
                     self.refus_ecran(&owner, "s'en servir");
                 }
@@ -4340,7 +4338,7 @@ impl Session {
                 self.give_picked(Item::Screen(size));
             } else if self.keys.pressed(input, use_key)
                 && uv[0] >= 0.0
-                && (fps || !self.keys.held(input, Action::Sneak))
+                // (v441) Accroupi aussi (Maj tenue) : le clic va à la page.
                 // En mode FPS, « utiliser » est une lettre : elle va dans le champ de texte.
                 && !(fps && editing)
             {
@@ -5569,8 +5567,8 @@ impl Session {
         }
         // Écran vidéo visé à portée (ou touche encore tenue après l'avoir touché ou cassé) :
         // ses touches sont pour lui (voir `update_screens`), rien n'est cassé ni posé
-        // derrière. Accroupi, « utiliser » l'ignore : le bloc tenu est posé devant, comme
-        // contre une porte ou un coffre.
+        // derrière. (v441) Accroupi ou non : avant, accroupi, « utiliser » l'ignorait et posait
+        // le bloc tenu à travers lui.
         if self.screen_touch.is_some() || self.screen_broke {
             return;
         }
@@ -5587,18 +5585,19 @@ impl Session {
         }
         let screen_aimed = self.screen_aim.is_some_and(|a| a.1 <= REACH);
         if screen_aimed {
-            let place_through = self.game.mode != GameMode::Fps
-                && self.keys.held(input, Action::Sneak)
-                && !self.keys.held(input, Action::Attack);
-            // (v247) La Foudre de Zeus en main : le clic gauche la lance, même sur un écran.
-            // (v295) Un clic bref (appuyé et relâché dans la même image) aussi.
+            // (v441) « On doit pas pouvoir placer de bloc à travers l'écran tout court » ; « c'est
+            // le bouton configuré pour s'accroupir qui ne doit pas réagir avec la télé » (Viendax,
+            // 30 novembre, 21 h 01-21 h 02) : accroupi ou non, rien n'est posé à travers un écran,
+            // ni devant, ni derrière, ni par le côté. (v247) Seule la Foudre de Zeus en main : le
+            // clic gauche la lance, même sur un écran. (v295) Un clic bref (appuyé et relâché
+            // dans la même image) aussi.
             let zeus_blow = self.game.mode != GameMode::Fps
                 && zeus_click(
                     self.inventory.selected_item(),
                     self.keys.pressed(input, Action::Attack),
                     self.keys.held(input, Action::Attack),
                 );
-            if !place_through && !zeus_blow {
+            if !zeus_blow {
                 return;
             }
         }
@@ -18927,6 +18926,27 @@ mod pick_tests {
         let screens = body(src, "fn update_screens(");
         let pick = &screens[screens.find("Action::Pick)").unwrap()..];
         assert!(pick[..pick.find('{').unwrap()].contains("has_pick_action"));
+    }
+
+    /// (v441) « Shift ne doit pas me gêner quand je clique sur une vidéo pour la mettre en
+    /// pause » (Viendax, 30 novembre, 20 h 01) ; « on doit pas pouvoir placer de bloc à travers
+    /// l'écran tout court » ; « c'est le bouton configuré pour s'accroupir qui ne doit pas réagir
+    /// avec la télé » (21 h 01-21 h 02). Accroupi, « utiliser » sur la page d'un écran ne la
+    /// touchait pas : le bloc tenu passait à travers lui. Maintenant, lu dans le code : rien
+    /// dans `update_screens` ne regarde « s'accroupir », et dans `handle_blocks`, un écran visé à
+    /// portée arrête tout ce qui pose un bloc, accroupi ou non (seule la Foudre de Zeus passe).
+    #[test]
+    fn the_sneak_key_does_nothing_to_a_screen() {
+        let src = include_str!("session.rs");
+        let screens = body(src, "fn update_screens(");
+        assert!(!screens.contains("Action::Sneak"), "accroupi, le clic ne va pas à la page");
+        assert!(screens.contains("self.displays.press(ids[i], uv);"));
+        let blocks = body(src, "fn handle_blocks(");
+        assert!(!blocks.contains("place_through"));
+        let garde = &blocks[blocks.find("if screen_aimed {").unwrap()..];
+        let garde = &garde[..garde.find("\n        }\n").unwrap()];
+        assert!(!garde.contains("Sneak"), "{garde}");
+        assert!(garde.contains("if !zeus_blow {\n                return;"), "{garde}");
     }
 
     /// Avec l'œuf (ou tout autre objet sans action) dans la main et la barre pleine, le bloc

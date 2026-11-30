@@ -293,7 +293,8 @@ fn ordre_nav(json: &str) -> Option<Nav> {
 
 /// (v289) Ce que le volet d'un écran doit montrer (`__mlb.etat` de `panneau.html`) : la
 /// playlist (`f`, v291 : entière, vues comprises ; un numéro invalide devient vide, les rangs
-/// restent), le rang de celle en cours (`c`, -1 sans rien), si elle est en pause (`p`) et si
+/// restent), le rang de celle en cours (`c`, -1 sans rien ; (v441) la longueur de `f` quand
+/// plus rien n'est en cours après les vues), si elle est en pause (`p`) et si
 /// la page de l'écran la montre (`i`) — sinon un clic sur elle la reprend —, les pages où
 /// aller (`h` : 1 retour, 2 suivant), la recherche ouverte (`r` : son site, ou rien) et si
 /// l'on est en ligne (`l`).
@@ -1197,20 +1198,21 @@ impl Displays {
                 tab.fini = false;
                 continue;
             };
-            let (lus, cur, queue) = (l.lus, l.id, l.queue);
+            // (v441) Plus rien en cours (`l.id` vide) : la playlist n'a que les vues, et le
+            // rang de celle en cours est juste après elles (hors de la liste).
+            let (lus, cur, queue) = (l.lus, (!l.id.is_empty()).then_some(l.id), l.queue);
             tab.pause = l.pause;
             tab.fini = l.fini;
             let pareil = tab.pos == Some(lus.len())
-                && tab.file.len() == lus.len() + 1 + queue.len()
                 && tab
                     .file
                     .iter()
                     .map(String::as_str)
-                    .eq(lus.iter().map(String::as_str).chain([cur]).chain(queue.iter().map(String::as_str)));
+                    .eq(lus.iter().map(String::as_str).chain(cur).chain(queue.iter().map(String::as_str)));
             if !pareil {
                 tab.file.clear();
                 tab.file.extend(lus.iter().cloned());
-                tab.file.push(cur.to_string());
+                tab.file.extend(cur.map(str::to_string));
                 tab.file.extend(queue.iter().cloned());
                 tab.pos = Some(lus.len());
             }
@@ -4426,6 +4428,35 @@ console.log(JSON.stringify({{log,yt:vids[0].k2&&vids[0].k2.gain.v,cdn:vids[1].__
         t.cote = Some(Cote::new(5, "vm", RECHERCHE_VIDEO));
         let e: serde_json::Value = serde_json::from_str(&etat_volet(&t)).unwrap();
         assert_eq!(e["r"], "vm");
+    }
+
+    /// (v441) « Je dois pouvoir supprimer la vidéo en cours de lecture quoi qu'il arrive par la
+    /// playlist » : plus rien en cours (la vidéo en cours retirée sans suivante), le volet ne
+    /// montre que les vues, et le rang de celle en cours est juste après elles (la longueur de
+    /// la playlist) ; le × de la vidéo en cours n'y est plus jamais caché.
+    #[test]
+    fn le_volet_montre_une_playlist_sans_video_en_cours() {
+        let mut d = Displays::new();
+        d.tabs.insert(4, Tab::new(HOME_URL));
+        let lus = vec!["dQw4w9WgXcQ".to_string(), "dm:x8abcd".to_string()];
+        let liste =
+            |id: &'static str| crate::watch::Liste { lus: &lus[..], id, queue: &[], pause: true, fini: false };
+        d.set_files(true, |_| Some(liste("")));
+        assert_eq!((d.tabs[&4].file.clone(), d.tabs[&4].pos), (lus.clone(), Some(2)));
+        let e: serde_json::Value = serde_json::from_str(&etat_volet(&d.tabs[&4])).unwrap();
+        assert_eq!(e["f"], serde_json::json!(["dQw4w9WgXcQ", "dm:x8abcd"]));
+        assert_eq!((e["c"].as_i64(), e["i"].as_bool()), (Some(2), Some(false)));
+        // Une vidéo de nouveau en cours : elle revient dans la playlist, à son rang.
+        d.set_files(true, |_| Some(liste("vm:123456")));
+        assert_eq!(d.tabs[&4].file.len(), 3);
+        assert_eq!((d.tabs[&4].file[2].as_str(), d.tabs[&4].pos), ("vm:123456", Some(2)));
+        d.set_files(true, |_| Some(liste("")));
+        assert_eq!(d.tabs[&4].file, lus);
+        // Le volet : le × de celle en cours toujours là, et un rang après la dernière permis.
+        let html = crate::edge::scripts::VOLET_HTML;
+        assert!(!html.contains(".v.cours .x{visibility:hidden}"), "× caché sur celle en cours");
+        assert!(html.contains("e.c<=f.length?e.c:-1"), "rang après la dernière refusé");
+        assert!(html.contains("'Retirer et arrêter la vidéo'"));
     }
 
     /// (v243) Entrée rend le clavier au jeu tout de suite, et le champ perd le focus un
