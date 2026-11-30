@@ -176,8 +176,21 @@ mod tests {
             name_of(q, &req(Request::SkinGet { pseudo: "x".into() })),
             "SkinGet"
         );
-        assert_eq!(q.last(), Some(&"RelaySign"));
-        // (v432) Les dernières variantes : réveil par le dépôt et clé de signature d'un relais.
+        assert_eq!(q.last(), Some(&"PeerGuestServers"));
+        // (v434) Les mondes à liste d'invités des autres relais.
+        assert_eq!(
+            name_of(
+                q,
+                &req(Request::GuestServers {
+                    kind: 1,
+                    at: 0,
+                    sig: vec![],
+                })
+            ),
+            "GuestServers"
+        );
+        assert_eq!(name_of(q, &req(Request::RelaySign)), "RelaySign");
+        // (v432) Réveil par le dépôt et clé de signature d'un relais.
         assert_eq!(
             name_of(
                 q,
@@ -243,7 +256,8 @@ mod tests {
             ),
             "Skin"
         );
-        assert_eq!(s.last(), Some(&"RelaySign"), "(v432) la dernière réponse");
+        assert_eq!(s.last(), Some(&"GuestServers"), "(v434) la dernière réponse");
+        assert_eq!(name_of(s, &resp(Response::RelaySign { key: [0; 32] })), "RelaySign");
         assert_eq!(name_of(s, &resp(Response::Recovery { before: None })), "Recovery");
         assert_eq!(
             name_of(s, &resp(Response::MapsToKeep { list: Vec::new() })),

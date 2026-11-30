@@ -910,6 +910,8 @@ fn become_relay(
             extra.clone(),
         ));
         h.set_peer_servers(minelib_relay::federated_servers_with(node, public, extra));
+        // (v434) Et les mondes à liste d'invités des autres relais, pour qui y est invité.
+        h.set_peer_guests(minelib_relay::federated_guests(public));
         let ad = minelib_p2p::Ad {
             node: node.id(),
             noise: public,
@@ -1042,6 +1044,10 @@ pub(crate) struct FarRelay {
     /// Dernière fois qu'il était dans la liste (secondes depuis 1970).
     seen: u64,
     worlds: Vec<ServerEntry>,
+    /// (v434) Ceux de ses mondes qui sont à liste d'invités (leur clé) : ils ne s'ouvrent que
+    /// sur ce relais, jamais depuis le dépôt.
+    #[serde(default)]
+    guests: Vec<String>,
 }
 
 /// (v427) Les relais dont ce PC a déjà vu les mondes (`FarRelay`, par le réseau) : le relais
@@ -1079,6 +1085,7 @@ fn note_far(
     list: &mut Vec<ServerEntry>,
     here: Option<[u8; 32]>,
     now: u64,
+    guests: &HashSet<([u8; 32], String)>,
 ) -> (bool, HashSet<[u8; 32]>) {
     let sum = |v: &[ServerEntry]| -> Vec<(String, String, bool, u64, u32)> {
         v.iter()
@@ -1098,13 +1105,20 @@ fn note_far(
             .filter(|e| e.relay_key == *key)
             .cloned()
             .collect();
+        let mut theirs: Vec<String> = worlds
+            .iter()
+            .filter(|w| guests.contains(&(*key, w.world.clone())))
+            .map(|w| w.world.clone())
+            .collect();
+        theirs.sort();
         match far.iter_mut().find(|f| f.key == *key) {
             Some(f) => {
                 // (Réécrit seulement si ses mondes ont changé, ou toutes les heures.)
-                if sum(&f.worlds) != sum(&worlds) || now.saturating_sub(f.seen) > 3600 {
+                if sum(&f.worlds) != sum(&worlds) || f.guests != theirs || now.saturating_sub(f.seen) > 3600 {
                     changed = true;
                 }
                 f.worlds = worlds;
+                f.guests = theirs;
                 f.seen = now;
             }
             None => {
@@ -1112,6 +1126,7 @@ fn note_far(
                     key: *key,
                     seen: now,
                     worlds,
+                    guests: theirs,
                 });
                 changed = true;
             }
@@ -1250,6 +1265,11 @@ pub struct Accounts {
     /// lui-même, en direct), et la dernière lue (genre de liste, parties ou mondes).
     lan_list: Option<std::sync::mpsc::Receiver<(u8, Vec<ServerEntry>)>>,
     lan_found: (u8, Vec<ServerEntry>),
+    /// (v434) Les mondes à liste d'invités des autres relais où ce compte peut entrer
+    /// (`Cmd::GuestServers`, pour ce genre de liste), et ceux de la liste affichée qui le sont
+    /// (relais, monde), venus de là ou de ce que ce PC en a déjà vu.
+    guest_found: (u8, Vec<ServerEntry>),
+    guest_keys: HashSet<([u8; 32], String)>,
     /// (v427) La liste telle que le relais l'a donnée (`servers` y ajoute celles du réseau
     /// local et celles des relais injoignables), les mondes des autres relais déjà vus
     /// (`FarRelay`, gardés sur ce PC, lus au premier besoin), et les relais injoignables de
@@ -1405,6 +1425,8 @@ impl Accounts {
             servers_rev: 0,
             lan_list: None,
             lan_found: (1, Vec::new()),
+            guest_found: (1, Vec::new()),
+            guest_keys: HashSet::new(),
             servers_base: Vec::new(),
             far: None,
             far_off: HashSet::new(),
@@ -2102,6 +2124,13 @@ impl Accounts {
                     self.busy = None;
                     self.servers_base = list;
                     self.compose_servers();
+                }
+                // (v434) Les mondes à liste d'invités des autres relais où l'on peut entrer.
+                Event::GuestServers { kind, list } => {
+                    self.guest_found = (kind, list);
+                    if kind == self.servers_kind {
+                        self.compose_servers();
+                    }
                 }
                 // (v240) Clés d'accès : défi reçu (connexion), clé vérifiée par le relais
                 // (on se connecte avec les clés du compte de son coffre), clés du compte.
@@ -3161,6 +3190,10 @@ impl Accounts {
         if self.logged_in() {
             self.servers_kind = kind;
             self.client().send(Cmd::Servers(kind));
+            // (v434) Et les mondes à liste d'invités des autres relais où l'on peut entrer.
+            if kind == 1 && self.relay_level >= minelib_net::proto::GUEST_LISTS_LEVEL {
+                self.client().send(Cmd::GuestServers(kind));
+            }
             self.look_on_lan(kind);
         }
     }
@@ -3197,6 +3230,20 @@ impl Accounts {
         if self.lan_found.0 == self.servers_kind && minelib_net::lan::enabled() {
             merge_lan(&mut list, &self.lan_found.1);
         }
+        // (v434) Les mondes à liste d'invités des autres relais où l'on peut entrer (pas en
+        // double s'ils y sont déjà).
+        self.guest_keys.clear();
+        if self.guest_found.0 == self.servers_kind {
+            for g in &self.guest_found.1 {
+                if g.world.is_empty() {
+                    continue;
+                }
+                self.guest_keys.insert((g.relay_key, g.world.clone()));
+                if !list.iter().any(|e| e.relay_key == g.relay_key && e.world == g.world) {
+                    list.push(g.clone());
+                }
+            }
+        }
         // (v432) Un monde ouvert en ce moment sur un autre relais (rouvert depuis le dépôt) :
         // sa fiche endormie d'ici n'apparaît pas en double.
         let ouverts: HashSet<String> = list
@@ -3215,10 +3262,16 @@ impl Accounts {
                     .unwrap_or_default()
             });
             let here = self.relay_at.as_ref().map(|r| r.1).or(self.relay_key);
-            let (changed, off) = note_far(far, &mut list, here, crate::save::now());
+            let (changed, off) = note_far(far, &mut list, here, crate::save::now(), &self.guest_keys);
             if changed {
                 if let Ok(b) = serde_json::to_vec(far) {
                     let _ = std::fs::write(&path, b);
+                }
+            }
+            // (Ceux d'un relais injoignable, d'après ce que ce PC en a vu.)
+            for f in far.iter().filter(|f| off.contains(&f.key)) {
+                for w in &f.guests {
+                    self.guest_keys.insert((f.key, w.clone()));
                 }
             }
             self.far_off = off;
@@ -3232,6 +3285,12 @@ impl Accounts {
     /// Il est dans la liste parce que ce PC l'y a déjà vu ; on n'y entre pas.
     pub fn relay_off(&self, e: &ServerEntry) -> bool {
         e.elsewhere() && self.far_off.contains(&e.relay_key)
+    }
+
+    /// (v434) Ce monde est-il à liste d'invités, sur un autre relais (on y est invité, OP ou
+    /// créateur) ? Il ne s'ouvre que sur son relais, jamais depuis le dépôt.
+    pub fn is_guest(&self, e: &ServerEntry) -> bool {
+        e.elsewhere() && self.guest_keys.contains(&(e.relay_key, e.world.clone()))
     }
 
     /// (v427) La lecture des relais du réseau local est finie : ajoutée à la liste affichée.
@@ -4305,13 +4364,19 @@ mod list_tests {
         open.players = 2;
         open.id = 42;
         let mut list = vec![entry("ici", "Fox", 50), open.clone(), far_entry("mer", 8)];
-        let (changed, off) = note_far(&mut far, &mut list, None, now);
+        // (v434) « mer » est à liste d'invités, sur le relais 8 : retenu comme tel.
+        let mer_key = list[2].world.clone();
+        let guests: HashSet<([u8; 32], String)> = [([8; 32], mer_key.clone())].into_iter().collect();
+        let none = HashSet::new();
+        let (changed, off) = note_far(&mut far, &mut list, None, now, &guests);
         assert!(changed && off.is_empty());
         assert_eq!(list.len(), 3, "tous joignables : rien d'ajouté");
+        assert_eq!(far.iter().find(|f| f.key == [8; 32]).unwrap().guests, vec![mer_key]);
+        assert!(far.iter().find(|f| f.key == [7; 32]).unwrap().guests.is_empty());
         // Le relais 7 ne répond plus : ses mondes restent, endormis ; pas ceux du relais 8,
         // qui est celui où l'on est maintenant.
         let mut list = vec![entry("ici", "Fox", 50)];
-        let (_, off) = note_far(&mut far, &mut list, Some([8; 32]), now + 60);
+        let (_, off) = note_far(&mut far, &mut list, Some([8; 32]), now + 60, &none);
         assert_eq!(off.into_iter().collect::<Vec<_>>(), vec![[7; 32]]);
         let ile = list.iter().find(|e| e.name == "ile").expect("gardé dans la liste");
         assert!(ile.asleep && ile.players == 0 && ile.id == 0 && ile.elsewhere());
@@ -4319,14 +4384,16 @@ mod list_tests {
         // Il revient : ses mondes tels qu'il les donne. Le relais 8, qui n'est plus celui où
         // l'on est et n'est pas dans la liste, est injoignable à son tour.
         let mut list = vec![open.clone()];
-        let (_, off) = note_far(&mut far, &mut list, None, now + 120);
+        let (_, off) = note_far(&mut far, &mut list, None, now + 120, &guests);
         assert_eq!(off.into_iter().collect::<Vec<_>>(), vec![[8; 32]]);
         assert_eq!(list.len(), 2);
         assert!(list[0].players == 2 && !list[0].asleep);
         assert!(list[1].name == "mer" && list[1].asleep);
+        // (Toujours retenu à liste d'invités : le relais 8 ne répond pas, rien n'a changé.)
+        assert_eq!(far.iter().find(|f| f.key == [8; 32]).unwrap().guests.len(), 1);
         // 30 jours sans nouvelles : oubliés.
         let mut list = Vec::new();
-        let (changed, off) = note_far(&mut far, &mut list, None, now + 31 * 86_400);
+        let (changed, off) = note_far(&mut far, &mut list, None, now + 31 * 86_400, &none);
         assert!(changed && off.is_empty() && list.is_empty() && far.is_empty());
     }
 }

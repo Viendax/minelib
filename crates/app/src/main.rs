@@ -3995,8 +3995,11 @@ impl Game {
                     // (v427) Pas sur un relais injoignable.
                     // (v432) Sur un relais injoignable : depuis sa copie au dépôt, si le
                     // relais d'ici sait la lire.
+                    // (v434) Pas un monde à liste d'invités d'un relais injoignable : il ne va
+                    // pas au dépôt.
                     !me.is_empty()
-                        && (!self.accounts.relay_off(e) || self.accounts.relay_stores_worlds())
+                        && (!self.accounts.relay_off(e)
+                            || (self.accounts.relay_stores_worlds() && !self.accounts.is_guest(e)))
                         && (self.accounts.relay_keeps_worlds()
                             || e.creator.eq_ignore_ascii_case(&me)
                             || e.host.eq_ignore_ascii_case(&me)
@@ -4004,6 +4007,7 @@ impl Game {
                 },
                 other_relay: e.elsewhere(),
                 relay_off: self.accounts.relay_off(e),
+                guest: self.accounts.is_guest(e),
             })
             .collect();
         let time = self.time;
@@ -4027,12 +4031,10 @@ impl Game {
                 self.accounts.refresh_servers(kind as u8);
             }
             multiplayer::Action::Join(i)
-                if !self.accounts.relay_stores_worlds()
-                    && self
-                        .accounts
-                        .servers
-                        .get(i)
-                        .is_some_and(|e| self.accounts.relay_off(e)) =>
+                if self.accounts.servers.get(i).is_some_and(|e| {
+                    self.accounts.relay_off(e)
+                        && (!self.accounts.relay_stores_worlds() || self.accounts.is_guest(e))
+                }) =>
             {
                 // (v427) Sur un relais qui ne répond pas : rien à faire d'ici.
                 self.notify(

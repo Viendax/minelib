@@ -99,6 +99,11 @@ pub type WhoisFn = Arc<dyn Fn(&str) -> Vec<[u8; 32]> + Send + Sync>;
 /// chacune avec de quoi joindre son relais (`ServerEntry::relay_*`).
 pub type ServersFn = Arc<dyn Fn(u8) -> Vec<proto::ServerEntry> + Send + Sync>;
 
+/// (v434) Parties ou mondes à liste d'invités des autres relais où ce joueur peut entrer (genre,
+/// pseudo, heure et signature de sa preuve, `proto::invite_proof`) : sans attendre, ce qu'ils
+/// ont répondu au dernier tour (la demande part au suivant).
+pub type GuestFn = Arc<dyn Fn(u8, &str, u64, &[u8]) -> Vec<proto::ServerEntry> + Send + Sync>;
+
 /// Joueurs dans une région d'un monde de construction à partir desquels elle a son propre
 /// relais (hébergé par un joueur sans lien avec ce monde).
 pub const SHARD_FROM: usize = 24;
@@ -146,6 +151,12 @@ impl Handle {
     /// relais, données par `f`.
     pub fn set_peer_servers(&self, f: ServersFn) {
         *self.peer_servers.lock().unwrap() = Some(f);
+    }
+
+    /// (v434) Relais fédérés : les joueurs de ce relais voient aussi les mondes à liste
+    /// d'invités des autres relais où ils peuvent entrer, donnés par `f` (`federated_guests`).
+    pub fn set_peer_guests(&self, f: GuestFn) {
+        self.state.lock().unwrap().peer_guests = Some(f);
     }
 
     /// Change `SHARD_SHARE` (essais à petite échelle).
@@ -988,20 +999,30 @@ pub fn federated_servers_with(
                         .into_iter()
                         .filter(|a| !down.contains_key(&a.node))
                         .collect();
+                // (v434) Les demandes d'invités des joueurs d'ici, portées à chaque relais qui a
+                // répondu, par le même tunnel.
+                let asks = Arc::new(invite_asks(me));
                 let (tx, rx) = std::sync::mpsc::channel();
                 let n = peers.len();
                 for ad in peers {
-                    let (tx, tunnels) = (tx.clone(), tunnels.clone());
+                    let (tx, tunnels, asks) = (tx.clone(), tunnels.clone(), asks.clone());
                     std::thread::spawn(move || {
-                        let _ = tx.send((ad.node, peer_lists(node, &tunnels, &ad)));
+                        let got = peer_lists(node, &tunnels, &ad);
+                        let guests = if got.is_some() && !asks.is_empty() {
+                            peer_guest_lists(&tunnels, &ad, &asks)
+                        } else {
+                            Vec::new()
+                        };
+                        let _ = tx.send((ad.node, got, guests));
                     });
                 }
                 drop(tx);
                 let end = Instant::now() + Duration::from_secs(15);
                 let mut fresh = Lists::new();
+                let mut fresh_guests: HashMap<(String, u8), Vec<proto::ServerEntry>> = HashMap::new();
                 for _ in 0..n {
                     let left = end.saturating_duration_since(Instant::now());
-                    let Ok((peer, got)) = rx.recv_timeout(left) else {
+                    let Ok((peer, got, guests)) = rx.recv_timeout(left) else {
                         break;
                     };
                     match got {
@@ -1014,8 +1035,18 @@ pub fn federated_servers_with(
                             down.insert(peer, Instant::now());
                         }
                     }
+                    for (k, list) in guests {
+                        fresh_guests.entry(k).or_default().extend(list);
+                    }
                 }
                 *l2.lock().unwrap() = fresh;
+                if !asks.is_empty() {
+                    let mut all = INVITES.lock().unwrap();
+                    let inv = all.entry(me).or_default();
+                    for (k, _, _) in asks.iter() {
+                        inv.found.insert(k.clone(), fresh_guests.remove(k).unwrap_or_default());
+                    }
+                }
                 std::thread::sleep(Duration::from_secs(8));
             }
         });
@@ -1028,6 +1059,74 @@ pub fn federated_servers_with(
             .cloned()
             .unwrap_or_default()
     })
+}
+
+/// (v434) Les demandes de mondes à liste d'invités des joueurs d'un relais de ce programme, et
+/// ce que les relais fédérés ont répondu (`federated_guests`, lues et faites par le fil de
+/// `federated_servers_with`).
+#[derive(Default)]
+struct Invites {
+    /// (pseudo en minuscules, genre) → (heure, signature de la preuve, quand demandé).
+    asks: HashMap<(String, u8), (u64, Vec<u8>, Instant)>,
+    found: HashMap<(String, u8), Vec<proto::ServerEntry>>,
+}
+
+/// Par relais de ce programme (sa clé).
+static INVITES: std::sync::LazyLock<Mutex<HashMap<[u8; 32], Invites>>> = std::sync::LazyLock::new(Default::default);
+
+/// (v434) Les mondes à liste d'invités des relais fédérés où un joueur du relais `me` peut
+/// entrer : la fonction note sa demande (le fil des relais fédérés la porte aux autres relais au
+/// tour suivant, `Request::PeerGuestServers`) et rend ce qu'ils ont répondu au dernier tour.
+/// Avec `federated_servers_with` pour le même relais.
+pub fn federated_guests(me: [u8; 32]) -> GuestFn {
+    Arc::new(move |kind: u8, pseudo: &str, at: u64, sig: &[u8]| {
+        let mut all = INVITES.lock().unwrap();
+        let inv = all.entry(me).or_default();
+        let k = (pseudo.to_ascii_lowercase(), kind);
+        inv.asks.insert(k.clone(), (at, sig.to_vec(), Instant::now()));
+        inv.found.get(&k).cloned().unwrap_or_default()
+    })
+}
+
+/// (v434) Les demandes d'invités du relais `me` à porter à ce tour : celles d'il y a moins d'une
+/// minute (les autres sont oubliées, avec ce qui leur avait été répondu).
+fn invite_asks(me: [u8; 32]) -> Vec<((String, u8), u64, Vec<u8>)> {
+    let mut all = INVITES.lock().unwrap();
+    let Some(inv) = all.get_mut(&me) else {
+        return Vec::new();
+    };
+    inv.asks.retain(|_, (_, _, t)| t.elapsed() < Duration::from_secs(60));
+    let asks = &inv.asks;
+    inv.found.retain(|k, _| asks.contains_key(k));
+    inv.asks.iter().map(|(k, (at, sig, _))| (k.clone(), *at, sig.clone())).collect()
+}
+
+/// (v434) Les mondes à liste d'invités du relais `ad` pour ces demandes, par son tunnel (celui
+/// de `peer_lists`), chacun avec de quoi joindre ce relais. Un relais d'avant ne sait pas : rien.
+fn peer_guest_lists(
+    tunnels: &Mutex<HashMap<[u8; 32], std::net::SocketAddr>>,
+    ad: &minelib_p2p::Ad,
+    asks: &[((String, u8), u64, Vec<u8>)],
+) -> Vec<((String, u8), Vec<proto::ServerEntry>)> {
+    let Some(addr) = tunnels.lock().unwrap().get(&ad.node).copied() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for ((pseudo, kind), at, sig) in asks {
+        let Ok(mut list) =
+            minelib_net::client::peer_guest_servers(&addr.to_string(), ad.noise, *kind, pseudo, *at, sig)
+        else {
+            break;
+        };
+        list.truncate(100);
+        for e in list.iter_mut() {
+            e.relay_node = ad.node;
+            e.relay_key = ad.noise;
+            e.relay_addr = String::new();
+        }
+        out.push(((pseudo.clone(), *kind), list));
+    }
+    out
 }
 
 /// (v427) Les parties (0) et les mondes (1) du relais `ad`, par son tunnel (gardé dans
@@ -1789,6 +1888,12 @@ struct State {
     me: std::sync::Weak<Mutex<State>>,
     /// (Dépôt, essais) Aller dehors pour ce relais seul (`Handle::depot_outside_here`).
     dehors_ici: Option<bool>,
+    /// (v434) Les mondes à liste d'invités des autres relais (`Handle::set_peer_guests`) ; les
+    /// clés de compte apprises pour vérifier une preuve d'invité (pseudo → quand, clé), et ce
+    /// qu'il reste de demandes aux autres relais pour cette minute (minute, nombre).
+    peer_guests: Option<GuestFn>,
+    invite_keys: HashMap<String, (Instant, Option<[u8; 32]>)>,
+    invite_budget: (u64, u32),
     /// (v352) Les cartes servies par le nœud du relais (`Handle::share_maps`).
     cartes: Option<Arc<minelib_p2p::cartes::Cartes>>,
     servers: servers::Store,
@@ -1960,6 +2065,9 @@ pub fn start(cfg: Config) -> Result<Handle> {
         stockes: stockes::Stockes::open(cfg_dir.join("mondes_depot.bin")),
         me: std::sync::Weak::new(),
         dehors_ici: None,
+        peer_guests: None,
+        invite_keys: HashMap::new(),
+        invite_budget: (0, 0),
         cartes: None,
         // (Regardée une première fois une minute après le démarrage.)
         place_checked: Instant::now()
@@ -2340,6 +2448,85 @@ fn taken_elsewhere(req: &Request, state: &Mutex<State>) -> Option<Response> {
     keys.iter()
         .any(|k| k != pubkey)
         .then(|| err(ErrorCode::PseudoTaken, "pris sur un autre relais"))
+}
+
+/// (v434) Cette signature (64 octets) est-elle celle de `msg` par la clé de compte `key` ?
+fn invite_signed(key: &[u8; 32], msg: &[u8], sig: &[u8]) -> bool {
+    let (Ok(k), Ok(sig)) = (
+        ed25519_dalek::VerifyingKey::from_bytes(key),
+        ed25519_dalek::Signature::from_slice(sig),
+    ) else {
+        return false;
+    };
+    k.verify_strict(msg, &sig).is_ok()
+}
+
+/// (v434) Les mondes à liste d'invités d'ici où `pseudo` peut entrer (invité, OP ou créateur) :
+/// ceux que la liste ne montre qu'à lui. (Les parties n'ont pas de liste d'invités.)
+fn guest_entries(st: &State, kind: u8, pseudo: &str) -> Vec<proto::ServerEntry> {
+    if kind != 1 {
+        return Vec::new();
+    }
+    let mut list = local_servers(st, kind, Some(pseudo));
+    list.retain(|e| !e.world.is_empty() && st.servers.whitelist_on(&e.world));
+    list.truncate(100);
+    list
+}
+
+/// Demandes à d'autres relais, par minute, pour vérifier des preuves d'invité
+/// (`Request::PeerGuestServers` d'un pseudo que ce relais ne connaît pas).
+const INVITE_WHOIS_PER_MIN: u32 = 30;
+
+/// (v434) Entre relais : les mondes à liste d'invités d'ici où `pseudo` peut entrer, s'il prouve
+/// être ce compte (`Request::PeerGuestServers`). Hors verrou (sur un fil à part) : la clé d'un
+/// compte que ce relais ne connaît pas se demande aux autres relais, comme à une inscription,
+/// et elle doit être la même chez tous ceux qui la connaissent. Rien à montrer pour lui : rien
+/// n'est vérifié ni demandé. Toute preuve qui ne tient pas : une liste vide.
+fn peer_guests_answer(req: &Request, state: &Mutex<State>) -> Option<Response> {
+    let Request::PeerGuestServers { kind, pseudo, at, sig } = req else {
+        return None;
+    };
+    let empty = Some(Response::GuestServers { list: Vec::new() });
+    let now = unix_now();
+    if !proto::valid_pseudo(pseudo) || now.abs_diff(*at) > proto::INVITE_PROOF_S || sig.len() != 64 {
+        return empty;
+    }
+    let low = pseudo.to_ascii_lowercase();
+    let (list, key, ask) = {
+        let mut st = state.lock().unwrap();
+        let list = guest_entries(&st, *kind, pseudo);
+        if list.is_empty() {
+            return empty;
+        }
+        st.invite_keys.retain(|_, (t, _)| t.elapsed() < Duration::from_secs(600));
+        let known = st.registry.lookup(pseudo).map(|r| r.1);
+        let cached = st.invite_keys.get(&low).map(|(_, k)| *k);
+        let minute = now / 60;
+        if st.invite_budget.0 != minute {
+            st.invite_budget = (minute, 0);
+        }
+        let ask = if known.is_none() && cached.is_none() && st.invite_budget.1 < INVITE_WHOIS_PER_MIN {
+            st.invite_budget.1 += 1;
+            st.whois.lock().unwrap().clone()
+        } else {
+            None
+        };
+        (list, known.or(cached.flatten()), ask)
+    };
+    let key = match (key, ask) {
+        (Some(k), _) => Some(k),
+        (None, Some(f)) => {
+            let keys = f(pseudo);
+            let k = keys.first().copied().filter(|k0| keys.iter().all(|k| k == k0));
+            state.lock().unwrap().invite_keys.insert(low, (Instant::now(), k));
+            k
+        }
+        (None, None) => None,
+    };
+    if !key.is_some_and(|k| invite_signed(&k, &proto::invite_proof(pseudo, *at), sig)) {
+        return empty;
+    }
+    Some(Response::GuestServers { list })
 }
 
 /// (v251) Dit au créateur d'un monde ouvert en ligne pour la première fois.
@@ -9559,6 +9746,21 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
         }
         Request::WakeKept { world } => wake_kept(st, id, pseudo, &world),
         Request::WakeStored { home, world } => wake_stored(st, id, pseudo, home, &world),
+        // (v434) Les mondes à liste d'invités des autres relais où ce joueur peut entrer : sa
+        // preuve, vérifiée ici avec la clé de son compte, part aux relais fédérés, qui la
+        // vérifient aussi ; ce qu'ils ont répondu au dernier tour revient tout de suite.
+        Request::GuestServers { kind, at, sig } => {
+            let proof = proto::invite_proof(pseudo, at);
+            let fresh = unix_now().abs_diff(at) <= proto::INVITE_PROOF_S;
+            let mine = st.registry.lookup(pseudo).is_some_and(|r| invite_signed(&r.1, &proof, &sig));
+            let mut list = match st.peer_guests.clone() {
+                Some(f) if fresh && mine => f(kind, pseudo, at, &sig),
+                _ => Vec::new(),
+            };
+            list.retain(|e| e.elsewhere() && e.relay_key != st.id.noise_public);
+            list.truncate(100);
+            Response::GuestServers { list }
+        }
         Request::Report { pseudo: target } => {
             let Some(room) = my_room.and_then(|r| st.rooms.get(&r)) else {
                 return Some(err(
@@ -11824,6 +12026,7 @@ fn handle_locked(
             | Request::SkinGet { .. }
             | Request::WakeKept { .. }
             | Request::WakeStored { .. }
+            | Request::GuestServers { .. }
             | Request::Maps
             | Request::MapPut { .. }
             | Request::MapGet { .. }
@@ -12006,6 +12209,8 @@ fn handle_account(
         Request::RelaySign => Response::RelaySign {
             key: SigningKey::from_bytes(&st.id.sign_seed).verifying_key().to_bytes(),
         },
+        // (v434) Répondue hors verrou avant d'arriver ici (`peer_guests_answer`).
+        Request::PeerGuestServers { .. } => Response::GuestServers { list: Vec::new() },
         Request::Register {
             pseudo,
             pubkey,
@@ -13387,6 +13592,348 @@ mod tests {
         hb2.stop();
         drop(ha);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// (v434) Sur le vrai réseau, chez les vrais gardiens du dépôt (à lancer à la main avec
+    /// `--ignored --nocapture`) : le monde public d'un relais B s'endort et part au dépôt ; B
+    /// s'éteint ; un joueur du relais A le rouvre depuis sa copie, y joue, le rendort (version
+    /// 2 posée par A) ; B revient et reprend la version de A ; puis tout ce qui a été posé est
+    /// effacé (demandes d'effacement signées par les mêmes clés). Peu d'objets, petits : les
+    /// gardiens sont des bénévoles.
+    #[test]
+    #[ignore]
+    fn real_network_a_public_world_reopens_from_the_real_guardians_when_its_relay_is_off() {
+        use minelib_net::depot as d;
+        let t0 = Instant::now();
+        let say = |m: &str| println!("[{:6.1} s] {m}", t0.elapsed().as_secs_f32());
+        let n: u16 = rand::random();
+        let (foxy_name, fox_name) = (format!("EssaiB{n:04x}"), format!("EssaiA{n:04x}"));
+        let root = std::env::temp_dir().join(format!("minelib-vrai-depot-{}", rand::random::<u32>()));
+        let relay = |name: &str| {
+            let h = start(Config {
+                dir: root.join(name),
+                bind: "127.0.0.1:0".into(),
+                pow_bits: 4,
+                name: format!("Relais d'essai {name}"),
+            })
+            .unwrap();
+            h.depot_outside_here(true);
+            h
+        };
+        let until = |what: &str, secs: u64, f: &dyn Fn() -> bool| {
+            let t = Instant::now();
+            while !f() {
+                assert!(t.elapsed() < Duration::from_secs(secs), "{what} : délai dépassé");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        };
+        let login = |h: &Handle, pseudo: &str, register: bool| {
+            let c = Client::spawn(h.addr.to_string(), Some(h.public));
+            if register {
+                c.send(Cmd::Register {
+                    pseudo: pseudo.into(),
+                    password: "motdepasse".into(),
+                });
+            } else {
+                c.send(Cmd::Login {
+                    pseudo: pseudo.into(),
+                    password: "motdepasse".into(),
+                    totp: None,
+                    backup: None,
+                    device: None,
+                });
+            }
+            wait(&c, |e| matches!(e, Event::LoggedIn { .. }));
+            c
+        };
+        let wake = |c: &Client, home: [u8; 32], world: &str| -> Result<String, String> {
+            let t = Instant::now();
+            loop {
+                c.send(Cmd::WakeStored {
+                    home,
+                    world: world.to_string(),
+                });
+                loop {
+                    match c.poll() {
+                        Some(Event::Joined { host, .. }) => return Ok(host),
+                        Some(Event::Error(m)) => return Err(m),
+                        Some(Event::Fetching { .. }) => break,
+                        Some(_) => {}
+                        None => std::thread::sleep(Duration::from_millis(5)),
+                    }
+                    assert!(t.elapsed() < Duration::from_secs(150), "réveil : délai dépassé");
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        };
+        // Ce qui a été posé, pour tout effacer à la fin : (graine du relais, genre, adresse).
+        type Pose = ([u8; 32], u8, [u8; 32]);
+        let poses: Mutex<Vec<Pose>> = Mutex::new(Vec::new());
+        let note = |h: &Handle, key: &str| {
+            let st = h.state.lock().unwrap();
+            let Some(m) = st.stockes.mondes.get(key) else { return };
+            let s = stockes::sujet(&m.home, key);
+            let seed = st.id.sign_seed;
+            let mut v = poses.lock().unwrap();
+            v.push((seed, d::MONDE, stockes::adresse_tete(&s)));
+            v.push((seed, d::PRIS, stockes::adresse_bail(&s)));
+            for p in &m.pieces {
+                v.push((seed, d::MORCEAU, stockes::adresse_morceau(&s, p)));
+            }
+        };
+        let hb = relay("B");
+        let b_key = hb.public;
+        let foxy = login(&hb, &foxy_name, true);
+        let map = game::MapPackage {
+            seed: 6,
+            generator: "flat".into(),
+            ..Default::default()
+        }
+        .to_bytes();
+        let sig = game::signature(&map);
+        foxy.send(Cmd::UploadMap {
+            sig,
+            name: "monde".into(),
+            bytes: map,
+            fps: false,
+        });
+        wait(&foxy, |e| matches!(e, Event::MapUploaded(_)));
+        foxy.send(Cmd::Host {
+            kind: 1,
+            name: format!("Monde d'essai {n:04x}"),
+            map: "monde".into(),
+            map_sig: sig,
+            max_players: 0,
+            seed: 6,
+            terrain: 0,
+        });
+        wait(&foxy, |e| matches!(e, Event::Hosted(_)));
+        let key = {
+            let st = hb.state.lock().unwrap();
+            st.rooms.values().find(|r| r.kind == 1).unwrap().server.clone()
+        };
+        let t = Instant::now();
+        foxy.send(Cmd::Leave);
+        until("version 1 posée par B", 120, &|| {
+            hb.state.lock().unwrap().stockes.mondes.get(&key).is_some_and(|m| m.version == 1 && m.posee > 0)
+        });
+        note(&hb, &key);
+        {
+            let st = hb.state.lock().unwrap();
+            let m = st.stockes.mondes.get(&key).unwrap();
+            say(&format!(
+                "B : monde endormi, version 1 posée chez les gardiens en {:.1} s ({} morceau(x), {} octets comprimés)",
+                t.elapsed().as_secs_f32(),
+                m.pieces.len(),
+                m.tete.as_ref().map_or(0, |t| t.size)
+            ));
+        }
+        let ha = relay("A");
+        let sign_b = minelib_net::client::relay_sign(&hb.addr.to_string(), hb.public).unwrap();
+        let sign_a = minelib_net::client::relay_sign(&ha.addr.to_string(), ha.public).unwrap();
+        SIGNES.lock().unwrap().insert(hb.public, sign_b);
+        SIGNES.lock().unwrap().insert(ha.public, sign_a);
+        until("les relais apprennent les clés", 10, &|| {
+            ha.state.lock().unwrap().stockes.signes.contains_key(&hb.public)
+                && hb.state.lock().unwrap().stockes.signes.contains_key(&ha.public)
+        });
+        drop(foxy);
+        hb.kill();
+        hb.stop();
+        drop(hb);
+        say("B éteint");
+        // Fox, sur A : réveillé depuis les vrais gardiens.
+        let fox = login(&ha, &fox_name, true);
+        let t = Instant::now();
+        assert_eq!(wake(&fox, b_key, &key).as_deref(), Ok(fox_name.as_str()));
+        say(&format!("A : rouvert depuis le dépôt en {:.1} s (lecture, morceaux, bail)", t.elapsed().as_secs_f32()));
+        {
+            let mut st = ha.state.lock().unwrap();
+            st.worlds.seen(&key, 1);
+        }
+        let t = Instant::now();
+        fox.send(Cmd::Leave);
+        until("version 2 posée par A, bail rendu", 120, &|| {
+            let st = ha.state.lock().unwrap();
+            st.stockes.mondes.get(&key).is_some_and(|m| m.version == 2 && m.posee > 0) && !st.stockes.baux.contains_key(&key)
+        });
+        note(&ha, &key);
+        say(&format!("A : rendormi, version 2 posée et bail rendu en {:.1} s", t.elapsed().as_secs_f32()));
+        // B revient : Foxy le rouvre chez lui, depuis la version de A.
+        let hb2 = relay("B");
+        let foxy = login(&hb2, &foxy_name, false);
+        let t = Instant::now();
+        // (Sa copie, endormie proprement, n'a rien à reposer ; il lit le dépôt.)
+        assert_eq!(wake(&foxy, [0; 32], &key).as_deref(), Ok(foxy_name.as_str()));
+        {
+            let st = hb2.state.lock().unwrap();
+            let m = st.stockes.mondes.get(&key).unwrap();
+            assert!(m.version >= 2 && m.relay == ha.public, "la version de A : {} par {:?}", m.version, &m.relay[..4]);
+        }
+        say(&format!("B revenu : rouvert chez lui depuis la version de A en {:.1} s", t.elapsed().as_secs_f32()));
+        foxy.send(Cmd::Leave);
+        until("version 3 posée par B", 120, &|| {
+            let st = hb2.state.lock().unwrap();
+            st.stockes.mondes.get(&key).is_some_and(|m| m.version >= 3 && m.posee > 0 && m.relay == hb2.public)
+                && !st.stockes.baux.contains_key(&key)
+        });
+        note(&hb2, &key);
+        say("B : rendormi, version 3 posée");
+        // Tout effacer chez les gardiens (demandes d'effacement signées par les mêmes clés).
+        let urls = hb2.state.lock().unwrap().depot.tous();
+        let mut par: HashMap<([u8; 32], u8), Vec<String>> = HashMap::new();
+        for (seed, genre, adresse) in poses.lock().unwrap().iter() {
+            let v = par.entry((*seed, *genre)).or_default();
+            let h = crypto::hex(adresse);
+            if !v.contains(&h) {
+                v.push(h);
+            }
+        }
+        let mut faits = 0;
+        for ((seed, genre), ds) in &par {
+            let ev = minelib_net::nostr::deletion(&d::cle_nostr(*genre, seed), unix_now(), ds);
+            let json = serde_json::to_string(&ev).unwrap();
+            // (Relue à la première de ses adresses : elle y est rangée avec l'objet.)
+            let adresse: [u8; 32] = ds
+                .first()
+                .and_then(|h| crypto::unhex(h))
+                .and_then(|v| v.try_into().ok())
+                .unwrap_or([0; 32]);
+            faits += depot::poser_chez(&urls, &[(adresse, ev.id.clone(), json)]);
+        }
+        say(&format!("effacé : {} demandes d'effacement prises par les gardiens ({} genres d'objets)", faits, par.len()));
+        drop((fox, foxy));
+        hb2.stop();
+        ha.stop();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// (v434) Sur le vrai réseau (serveurs relais d'iroh ; à lancer à la main avec
+    /// `--ignored --nocapture`) : deux relais servis chacun par un nœud du jeu sans transport IP.
+    /// Sur B, un monde à liste d'invités où le compte de A est invité. Ce compte le voit dans sa
+    /// liste (sa preuve passe par A, puis par un vrai tunnel jusqu'à B, qui demande sa clé à A
+    /// par un autre tunnel) ; un autre compte de A ne le voit pas.
+    #[test]
+    #[ignore]
+    fn real_network_a_guest_list_world_shows_to_who_is_invited_through_real_tunnels() {
+        let t0 = Instant::now();
+        let say = |m: &str| println!("[{:6.1} s] {m}", t0.elapsed().as_secs_f32());
+        let n: u16 = rand::random();
+        let (foxy_name, fox_name, eve_name) = (format!("EssaiB{n:04x}"), format!("EssaiA{n:04x}"), format!("EssaiE{n:04x}"));
+        let dir = std::env::temp_dir().join(format!("minelib-vrai-invites-{}", rand::random::<u32>()));
+        let relay = |name: &str| {
+            start(Config {
+                dir: dir.join(name),
+                bind: "127.0.0.1:0".into(),
+                pow_bits: 4,
+                name: format!("Relais d'essai {name}"),
+            })
+            .unwrap()
+        };
+        let (ha, hb) = (relay("A"), relay("B"));
+        let game_node = || -> &'static minelib_p2p::Node {
+            Box::leak(Box::new(
+                minelib_p2p::Node::start_game(rand::random()).expect("nœud du jeu"),
+            ))
+        };
+        let (na, nb) = (game_node(), game_node());
+        na.serve(ha.addr);
+        ha.set_own_node(na.id());
+        nb.serve(hb.addr);
+        hb.set_own_node(nb.id());
+        let ad = |n: &minelib_p2p::Node, key: [u8; 32], name: &str| minelib_p2p::Ad {
+            node: n.id(),
+            noise: key,
+            name: name.into(),
+            since: minelib_p2p::now(),
+            seen: minelib_p2p::now(),
+        };
+        let (ad_a, ad_b) = (ad(na, ha.public, "PC de Fox"), ad(nb, hb.public, "PC de Foxy"));
+        ha.set_whois(federated_whois_with(na, ha.public, vec![ad_b.clone()]));
+        ha.set_peer_servers(federated_servers_with(na, ha.public, vec![ad_b]));
+        ha.set_peer_guests(federated_guests(ha.public));
+        hb.set_whois(federated_whois_with(nb, hb.public, vec![ad_a.clone()]));
+        hb.set_peer_servers(federated_servers_with(nb, hb.public, vec![ad_a]));
+        hb.set_peer_guests(federated_guests(hb.public));
+        say("deux relais, chacun servi par un nœud du jeu sans transport IP");
+        let wait_net = |c: &Client, what: &str, pred: &dyn Fn(&Event) -> bool| -> Event {
+            let t = Instant::now();
+            loop {
+                if let Some(e) = c.poll() {
+                    if pred(&e) {
+                        return e;
+                    }
+                    if let Event::Error(m) = &e {
+                        panic!("{what} : erreur « {m} »");
+                    }
+                }
+                assert!(t.elapsed() < Duration::from_secs(120), "{what} : délai dépassé");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let login = |h: &Handle, pseudo: &str| {
+            let c = Client::spawn(h.addr.to_string(), Some(h.public));
+            c.send(Cmd::Register {
+                pseudo: pseudo.into(),
+                password: "motdepasse".into(),
+            });
+            wait_net(&c, pseudo, &|e| matches!(e, Event::LoggedIn { .. }));
+            c
+        };
+        // Sur B : un monde à liste d'invités, où Fox est invité.
+        let foxy = login(&hb, &foxy_name);
+        foxy.send(Cmd::Host {
+            kind: 1,
+            name: format!("Salon d'essai {n:04x}"),
+            map: "monde".into(),
+            map_sig: [5; 32],
+            max_players: 0,
+            seed: 0,
+            terrain: 0,
+        });
+        wait_net(&foxy, "monde", &|e| matches!(e, Event::Hosted(_)));
+        let key = {
+            let st = hb.state.lock().unwrap();
+            st.rooms.values().find(|r| r.kind == 1).unwrap().server.clone()
+        };
+        for (action, who) in [(proto::SERVER_WL_ON, String::new()), (proto::SERVER_WL_ADD, fox_name.clone())] {
+            foxy.send(Cmd::ServerAdmin {
+                action,
+                pseudo: who,
+                reason: String::new(),
+            });
+            wait_net(&foxy, "liste blanche", &|e| matches!(e, Event::ServerAdmin(_)));
+        }
+        foxy.send(Cmd::Leave);
+        say("B : monde à liste d'invités, Fox invité, endormi");
+        // Sur A : Fox le voit (après un tour des relais fédérés) ; Eve non.
+        let fox = login(&ha, &fox_name);
+        let eve = login(&ha, &eve_name);
+        let guests = |c: &Client, secs: u64| -> (Vec<proto::ServerEntry>, f32) {
+            let t = Instant::now();
+            loop {
+                c.send(Cmd::Servers(1));
+                c.send(Cmd::GuestServers(1));
+                let list = match wait_net(c, "invités", &|e| matches!(e, Event::GuestServers { .. })) {
+                    Event::GuestServers { list, .. } => list,
+                    _ => unreachable!(),
+                };
+                if !list.is_empty() || t.elapsed() > Duration::from_secs(secs) {
+                    return (list, t.elapsed().as_secs_f32());
+                }
+                std::thread::sleep(Duration::from_millis(1000));
+            }
+        };
+        let (seen, secs) = guests(&fox, 90);
+        assert!(seen.iter().any(|e| e.world == key && e.relay_key == hb.public && e.relay_addr.is_empty()), "{seen:?}");
+        say(&format!("A : Fox voit le monde à liste d'invités de B au bout de {secs:.1} s (venu par un vrai tunnel, sans adresse)"));
+        let (other, secs) = guests(&eve, 25);
+        assert!(other.is_empty(), "{other:?}");
+        say(&format!("A : Eve, pas invitée, ne voit rien ({secs:.1} s de tours)"));
+        drop((foxy, fox, eve));
+        ha.stop();
+        hb.stop();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// (v429) Sur le vrai réseau (serveurs relais d'iroh ; à lancer à la main avec
@@ -16513,6 +17060,150 @@ mod tests {
         assert!(link_bad(me));
         drop(st);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// (v434) Un monde à liste d'invités du relais B : un joueur du relais A qui y est invité le
+    /// voit dans sa liste (venu de B, de quoi joindre B), grâce à la preuve signée par la clé de
+    /// son compte que B vérifie (B ne connaît pas ce compte : il demande sa clé aux autres
+    /// relais). Un joueur qui n'y est pas invité ne le voit pas ; une preuve fausse, faite par
+    /// la clé d'un autre compte, ou trop vieille ne montre rien ; la liste publique de B ne le
+    /// montre pas.
+    #[test]
+    fn a_guest_list_world_of_another_relay_shows_only_to_who_is_invited_there() {
+        let open = |name: &str| {
+            let dir = std::env::temp_dir().join(format!("minelib-invites-{}", rand::random::<u32>()));
+            let h = start(Config {
+                dir: dir.clone(),
+                bind: "127.0.0.1:0".into(),
+                pow_bits: 4,
+                name: name.into(),
+            })
+            .unwrap();
+            (h, dir)
+        };
+        let ((a, da), (b, db)) = (open("Relais A"), open("Relais B"));
+        let (aaddr, akey) = (a.addr.to_string(), a.public);
+        let (baddr, bkey) = (b.addr.to_string(), b.public);
+        // B demande à A la clé d'un compte qu'il ne connaît pas (dans le vrai jeu : à tous les
+        // relais fédérés).
+        let aa = aaddr.clone();
+        b.set_whois(Arc::new(move |p: &str| {
+            minelib_net::client::whois(&aa, akey, p).ok().flatten().into_iter().collect()
+        }));
+        // A porte les demandes d'invités à B sur un fil à part, et rend ce que B a répondu à
+        // la demande d'avant (comme `federated_guests`, sans tunnel).
+        let found: Arc<Mutex<HashMap<String, Vec<proto::ServerEntry>>>> = Arc::default();
+        let (f2, ba) = (found.clone(), baddr.clone());
+        a.set_peer_guests(Arc::new(move |kind: u8, pseudo: &str, at: u64, sig: &[u8]| {
+            let (f3, ba, who, sig) = (f2.clone(), ba.clone(), pseudo.to_string(), sig.to_vec());
+            std::thread::spawn(move || {
+                let pseudo = who;
+                let list = minelib_net::client::peer_guest_servers(&ba, bkey, kind, &pseudo, at, &sig)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|mut e| {
+                        e.relay_key = bkey;
+                        e.relay_addr = ba.clone();
+                        e
+                    })
+                    .collect();
+                f3.lock().unwrap().insert(pseudo.to_ascii_lowercase(), list);
+            });
+            f2.lock().unwrap().get(&pseudo.to_ascii_lowercase()).cloned().unwrap_or_default()
+        }));
+        // (Avec la clé du compte, que seul son jeu a.)
+        let login = |addr: &str, key: [u8; 32], pseudo: &str| {
+            let c = Client::spawn(addr.to_string(), Some(key));
+            c.send(Cmd::Register {
+                pseudo: pseudo.into(),
+                password: "motdepasse".into(),
+            });
+            let id = match wait(&c, |e| matches!(e, Event::Identity(_))) {
+                Event::Identity(k) => k,
+                _ => unreachable!(),
+            };
+            wait(&c, |e| matches!(e, Event::LoggedIn { .. }));
+            (c, id)
+        };
+        // Sur B : un monde fermé (liste blanche), où Foxy invite Fox, puis qu'il quitte.
+        let (foxy, _) = login(&baddr, bkey, "Foxy");
+        foxy.send(Cmd::Host {
+            kind: 1,
+            name: "Salon privé".into(),
+            map: "monde".into(),
+            map_sig: [5; 32],
+            max_players: 0,
+            seed: 0,
+            terrain: 0,
+        });
+        wait(&foxy, |e| matches!(e, Event::Hosted(_)));
+        let key = {
+            let st = b.state.lock().unwrap();
+            st.rooms.values().find(|r| r.kind == 1).unwrap().server.clone()
+        };
+        for (action, who) in [(proto::SERVER_WL_ON, ""), (proto::SERVER_WL_ADD, "Fox")] {
+            foxy.send(Cmd::ServerAdmin {
+                action,
+                pseudo: who.into(),
+                reason: String::new(),
+            });
+            wait(&foxy, |e| matches!(e, Event::ServerAdmin(_)));
+        }
+        foxy.send(Cmd::Leave);
+        let t = Instant::now();
+        while b.state.lock().unwrap().worlds.get(&key).is_none_or(|w| w.asleep.is_none()) {
+            assert!(t.elapsed() < Duration::from_secs(10), "endormi sur B");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // La liste publique de B ne le montre pas.
+        let public = minelib_net::client::peer_servers(&baddr, bkey, 1).unwrap();
+        assert!(public.iter().all(|e| e.world != key), "pas dans la liste publique");
+        // Sur A : Fox (invité) le voit ; Eve (pas invitée) non.
+        let (fox, fox_key) = login(&aaddr, akey, "Fox");
+        let (eve, _) = login(&aaddr, akey, "Eve");
+        let guests = |c: &Client, tries: usize| -> Vec<proto::ServerEntry> {
+            let mut last = Vec::new();
+            for _ in 0..tries {
+                c.send(Cmd::GuestServers(1));
+                last = match wait(c, |e| matches!(e, Event::GuestServers { .. })) {
+                    Event::GuestServers { list, .. } => list,
+                    _ => unreachable!(),
+                };
+                if !last.is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            last
+        };
+        let seen = guests(&fox, 40);
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert_eq!(seen[0].world, key);
+        assert_eq!(seen[0].name, "Salon privé");
+        assert_eq!(seen[0].relay_key, bkey);
+        assert!(seen[0].asleep);
+        assert!(guests(&eve, 8).is_empty(), "Eve n'est pas invitée");
+        // Une preuve fausse, signée par la clé d'un autre compte, ou trop vieille : rien.
+        use ed25519_dalek::Signer;
+        let now = unix_now();
+        let ask = |pseudo: &str, at: u64, sig: &[u8]| {
+            minelib_net::client::peer_guest_servers(&baddr, bkey, 1, pseudo, at, sig).unwrap()
+        };
+        assert!(ask("Fox", now, &[7; 64]).is_empty());
+        let other = SigningKey::from_bytes(&[9; 32]);
+        let sig = other.sign(&proto::invite_proof("Fox", now)).to_bytes();
+        assert!(ask("Fox", now, &sig).is_empty());
+        let old = now - proto::INVITE_PROOF_S - 60;
+        let sig = fox_key.sign(&proto::invite_proof("Fox", old)).to_bytes();
+        assert!(ask("Fox", old, &sig).is_empty(), "trop vieille");
+        // La bonne, faite ici : la même liste.
+        let sig = fox_key.sign(&proto::invite_proof("fox", now)).to_bytes();
+        assert_eq!(ask("FOX", now, &sig).len(), 1);
+        drop((foxy, fox, eve));
+        a.stop();
+        b.stop();
+        let _ = std::fs::remove_dir_all(&da);
+        let _ = std::fs::remove_dir_all(&db);
     }
 
     /// Relais fédérés : un joueur du relais A voit dans sa liste la partie ouverte sur le

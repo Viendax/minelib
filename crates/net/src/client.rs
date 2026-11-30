@@ -177,6 +177,9 @@ pub enum Cmd {
     TotpConfirm(u32),
     TotpDisable(u32),
     Servers(u8),
+    /// (v434) Les parties ou mondes à liste d'invités des autres relais où ce compte peut
+    /// entrer (`Request::GuestServers`, signé par la clé du compte) : `Event::GuestServers`.
+    GuestServers(u8),
     Logout,
     /// Ouvre une partie hébergée par ce jeu.
     Host {
@@ -466,6 +469,11 @@ pub enum Event {
     TotpOn,
     TotpOff,
     Servers(Vec<ServerEntry>),
+    /// (v434) Réponse à `Cmd::GuestServers`.
+    GuestServers {
+        kind: u8,
+        list: Vec<ServerEntry>,
+    },
     LoggedOut,
     Error(String),
     /// Relais injoignable (réseau, relais éteint) : pas une erreur du joueur, on peut
@@ -1113,6 +1121,44 @@ pub fn peer_servers(addr: &str, key: [u8; 32], kind: u8) -> Result<Vec<proto::Se
     chan.send(&Request::PeerServers { kind })?;
     match chan.recv_timeout::<Response>(WAIT)? {
         Some(Response::Servers { list }) => Ok(list),
+        Some(r) => Err(anyhow!("réponse inattendue : {r:?}")),
+        None => Err(anyhow!("pas de réponse du relais")),
+    }
+}
+
+/// (v434) Entre relais : les parties ou mondes à liste d'invités du relais `addr` (clé `key`)
+/// où `pseudo` peut entrer, avec sa preuve (`proto::invite_proof`, signée par la clé du compte).
+/// Une connexion à elle seule : un relais d'avant la ferme.
+pub fn peer_guest_servers(
+    addr: &str,
+    key: [u8; 32],
+    kind: u8,
+    pseudo: &str,
+    at: u64,
+    sig: &[u8],
+) -> Result<Vec<proto::ServerEntry>> {
+    const WAIT: Duration = Duration::from_secs(8);
+    let (mut chan, got) = Channel::connect(addr, Duration::from_secs(4))?;
+    if got != key {
+        return Err(anyhow!("clé du relais inattendue"));
+    }
+    chan.send(&Request::Hello {
+        protocol: proto::PROTOCOL,
+        client: format!("relais minelib {}", env!("CARGO_PKG_VERSION")),
+    })?;
+    match chan.recv_timeout::<Response>(WAIT)? {
+        Some(Response::Hello { .. }) => {}
+        Some(r) => return Err(anyhow!("réponse inattendue : {r:?}")),
+        None => return Err(anyhow!("pas de réponse du relais")),
+    }
+    chan.send(&Request::PeerGuestServers {
+        kind,
+        pseudo: pseudo.to_string(),
+        at,
+        sig: sig.to_vec(),
+    })?;
+    match chan.recv_timeout::<Response>(WAIT)? {
+        Some(Response::GuestServers { list }) => Ok(list),
         Some(r) => Err(anyhow!("réponse inattendue : {r:?}")),
         None => Err(anyhow!("pas de réponse du relais")),
     }
@@ -2861,6 +2907,26 @@ impl Worker {
                 }
                 r => self.unexpected(r),
             },
+            // (v434) La preuve est signée ici, par la clé du compte : elle ne quitte jamais ce
+            // jeu. Sans clé (pas encore connecté), rien.
+            Cmd::GuestServers(kind) => {
+                let Some(id) = self.identity.clone().filter(|_| !self.pseudo.is_empty()) else {
+                    return Ok(());
+                };
+                let at = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                let sig = id.sign(&proto::invite_proof(&self.pseudo, at)).to_bytes().to_vec();
+                match self.request(&Request::GuestServers { kind, at, sig })? {
+                    Response::GuestServers { list } => {
+                        self.emit(Event::GuestServers { kind, list });
+                        Ok(())
+                    }
+                    // (Un relais qui ne sait pas : rien à montrer de plus.)
+                    Response::Error { .. } => Ok(()),
+                    r => self.unexpected(r),
+                }
+            }
             Cmd::Host {
                 kind,
                 name,

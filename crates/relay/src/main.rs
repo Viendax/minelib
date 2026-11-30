@@ -142,6 +142,8 @@ fn main() -> Result<()> {
                 h.set_whois(minelib_relay::federated_whois(node, h.public));
                 // Relais fédérés : ses joueurs voient aussi les parties des autres relais.
                 h.set_peer_servers(minelib_relay::federated_servers(node, h.public));
+                // (v434) Les mondes à liste d'invités des autres relais, pour qui y est invité.
+                h.set_peer_guests(minelib_relay::federated_guests(h.public));
                 let local = std::net::SocketAddr::from(([127, 0, 0, 1], h.addr.port()));
                 node.serve(local);
                 // (v320) Ses joueurs y viennent ensuite par des passeurs.

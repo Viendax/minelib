@@ -113,10 +113,11 @@ pub const PROTOCOL: u32 = 75;
 /// 352, il dit où prendre une carte (`Request::MapWhere`) ; 368, il prend et donne les cartes
 /// en écriture compacte (`MAP_PACKED_LEVEL`) ; 371, il tient un dépôt (`DEPOT_LEVEL`), lit les
 /// actes du propriétaire et les clés de secours ; (v432) 432, il garde ses mondes publics
-/// chez les gardiens du dépôt (`WORLDS_STORED_LEVEL`). Un relais qui ne dit rien est d'avant.
-/// (Un seuil, pas un numéro de version : les versions 371 à 377 sont parues sans ce niveau, et
-/// leurs relais disent 352.)
-pub const RELAY_LEVEL: u32 = 432;
+/// chez les gardiens du dépôt (`WORLDS_STORED_LEVEL`) ; (v434) 434, il montre les mondes à
+/// liste d'invités des autres relais à qui y est invité (`GUEST_LISTS_LEVEL`). Un relais qui
+/// ne dit rien est d'avant. (Un seuil, pas un numéro de version : les versions 371 à 377 sont
+/// parues sans ce niveau, et leurs relais disent 352.)
+pub const RELAY_LEVEL: u32 = 434;
 /// Relais qui tient un dépôt (`minelib_net::depot`) : il garde les objets scellés des comptes
 /// (dernier skin, sauvegarde de secours, droit de certifier) et va les poser pour eux chez
 /// des gardiens du dehors. Il lit aussi les actes du propriétaire (`Request::Owner`) et les
@@ -130,6 +131,10 @@ pub const RELAY_KEEPS_WORLDS: u32 = 350;
 /// `Request::RelaySign`, `Response::Fetching`, `Response::RelaySign`, toujours au protocole
 /// 75 : seulement avec un relais de ce niveau).
 pub const WORLDS_STORED_LEVEL: u32 = 432;
+/// (v434) Relais qui montre à ses joueurs les mondes à liste d'invités des autres relais où ils
+/// peuvent entrer (`Request::GuestServers`), et les siens à qui le prouve
+/// (`Request::PeerGuestServers`), au protocole 75 : seulement avec un relais de ce niveau.
+pub const GUEST_LISTS_LEVEL: u32 = 434;
 /// (v352) Relais qui dit où prendre une carte (`Request::MapWhere`, `Request::MapHave`).
 pub const MAP_SOURCES_LEVEL: u32 = 352;
 /// Relais qui prend une carte en écriture compacte (`Request::MapPut` dont les octets
@@ -1281,7 +1286,41 @@ pub enum Request {
     /// range au dépôt (les copies de ses mondes). Réponse : `RelaySign`. Permis sans compte
     /// connecté ; demandée en dernier sur sa connexion (un relais d'avant la ferme).
     RelaySign,
+    /// (v434) Le jeu demande à son relais les parties (`kind` 0) ou les mondes (1) à liste
+    /// d'invités des autres relais où ce compte peut entrer (invité, OP ou créateur). `sig` :
+    /// la signature, par la clé du compte, de `invite_proof(pseudo, at)` ; le relais la porte
+    /// aux autres relais (`PeerGuestServers`), qui la vérifient. Réponse : `GuestServers`.
+    /// Connecté seulement, à un relais de niveau `GUEST_LISTS_LEVEL`.
+    GuestServers {
+        kind: u8,
+        at: u64,
+        sig: Vec<u8>,
+    },
+    /// (v434) Entre relais : les parties ou mondes à liste d'invités de ce relais où `pseudo`
+    /// peut entrer, s'il prouve être ce compte (`sig`, comme dans `GuestServers`). Réponse :
+    /// `GuestServers` (vide si la preuve ne tient pas). Permis sans compte connecté ; seul sur
+    /// sa connexion (un relais d'avant la ferme).
+    PeerGuestServers {
+        kind: u8,
+        pseudo: String,
+        at: u64,
+        sig: Vec<u8>,
+    },
 }
+
+/// (v434) Ce que signe la clé d'un compte pour voir les mondes à liste d'invités des autres
+/// relais où il peut entrer (`Request::GuestServers`) : son pseudo (en minuscules) et l'heure
+/// (secondes). Une preuve vaut dix minutes.
+pub fn invite_proof(pseudo: &str, at: u64) -> Vec<u8> {
+    let mut m = b"minelib/invites/v1\0".to_vec();
+    m.extend_from_slice(pseudo.to_ascii_lowercase().as_bytes());
+    m.push(0);
+    m.extend_from_slice(&at.to_le_bytes());
+    m
+}
+
+/// (v434) Durée d'une preuve de `invite_proof` (secondes, dans les deux sens).
+pub const INVITE_PROOF_S: u64 = 600;
 
 /// (v352) Une carte gardée par une machine : sa signature, son empreinte BLAKE3 (celle
 /// d'iroh-blobs) et sa taille.
@@ -2485,6 +2524,12 @@ pub enum Response {
     /// (v432) Réponse à `Request::RelaySign`.
     RelaySign {
         key: [u8; 32],
+    },
+    /// (v434) Réponse à `Request::GuestServers` et `Request::PeerGuestServers` : les parties ou
+    /// mondes à liste d'invités où ce compte peut entrer (de quoi joindre leur relais, comme
+    /// dans `Servers`).
+    GuestServers {
+        list: Vec<ServerEntry>,
     },
 }
 

@@ -54,6 +54,9 @@ pub struct ServerInfo {
     /// vu, on n'y entre pas.
     pub other_relay: bool,
     pub relay_off: bool,
+    /// (v434) Un monde à liste d'invités d'un autre relais où ce joueur peut entrer (invité,
+    /// OP ou créateur) : il ne va pas au dépôt, il ne s'ouvre que sur son relais.
+    pub guest: bool,
 }
 
 /// Le bouton pour entrer dans la partie ou le monde choisi (`None` : rien de choisi) : son
@@ -106,11 +109,17 @@ pub fn detail(sv: &ServerInfo, now: u64) -> String {
         } else if sv.other_relay {
             d += " - autre relais";
         }
+        if sv.guest {
+            d += " - sur invitation";
+        }
         return d;
     }
     let mut d = format!("{} - {}", sv.map, sv.region);
     if sv.other_relay {
         d += " (autre relais)";
+    }
+    if sv.guest {
+        d += " - sur invitation";
     }
     if sv.peak > sv.players {
         d += &format!(" - record {}", sv.peak);
@@ -1753,6 +1762,7 @@ mod tests {
             can_wake: false,
             other_relay: false,
             relay_off: false,
+            guest: false,
         };
         assert_eq!(
             detail(&sv, 10_030),
@@ -1783,7 +1793,12 @@ mod tests {
         sv.can_wake = true;
         assert_eq!(detail(&sv, 5), "ile - endormi - relais éteint, réveil par le dépôt");
         sv.can_wake = false;
+        // (v434) Un monde à liste d'invités d'un autre relais : c'est dit aussi.
+        sv.guest = true;
+        assert_eq!(detail(&sv, 5), "ile - endormi - relais injoignable - sur invitation");
         sv.relay_off = false;
+        assert_eq!(detail(&sv, 5), "ile - endormi - autre relais - sur invitation");
+        sv.guest = false;
         sv.asleep = false;
         assert_eq!(detail(&sv, 5), "ile - Relais (autre relais)");
     }
@@ -1807,6 +1822,7 @@ mod tests {
             can_wake: false,
             other_relay: false,
             relay_off: false,
+            guest: false,
         };
         assert_eq!(join_button(None), ("Rejoindre", false));
         assert_eq!(join_button(Some(&sv)), ("Rejoindre", true));

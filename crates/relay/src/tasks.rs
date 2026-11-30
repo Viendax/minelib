@@ -26,7 +26,7 @@ use tokio::sync::mpsc::{
     error::TryRecvError, unbounded_channel, UnboundedReceiver, UnboundedSender,
 };
 
-use super::{err, leave_room, party_leave, taken_elsewhere, Conn, Session, State};
+use super::{err, leave_room, party_leave, peer_guests_answer, taken_elsewhere, Conn, Session, State};
 
 /// Délai de la poignée de main.
 const HANDSHAKE: Duration = Duration::from_secs(10);
@@ -425,6 +425,14 @@ async fn serve_loop(link: &mut Link, state: &Arc<Mutex<State>>, peer: &str, id: 
             let taken = if matches!(req, Request::Register { .. } | Request::AccountMove { .. }) {
                 let (st, r) = (state.clone(), req.clone());
                 tokio::task::spawn_blocking(move || taken_elsewhere(&r, &st))
+                    .await
+                    .ok()
+                    .flatten()
+            } else if matches!(req, Request::PeerGuestServers { .. }) {
+                // (v434) Une preuve d'invité d'un pseudo inconnu ici se vérifie avec la clé
+                // que donnent les autres relais : sur un fil à part, elle aussi.
+                let (st, r) = (state.clone(), req.clone());
+                tokio::task::spawn_blocking(move || peer_guests_answer(&r, &st))
                     .await
                     .ok()
                     .flatten()
