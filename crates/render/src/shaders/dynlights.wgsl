@@ -799,6 +799,22 @@ fn dl_one(
     return o;
 }
 
+/// (v431) « Vise 175 FPS au plus bas » : le point au bout de `tl` (du point à la lumière `idx`)
+/// est-il sûrement hors du cône de ce projecteur ? Une lyre étroite a une grande portée : la
+/// plupart des points de sa sphère sont hors de son cône, et `dl_one` (208 octets lus, la lumière
+/// calculée jusqu'au cône) n'y trouvait rien. Ici, sa direction et son cône seuls. Avec une marge
+/// (1e-4 sur le cosinus) : `dl_one` y trouve sûrement θ sous le cosinus du demi-angle extérieur
+/// (facteur du cône nul), quel que soit l'arrondi ; et le test du mouvement des ombres des
+/// joueurs (`dl_player_shadowed`) l'écarte aussi. Même image.
+fn dl_outside_cone(idx: u32, tl: vec3<f32>) -> bool {
+    let dt = dlights[idx].dir_type;
+    if dt.w <= 0.5 {
+        return false;
+    }
+    // θ = (−tl / |tl|) · axe < cos − 1e-4, sans division.
+    return dot(-tl, dt.xyz) < (dlights[idx].cone.x - 1e-4) * sqrt(dot(tl, tl));
+}
+
 /// Lumière reçue en `p` (normale `n`) des lumières dynamiques, vue depuis `cam`.
 /// `gloss` : 0 mat … 1 miroir ; `entity` : surface d'une entité (masques « entités
 /// seulement » / « blocs seulement ») ; `frag`, `size` : pixel et taille de l'image.
@@ -854,7 +870,7 @@ fn dyn_light(
             // le voit à leur place et à leur portée seules, sans lire leurs 208 octets.
             let pr = dlights[idx].pos_range;
             let tl = pr.xyz - p;
-            if dot(tl, tl) >= pr.w * pr.w || dot(n, tl) <= 0.0 {
+            if dot(tl, tl) >= pr.w * pr.w || dot(n, tl) <= 0.0 || dl_outside_cone(idx, tl) {
                 continue;
             }
             let c = dl_one(dlights[idx], p, n, v, gloss, entity, noise, true, minor);
@@ -932,7 +948,7 @@ fn dyn_light_moving(
             let idx = min(w * 32u + b, count - 1u);
             let pr = dlights[idx].pos_range;
             let tl = pr.xyz - p;
-            if dot(tl, tl) >= pr.w * pr.w || dot(n, tl) <= 0.0 {
+            if dot(tl, tl) >= pr.w * pr.w || dot(n, tl) <= 0.0 || dl_outside_cone(idx, tl) {
                 continue;
             }
             let c = dl_one(dlights[idx], p, n, v, gloss, entity, noise, true, minor);

@@ -377,63 +377,68 @@ fn vl_cone_weight(st: f32, r: f32, p: vec3<f32>, d: vec3<f32>, ax: vec3<f32>, cs
     let qa = dot(p - d * t0, ax);
     let c2 = cs * cs;
     let al = da * da - c2;
-    var cut = array<f32, 4>(s0, s1, s1, s1);
-    var n = 1u;
-    var roots = array<f32, 2>(-1e30, -1e30);
+    // (v431) Sans tableau lu à un indice variable (DXC le gardait en mémoire, comme celui de
+    // l'anticrénelage en v430) : les deux racines, puis les bouts des (au plus trois) morceaux
+    // un à un. Mêmes valeurs, mêmes calculs, dans le même ordre.
+    var root0 = -1e30;
+    var root1 = -1e30;
     let disc = qa * qa + b * b * al;
     if disc > 0.0 {
         let h = da * qa + select(-1.0, 1.0, da * qa >= 0.0) * cs * sqrt(disc);
         if abs(al) > 1e-6 && abs(h) > 1e-9 {
-            roots[0] = h / al;
-            roots[1] = (qa * qa - c2 * b * b) / h;
+            root0 = h / al;
+            root1 = (qa * qa - c2 * b * b) / h;
         } else if abs(da * qa) > 1e-9 {
             // Regard parallèle au bord du cône : une seule racine.
-            roots[0] = (qa * qa - c2 * b * b) / (2.0 * da * qa);
+            root0 = (qa * qa - c2 * b * b) / (2.0 * da * qa);
         }
     }
-    let lo = t0 + min(roots[0], roots[1]);
-    let hi = t0 + max(roots[0], roots[1]);
-    if lo > s0 && lo < s1 {
-        cut[n] = lo;
-        n += 1u;
-    }
-    if hi > s0 && hi < s1 && hi > lo {
-        cut[n] = hi;
-        n += 1u;
-    }
-    cut[n] = s1;
+    let lo = t0 + min(root0, root1);
+    let hi = t0 + max(root0, root1);
+    // Les morceaux : de `s0` à `e1`, puis de `e1` à `e2`, puis de `e2` à `s1` (les bords du cône
+    // entre `s0` et `s1`, dans l'ordre).
+    let in_lo = lo > s0 && lo < s1;
+    let in_hi = hi > s0 && hi < s1 && hi > lo;
+    let e1 = select(select(s1, hi, in_hi), lo, in_lo);
+    let e2 = select(s1, hi, in_lo && in_hi);
     let bb = max(b, 1e-3);
     var w = 0.0;
-    for (var j = 0u; j < 3u; j++) {
-        if j >= n {
-            break;
-        }
-        let a = cut[j];
-        let c = cut[j + 1u];
-        if c <= a {
-            continue;
-        }
-        // Dans le cône : le milieu du morceau y est (dans le bon sens de l'axe).
-        let m = 0.5 * (a + c);
-        let v = d * m - p;
-        let along = dot(v, ax);
-        if along < cs * length(v) {
-            continue;
-        }
-        let near = clamp(t0, a, c) - t0;
-        let f = max(1.0 - sqrt(b * b + near * near) / r, 0.0);
-        // Vus de la caméra (pixels des rayons) : son bord le plus proche (rayon du faisceau là,
-        // moins la distance à son axe) et sa largeur (son rayon), contre la demi-longueur du
-        // lissage.
-        let radius = along * sqrt(max(1.0 - cs * cs, 0.0)) / max(cs, 1e-3);
-        let px = vf.epi.z / max(m, 0.05);
-        let half = max(vf.epi.y, 1.0);
-        let near_edge = min(1.0, half / max((radius - length(v - ax * along)) * px, 1e-3));
-        let narrow = min(1.0, half / max(radius * px, 1e-3));
-        let part = max(near_edge * near_edge * narrow * narrow, 0.5 * (1.0 - cs));
-        w += st * f * f * (atan((c - t0) / bb) - atan((a - t0) / bb)) / bb * part;
+    w = vl_cone_add(w, st, r, p, d, ax, cs, s0, e1, t0, b, bb);
+    if in_lo || in_hi {
+        w = vl_cone_add(w, st, r, p, d, ax, cs, e1, e2, t0, b, bb);
+    }
+    if in_lo && in_hi {
+        w = vl_cone_add(w, st, r, p, d, ax, cs, e2, s1, t0, b, bb);
     }
     return w;
+}
+
+/// (v431) `w` et le morceau `a` … `c` du regard pour `vl_cone_weight` (rien de plus s'il est vide
+/// ou hors du cône). La somme dans la même expression que le reste, comme avant dans la boucle :
+/// le compilateur y fait les mêmes opérations (sinon, au dernier bit près).
+fn vl_cone_add(w: f32, st: f32, r: f32, p: vec3<f32>, d: vec3<f32>, ax: vec3<f32>, cs: f32, a: f32, c: f32, t0: f32, b: f32, bb: f32) -> f32 {
+    if c <= a {
+        return w;
+    }
+    // Dans le cône : le milieu du morceau y est (dans le bon sens de l'axe).
+    let m = 0.5 * (a + c);
+    let v = d * m - p;
+    let along = dot(v, ax);
+    if along < cs * length(v) {
+        return w;
+    }
+    let near = clamp(t0, a, c) - t0;
+    let f = max(1.0 - sqrt(b * b + near * near) / r, 0.0);
+    // Vus de la caméra (pixels des rayons) : son bord le plus proche (rayon du faisceau là,
+    // moins la distance à son axe) et sa largeur (son rayon), contre la demi-longueur du
+    // lissage.
+    let radius = along * sqrt(max(1.0 - cs * cs, 0.0)) / max(cs, 1e-3);
+    let px = vf.epi.z / max(m, 0.05);
+    let half = max(vf.epi.y, 1.0);
+    let near_edge = min(1.0, half / max((radius - length(v - ax * along)) * px, 1e-3));
+    let narrow = min(1.0, half / max(radius * px, 1e-3));
+    let part = max(near_edge * near_edge * narrow * narrow, 0.5 * (1.0 - cs));
+    return w + st * f * f * (atan((c - t0) / bb) - atan((a - t0) / bb)) / bb * part;
 }
 
 /// (v399) Ce que diffuse vers l'œil, à peu près, une lumière de force `strength` et de portée

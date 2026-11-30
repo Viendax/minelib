@@ -288,7 +288,15 @@ fn dyn_volumetric(o: vec3<f32>, d: vec3<f32>, cut_t: f32, max_t: f32, dither: f3
             }
             let b = firstTrailingBit(bits);
             bits = bits & (bits - 1u);
-            let L = dlights[min(w * 32u + b, count - 1u)];
+            let idx = min(w * 32u + b, count - 1u);
+            // (v431) Une lumière sans rayons (force nulle : taches des lasers, stroboscopes,
+            // lumières des blocs) n'ajoute rien (`col` nul, pas de segment) : vue à sa force
+            // seule, sans lire ses 208 octets. Sur la scène de soirée, la plupart de celles d'une
+            // tuile.
+            if dlights[idx].vol.z <= 0.0 {
+                continue;
+            }
+            let L = dlights[idx];
             // (v223) Lumière portée (elle bouge avec celui qui la tient) : dans l'image
             // calculée à chaque image, jamais dans la marge.
             let carried = L.shadow.w > 0.5;

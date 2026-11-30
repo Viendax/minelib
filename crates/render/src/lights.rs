@@ -5409,7 +5409,10 @@ mod tests {
         assert!(shader.contains("let tip = 1.0 / (1.0 + b2 / (VL_TIP * VL_TIP));"));
         assert!(shader.contains("w = max(w * tip, vl_cone_weight(full, r, a.xyz, d, vl_oct_decode(li.yz), li.w, ta, tb, t0, sqrt(b2)));"));
         assert!(shader.contains("let part = max(near_edge * near_edge * narrow * narrow, 0.5 * (1.0 - cs));"));
-        assert!(shader.contains("w += st * f * f * (atan((c - t0) / bb) - atan((a - t0) / bb)) / bb * part;"));
+        // (v431) Chaque morceau ajouté par `vl_cone_add`, sans tableau lu à un indice variable.
+        assert!(shader.contains("return w + st * f * f * (atan((c - t0) / bb) - atan((a - t0) / bb)) / bb * part;"));
+        let cone = shader.split("fn vl_cone_weight(").nth(1).unwrap().split("\n}\n").next().unwrap();
+        assert!(!cone.contains("array<") && !cone.contains("for ("), "vl_cone_weight sans tableau ni boucle");
         assert!(shader.contains("let near_edge = min(1.0, half / max((radius - length(v - ax * along)) * px, 1e-3));"));
         assert!(shader.contains("let narrow = min(1.0, half / max(radius * px, 1e-3));"));
         assert!(shader.contains("for (var i = 0u; i < 16u; i++) {"));
@@ -5522,6 +5525,23 @@ mod tests {
     /// (v380) Une lumière du jeu (`wait_for_map`) le dit au shader (`tint.w`) : là où elle
     /// n'apporte qu'une petite part de la lumière, son ombre et sa teinte au plus simple ; une
     /// lumière posée dans l'éditeur, jamais.
+    /// (v431) Les projecteurs dont le cône ne passe sûrement pas par le point sont écartés avant
+    /// `dl_one`, dans les deux tours des lumières (éclairage différé, et avec le mouvement des
+    /// ombres des joueurs) : avec une marge sur le cosinus, seulement ceux dont `dl_one` trouve
+    /// le facteur du cône nul. Et la marche des rayons écarte les lumières sans rayons avant de
+    /// les lire : leur couleur de rayons serait nulle.
+    #[test]
+    fn the_light_loops_skip_what_adds_nothing() {
+        let shader = include_str!("shaders/dynlights.wgsl");
+        assert_eq!(shader.matches("|| dl_outside_cone(idx, tl) {").count(), 2);
+        assert!(shader.contains("return dot(-tl, dt.xyz) < (dlights[idx].cone.x - 1e-4) * sqrt(dot(tl, tl));"));
+        assert!(shader.contains("att *= clamp((theta - L.cone.x) / max(L.cone.y - L.cone.x, 1e-6), 0.0, 1.0);"));
+        let vl = include_str!("shaders/volumetric.wgsl");
+        assert!(vl.contains("if dlights[idx].vol.z <= 0.0 {"));
+        assert!(vl.contains("let col = L.color.rgb * max(L.vol.z, 0.0);"));
+        assert!(vl.contains("if dot(col, col) > 1e-8 {"));
+    }
+
     #[test]
     fn the_shader_knows_the_lights_of_the_game() {
         let placed = DynLight::default();
