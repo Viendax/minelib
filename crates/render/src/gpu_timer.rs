@@ -100,6 +100,16 @@ pub struct GpuTimer {
 /// 12 : `GetClockCalibration` de la file qui dessine).
 pub type Calibrate = Box<dyn FnMut() -> Option<(u64, Instant)> + Send>;
 
+/// (v440) `calibrate` tient la file de DirectX 12 (une référence à elle) : rendue la première,
+/// quand la carte est encore tenue par les mesures (`set`, `resolve`, `readback`). Rendue après
+/// elles (l'ordre des champs), elle l'était souvent après la fin de la carte de wgpu, qui
+/// décharge `d3d12.dll` : le jeu plantait en se fermant (accès mémoire invalide, v439).
+impl Drop for GpuTimer {
+    fn drop(&mut self) {
+        self.calibrate = None;
+    }
+}
+
 /// (v439) L'horloge de la carte et celle du processeur dérivent de quelques millionièmes : une
 /// nouvelle correspondance tous les quarts de seconde suffit.
 const CALIBRATE_EVERY: Duration = Duration::from_millis(250);

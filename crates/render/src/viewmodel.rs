@@ -55,6 +55,10 @@ pub struct ViewModel {
     arm_pipeline: wgpu::RenderPipeline,
     arm_buffer: wgpu::Buffer,
     arm_count: u32,
+    /// (v440) Ce qui a été envoyé dans `buffer` et `arm_buffer` : le bras, la main et les objets
+    /// de l'interface ne changent souvent pas d'une image à l'autre (pas renvoyés).
+    sent: crate::sent::Sent,
+    arm_sent: crate::sent::Sent,
 }
 
 /// Pipeline du bras : `fs_arm` (sans lumières) ou `fs_arm_lit` (module avec
@@ -253,6 +257,8 @@ impl ViewModel {
             arm_pipeline,
             arm_buffer,
             arm_count: 0,
+            sent: Default::default(),
+            arm_sent: Default::default(),
         }
     }
 
@@ -260,7 +266,8 @@ impl ViewModel {
         let n = arm.len().min(MAX_ARM_VERTICES);
         self.arm_count = n as u32;
         if n > 0 {
-            queue.write_buffer(&self.arm_buffer, 0, bytemuck::cast_slice(&arm[..n]));
+            self.arm_sent
+                .write(queue, &self.arm_buffer, 0, bytemuck::cast_slice(&arm[..n]));
         }
     }
 
@@ -285,7 +292,7 @@ impl ViewModel {
         let n = vertices.len().min(MAX_VERTICES);
         self.count = n as u32;
         if n > 0 {
-            queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(&vertices[..n]));
+            self.sent.write(queue, &self.buffer, 0, bytemuck::cast_slice(&vertices[..n]));
         }
     }
 
@@ -297,14 +304,11 @@ impl ViewModel {
         let u = ui.len().min(MAX_VERTICES - h);
         let size = std::mem::size_of::<VmVertex>() as u64;
         if h > 0 {
-            queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(&hand[..h]));
+            self.sent.write(queue, &self.buffer, 0, bytemuck::cast_slice(&hand[..h]));
         }
         if u > 0 {
-            queue.write_buffer(
-                &self.buffer,
-                h as u64 * size,
-                bytemuck::cast_slice(&ui[..u]),
-            );
+            self.sent
+                .write(queue, &self.buffer, h as u64 * size, bytemuck::cast_slice(&ui[..u]));
         }
         self.count = (h + u) as u32;
         h as u32

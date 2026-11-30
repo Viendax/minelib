@@ -208,6 +208,9 @@ struct Players {
     mesh: wgpu::Buffer,
     mesh_count: u32,
     instances: wgpu::Buffer,
+    /// (v440) Ce qui a été envoyé dans `instances` (soi-même dans les miroirs, souvent
+    /// inchangé, n'est pas renvoyé).
+    instances_sent: crate::sent::Sent,
     count: u32,
     /// (v190) Instances après `count` dessinées seulement dans les miroirs (soi-même).
     extra: u32,
@@ -546,6 +549,7 @@ impl Players {
             mesh,
             mesh_count: 0,
             instances,
+            instances_sent: Default::default(),
             count: 0,
             extra: 0,
             water,
@@ -706,7 +710,8 @@ impl Players {
         self.count = n as u32;
         self.extra = 0;
         if n > 0 {
-            queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(&players[..n]));
+            self.instances_sent
+                .write(queue, &self.instances, 0, bytemuck::cast_slice(&players[..n]));
         }
     }
 
@@ -716,7 +721,8 @@ impl Players {
         if let Some(me) = me {
             if (self.count as usize) < MAX_PLAYERS {
                 let at = self.count as u64 * std::mem::size_of::<PlayerInstance>() as u64;
-                queue.write_buffer(&self.instances, at, bytemuck::bytes_of(&me));
+                self.instances_sent
+                    .write(queue, &self.instances, at, bytemuck::bytes_of(&me));
                 self.extra = 1;
             }
         }
@@ -879,6 +885,10 @@ pub struct Entities {
     /// (v172) Les autres joueurs, instanciés.
     players: Players,
     buffer: wgpu::Buffer,
+    /// (v440) Ce qui a été envoyé dans `buffer` : les entités changent presque à chaque image
+    /// (envoyées sans comparer), ce que tient le joueur dans les miroirs, après elles, souvent
+    /// pas (pas renvoyé).
+    sent: crate::sent::Sent,
     count: u32,
     /// (v190) Sommets après `count` dessinés seulement dans les miroirs (ce que tient le
     /// joueur local à la première personne).
@@ -920,6 +930,7 @@ impl Entities {
             pipes,
             players,
             buffer,
+            sent: Default::default(),
             count: 0,
             mirror_extra: 0,
             follow: 0,
@@ -1045,7 +1056,8 @@ impl Entities {
         let fits = n == vertices.len() && m % 3 == 0 && m <= MAX_MOVED;
         self.moved = if fits { m.min(n - self.follow as usize) as u32 } else { 0 };
         if n > 0 {
-            queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(&vertices[..n]));
+            self.sent
+                .write_changing(queue, &self.buffer, 0, bytemuck::cast_slice(&vertices[..n]));
         }
         if self.moved > 0 {
             let from = m - self.moved as usize;
@@ -1068,7 +1080,7 @@ impl Entities {
         self.mirror_extra = n as u32;
         if n > 0 {
             let at = self.count as u64 * std::mem::size_of::<EntityVertex>() as u64;
-            queue.write_buffer(&self.buffer, at, bytemuck::cast_slice(&held[..n]));
+            self.sent.write(queue, &self.buffer, at, bytemuck::cast_slice(&held[..n]));
         }
     }
 

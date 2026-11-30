@@ -377,6 +377,9 @@ pub(crate) struct OverlayRenderer {
     bind_group: wgpu::BindGroup,
     sprites: HashMap<String, [u32; 4]>,
     buffer: wgpu::Buffer,
+    /// (v440) Ce qui a été envoyé dans `buffer` : l'interface qui ne change pas d'une image à
+    /// l'autre n'est pas renvoyée.
+    sent: crate::sent::Sent,
     capacity: usize,
     count: u32,
     pub(crate) gpu_bytes: u64,
@@ -686,6 +689,7 @@ impl OverlayRenderer {
             bind_group,
             sprites: atlas.sprites.clone(),
             buffer,
+            sent: Default::default(),
             capacity,
             count: 0,
             gpu_bytes: Self::bytes(capacity),
@@ -974,9 +978,10 @@ impl OverlayRenderer {
         if b.verts.len() > self.capacity {
             self.capacity = b.verts.len().next_power_of_two();
             self.buffer = Self::create_buffer(device, self.capacity);
+            self.sent.clear();
             self.gpu_bytes = Self::bytes(self.capacity);
         }
-        queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(&b.verts));
+        self.sent.write(queue, &self.buffer, 0, bytemuck::cast_slice(&b.verts));
         self.count = b.verts.len() as u32;
         self.scratch = b.verts;
     }

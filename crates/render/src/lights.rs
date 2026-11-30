@@ -2112,6 +2112,10 @@ pub(crate) struct DynGpu {
     /// lumières.
     rects_buf: wgpu::Buffer,
     rects: Vec<[f32; 4]>,
+    /// (v440) Ce qui a été envoyé dans `rects_buf` et `bake_uniform` (souvent pareil d'une
+    /// image à l'autre : pas renvoyé).
+    rects_sent: crate::sent::Sent,
+    bake_sent: crate::sent::Sent,
     atlas: Option<(wgpu::Texture, wgpu::TextureView)>,
     atlas_size: u32,
     tile_size: u32,
@@ -3445,6 +3449,8 @@ impl DynGpu {
             tiles_buf,
             rects_buf,
             rects: Vec::new(),
+            rects_sent: Default::default(),
+            bake_sent: Default::default(),
             atlas: None,
             atlas_size: 0,
             tile_size: 0,
@@ -4168,14 +4174,16 @@ impl DynGpu {
             queue.write_buffer(&self.tiles_buf, 0, bytemuck::cast_slice(&self.tiles));
         }
         if !self.rects.is_empty() {
-            queue.write_buffer(&self.rects_buf, 0, bytemuck::cast_slice(&self.rects));
+            self.rects_sent
+                .write(queue, &self.rects_buf, 0, bytemuck::cast_slice(&self.rects));
         }
         // 5. Travaux du calcul des ombres.
         if !self.jobs.is_empty() {
             let jobs: Vec<BakeJob> = self.jobs.iter().map(|j| j.1).collect();
             queue.write_buffer(&self.jobs_buf, 0, bytemuck::cast_slice(&jobs));
             let o = voxels.unwrap_or_default();
-            queue.write_buffer(
+            self.bake_sent.write(
+                queue,
                 &self.bake_uniform,
                 0,
                 bytemuck::bytes_of(&BakeUniform {

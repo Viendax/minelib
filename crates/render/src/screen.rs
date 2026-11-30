@@ -72,6 +72,18 @@ pub struct Screen {
     uploaded: Option<Vec<(u32, ScreenAnchor)>>,
 }
 
+/// (v440) La file de copie (`copy_queue`) et les envois (`fast`) tiennent des objets de
+/// DirectX 12 hors de wgpu : rendus les premiers, quand la carte de wgpu est encore tenue par
+/// les pipelines et tampons de l'écran. Après elle, `d3d12.dll` peut être déchargée et le jeu
+/// planterait en se fermant (comme les mesures de la carte en v439).
+#[cfg(windows)]
+impl Drop for Screen {
+    fn drop(&mut self) {
+        self.fast.clear();
+        self.copy_queue = None;
+    }
+}
+
 impl Screen {
     pub fn new(
         device: &wgpu::Device,
