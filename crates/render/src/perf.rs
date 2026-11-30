@@ -61,6 +61,12 @@ pub struct GpuTimes {
     /// programmes font tourner sur la carte pendant ce temps).
     pub presenting: f32,
     pub presenting_n: u32,
+    /// (v439) Dans la trace seulement (`Trace`), l'horloge de la carte ramenée à celle du
+    /// processeur (ms ; NaN : pas su) : le processeur a envoyé l'image tant après la fin de
+    /// l'image d'avant sur la carte (`late`, négatif : avant) ; la carte l'a commencée tant
+    /// après (`start`) ; du réveil du processeur (fin de son attente de la carte) à l'envoi
+    /// (`path`) ; et ce réveil tant après la fin de l'image qu'il attendait (`wake`).
+    pub sync: Option<[f32; 4]>,
 }
 
 impl GpuTimes {
@@ -168,7 +174,10 @@ struct Perf {
 ///   0,3 ms (`nom=ms` séparés par `;`), ses compteurs (`nom=n`), ses événements ;
 /// - `G` : arrivée de la mesure (ms), puis pour l'image mesurée par la carte (quelques images
 ///   plus tôt) : toutes les commandes, entre deux images, dont les données envoyées, dont la
-///   présentation (vides si non mesurés), puis les passes (ms) dans l'ordre de l'en-tête.
+///   présentation (vides si non mesurés), puis les passes (ms) dans l'ordre de l'en-tête ;
+///   (v439) puis, l'horloge de la carte ramenée à celle du processeur (voir `GpuTimes::sync`) :
+///   l'envoi après la fin de l'image d'avant, le début après l'envoi, du réveil à l'envoi, et
+///   le réveil après la fin de l'image attendue.
 ///
 /// Rien d'autre ne change : sans le fichier, rien n'est écrit ni compté en plus.
 struct Trace {
@@ -209,7 +218,7 @@ impl Trace {
         use std::io::Write;
         let _ = writeln!(
             out,
-            "# F,t ms,image ms,phases,compteurs,événements\n# G,t ms,toutes les commandes,entre deux images,données envoyées,présentation,scène,translucides,lumières,lumières sur l'eau,rayons,recomposition des rayons,reprise des rayons,cartes d'ombre,teinte du verre,nuages,TAA,affichage,somme des passes"
+            "# F,t ms,image ms,phases,compteurs,événements\n# G,t ms,toutes les commandes,entre deux images,données envoyées,présentation,scène,translucides,lumières,lumières sur l'eau,rayons,recomposition des rayons,reprise des rayons,cartes d'ombre,teinte du verre,nuages,TAA,affichage,somme des passes,envoi après la fin de l'image d'avant,début après l'envoi,du réveil à l'envoi,réveil après la fin attendue"
         );
         log::info!("trace image par image : {} (10 min au plus)", path.display());
         Some(Self {
@@ -391,7 +400,7 @@ pub fn gpu(t: GpuTimes) {
             let opt = |v: f32, n: u32| if n > 0 { format!("{:.3}", v / n as f32) } else { String::new() };
             let ms = tr.ms();
             tr.line(format_args!(
-                "G,{ms:.3},{},{},{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3}",
+                "G,{ms:.3},{},{},{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{}",
                 opt(t.whole, t.whole_n),
                 opt(t.gap, t.gap_n),
                 opt(t.upload, t.upload_n),
@@ -409,6 +418,13 @@ pub fn gpu(t: GpuTimes) {
                 t.taa,
                 t.present,
                 t.total(),
+                // (v439) Après les passes : l'horloge de la carte ramenée à celle du processeur.
+                t.sync.map_or_else(
+                    || ",,,".to_string(),
+                    |v| v
+                        .map(|x| if x.is_finite() { format!("{x:.3}") } else { String::new() })
+                        .join(",")
+                ),
             ));
         }
         p.gpu_last = Some(t);
@@ -501,6 +517,12 @@ pub fn gauge_now(name: &str) -> Option<f32> {
             .find(|(k, _, _)| *k == name)
             .map(|(_, s, n)| (s / (*n).max(1) as f64) as f32)
     })
+}
+
+/// (v439) La trace image par image est-elle en cours (`Trace`) ? (Les mesures qui ne servent
+/// qu'à elle ne coûtent rien sans elle.)
+pub fn tracing() -> bool {
+    PERF.with(|p| matches!(p.borrow().trace, TraceState::On(_)))
 }
 
 /// (v437) L'image qui se termine, dans la trace (`Trace`) si elle est demandée.

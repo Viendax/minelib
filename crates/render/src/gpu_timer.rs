@@ -4,6 +4,7 @@
 
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::perf::GpuTimes;
 
@@ -78,6 +79,37 @@ pub struct GpuTimer {
     opened: bool,
     /// (v316) La carte sait horodater entre deux passes (`WHOLE_BEGIN`, `WHOLE_END`).
     inside: bool,
+    /// (v439) Pour la trace (`perf::tracing`) : l'horloge de la carte ramenée à celle du
+    /// processeur. La fin de toutes les commandes de l'image d'avant-dernière (numéro,
+    /// horodatage), comme `prev_whole_end` pour l'image d'avant.
+    prev2_whole_end: Option<(u64, u64)>,
+    /// Réveil du processeur (fin de son attente de la carte, `note_wake`) et envoi de l'image
+    /// (`note_submitted`), puis les mêmes pour l'image de chaque tampon.
+    wake: Option<Instant>,
+    submitted: Option<Instant>,
+    slot_wake: Vec<Option<Instant>>,
+    slot_submitted: Vec<Option<Instant>>,
+    /// Un horodatage de la carte et l'instant du processeur qui lui correspond (`calibrate`,
+    /// redemandé toutes les `CALIBRATE_EVERY`), et quand il a été pris.
+    calibrate: Option<Calibrate>,
+    clock: Option<(u64, Instant)>,
+    clock_at: Option<Instant>,
+}
+
+/// (v439) Un horodatage de la carte et l'instant du processeur au même moment (sous DirectX
+/// 12 : `GetClockCalibration` de la file qui dessine).
+pub type Calibrate = Box<dyn FnMut() -> Option<(u64, Instant)> + Send>;
+
+/// (v439) L'horloge de la carte et celle du processeur dérivent de quelques millionièmes : une
+/// nouvelle correspondance tous les quarts de seconde suffit.
+const CALIBRATE_EVERY: Duration = Duration::from_millis(250);
+
+/// (v439) `a − b` en millisecondes, avec son signe.
+fn signed_ms(a: Instant, b: Instant) -> f64 {
+    match a.checked_duration_since(b) {
+        Some(d) => d.as_secs_f64() * 1000.0,
+        None => -(b.duration_since(a).as_secs_f64() * 1000.0),
+    }
 }
 
 impl GpuTimer {
@@ -125,7 +157,32 @@ impl GpuTimer {
             inside: device
                 .features()
                 .contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS),
+            prev2_whole_end: None,
+            wake: None,
+            submitted: None,
+            slot_wake: vec![None; RING],
+            slot_submitted: vec![None; RING],
+            calibrate: None,
+            clock: None,
+            clock_at: None,
         })
+    }
+
+    /// (v439) Pour la trace : comment avoir un horodatage de la carte et l'instant du processeur
+    /// qui lui correspond (voir `GpuTimes::sync`).
+    pub fn set_calibration(&mut self, f: Calibrate) {
+        self.calibrate = Some(f);
+    }
+
+    /// (v439) Le processeur a fini d'attendre la carte (`Renderer::next_frame`) : il prépare
+    /// l'image suivante.
+    pub fn note_wake(&mut self) {
+        self.wake = Some(Instant::now());
+    }
+
+    /// (v439) L'image vient d'être envoyée à la carte (`queue.submit`).
+    pub fn note_submitted(&mut self) {
+        self.submitted = Some(Instant::now());
     }
 
     /// Début d'image : choisit un tampon libre pour cette image.
@@ -217,7 +274,19 @@ impl GpuTimer {
     /// deux. « Entre deux images » ne montrait alors que l'écart court, et la somme « du
     /// début à la fin + entre deux images » ne faisait plus la durée d'une image.
     pub fn after_submit(&mut self, device: &wgpu::Device) -> [Option<GpuTimes>; RING] {
+        // (v439) Pour la trace : l'horloge de la carte ramenée à celle du processeur.
+        let (wake, submitted) = (self.wake.take(), self.submitted.take());
+        if crate::perf::tracing() && self.inside {
+            if self.clock_at.is_none_or(|t| t.elapsed() >= CALIBRATE_EVERY) {
+                self.clock_at = Some(Instant::now());
+                self.clock = self.calibrate.as_mut().and_then(|f| f());
+            }
+        } else {
+            self.clock = None;
+        }
         if let Some(i) = self.slot.take() {
+            self.slot_wake[i] = wake;
+            self.slot_submitted[i] = submitted;
             self.slot_marks[i] = self.marks.swap(0, Ordering::Relaxed);
             let state = self.readback[i].1.clone();
             state.store(MAPPING, Ordering::Release);
@@ -291,7 +360,32 @@ impl GpuTimer {
                     Some((f, end)) if self.inside && f + 1 == frame => ms_between(end, op),
                     _ => None,
                 };
+                // (v439) Pour la trace : l'horloge de la carte ramenée à celle du processeur (ms
+                // depuis l'instant de `clock`) : l'envoi de l'image après la fin de l'image
+                // d'avant sur la carte, son début sur la carte après l'envoi (et après cette
+                // fin), du réveil du processeur à l'envoi, et ce réveil après la fin de l'image
+                // qu'il attendait (l'avant-dernière : la file de la carte en a deux).
+                let sync = self.clock.filter(|_| self.inside && wb != 0 && we > wb).map(|(g0, i0)| {
+                    let gpu = |t: u64| (t as f64 - g0 as f64) * f64::from(self.period_ns) / 1e6;
+                    let end = |p: Option<(u64, u64)>, back: u64| match p {
+                        Some((f, t)) if f + back == frame && t != 0 => gpu(t),
+                        _ => f64::NAN,
+                    };
+                    let (e1, e2) = (end(self.prev_whole_end, 1), end(self.prev2_whole_end, 2));
+                    let cpu = |i: Option<Instant>| i.map_or(f64::NAN, |i| signed_ms(i, i0));
+                    let (sent, woke) = (cpu(self.slot_submitted[k]), cpu(self.slot_wake[k]));
+                    let begin = gpu(wb);
+                    [
+                        sent - e1,
+                        begin - if e1.is_nan() { sent } else { sent.max(e1) },
+                        sent - woke,
+                        woke - e2,
+                    ]
+                    .map(|v| v as f32)
+                });
                 if self.inside && we > wb && wb != 0 {
+                    // (v439) Et celle d'avant, pour l'image suivante.
+                    self.prev2_whole_end = self.prev_whole_end;
                     self.prev_whole_end = Some((frame, we));
                 }
                 out[n] = Some(GpuTimes {
@@ -329,6 +423,7 @@ impl GpuTimer {
                     upload_n: upload.map_or(0, |_| 1),
                     presenting: presenting.unwrap_or(0.0),
                     presenting_n: presenting.map_or(0, |_| 1),
+                    sync,
                 });
                 n += 1;
             }

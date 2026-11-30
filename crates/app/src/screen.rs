@@ -15,6 +15,7 @@
 //! réticule reste sur l'écran ; un clic ailleurs dans la page ou Échap le rend au jeu.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use glam::{Mat4, Vec3};
 use minelib_render::{ScreenAnchor, Ui, VmVertex};
@@ -434,7 +435,7 @@ struct Cliche {
     depuis: f32,
     images: u32,
     n: u8,
-    pixels: Vec<u8>,
+    pixels: Arc<Vec<u8>>,
     taille: (u32, u32),
     largeur: u32,
     volet: f32,
@@ -1840,8 +1841,9 @@ impl Displays {
         self.tabs.get(&id).is_some_and(|t| t.opened && t.playing && !t.ad)
     }
 
-    /// Image actuelle de l'écran `id` : version, largeur, hauteur, pixels BGRA.
-    pub fn frame(&self, id: u32) -> Option<(u64, u32, u32, &[u8])> {
+    /// Image actuelle de l'écran `id` : version, largeur, hauteur, pixels BGRA (v439 : partagés,
+    /// le rendu les envoie à la carte sans les recopier ici).
+    pub fn frame(&self, id: u32) -> Option<(u64, u32, u32, &Arc<Vec<u8>>)> {
         let t = self.tabs.get(&id)?;
         Some((t.version, t.size.0, t.size.1, &t.pixels))
     }
@@ -2081,11 +2083,13 @@ impl Displays {
                 self.browser = None;
             }
         }
+        // (v439) Les images de page remplacées à cette image (voir `recycle`).
+        let mut olds: Vec<Arc<Vec<u8>>> = Vec::new();
         if let Some(b) = self.browser.as_mut() {
             if let Some((code, ran)) = b.ended() {
                 self.browser = None;
                 for tab in self.tabs.values_mut() {
-                    tab.page.clear();
+                    tab.page = Arc::default();
                     tab.editing = false;
                     tab.scroll = 0;
                     tab.opened = false;
@@ -2137,7 +2141,9 @@ impl Displays {
                     if let Some(tab) = self.tabs.get_mut(&id) {
                         tab.recues = tab.recues.wrapping_add(1);
                         tab.sans_image = 0.0;
-                        tab.page = px;
+                        // (v439) L'ancienne, rendue au fil du navigateur une fois l'écran
+                        // redessiné (voir plus bas, `recycle`).
+                        olds.push(std::mem::replace(&mut tab.page, Arc::new(px)));
                         tab.page_size = (w, h);
                         tab.page_version += 1;
                         tab.dirty = true;
@@ -2326,6 +2332,13 @@ impl Displays {
                 tab.dirty = true;
             }
             tab.update(dt);
+        }
+        // (v439) Les écrans redessinés ne montrent plus les anciennes images de leur page : celles
+        // que rien d'autre ne tient (ni le rendu qui les envoie, ni un cliché) repartent au fil
+        // du navigateur, qui y lit les suivantes. Ni libérées ici (3,6 Mo chacune, sur le fil des
+        // images), ni demandées de nouveau au système par lui.
+        if let Some(b) = self.browser.as_ref() {
+            b.recycle(olds.into_iter().filter_map(|o| Arc::try_unwrap(o).ok()));
         }
     }
 }
@@ -2684,11 +2697,13 @@ struct Tab {
     /// (v400) Ce que montre l'écran après son passage en plein écran : (depuis, images reçues
     /// alors, prochain cliché), voir `cliche_tele`.
     cliches: Option<(f32, u32, u8)>,
-    /// Image affichée (BGRA), de taille `size`.
-    pixels: Vec<u8>,
+    /// Image affichée (BGRA), de taille `size`. (v439) Partagée avec le rendu, qui l'envoie à la
+    /// carte sur son propre fil ; la page elle-même (`page`, sans copie) quand rien n'y est
+    /// collé (ni volet, ni recherche, ni veille), voir `draw`.
+    pixels: Arc<Vec<u8>>,
     size: (u32, u32),
     /// Dernière image de la page (BGRA) et sa taille ; vide tant qu'il n'y en a pas.
-    page: Vec<u8>,
+    page: Arc<Vec<u8>>,
     page_size: (u32, u32),
     /// (v398) Change à chaque nouvelle image de la page (les couleurs des machines).
     page_version: u64,
@@ -2797,9 +2812,9 @@ impl Tab {
             sans_image: 0.0,
             recapture_dans: 0.0,
             cliches: None,
-            pixels: Vec::new(),
+            pixels: Arc::default(),
             size: (W, H),
-            page: Vec::new(),
+            page: Arc::default(),
             page_size: (0, 0),
             page_version: 0,
             video: None,
@@ -2892,16 +2907,25 @@ impl Tab {
             self.draw_loading();
         } else if self.page.is_empty() {
             self.draw_mire();
+        } else if !asleep && self.bloc().is_none() {
+            // (v439) Rien à coller ni à assombrir : l'image de l'écran est celle de la page,
+            // partagée (avant, recopiée ici à chaque image de la vidéo : 3,6 Mo sur le fil des
+            // images).
+            self.size = self.page_size;
+            self.pixels = self.page.clone();
         } else {
             self.size = self.page_size;
-            self.pixels.clear();
-            self.pixels.extend_from_slice(&self.page);
+            // Une image à soi (pas celle de la page, ni une que le rendu tient encore).
+            let mut px = Arc::try_unwrap(std::mem::take(&mut self.pixels)).unwrap_or_default();
+            px.clear();
+            px.extend_from_slice(&self.page);
+            self.pixels = Arc::new(px);
             if !asleep {
                 self.coller();
             }
             if asleep {
                 // En veille : sa dernière image, assombrie.
-                for px in self.pixels.chunks_exact_mut(4) {
+                for px in Arc::make_mut(&mut self.pixels).chunks_exact_mut(4) {
                     px[0] /= 3;
                     px[1] /= 3;
                     px[2] /= 3;
@@ -2958,7 +2982,7 @@ impl Tab {
             let k = w as f32 / PAGE_W as f32;
             let d = ((r * k).round() as usize).min(w);
             let n = (w - d).min((self.largeur as f32 * k).round() as usize);
-            for ligne in self.pixels.chunks_exact_mut(w * 4).take(h) {
+            for ligne in Arc::make_mut(&mut self.pixels).chunks_exact_mut(w * 4).take(h) {
                 ligne.copy_within(0..n * 4, d * 4);
                 for p in ligne[(d + n) * 4..].chunks_exact_mut(4) {
                     p.copy_from_slice(&SOMBRE);
@@ -2968,14 +2992,14 @@ impl Tab {
         if sorti > 0.5 {
             if let Some(c) = self.cote.as_ref() {
                 let (sw, sh) = (c.page_size.0 as usize, c.page_size.1 as usize);
-                colle(&mut self.pixels, w, h, r - COTE_W as f32, r - sorti, r, &c.page, sw, sh);
+                colle(Arc::make_mut(&mut self.pixels).as_mut_slice(), w, h, r - COTE_W as f32, r - sorti, r, &c.page, sw, sh);
             }
         }
         let g = r - b;
         let (src, sw, sh) = self.volet.as_ref().map_or((&[][..], 0, 0), |v| {
             (&v.page[..], v.page_size.0 as usize, v.page_size.1 as usize)
         });
-        colle(&mut self.pixels, w, h, g, g, g + VOLET_W as f32, src, sw, sh);
+        colle(Arc::make_mut(&mut self.pixels).as_mut_slice(), w, h, g, g, g + VOLET_W as f32, src, sw, sh);
     }
 
     /// (v289) Ce que vise le point `uv` de l'écran (la page, la recherche à côté, le volet),
@@ -3018,14 +3042,16 @@ impl Tab {
     /// Écran en veille sans image : fond sombre et deux barres « pause ».
     fn draw_asleep(&mut self) {
         self.size = (W, H);
-        self.pixels.resize((W * H * 4) as usize, 0);
-        for px in self.pixels.chunks_exact_mut(4) {
+        let size = self.size;
+        let pixels = Arc::make_mut(&mut self.pixels);
+        pixels.resize((W * H * 4) as usize, 0);
+        for px in pixels.chunks_exact_mut(4) {
             px.copy_from_slice(&[26, 22, 20, 255]);
         }
         let (cx, cy, h) = (W as i32 / 2, H as i32 / 2, H as i32 / 8);
         for y in cy - h / 2..cy + h / 2 {
             for x in (cx - h / 3..cx - h / 8).chain(cx + h / 8..cx + h / 3) {
-                self.put(x, y, [110, 110, 110]);
+                put(pixels, size, x, y, [110, 110, 110]);
             }
         }
     }
@@ -3033,9 +3059,11 @@ impl Tab {
     /// Page en cours de chargement : fond sombre et arc qui tourne.
     fn draw_loading(&mut self) {
         self.size = (W, H);
+        let size = self.size;
         let n = (W * H * 4) as usize;
-        self.pixels.resize(n, 0);
-        for px in self.pixels.chunks_exact_mut(4) {
+        let pixels = Arc::make_mut(&mut self.pixels);
+        pixels.resize(n, 0);
+        for px in pixels.chunks_exact_mut(4) {
             px.copy_from_slice(&[26, 22, 20, 255]);
         }
         let (cx, cy) = (W as f32 / 2.0, H as f32 / 2.0);
@@ -3053,7 +3081,7 @@ impl Tab {
                 let a = (dy.atan2(dx) - start).rem_euclid(tau) / tau;
                 if a < 0.75 {
                     let v = (90.0 + 165.0 * a / 0.75) as u8;
-                    self.put(x, y, [v, v, v]);
+                    put(pixels, size, x, y, [v, v, v]);
                 }
             }
         }
@@ -3063,7 +3091,9 @@ impl Tab {
     /// en pause un grand triangle « lecture ».
     fn draw_mire(&mut self) {
         self.size = (W, H);
-        self.pixels.resize((W * H * 4) as usize, 0);
+        let size = self.size;
+        let pixels = Arc::make_mut(&mut self.pixels);
+        pixels.resize((W * H * 4) as usize, 0);
         let (w, h) = (W as i32, H as i32);
         let scroll = (self.time * 60.0) as i32;
         let bar = ((self.time / LOOP_S).fract() * w as f32) as i32;
@@ -3079,7 +3109,7 @@ impl Tab {
                         (70, 70, 70)
                     };
                 }
-                self.put(x, y, [b / dim, g / dim, r / dim]);
+                put(pixels, size, x, y, [b / dim, g / dim, r / dim]);
             }
         }
         if self.paused {
@@ -3089,23 +3119,24 @@ impl Tab {
                 for x in cx - tri / 3..cx + 2 * tri / 3 {
                     let dx = x - (cx - tri / 3);
                     if (y - cy).abs() < (tri - dx) / 2 {
-                        self.put(x, y, [240, 240, 240]);
+                        put(pixels, size, x, y, [240, 240, 240]);
                     }
                 }
             }
         }
     }
 
-    /// Écrit un pixel (BGR, opaque) ; ignoré hors de l'image.
-    fn put(&mut self, x: i32, y: i32, bgr: [u8; 3]) {
-        let (w, h) = (self.size.0 as i32, self.size.1 as i32);
-        if x < 0 || y < 0 || x >= w || y >= h {
-            return;
-        }
-        let i = ((y * w + x) * 4) as usize;
-        if let Some(px) = self.pixels.get_mut(i..i + 4) {
-            px.copy_from_slice(&[bgr[0], bgr[1], bgr[2], 255]);
-        }
+}
+
+/// Écrit un pixel (BGR, opaque) dans une image de `size` ; ignoré hors de l'image.
+fn put(pixels: &mut [u8], size: (u32, u32), x: i32, y: i32, bgr: [u8; 3]) {
+    let (w, h) = (size.0 as i32, size.1 as i32);
+    if x < 0 || y < 0 || x >= w || y >= h {
+        return;
+    }
+    let i = ((y * w + x) * 4) as usize;
+    if let Some(px) = pixels.get_mut(i..i + 4) {
+        px.copy_from_slice(&[bgr[0], bgr[1], bgr[2], 255]);
     }
 }
 
@@ -3137,12 +3168,18 @@ enum Event {
     Ordre(String),
 }
 
+/// (v439) Images de page gardées pour y lire les suivantes (`Inbox::spare`) : deux écrans.
+const SPARE_MAX: usize = 4;
+
 /// Ce que le navigateur a envoyé depuis la dernière lecture : la dernière image de chaque
 /// onglet et les évènements, dans l'ordre.
 #[derive(Default)]
 struct Inbox {
     frames: std::collections::HashMap<u32, Frame>,
     events: Vec<(u32, Event)>,
+    /// (v439) Images de page dont le jeu n'a plus besoin, pour y lire les suivantes (au plus
+    /// `SPARE_MAX`).
+    spare: Vec<Vec<u8>>,
     /// Le flux du navigateur est fini (fermé, ou abîmé : on n'y lit plus rien).
     closed: bool,
 }
@@ -3351,6 +3388,22 @@ impl Browser {
         }
     }
 
+    /// (v439) Rend au fil du navigateur des images dont le jeu n'a plus besoin (il y lira les
+    /// suivantes), au plus `SPARE_MAX` gardées.
+    fn recycle(&self, olds: impl Iterator<Item = Vec<u8>>) {
+        let mut olds = olds.peekable();
+        if olds.peek().is_none() {
+            return;
+        }
+        if let Ok(mut i) = self.inbox.lock() {
+            for v in olds {
+                if i.spare.len() < SPARE_MAX {
+                    i.spare.push(v);
+                }
+            }
+        }
+    }
+
     /// Le navigateur s'est-il arrêté (ou son flux est-il fini, abîmé) ? Son code de sortie
     /// (2 : CEF n'a pas démarré, sa session est sans doute tenue par un autre) et depuis
     /// combien de temps il tournait (secondes). Un navigateur dont le flux est abîmé est
@@ -3438,12 +3491,24 @@ fn read_records(mut out: impl std::io::Read, inbox: std::sync::Arc<std::sync::Mu
                     log::warn!("écrans vidéo : image du navigateur de taille invalide ({a} × {b})");
                     return;
                 }
-                let mut px = vec![0u8; (a * b * 4) as usize];
+                // (v439) Dans une image rendue par le jeu, s'il y en a une (elle est réécrite en
+                // entier) : sinon une nouvelle.
+                let n = (a * b * 4) as usize;
+                let mut px = inbox.lock().ok().and_then(|mut i| i.spare.pop()).unwrap_or_default();
+                if px.len() != n {
+                    px.clear();
+                    px.resize(n, 0);
+                }
                 if out.read_exact(&mut px).is_err() {
                     return;
                 }
                 if let Ok(mut i) = inbox.lock() {
-                    i.frames.insert(id, (a, b, px));
+                    // (v439) Une image que le jeu n'a pas prise à temps : gardée pour la suivante.
+                    if let Some((_, _, old)) = i.frames.insert(id, (a, b, px)) {
+                        if i.spare.len() < SPARE_MAX {
+                            i.spare.push(old);
+                        }
+                    }
                 }
             }
             b"MLBK" => {
@@ -3864,6 +3929,50 @@ console.log(JSON.stringify({{log,yt:vids[0].k2&&vids[0].k2.gain.v,cdn:vids[1].__
         }
     }
 
+    /// (v439) « Vise 175 FPS au plus bas » : rien de collé sur la page (ni volet, ni recherche,
+    /// ni veille), l'image de l'écran est la page elle-même, partagée sans copie, et chaque
+    /// nouvelle image change la version ; le volet sorti, une image à part, et la page n'est
+    /// jamais touchée ; en veille, l'image assombrie est à part aussi.
+    #[test]
+    fn l_ecran_montre_sa_page_sans_la_recopier() {
+        let (w, h) = (PAGE_W as usize, PAGE_H as usize);
+        let mut t = Tab::new(HOME_URL);
+        t.page = Arc::new(vec![200u8; w * h * 4]);
+        t.page_size = (w as u32, h as u32);
+        t.loading = true;
+        t.draw();
+        let v0 = t.version;
+        assert!(Arc::ptr_eq(&t.pixels, &t.page), "la page même, sans copie");
+        assert_eq!(t.size, (w as u32, h as u32));
+        t.page = Arc::new(vec![100u8; w * h * 4]);
+        t.draw();
+        assert!(Arc::ptr_eq(&t.pixels, &t.page));
+        assert!(t.version > v0, "une nouvelle image, une nouvelle version");
+        entre_par_la_gauche(&mut t, 30);
+        let mut v = Volet::new(77);
+        v.page = vec![9u8; VOLET_W as usize * h * 4];
+        v.page_size = (VOLET_W, h as u32);
+        t.volet = Some(v);
+        t.draw();
+        assert!(!Arc::ptr_eq(&t.pixels, &t.page), "le volet collé : une image à part");
+        assert_eq!((t.pixels[0], t.pixels[(10 * w + 400) * 4]), (9, 100));
+        assert!(t.page.iter().all(|b| *b == 100), "la page n'est pas touchée");
+        // L'image d'avant tenue ailleurs (le rendu qui l'envoie) : elle ne change pas non plus.
+        let tenue = t.pixels.clone();
+        t.page = Arc::new(vec![50u8; w * h * 4]);
+        t.draw();
+        assert_eq!((tenue[0], tenue[(10 * w + 400) * 4]), (9, 100));
+        assert_eq!((t.pixels[0], t.pixels[(10 * w + 400) * 4]), (9, 50));
+        // En veille : sa dernière image, assombrie, à part.
+        t.volet = None;
+        t.o = 0.0;
+        t.want_awake = false;
+        t.draw();
+        assert!(!Arc::ptr_eq(&t.pixels, &t.page));
+        assert_eq!(t.pixels[0], 50 / 3);
+        assert!(t.page.iter().all(|b| *b == 50));
+    }
+
     /// (v289) Le volet vient sur **toutes les pages** (pas seulement le lecteur), glisse
     /// depuis la gauche, et la recherche sort à sa droite ; le jeu colle leurs images sur la
     /// page, et chaque clic va à qui est dessous.
@@ -3871,7 +3980,7 @@ console.log(JSON.stringify({{log,yt:vids[0].k2&&vids[0].k2.gain.v,cdn:vids[1].__
     fn le_volet_glisse_sur_toutes_les_pages_et_prend_son_clic() {
         let (w, h) = (PAGE_W as usize, PAGE_H as usize);
         let mut t = Tab::new(HOME_URL);
-        t.page = vec![200u8; w * h * 4];
+        t.page = Arc::new(vec![200u8; w * h * 4]);
         t.page_size = (w as u32, h as u32);
         t.loading = true;
         entre_par_la_gauche(&mut t, 4);
@@ -3935,7 +4044,7 @@ console.log(JSON.stringify({{log,yt:vids[0].k2&&vids[0].k2.gain.v,cdn:vids[1].__
         t.addr = t.url.clone();
         t.loading = true;
         // Chaque colonne de la page porte son numéro (sur 8 bits).
-        t.page = (0..w * h).flat_map(|i| [(i % w) as u8, ((i % w) >> 8) as u8, 0, 255]).collect();
+        t.page = Arc::new((0..w * h).flat_map(|i| [(i % w) as u8, ((i % w) >> 8) as u8, 0, 255]).collect());
         t.page_size = (w as u32, h as u32);
         assert_eq!(t.largeur_voulue(), PAGE_W);
         entre_par_la_gauche(&mut t, 40);
@@ -4392,7 +4501,7 @@ console.log(JSON.stringify({{log,yt:vids[0].k2&&vids[0].k2.gain.v,cdn:vids[1].__
         // L'image de sa page, sans ce que le jeu colle dessus, et où est sa vidéo.
         assert!(d.video_frame(2).is_none(), "pas encore d'image");
         let t = d.tabs.get_mut(&2).unwrap();
-        t.page = vec![7u8; 16 * 9 * 4];
+        t.page = Arc::new(vec![7u8; 16 * 9 * 4]);
         t.page_size = (16, 9);
         t.page_version = 3;
         t.video = page_video(r#"{"vr":[0,0.1,1,0.9],"fs":false}"#);

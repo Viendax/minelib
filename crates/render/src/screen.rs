@@ -228,7 +228,8 @@ impl Screen {
     }
 
     /// Nouvelle image de l'écran `id` (BGRA 8 bits, `width * height * 4` octets), envoyée
-    /// seulement si sa `version` a changé.
+    /// seulement si sa `version` a changé. (v439) Partagée avec le jeu : la file de copie la
+    /// recopie sur son propre fil (`screen_copy`), sans copie ici.
     #[allow(clippy::too_many_arguments)]
     pub fn set_frame(
         &mut self,
@@ -238,7 +239,7 @@ impl Screen {
         version: u64,
         width: u32,
         height: u32,
-        pixels: &[u8],
+        pixels: &std::sync::Arc<Vec<u8>>,
     ) {
         if self.textures.get(&id).is_some_and(|t| t.2 == version)
             || self.sent_fast(id) == Some(version)
@@ -326,7 +327,15 @@ impl Screen {
     /// (v438) L'image par la file de copie (`screen_copy`) : vrai si elle est prise en charge
     /// (envoyée, ou à reprendre à l'image suivante du jeu parce qu'une copie est en cours).
     #[cfg(windows)]
-    fn send_fast(&mut self, device: &wgpu::Device, id: u32, version: u64, width: u32, height: u32, pixels: &[u8]) -> bool {
+    fn send_fast(
+        &mut self,
+        device: &wgpu::Device,
+        id: u32,
+        version: u64,
+        width: u32,
+        height: u32,
+        pixels: &std::sync::Arc<Vec<u8>>,
+    ) -> bool {
         if self.fast_off {
             return false;
         }
@@ -360,7 +369,7 @@ impl Screen {
         let Some(f) = self.fast.get_mut(&id) else {
             return false;
         };
-        if f.send(version, &pixels[..(width * height * 4) as usize]) {
+        if f.send(version, pixels) {
             crate::perf::count("écrans : images envoyées", 1);
             crate::perf::count("écrans : Ko envoyés", u64::from(width * height * 4 / 1024));
         } else {
@@ -375,8 +384,19 @@ impl Screen {
     pub fn update(&mut self, queue: &wgpu::Queue) {
         // (v438) Les copies finies : leur image est montrée à partir de celle-ci.
         #[cfg(windows)]
-        for f in self.fast.values_mut() {
-            f.poll();
+        {
+            let mut broken = false;
+            for f in self.fast.values_mut() {
+                f.poll();
+                broken |= f.broken();
+            }
+            // (v439) Une copie ratée (carte perdue) ou le fil d'envoi parti : tous les écrans
+            // comme avant (`write_texture`), à partir de leur prochaine image.
+            if broken {
+                log::warn!("écrans : envoi par la file de copie arrêté, envoi comme avant");
+                self.fast_off = true;
+                self.fast.clear();
+            }
         }
         if self.uploaded.as_deref() == Some(&self.anchors[..]) {
             return;

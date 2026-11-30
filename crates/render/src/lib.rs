@@ -1894,11 +1894,18 @@ impl Renderer {
             }
         );
         let latency = latency::LowLatency::detect(&device, &info);
-        let gpu_timer = gpu_timer::GpuTimer::new(&device, &queue);
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut gpu_timer = gpu_timer::GpuTimer::new(&device, &queue);
         log::info!(
             "mesure du temps GPU : {}",
             if gpu_timer.is_some() { "oui" } else { "non" }
         );
+        // (v439) Pour la trace image par image : l'horloge de la carte ramenée à celle du
+        // processeur (`GpuTimes::sync`).
+        #[cfg(windows)]
+        if let (Some(t), Some(f)) = (gpu_timer.as_mut(), gpu_clock(&device)) {
+            t.set_calibration(f);
+        }
         let r = Self {
             gpu_timer,
             cull_order: Vec::new(),
@@ -2789,6 +2796,10 @@ impl Renderer {
                     .device
                     .poll(wgpu::PollType::WaitForSubmissionIndex(oldest));
             }
+        }
+        // (v439) Pour la trace : le processeur a fini d'attendre la carte.
+        if let Some(t) = &mut self.gpu_timer {
+            t.note_wake();
         }
         if self.ahead.is_none() {
             let _s = perf::scope(WAIT_WINDOW);
@@ -4810,6 +4821,10 @@ impl Renderer {
         {
             let _s = perf::scope("rendu : envoi au GPU");
             let sent = self.queue.submit([encoder.finish()]);
+            // (v439) Pour la trace : l'instant de l'envoi.
+            if let Some(t) = &mut self.gpu_timer {
+                t.note_submitted();
+            }
             self.note_submit(sent);
         }
         self.marker(Marker::RenderSubmitEnd);
@@ -5236,6 +5251,29 @@ fn world_group(
 /// la carte qui finit l'image d'avant (elle fait la cadence), et Windows qui donne l'image
 /// suivante de la fenêtre (ses jetons : `swap_latency`).
 const WAIT_GPU: &str = "rendu : attente de la carte (image d'avant)";
+
+/// (v439) Un horodatage de la file qui dessine et l'instant du processeur au même moment
+/// (`ID3D12CommandQueue::GetClockCalibration`) : la trace image par image y ramène l'horloge de
+/// la carte (voir `GpuTimes::sync`). Rien hors de DirectX 12.
+#[cfg(windows)]
+fn gpu_clock(device: &wgpu::Device) -> Option<gpu_timer::Calibrate> {
+    use windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue;
+    struct Queue(ID3D12CommandQueue);
+    // SAFETY : les files de DirectX 12 s'utilisent depuis n'importe quel fil.
+    unsafe impl Send for Queue {}
+    // SAFETY : la file de wgpu-hal, seulement lue.
+    let queue = unsafe {
+        device.as_hal::<wgpu::hal::api::Dx12, _, _>(|d| d.map(|d| Queue(d.raw_queue().clone())))
+    }?;
+    Some(Box::new(move || {
+        let (mut gpu, mut cpu) = (0u64, 0u64);
+        let before = std::time::Instant::now();
+        // SAFETY : appel documenté, deux entiers à remplir.
+        unsafe { queue.0.GetClockCalibration(&mut gpu, &mut cpu) }.ok()?;
+        let after = std::time::Instant::now();
+        Some((gpu, before + after.duration_since(before) / 2))
+    }))
+}
 
 /// (v430) Une image présentée sur 16 : sa sorte de présentation (`Renderer::note_present_mode`).
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -6076,14 +6114,14 @@ impl Renderer {
     }
 
     /// Image de l'écran `id` (BGRA 8 bits), envoyée à la carte seulement si `version`
-    /// change.
+    /// change. (v439) Partagée avec le jeu, sans copie (voir `Screens::set_frame`).
     pub fn set_screen_frame(
         &mut self,
         id: u32,
         version: u64,
         width: u32,
         height: u32,
-        pixels: &[u8],
+        pixels: &std::sync::Arc<Vec<u8>>,
     ) {
         self.screen.set_frame(
             &self.device,
