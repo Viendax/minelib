@@ -640,20 +640,52 @@ pub fn build_gui_atlas(pack: &ResourcePack, font: &[u8]) -> GuiAtlas {
             }
         })
         .collect();
-    // (v179) Tant qu'il y a de la place (l'inventaire dessine ses icônes en 3D).
-    for i in 1..registry().len() {
-        let block = BlockId(i as u16);
-        let icon = block_icon(block, &layers);
-        if !add(
-            format!("icon/block/{}", block.0),
-            &icon,
-            &mut image,
-            &mut sprites,
-        ) {
-            break;
+    // (v179) Tant qu'il y a de la place (l'inventaire dessine ses icônes en 3D). (v424) Les
+    // icônes calculées par lots sur tous les cœurs (2 s sur un seul chez Viendax, sur le
+    // chemin de l'ouverture de la fenêtre), puis rangées dans l'ordre : le même atlas.
+    let n = registry().len();
+    let threads = std::thread::available_parallelism()
+        .map_or(4, |t| t.get())
+        .clamp(1, 16);
+    let mut next = 1;
+    'icons: while next < n {
+        let end = (next + 64 * threads).min(n);
+        for (k, icon) in block_icons(next..end, &layers, threads).iter().enumerate() {
+            let block = BlockId((next + k) as u16);
+            if !add(
+                format!("icon/block/{}", block.0),
+                icon,
+                &mut image,
+                &mut sprites,
+            ) {
+                break 'icons;
+            }
         }
+        next = end;
     }
     GuiAtlas { image, sprites }
+}
+
+/// (v424) Les icônes des blocs `range`, dans l'ordre, calculées sur `threads` fils.
+fn block_icons(range: std::ops::Range<usize>, layers: &[Rgba], threads: usize) -> Vec<Rgba> {
+    let ids: Vec<usize> = range.collect();
+    let per = ids.len().div_ceil(threads.max(1)).max(1);
+    std::thread::scope(|sc| {
+        let parts: Vec<_> = ids
+            .chunks(per)
+            .map(|part| {
+                sc.spawn(move || {
+                    part.iter()
+                        .map(|&i| block_icon(BlockId(i as u16), layers))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        parts
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    })
 }
 
 pub const ICON_SIZE: u32 = 32;

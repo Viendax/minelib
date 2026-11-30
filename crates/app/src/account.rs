@@ -68,11 +68,14 @@ pub(crate) fn world_rtt() -> Option<f32> {
     }
 }
 
+/// L'empreinte du matériel de ce PC, une fois lue (`machine_digest`).
+static MACHINE: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+
 /// Empreinte du matériel de ce PC (`minelib_net::hw::stable` : carte mère, BIOS, processeur,
 /// installation de Windows), lue une fois. Sous Windows la lecture passe par PowerShell (une
-/// seconde environ) : `warm_machine` la fait d'avance, hors du fil des images.
+/// seconde environ ; 3 s chez Viendax) : `warm_machine` la fait d'avance, hors du fil des
+/// images.
 fn machine_digest() -> &'static [u8; 32] {
-    static MACHINE: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
     MACHINE.get_or_init(|| {
         use sha2::{Digest, Sha256};
         let mut h = Sha256::new();
@@ -84,6 +87,16 @@ fn machine_digest() -> &'static [u8; 32] {
         h.finalize().into()
     })
 }
+
+/// (v424) L'empreinte du matériel est-elle déjà lue (sans l'attendre) ?
+fn machine_ready() -> bool {
+    MACHINE.get().is_some()
+}
+
+/// (v424) Au plus ce temps à remettre la connexion automatique en attendant l'empreinte du PC
+/// (`Accounts::poll`) : au-delà (fil de lecture refusé, PowerShell bloqué), elle est attendue
+/// comme avant.
+const AUTO_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// Lit le matériel d'avance (au lancement, pendant que le jeu cherche son relais).
 fn warm_machine() {
@@ -723,6 +736,9 @@ pub struct Accounts {
     lan_before: bool,
     /// La connexion automatique du lancement a été tentée.
     auto_tried: bool,
+    /// (v424) Depuis quand elle attend l'empreinte du PC (`poll`), la recherche du relais déjà
+    /// lancée.
+    auto_wait: Option<std::time::Instant>,
     /// Connexion automatique en cours ; essais ratés faute de relais joignable, et moment
     /// du prochain essai (silencieux : le joueur n'a rien fait de mal).
     auto_pending: bool,
@@ -854,6 +870,7 @@ impl Accounts {
             lan_before: false,
             sent: None,
             auto_tried: false,
+            auto_wait: None,
             auto_pending: false,
             auto_fails: 0,
             auto_next: None,
@@ -1179,9 +1196,34 @@ impl Accounts {
 
     pub fn poll(&mut self) {
         self.passkey_upkeep();
-        if !self.auto_tried {
+        // (v424) Une connexion gardée sur ce PC s'ouvre avec la clé liée à son matériel, lu par
+        // PowerShell sur un fil dès le lancement (`warm_machine`, 3 s chez Viendax). Plutôt que
+        // de l'attendre ici (le jeu, sa fenêtre et son rendu restaient en plan pendant ce
+        // temps), on y revient à chaque image (8 s au plus : `AUTO_WAIT_MAX`), et la recherche
+        // du relais, elle, commence tout de suite. La fenêtre attend toujours la connexion
+        // (`auto_settled` : faux tant que `auto_tried` l'est).
+        let defer = !self.auto_tried
+            && cfg!(not(test))
+            && !machine_ready()
+            && self.account.is_none()
+            && (self.auto_wait.is_some() || self.client.is_none())
+            && self.session_path().exists()
+            && self.auto_wait.is_none_or(|t| t.elapsed() < AUTO_WAIT_MAX);
+        if defer && self.auto_wait.is_none() {
+            self.auto_wait = Some(std::time::Instant::now());
+            // Connexion automatique en cours : un relais injoignable d'ici là est réessayé en
+            // silence, comme pendant elle (`Event::Offline`, `auto_next`).
+            self.auto_pending = true;
+            let _ = self.client();
+        }
+        if !self.auto_tried && !defer {
             self.auto_tried = true;
-            if self.account.is_none() && self.client.is_none() {
+            // (v424) Déjà remise par un relais injoignable pendant l'attente (`auto_next`) :
+            // c'est ce nouvel essai qui se connectera.
+            if self.account.is_none()
+                && self.auto_next.is_none()
+                && (self.client.is_none() || self.auto_wait.is_some())
+            {
                 self.auto_login();
             }
             // Essais : `MINELIB_TEST_ACCOUNT=pseudo:motdepasse` crée ce compte au premier

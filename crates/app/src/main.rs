@@ -719,7 +719,7 @@ impl Game {
         );
         // (v231) Invisible pour ses amis : redit au relais à chaque connexion.
         accounts.invisible = options.invisible;
-        log::info!("démarrage : jeu préparé à {:.2} s", boot_s());
+        log::info!("démarrage : options, pack et comptes prêts à {:.2} s", boot_s());
         Ok(Self {
             accounts,
             after_login: Screen::Title,
@@ -992,6 +992,8 @@ impl Game {
                     ];
                 }
             }
+            // (v424) Pour mesurer le lancement : la fenêtre se crée juste après.
+            log::info!("démarrage : jeu préparé à {:.2} s", boot_s());
             g
         })
     }
