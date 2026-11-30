@@ -2841,20 +2841,30 @@ impl Renderer {
             let Some(sc) = sc else {
                 return;
             };
+            // (v437) Sans l'interface (« No such interface supported » à chaque fois sur le PC de
+            // Viendax, 30 novembre) : dit une fois, puis plus rien à relever ni au bilan.
+            static NO_MEDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if NO_MEDIA.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            let media = match sc.cast::<IDXGISwapChainMedia>() {
+                Ok(m) => m,
+                Err(e) => {
+                    NO_MEDIA.store(true, std::sync::atomic::Ordering::Relaxed);
+                    log::info!("présentation : statistiques de DXGI indisponibles ({e})");
+                    return;
+                }
+            };
             let mut st = DXGI_FRAME_STATISTICS_MEDIA::default();
             // SAFETY : appel documenté, structure à sa taille.
-            let mode = sc
-                .cast::<IDXGISwapChainMedia>()
-                .and_then(|m| unsafe { m.GetFrameStatisticsMedia(&mut st) })
-                .map(|()| st.CompositionMode);
+            let mode = unsafe { media.GetFrameStatisticsMedia(&mut st) }.map(|()| st.CompositionMode);
             let name = match mode {
                 Ok(DXGI_FRAME_PRESENTATION_MODE_COMPOSED) => "présentation : composée par Windows",
                 Ok(DXGI_FRAME_PRESENTATION_MODE_OVERLAY) => "présentation : plan de l'écran",
                 Ok(DXGI_FRAME_PRESENTATION_MODE_NONE) => "présentation : directe",
                 Ok(_) => "présentation : composition ratée",
-                // (v???) Toujours le cas sur le PC de Viendax, en fenêtre (« sorte inconnue »
-                // 300 fois par seconde au bilan, 30 novembre) : l'erreur de DXGI une fois au
-                // journal, pour savoir laquelle.
+                // (v436) L'erreur de DXGI une fois au journal, pour savoir laquelle ((v437) sur le
+                // PC de Viendax, c'était l'interface qui manquait : voir plus haut).
                 Err(e) => {
                     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                     if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {

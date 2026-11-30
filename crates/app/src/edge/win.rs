@@ -255,11 +255,11 @@ fn carte_de(a: &IDXGIAdapter) -> (String, i64) {
     (String::from_utf16_lossy(&d.Description[..n]).trim().to_owned(), luid)
 }
 
-/// (v???) Une carte graphique (matérielle) autre que celle de LUID `luid` : sur le PC portable de
+/// (v436) Une carte graphique (matérielle) autre que celle de LUID `luid` : sur le PC portable de
 /// Viendax, l'écran est branché sur la RTX (journal du 30 novembre, 6 h 26 : « 1 écran(s) du
 /// bureau » pour elle, 0 pour l'Intel), si bien que la carte du bureau était celle de la capture
 /// et que l'essai des deux cartes ne se faisait pas. L'autre carte est l'Intel, où Edge dessine
-/// ses pages par défaut.
+/// ses pages par défaut. (v437) La capture s'y fait maintenant : voir `carte_de_la_capture`.
 fn autre_carte(luid: i64) -> Option<IDXGIAdapter1> {
     // SAFETY : énumération documentée.
     unsafe {
@@ -303,6 +303,42 @@ fn carte_du_bureau() -> Option<IDXGIAdapter1> {
         }
     }
     None
+}
+
+/// (v437) La carte de la capture des onglets : celle par défaut (`gpu`), sauf quand le bureau
+/// est dessus et qu'il y a une autre carte matérielle (`autre_carte`) : alors l'autre. Le
+/// navigateur est le même programme que le jeu : Windows lui donne la même carte par défaut,
+/// celle du jeu. Sur le PC portable de Viendax (l'écran branché sur la RTX, Edge qui dessine ses
+/// pages sur l'Intel), l'essai tour à tour de la v436 sur sa scène, vidéo et machines (journal
+/// du 30 novembre, 8 h 06 à 8 h 09) : capture sur la RTX, 161 à 188 FPS de moyenne, 1 % bas 47 à
+/// 74, 44 à 53 chutes en 10 s, et le bureau de Windows (dwm) à 15 % de la RTX (il y recopiait
+/// chaque image de la page d'une carte à l'autre) ; sur l'Intel, 183 à 198 FPS, 1 % bas 111 à
+/// 117, 0 ou 1 chute, dwm à 0 % de la RTX. Mêmes images de la page.
+fn carte_de_la_capture(gpu: Gpu) -> Gpu {
+    let Some(bureau) = carte_du_bureau() else {
+        return gpu;
+    };
+    let Ok(b) = bureau.cast::<IDXGIAdapter>() else {
+        return gpu;
+    };
+    let (nom, luid) = carte_de(&b);
+    eprintln!("{} capture des écrans : carte « {} » ; bureau sur « {nom} »", heure(), gpu.carte.0);
+    if luid != gpu.carte.1 {
+        return gpu;
+    }
+    let Some(autre) = autre_carte(luid) else {
+        return gpu;
+    };
+    match Gpu::sur(Some(&autre)) {
+        Ok(a) => {
+            eprintln!("{} capture des écrans : sur « {} » (le bureau et le jeu sont sur « {} »)", heure(), a.carte.0, gpu.carte.0);
+            a
+        }
+        Err(e) => {
+            eprintln!("{} capture des écrans : l'autre carte est impossible ({e}), elle reste sur « {} »", heure(), gpu.carte.0);
+            gpu
+        }
+    }
 }
 
 impl Gpu {
@@ -362,9 +398,6 @@ impl Gpu {
     }
 }
 
-/// (v430) Durée de chaque tour de l'essai des deux cartes (`Navigateur::gpu_bureau`).
-const ESSAI_CARTE: Duration = Duration::from_secs(20);
-
 /// La capture des images d'un onglet.
 struct Capture {
     _item: GraphicsCaptureItem,
@@ -378,7 +411,7 @@ struct Capture {
     copiees: u64,
 }
 
-/// (v430) Une capture remplacée (`Cmd::Recapture`, essai des deux cartes) s'arrête tout de suite.
+/// (v430) Une capture remplacée (`Cmd::Recapture` ; jusqu'à la v436, l'essai des deux cartes) s'arrête tout de suite.
 impl Drop for Capture {
     fn drop(&mut self) {
         let _ = self.session.Close();
@@ -515,15 +548,8 @@ struct Navigateur {
     compositeur: Compositor,
     racine: ContainerVisual,
     _cible: DesktopWindowTarget,
+    /// La carte de la capture des onglets (`carte_de_la_capture`).
     gpu: Option<Gpu>,
-    /// (v430) Essai : la capture sur la carte du bureau (`carte_du_bureau`) quand ce n'est pas
-    /// celle par défaut (un PC portable : la carte intégrée montre l'écran, le jeu dessine sur
-    /// l'autre) ; (v???) sinon sur l'autre carte (`autre_carte`). Les deux tour à tour,
-    /// `ESSAI_CARTE` chacune, au journal : laquelle fait le moins travailler le bureau de
-    /// Windows sur la carte du jeu.
-    gpu_bureau: Option<Gpu>,
-    /// (v430) La capture est sur `gpu_bureau`, depuis tel moment.
-    sur_bureau: (bool, Instant),
     filtre: Rc<Filtre>,
     out: Shared,
     etat: Partage,
@@ -684,8 +710,7 @@ impl Navigateur {
         cdp(&vue, "Page.enable", "{}");
         cdp(&vue, "Page.setInterceptFileChooserDialog", r#"{"enabled":true}"#);
         cdp(&vue, "Emulation.setFocusEmulationEnabled", r#"{"enabled":true}"#);
-        let actif = if self.sur_bureau.0 { self.gpu_bureau.as_ref() } else { self.gpu.as_ref() };
-        let capture = match actif {
+        let capture = match self.gpu.as_ref() {
             Some(gpu) => match Capture::new(gpu, &visuel, w, h) {
                 Ok(c) => Some(c),
                 Err(e) => {
@@ -1191,8 +1216,7 @@ impl Navigateur {
                 // (v400) Plus d'image de la capture alors que la vidéo de la page joue (le jeu
                 // le voit) : une nouvelle capture du visuel de l'onglet, à sa taille.
                 Cmd::Recapture(id) => {
-                    let actif = if self.sur_bureau.0 { self.gpu_bureau.as_ref() } else { self.gpu.as_ref() };
-                    if let (Some(gpu), Some(o)) = (actif, self.onglets.get_mut(&id)) {
+                    if let (Some(gpu), Some(o)) = (self.gpu.as_ref(), self.onglets.get_mut(&id)) {
                         let (w, h) = match o.capture.as_ref() {
                             Some(c) => (c.taille.Width, c.taille.Height),
                             None => {
@@ -1204,7 +1228,7 @@ impl Navigateur {
                         match Capture::new(gpu, &o.visuel, w, h) {
                             Ok(c) => {
                                 o.capture = Some(c);
-                                // (v???) Compteurs du relevé repartis de zéro avec la nouvelle capture
+                                // (v436) Compteurs du relevé repartis de zéro avec la nouvelle capture
                                 // (sinon « 1844365472091340800 images/s » : soustraction de deux
                                 // compteurs de captures différentes).
                                 o.releve = (Instant::now(), 0, 0);
@@ -1269,29 +1293,7 @@ impl Navigateur {
     /// Les images des onglets : capture (la dernière de chacun, copiée à ses images par
     /// seconde), ou diffusion de secours.
     fn images(&mut self) {
-        // (v430) Essai des deux cartes : bascule toutes les `ESSAI_CARTE`, captures refaites sur
-        // l'autre (les mêmes images).
-        if self.gpu_bureau.is_some() && self.sur_bureau.1.elapsed() >= ESSAI_CARTE && !self.onglets.is_empty() {
-            let vers = !self.sur_bureau.0;
-            let gpu = if vers { self.gpu_bureau.as_ref() } else { self.gpu.as_ref() };
-            if let Some(gpu) = gpu {
-                for (id, o) in self.onglets.iter_mut() {
-                    let Some(c) = o.capture.as_ref() else {
-                        continue;
-                    };
-                    let (w, h) = (c.taille.Width, c.taille.Height);
-                    match Capture::new(gpu, &o.visuel, w, h) {
-                        Ok(n) => o.capture = Some(n),
-                        Err(e) => eprintln!("{} onglet {id} : capture non refaite sur « {} » ({e})", heure(), gpu.carte.0),
-                    }
-                    o.releve = (Instant::now(), 0, 0);
-                }
-                eprintln!("{} capture des écrans : sur « {} » (essai)", heure(), gpu.carte.0);
-            }
-            self.sur_bureau = (vers, Instant::now());
-        }
-        let actif = if self.sur_bureau.0 { self.gpu_bureau.as_ref() } else { self.gpu.as_ref() };
-        let Some(gpu) = actif else {
+        let Some(gpu) = self.gpu.as_ref() else {
             return;
         };
         let mut a_secourir = Vec::new();
@@ -1754,28 +1756,7 @@ pub fn main(opts: Options) -> i32 {
             None
         }
     };
-    // (v430) La carte de la capture, et celle du bureau si c'est une autre (voir
-    // `Navigateur::gpu_bureau`).
-    let gpu_bureau = gpu.as_ref().and_then(|g| {
-        let bureau = carte_du_bureau()?;
-        // SAFETY : appel documenté.
-        let (nom, luid) = carte_de(&bureau.cast().ok()?);
-        eprintln!("{} capture des écrans : carte « {} » ; bureau sur « {nom} »", heure(), g.carte.0);
-        // (v???) Le bureau sur la carte de la capture : l'essai se fait sur l'autre carte.
-        let bureau = if luid == g.carte.1 { autre_carte(luid)? } else { bureau };
-        let (nom, _) = carte_de(&bureau.cast().ok()?);
-        eprintln!("{} capture des écrans : l'autre carte de l'essai est « {nom} »", heure());
-        match Gpu::sur(Some(&bureau)) {
-            Ok(b) => {
-                eprintln!("{} capture des écrans : essai, tour à tour sur les deux cartes ({} s chacune)", heure(), ESSAI_CARTE.as_secs());
-                Some(b)
-            }
-            Err(e) => {
-                eprintln!("{} capture des écrans : carte du bureau impossible ({e})", heure());
-                None
-            }
-        }
-    });
+    let gpu = gpu.map(carte_de_la_capture);
     if !GraphicsCaptureSession::IsSupported().unwrap_or(false) {
         eprintln!("navigateur Edge : capture de Windows indisponible, diffusion JPEG");
     }
@@ -1897,8 +1878,6 @@ pub fn main(opts: Options) -> i32 {
         racine,
         _cible: cible,
         gpu,
-        gpu_bureau,
-        sur_bureau: (false, Instant::now()),
         filtre: Rc::new(filtre),
         out: out.clone(),
         etat: Rc::new(RefCell::new(Etat::default())),

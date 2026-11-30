@@ -717,7 +717,7 @@ pub fn found() {
         return;
     }
     let seed = ((jitter() + 1.0) * 1e6) as u32 | 1;
-    // (v???) Calculé sur le fil des sons calculés (`synth_then`), plus sur celui des images.
+    // (v436) Calculé sur le fil des sons calculés (`synth_then`), plus sur celui des images.
     synth_then(move || synth::found(seed), FOUND_VOLUME, 1.0, 0.0);
 }
 
@@ -727,7 +727,7 @@ const FOUND_VOLUME: f32 = 0.4;
 /// (v247) Un son calculé, joué une fois à `volume` (× le volume du jeu), à la vitesse `speed`
 /// (hauteur et durée), (v281) dans `delay` secondes.
 ///
-/// (v???) « Vise 175 FPS au plus bas » : il est calculé sur un fil à part (grognement et morsure
+/// (v436) « Vise 175 FPS au plus bas » : il est calculé sur un fil à part (grognement et morsure
 /// de L'Évidé, coup et décharge de l'éclair, seau, souffle, grésillement, petit air), puis
 /// envoyé à la sortie du son comme avant. Sur le fil des images, la voix de L'Évidé (une à deux
 /// secondes d'échantillons, trois filtres et plusieurs sinus à chacun) prenait 8 à 25 ms d'un

@@ -155,6 +155,90 @@ struct Perf {
     frames: u64,
     last_stall: Option<(Instant, u64)>,
     stalls: u32,
+    /// (v437) La trace image par image (`Trace`), ouverte à la première image si on la demande.
+    trace: TraceState,
+}
+
+/// (v437) « Vise 175 FPS au plus bas » : le bilan de 10 s dit la moyenne du 1 % des images les
+/// plus lentes, pas ce qu'elles ont de différent des autres. Si le fichier `trace_images` existe
+/// dans le dossier du jeu au lancement, chaque image et chaque mesure de la carte sont écrites
+/// dans `logs/images_<secondes Unix>.csv`, 10 minutes au plus (une dizaine de Mo à 200 images
+/// par seconde) :
+/// - `F` : temps depuis le début de la trace (ms), durée de l'image (ms), ses phases d'au moins
+///   0,3 ms (`nom=ms` séparés par `;`), ses compteurs (`nom=n`), ses événements ;
+/// - `G` : arrivée de la mesure (ms), puis pour l'image mesurée par la carte (quelques images
+///   plus tôt) : toutes les commandes, entre deux images, dont les données envoyées, dont la
+///   présentation (vides si non mesurés), puis les passes (ms) dans l'ordre de l'en-tête.
+///
+/// Rien d'autre ne change : sans le fichier, rien n'est écrit ni compté en plus.
+struct Trace {
+    out: std::io::BufWriter<std::fs::File>,
+    start: Instant,
+    flushed: Instant,
+    /// Compteurs (`count`) de l'image en cours.
+    counts: Vec<(&'static str, u64)>,
+}
+
+enum TraceState {
+    Unchecked,
+    Off,
+    On(Box<Trace>),
+}
+
+/// (v437) Durée la plus longue d'une trace (`Trace`).
+const TRACE_MAX: Duration = Duration::from_secs(600);
+
+impl Trace {
+    fn open() -> Option<Self> {
+        let dir = minelib_assets::data_dir();
+        if !dir.join("trace_images").exists() {
+            return None;
+        }
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let path = dir.join("logs").join(format!("images_{secs}.csv"));
+        let file = match std::fs::File::create(&path) {
+            Ok(f) => f,
+            Err(e) => {
+                log::warn!("trace image par image : {} impossible ({e})", path.display());
+                return None;
+            }
+        };
+        let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
+        use std::io::Write;
+        let _ = writeln!(
+            out,
+            "# F,t ms,image ms,phases,compteurs,événements\n# G,t ms,toutes les commandes,entre deux images,données envoyées,présentation,scène,translucides,lumières,lumières sur l'eau,rayons,recomposition des rayons,reprise des rayons,cartes d'ombre,teinte du verre,nuages,TAA,affichage,somme des passes"
+        );
+        log::info!("trace image par image : {} (10 min au plus)", path.display());
+        Some(Self {
+            out,
+            start: Instant::now(),
+            flushed: Instant::now(),
+            counts: Vec::new(),
+        })
+    }
+
+    /// Une ligne ; le fichier est vidé sur le disque chaque seconde.
+    fn line(&mut self, text: std::fmt::Arguments) {
+        use std::io::Write;
+        let _ = self.out.write_fmt(text);
+        let _ = self.out.write_all(b"\n");
+        if self.flushed.elapsed() >= Duration::from_secs(1) {
+            let _ = self.out.flush();
+            self.flushed = Instant::now();
+        }
+    }
+
+    fn ms(&self) -> f64 {
+        self.start.elapsed().as_secs_f64() * 1000.0
+    }
+}
+
+/// (v437) Un nom de phase ou de compteur dans un champ de la trace (sans `,` ni `;`).
+fn trace_name(name: &str) -> String {
+    name.replace([',', ';'], " ")
 }
 
 impl Default for Perf {
@@ -178,6 +262,7 @@ impl Default for Perf {
             frames: 0,
             last_stall: None,
             stalls: 0,
+            trace: TraceState::Unchecked,
         }
     }
 }
@@ -259,6 +344,12 @@ pub fn event(text: impl FnOnce() -> String) {
 pub fn count(name: &'static str, n: u64) {
     PERF.with(|p| {
         let mut p = p.borrow_mut();
+        if let TraceState::On(t) = &mut p.trace {
+            match t.counts.iter_mut().find(|(k, _)| *k == name) {
+                Some((_, v)) => *v += n,
+                None => t.counts.push((name, n)),
+            }
+        }
         match p.window_counts.iter_mut().find(|(k, _)| *k == name) {
             Some((_, v)) => *v += n,
             None => p.window_counts.push((name, n)),
@@ -296,6 +387,30 @@ pub fn gpu_scene_recent() -> Option<f32> {
 pub fn gpu(t: GpuTimes) {
     PERF.with(|p| {
         let mut p = p.borrow_mut();
+        if let TraceState::On(tr) = &mut p.trace {
+            let opt = |v: f32, n: u32| if n > 0 { format!("{:.3}", v / n as f32) } else { String::new() };
+            let ms = tr.ms();
+            tr.line(format_args!(
+                "G,{ms:.3},{},{},{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3}",
+                opt(t.whole, t.whole_n),
+                opt(t.gap, t.gap_n),
+                opt(t.upload, t.upload_n),
+                opt(t.presenting, t.presenting_n),
+                t.scene,
+                t.after,
+                t.lights + t.lights_half,
+                t.water,
+                t.volumetric,
+                t.vl_composite,
+                t.vl_resume,
+                t.bake,
+                t.tint,
+                t.clouds,
+                t.taa,
+                t.present,
+                t.total(),
+            ));
+        }
         p.gpu_last = Some(t);
         // La scène entière : opaques, translucides (passe à part) et lumières.
         let scene = t.scene
@@ -388,6 +503,36 @@ pub fn gauge_now(name: &str) -> Option<f32> {
     })
 }
 
+/// (v437) L'image qui se termine, dans la trace (`Trace`) si elle est demandée.
+fn trace_frame(p: &mut Perf, frame: &Frame, dt: f32) {
+    if matches!(p.trace, TraceState::Unchecked) {
+        p.trace = Trace::open().map_or(TraceState::Off, |t| TraceState::On(Box::new(t)));
+    }
+    let TraceState::On(t) = &mut p.trace else {
+        return;
+    };
+    let phases: Vec<String> = frame
+        .phases
+        .iter()
+        .filter(|(_, d)| *d >= Duration::from_micros(300))
+        .map(|(n, d)| format!("{}={:.2}", trace_name(n), d.as_secs_f32() * 1000.0))
+        .collect();
+    let counts: Vec<String> = t.counts.drain(..).map(|(n, v)| format!("{}={v}", trace_name(n))).collect();
+    let events = trace_name(&frame.events.join(" / "));
+    let ms = t.ms();
+    t.line(format_args!("F,{ms:.3},{:.3},{},{},{events}", dt * 1000.0, phases.join(";"), counts.join(";")));
+    let done = t.start.elapsed() >= TRACE_MAX;
+    if done {
+        t.line(format_args!("# fin : 10 minutes"));
+        use std::io::Write;
+        let _ = t.out.flush();
+        log::info!("trace image par image : finie (10 min)");
+    }
+    if done {
+        p.trace = TraceState::Off;
+    }
+}
+
 pub fn frame_end() {
     PERF.with(|p| {
         let mut p = p.borrow_mut();
@@ -404,6 +549,7 @@ pub fn frame_end() {
         frame.phases.push(("hors mesure (fenêtre, système)", other));
         // (v408) Les parties de phases (`detail`) : écrites avec elles, hors du total.
         frame.phases.append(&mut frame.details);
+        trace_frame(p, &frame, dt);
 
         // Durée moyenne d'une image sur les ~2 dernières secondes (avant celle-ci).
         let avg = if p.recent.is_empty() { dt } else { p.recent_sum / p.recent.len() as f32 };

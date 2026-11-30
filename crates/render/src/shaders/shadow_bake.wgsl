@@ -282,13 +282,13 @@ fn shadow_march(o: vec3<f32>, d: vec3<f32>, max_t: f32, skip_start: bool, tint: 
         if raw == 0xffffu {
             break; // hors de la grille : rien de connu au-delà
         }
-        // (v???) Une case vide (de l'air), hors d'un amas de verre : le reste de la boucle n'y
+        // (v436) Une case vide (de l'air), hors d'un amas de verre : le reste de la boucle n'y
         // fait rien. La plupart des cases du rayon d'une lyre (40 à 73 blocs de portée).
         if (raw & 4095u) == 0u && !(tint && in_glass) {
             continue;
         }
         var id = raw & 4095u;
-        // (v???) La case de départ est la première (le rayon ne repasse jamais par une case).
+        // (v436) La case de départ est la première (le rayon ne repasse jamais par une case).
         let at_start = i == 0;
         let own = skip_start && at_start;
         var pal = vec4<u32>(0u);

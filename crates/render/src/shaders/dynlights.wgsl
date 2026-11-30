@@ -1027,12 +1027,23 @@ fn dl_player_shadowed(p: vec3<f32>, n: vec3<f32>, entity: bool, frag: vec2<f32>,
 /// Comme `dyn_light`, avec toutes les lumières (pas seulement celles d'une tuile de
 /// l'écran) et sans les ombres des joueurs : pour le bras à la première personne, dessiné
 /// à part, qui n'est pas à sa place dans l'image du monde.
+/// (v437) « Vise 175 FPS au plus bas » : sur scène, ses 47 lumières faisaient chacune `dl_one`
+/// (208 octets lus) à chaque pixel du bras, la plupart pour rien (une lyre a une grande portée
+/// mais un cône étroit) : « affichage » 0,66 ms par image sur la RTX, 0,12 sans les machines
+/// (journal du 30 novembre, 8 h 07). Les mêmes tests que `dyn_light`, avant de lire la lumière :
+/// hors de portée, derrière la face, sûrement hors du cône (`dl_outside_cone`) ; `dl_one` n'y
+/// apportait rien. Même image.
 fn dyn_light_all(p: vec3<f32>, n: vec3<f32>, cam: vec3<f32>, gloss: f32, entity: bool, frag: vec2<f32>) -> DynOut {
     var o = DynOut(vec3<f32>(0.0), vec3<f32>(0.0));
     let count = dh.counts.x;
     let v = normalize(cam - p);
     let noise = dl_ign(frag);
     for (var i = 0u; i < count; i++) {
+        let pr = dlights[i].pos_range;
+        let tl = pr.xyz - p;
+        if dot(tl, tl) >= pr.w * pr.w || dot(n, tl) <= 0.0 || dl_outside_cone(i, tl) {
+            continue;
+        }
         let c = dl_one(dlights[i], p, n, v, gloss, entity, noise, false, -1.0);
         o.diffuse += c.diffuse;
         o.specular += c.specular;

@@ -282,13 +282,16 @@ impl GpuShare {
         let now = std::time::Instant::now();
         if let Some((f0, r0, t0)) = self.dwm_last {
             let dt = now.duration_since(t0).as_secs_f64().max(1e-3);
-            // (v???) Sous Windows 11, ses compteurs ne bougent plus (« 0 compositions/s » à
-            // chaque relevé, 30 novembre) : seulement quand ils bougent.
-            if frames != f0 || refreshes != r0 {
+            // (v436) Sous Windows 11, ses compteurs ne bougent plus (« 0 compositions/s » à
+            // chaque relevé, 30 novembre) : seulement quand ils bougent. (v437) Ils bougent à
+            // peine (moins d'une fois par seconde : « 0 compositions/s » toutes les 10 s avec
+            // la v436) : seulement à une par seconde au moins.
+            let per_s = |a: u64, b: u64| a.saturating_sub(b) as f64 / dt;
+            if per_s(frames, f0) >= 1.0 || per_s(refreshes, r0) >= 1.0 {
                 log::info!(
                     "bureau de Windows (dwm) : {:.0} compositions/s, écran à {hz:.0} Hz ({:.0} rafraîchissements/s)",
-                    frames.saturating_sub(f0) as f64 / dt,
-                    refreshes.saturating_sub(r0) as f64 / dt,
+                    per_s(frames, f0),
+                    per_s(refreshes, r0),
                 );
             }
         } else {
