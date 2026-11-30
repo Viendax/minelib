@@ -270,6 +270,16 @@ impl Store {
         self.worlds.len()
     }
 
+    /// (v432) Un monde venu d'une copie au dépôt (d'un autre relais, ou une version plus
+    /// récente du sien) : sa fiche telle qu'elle était, endormi.
+    pub fn adopt(&mut self, mut w: World) {
+        if w.asleep.is_none() {
+            w.asleep = Some(now());
+        }
+        self.worlds.insert(w.key.clone(), w);
+        self.save();
+    }
+
     pub fn sleeping(&self) -> Vec<&World> {
         let mut v: Vec<&World> = self
             .worlds

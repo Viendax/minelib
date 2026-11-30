@@ -551,6 +551,33 @@ impl Store {
         Some((size, buf))
     }
 
+    /// (v432) Les octets de cette carte tels qu'on les garde (le compact s'il est là), pour une
+    /// copie de monde au dépôt.
+    pub fn bytes(&self, sig: &[u8; 32]) -> Option<Vec<u8>> {
+        self.has(sig).then(|| std::fs::read(self.served_file(sig)).ok()).flatten()
+    }
+
+    /// (v432) Une carte venue d'une copie de monde au dépôt, d'un coup : vérifiée par sa
+    /// signature comme une carte envoyée par un jeu. Vrai si elle est ici (déjà, ou rangée).
+    pub fn put_whole(&mut self, author: &str, sig: [u8; 32], name: &str, bytes: Vec<u8>) -> bool {
+        if self.has(&sig) {
+            return true;
+        }
+        if bytes.is_empty() || bytes.len() as u64 > MAP_MAX {
+            return false;
+        }
+        let total = bytes.len() as u64;
+        let mut offset = 0u64;
+        for part in bytes.chunks(MAP_PART) {
+            match self.put(0, author, sig, name, offset, total, part, None) {
+                Put::Complete => return true,
+                Put::Partial(_) => offset += part.len() as u64,
+                Put::Refused(_) => return false,
+            }
+        }
+        self.has(&sig)
+    }
+
     /// Le fichier de cette carte à servir par le nœud du relais : le compact s'il est là.
     pub fn served_file(&self, sig: &[u8; 32]) -> PathBuf {
         if self.packed.contains_key(sig) {

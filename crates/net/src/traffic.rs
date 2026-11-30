@@ -176,7 +176,19 @@ mod tests {
             name_of(q, &req(Request::SkinGet { pseudo: "x".into() })),
             "SkinGet"
         );
-        assert_eq!(q.last(), Some(&"AccountRecover"));
+        assert_eq!(q.last(), Some(&"RelaySign"));
+        // (v432) Les dernières variantes : réveil par le dépôt et clé de signature d'un relais.
+        assert_eq!(
+            name_of(
+                q,
+                &req(Request::WakeStored {
+                    home: [0; 32],
+                    world: "w".into(),
+                })
+            ),
+            "WakeStored"
+        );
+        assert_eq!(name_of(s, &resp(Response::Fetching { done: 1, total: 2 })), "Fetching");
         assert_eq!(
             name_of(
                 q,
@@ -231,7 +243,7 @@ mod tests {
             ),
             "Skin"
         );
-        assert_eq!(s.last(), Some(&"Recovered"));
+        assert_eq!(s.last(), Some(&"RelaySign"), "(v432) la dernière réponse");
         assert_eq!(name_of(s, &resp(Response::Recovery { before: None })), "Recovery");
         assert_eq!(
             name_of(s, &resp(Response::MapsToKeep { list: Vec::new() })),

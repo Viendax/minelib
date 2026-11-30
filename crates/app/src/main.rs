@@ -3607,10 +3607,26 @@ impl Game {
         let me = self.accounts.pseudo();
         let creator = e.creator.eq_ignore_ascii_case(&me) || e.host.eq_ignore_ascii_case(&me);
         let keeper = !e.keeper.is_empty() && e.keeper.eq_ignore_ascii_case(&me);
+        // (v432) Le relais de ce monde ne répond pas : le nôtre le rouvre depuis sa copie au
+        // dépôt (tout joueur qui a le droit d'y entrer).
+        if self.accounts.relay_off(e) {
+            self.notify(format!("Réveil de « {} » depuis sa copie au dépôt…", e.name));
+            self.accounts.wake_stored(e.relay_key, &e.world, &e.name);
+            return;
+        }
         if e.elsewhere() {
             // (v427) On passe sur son relais, qui le réveille depuis la copie qu'il en garde.
             self.notify(format!("Réveil de « {} » sur son relais…", e.name));
             self.accounts.wake_elsewhere(e);
+            return;
+        }
+        // (v432) Le relais garde aussi ses mondes au dépôt : il les rouvre depuis sa copie,
+        // après avoir vérifié qu'ils ne sont pas ouverts ailleurs et pris la version la plus
+        // récente (jouée ailleurs pendant son absence). Sa copie à lui ne sert plus qu'à
+        // défaut : un second clic, quand le relais n'en a pas.
+        if self.accounts.relay_stores_worlds() && !self.accounts.stored_failed(&e.world) {
+            self.notify(format!("Réveil de « {} »…", e.name));
+            self.accounts.wake_stored([0; 32], &e.world, &e.name);
             return;
         }
         // (v350) Le relais garde les mondes endormis : tout joueur qui peut y entrer le
@@ -3896,6 +3912,10 @@ impl Game {
                 && self.garant_worker.is_none(),
         );
         self.accounts.poll();
+        // (v432) Un monde qui se lit chez les gardiens du dépôt : où on en est.
+        if let Some(n) = self.accounts.take_fetch_note() {
+            self.notify(n);
+        }
         if self.accounts.take_link_moved() {
             self.garant_announced = None;
         }
@@ -3973,8 +3993,10 @@ impl Game {
                     // (v350) Un relais qui garde les mondes endormis : tout joueur le
                     // réveille (le relais dit non s'il n'y entre pas ou n'en a pas la copie).
                     // (v427) Pas sur un relais injoignable.
+                    // (v432) Sur un relais injoignable : depuis sa copie au dépôt, si le
+                    // relais d'ici sait la lire.
                     !me.is_empty()
-                        && !self.accounts.relay_off(e)
+                        && (!self.accounts.relay_off(e) || self.accounts.relay_stores_worlds())
                         && (self.accounts.relay_keeps_worlds()
                             || e.creator.eq_ignore_ascii_case(&me)
                             || e.host.eq_ignore_ascii_case(&me)
@@ -4005,11 +4027,12 @@ impl Game {
                 self.accounts.refresh_servers(kind as u8);
             }
             multiplayer::Action::Join(i)
-                if self
-                    .accounts
-                    .servers
-                    .get(i)
-                    .is_some_and(|e| self.accounts.relay_off(e)) =>
+                if !self.accounts.relay_stores_worlds()
+                    && self
+                        .accounts
+                        .servers
+                        .get(i)
+                        .is_some_and(|e| self.accounts.relay_off(e)) =>
             {
                 // (v427) Sur un relais qui ne répond pas : rien à faire d'ici.
                 self.notify(

@@ -99,7 +99,9 @@ pub fn detail(sv: &ServerInfo, now: u64) -> String {
         if !sv.keeper.is_empty() {
             d += &format!(" - dernier état chez {}", sv.keeper);
         }
-        if sv.relay_off {
+        if sv.relay_off && sv.can_wake {
+            d += " - relais éteint, réveil par le dépôt";
+        } else if sv.relay_off {
             d += " - relais injoignable";
         } else if sv.other_relay {
             d += " - autre relais";
@@ -1777,6 +1779,10 @@ mod tests {
         assert_eq!(detail(&sv, 5), "ile - endormi - autre relais");
         sv.relay_off = true;
         assert_eq!(detail(&sv, 5), "ile - endormi - relais injoignable");
+        // (v432) Le relais d'ici sait le rouvrir depuis sa copie au dépôt : c'est dit.
+        sv.can_wake = true;
+        assert_eq!(detail(&sv, 5), "ile - endormi - relais éteint, réveil par le dépôt");
+        sv.can_wake = false;
         sv.relay_off = false;
         sv.asleep = false;
         assert_eq!(detail(&sv, 5), "ile - Relais (autre relais)");

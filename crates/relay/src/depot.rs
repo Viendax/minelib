@@ -257,6 +257,60 @@ impl Store {
         self.points = points;
     }
 
+    /// (v432) Le relais va-t-il chez les gardiens du dehors ?
+    pub fn va_dehors(&self) -> bool {
+        self.dehors
+    }
+
+    /// (v432) `n` objets posés chez ces gardiens cette heure-ci (des baux : posés même au-delà
+    /// du débit, ils sont petits), comptés dans leur débit.
+    pub fn compte_debit(&mut self, urls: &[String], n: u32, now: u64) {
+        let heure = now / 3600;
+        for u in urls {
+            let d = self.debit.entry(u.clone()).or_insert((heure, 0));
+            if d.0 != heure {
+                *d = (heure, 0);
+            }
+            d.1 = d.1.saturating_add(n);
+        }
+    }
+
+    /// (v432) Parmi `urls` (dans l'ordre), les `k` premiers gardiens qui peuvent encore
+    /// prendre `n` objets cette heure-ci (`DEBIT_PAR_HEURE`, comme pour le reste du dépôt) :
+    /// ils leur sont comptés.
+    pub fn debit_pour(&mut self, urls: &[String], n: u32, k: usize, now: u64) -> Vec<String> {
+        let heure = now / 3600;
+        let mut pris = Vec::new();
+        for u in urls {
+            if pris.len() >= k {
+                break;
+            }
+            let d = self.debit.entry(u.clone()).or_insert((heure, 0));
+            if d.0 != heure {
+                *d = (heure, 0);
+            }
+            if d.1 + n <= DEBIT_PAR_HEURE {
+                d.1 += n;
+                pris.push(u.clone());
+            }
+        }
+        pris
+    }
+
+    /// (v432) Tous les gardiens (adresses), les mieux prouvés d'abord : pour lire (une demande
+    /// à chacun), sans dépendre de ceux qu'un autre relais a choisis pour poser.
+    pub fn tous(&self) -> Vec<String> {
+        self.meilleurs(self.points.len())
+    }
+
+    /// (v432) Les `n` gardiens les mieux prouvés (adresses), pour lire ou poser soi-même ce qui
+    /// ne peut pas attendre le fil du dépôt (les copies des mondes et leurs baux).
+    pub fn meilleurs(&self, n: usize) -> Vec<String> {
+        let mut tries: Vec<&Point> = self.points.iter().collect();
+        tries.sort_by(|a, b| depot::par_preuve(&self.jauge(a.url), &self.jauge(b.url)));
+        depot::choisir(&tries, n).iter().map(|p| p.url.to_string()).collect()
+    }
+
     /// Range en mémoire un objet lu ou reçu (sans écrire). Rend son adresse.
     fn range(&mut self, g: Garde) -> Option<[u8; 32]> {
         let ev: nostr::Event = serde_json::from_str(&g.evenement).ok()?;
@@ -753,6 +807,83 @@ fn demande(ws: &mut ws::Ws, adresse: &[u8; 32]) -> std::io::Result<Vec<nostr::Ev
     }
 }
 
+/// (v432) Chez un seul gardien, sur une seule connexion : ce qu'il a à ces adresses, par lots
+/// de 8 ; `lot` reçoit ce que rend chaque lot. S'arrête au premier lot sans réponse.
+pub fn lire_lots_chez(url: &str, adresses: &[[u8; 32]], lot: &mut dyn FnMut(&[nostr::Event])) {
+    let Ok(mut ws) = ws::connect(url, ATTENTE) else { return };
+    for l in adresses.chunks(8) {
+        let d: Vec<String> = l.iter().map(|a| crypto::hex(a)).collect();
+        if ws.send(&nostr::frame_req("m", &nostr::filter_d(&d))).is_err() {
+            break;
+        }
+        let fin = Instant::now() + ATTENTE;
+        let mut trouves = Vec::new();
+        let mut fini = false;
+        while let Ok(Some(m)) = ws.recv(fin) {
+            match nostr::parse(&m) {
+                nostr::Message::Event(_, ev) if trouves.len() < 16 * d.len() => trouves.push(*ev),
+                nostr::Message::Eose(_) => {
+                    fini = true;
+                    break;
+                }
+                nostr::Message::Closed(..) => break,
+                _ => {}
+            }
+        }
+        let _ = ws.send(&nostr::frame_close("m"));
+        lot(&trouves);
+        if !fini {
+            break;
+        }
+    }
+    ws.close();
+}
+
+/// (v432) Pose plusieurs objets chez un gardien sur une seule connexion : un à la fois (on
+/// attend son accord avant le suivant), puis tout est relu. Vrai : tous y sont.
+fn pose_lot_chez(url: &str, evs: &[([u8; 32], String, String)]) -> std::io::Result<bool> {
+    let mut ws = ws::connect(url, ATTENTE)?;
+    let tout = (|| -> std::io::Result<bool> {
+        for (_, id, ev) in evs {
+            ws.send(&format!(r#"["EVENT",{ev}]"#))?;
+            let fin = Instant::now() + ATTENTE;
+            let accepte = loop {
+                match ws.recv(fin)?.as_deref().map(nostr::parse) {
+                    Some(nostr::Message::Ok(i, ok, raison)) if i == *id => break ok || raison.starts_with("duplicate"),
+                    Some(_) => {}
+                    None => break false,
+                }
+            };
+            if !accepte {
+                return Ok(false);
+            }
+        }
+        for lot in evs.chunks(16) {
+            let d: Vec<String> = lot.iter().map(|(a, _, _)| crypto::hex(a)).collect();
+            ws.send(&nostr::frame_req("v", &nostr::filter_d(&d)))?;
+            let fin = Instant::now() + ATTENTE;
+            let mut ids = std::collections::HashSet::new();
+            loop {
+                match ws.recv(fin)?.as_deref().map(nostr::parse) {
+                    Some(nostr::Message::Event(_, ev)) => {
+                        ids.insert(ev.id.clone());
+                    }
+                    Some(nostr::Message::Eose(_)) => break,
+                    Some(nostr::Message::Closed(..)) | None => return Ok(false),
+                    Some(_) => {}
+                }
+            }
+            let _ = ws.send(&nostr::frame_close("v"));
+            if !lot.iter().all(|(_, id, _)| ids.contains(id)) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    })();
+    ws.close();
+    tout
+}
+
 fn pose_chez(url: &str, adresse: &[u8; 32], id: &str, evenement: &str) -> std::io::Result<bool> {
     let mut ws = ws::connect(url, ATTENTE)?;
     ws.send(&format!(r#"["EVENT",{evenement}]"#))?;
@@ -769,6 +900,83 @@ fn pose_chez(url: &str, adresse: &[u8; 32], id: &str, evenement: &str) -> std::i
     let relu = accepte && demande(&mut ws, adresse)?.iter().any(|e| e.id == id);
     ws.close();
     Ok(relu)
+}
+
+/// (v432) Ce qui est gardé sous ces adresses chez ces gardiens, gardien par gardien
+/// (gardien, ce qu'il a rendu, il a fini de répondre). Jamais verrou tenu : quelques secondes
+/// par gardien, tous en même temps.
+pub fn lire_chez_par(urls: &[String], adresses: &[[u8; 32]]) -> Vec<(String, Vec<nostr::Event>, bool)> {
+    if adresses.is_empty() {
+        return Vec::new();
+    }
+    let d: Vec<String> = adresses.iter().map(|a| crypto::hex(a)).collect();
+    let (tx, rx) = std::sync::mpsc::channel();
+    for url in urls.iter().cloned() {
+        let (tx, d) = (tx.clone(), d.clone());
+        std::thread::spawn(move || {
+            let Ok(mut ws) = ws::connect(&url, ATTENTE) else { return };
+            let mut trouves = Vec::new();
+            let mut fini = false;
+            if ws.send(&nostr::frame_req("d", &nostr::filter_d(&d))).is_ok() {
+                let fin = Instant::now() + ATTENTE;
+                while let Ok(Some(m)) = ws.recv(fin) {
+                    match nostr::parse(&m) {
+                        nostr::Message::Event(_, ev) if trouves.len() < 64 * d.len() => trouves.push(*ev),
+                        nostr::Message::Eose(_) => {
+                            fini = true;
+                            break;
+                        }
+                        nostr::Message::Closed(..) => break,
+                        _ => {}
+                    }
+                }
+            }
+            ws.close();
+            let _ = tx.send((url, trouves, fini));
+        });
+    }
+    drop(tx);
+    // Tous, ou assez : cinq gardiens qui ont fini de répondre, puis une seconde de plus pour
+    // les autres (un gardien lent ou muet ne fait pas attendre douze secondes).
+    let assez = urls.len().min(5);
+    let fin = Instant::now() + ATTENTE + ATTENTE;
+    let mut grace: Option<Instant> = None;
+    let mut out: Vec<(String, Vec<nostr::Event>, bool)> = Vec::new();
+    loop {
+        let limite = grace.map_or(fin, |g| g.min(fin));
+        let Ok(r) = rx.recv_timeout(limite.saturating_duration_since(Instant::now())) else {
+            break;
+        };
+        out.push(r);
+        if grace.is_none() && out.iter().filter(|r| r.2).count() >= assez {
+            grace = Some(Instant::now() + std::time::Duration::from_secs(1));
+        }
+    }
+    out
+}
+
+/// (v432) Pose ces événements (adresse, identifiant, JSON) chez ces gardiens, tous ensemble, et
+/// les y relit : combien de gardiens les ont tous gardés. Jamais verrou tenu.
+pub fn poser_chez(urls: &[String], evenements: &[([u8; 32], String, String)]) -> usize {
+    let (tx, rx) = std::sync::mpsc::channel();
+    for url in urls {
+        let (tx, evs, url) = (tx.clone(), evenements.to_vec(), url.clone());
+        std::thread::spawn(move || {
+            // (Plusieurs : sur une seule connexion, un à la fois, puis tout relu.)
+            let tous = match evs.as_slice() {
+                [(adresse, id, ev)] => pose_chez(&url, adresse, id, ev).unwrap_or(false),
+                _ => pose_lot_chez(&url, &evs).unwrap_or(false),
+            };
+            let _ = tx.send(tous);
+        });
+    }
+    drop(tx);
+    let mut n = 0;
+    let fin = Instant::now() + ATTENTE * (2 + evenements.len() as u32).min(40);
+    while let Ok(ok) = rx.recv_timeout(fin.saturating_duration_since(Instant::now())) {
+        n += ok as usize;
+    }
+    n
 }
 
 /// Fait une tâche dehors. Peut prendre plusieurs secondes par gardien.

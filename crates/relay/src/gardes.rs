@@ -202,6 +202,13 @@ impl Store {
         (info.server == key).then_some((info, entries))
     }
 
+    /// (v432) Avant de la remplacer par une version plus récente venue du dépôt : la copie
+    /// d'avant est gardée à côté (`….avant`, la dernière seulement), pour ne rien perdre.
+    pub fn backup(&self, key: &str) -> bool {
+        let p = self.path(key);
+        p.exists() && std::fs::copy(&p, p.with_extension("avant")).is_ok()
+    }
+
     /// La copie du monde `key` ne sert plus (supprimé, oublié pour faire de la place, ou sa
     /// carte n'est pas sur ce relais).
     pub fn drop(&mut self, key: &str) {

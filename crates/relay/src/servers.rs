@@ -675,6 +675,25 @@ impl Store {
         }
     }
 
+    /// (v432) Réglages d'un serveur venus d'une copie de monde au dépôt : comme `mirror`, puis
+    /// gardés sur le disque, avec sa graine.
+    pub fn adopt(&mut self, server: &str, s: &minelib_net::proto::ProvinceSettings, seed: WorldSeed) {
+        self.mirror(server, s);
+        // Il était public (seuls les mondes publics vont au dépôt) : sa liste blanche notée
+        // inactive, sinon son créateur l'ouvrant ici la mettrait (`whitelist_first`). Celle
+        // qui est déjà notée ici reste (son relais : c'est lui qui la règle).
+        self.whitelists.entry(server.to_string()).or_insert(Whitelist {
+            on: false,
+            names: Vec::new(),
+        });
+        self.set_seed_locked(server, !s.seed_open, true);
+        if seed != WorldSeed::default() {
+            self.world_seeds.insert(server.to_string(), seed);
+            self.save_world_seeds();
+        }
+        self.save();
+    }
+
     /// Pseudos bannis de ce serveur.
     pub fn bans(&self, server: &str) -> Vec<String> {
         self.servers

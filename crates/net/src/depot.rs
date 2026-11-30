@@ -46,6 +46,13 @@ pub const TEMPS: u8 = 5;
 /// Sauvegarde de secours d'un compte (son pseudo et sa clé), sous une adresse et une clé
 /// tirées de sa clé de secours (`secours`) : sans elle, on ne la trouve ni ne l'ouvre.
 pub const SECOURS: u8 = 6;
+/// (v432) Tête d'une version d'un monde public endormi : ses morceaux, sa version et celle
+/// d'avant, le relais qui l'a servie. Lisible par qui connaît le relais du monde et sa clé.
+pub const MONDE: u8 = 7;
+/// (v432) Un morceau d'une copie de monde (30 Kio au plus).
+pub const MORCEAU: u8 = 8;
+/// (v432) Bail d'un monde ouvert : « ce monde est ouvert sur ce relais jusqu'à telle heure ».
+pub const PRIS: u8 = 9;
 
 /// Ce genre touche une personne : il doit pouvoir s'effacer.
 pub fn personnel(genre: u8) -> bool {

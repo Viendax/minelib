@@ -196,6 +196,13 @@ pub enum Cmd {
     /// (v350) Réveille un monde endormi depuis la copie du relais (sa clé) : seulement si le
     /// relais a dit son niveau (`Event::RelayLevel`, `proto::RELAY_LEVEL`).
     WakeKept(String),
+    /// (v432) Réveille un monde endormi, au besoin depuis sa copie chez les gardiens du dépôt
+    /// (`Request::WakeStored`) : seulement si le relais a dit le niveau
+    /// `proto::WORLDS_STORED_LEVEL`. `Event::Fetching` tant qu'il n'est pas prêt (redemander).
+    WakeStored {
+        home: [u8; 32],
+        world: String,
+    },
     Leave,
     /// Cherche une partie FPS sur cette carte (ou en ouvre une).
     Search {
@@ -415,6 +422,12 @@ pub enum Event {
     Pinned([u8; 32]),
     /// Étape en cours (affichage).
     Progress(&'static str),
+    /// (v432) Le monde demandé (`Cmd::WakeStored`) n'est pas encore prêt : `done` morceaux de
+    /// sa copie sur `total` (0 sur 0 : le relais vérifie qu'il n'est pas ouvert ailleurs).
+    Fetching {
+        done: u32,
+        total: u32,
+    },
     /// Coffre chiffré du compte, à garder sur ce PC (réinscription sur un autre relais).
     AccountBackup {
         pseudo: String,
@@ -1100,6 +1113,32 @@ pub fn peer_servers(addr: &str, key: [u8; 32], kind: u8) -> Result<Vec<proto::Se
     chan.send(&Request::PeerServers { kind })?;
     match chan.recv_timeout::<Response>(WAIT)? {
         Some(Response::Servers { list }) => Ok(list),
+        Some(r) => Err(anyhow!("réponse inattendue : {r:?}")),
+        None => Err(anyhow!("pas de réponse du relais")),
+    }
+}
+
+/// (v432) Entre relais : la clé (Ed25519) avec laquelle le relais `addr` (clé de canal `key`)
+/// signe les copies de ses mondes au dépôt (`Request::RelaySign`). Une connexion à elle seule :
+/// un relais d'avant la ferme.
+pub fn relay_sign(addr: &str, key: [u8; 32]) -> Result<[u8; 32]> {
+    const WAIT: Duration = Duration::from_secs(6);
+    let (mut chan, got) = Channel::connect(addr, Duration::from_secs(4))?;
+    if got != key {
+        return Err(anyhow!("clé du relais inattendue"));
+    }
+    chan.send(&Request::Hello {
+        protocol: proto::PROTOCOL,
+        client: format!("relais minelib {}", env!("CARGO_PKG_VERSION")),
+    })?;
+    match chan.recv_timeout::<Response>(WAIT)? {
+        Some(Response::Hello { .. }) => {}
+        Some(r) => return Err(anyhow!("réponse inattendue : {r:?}")),
+        None => return Err(anyhow!("pas de réponse du relais")),
+    }
+    chan.send(&Request::RelaySign)?;
+    match chan.recv_timeout::<Response>(WAIT)? {
+        Some(Response::RelaySign { key }) => Ok(key),
         Some(r) => Err(anyhow!("réponse inattendue : {r:?}")),
         None => Err(anyhow!("pas de réponse du relais")),
     }
@@ -2297,7 +2336,12 @@ impl Worker {
         // On change de partie : la voie rapide de la précédente se ferme.
         if matches!(
             cmd,
-            Cmd::Host { .. } | Cmd::Join(_) | Cmd::WakeKept(_) | Cmd::Search { .. } | Cmd::Leave
+            Cmd::Host { .. }
+                | Cmd::Join(_)
+                | Cmd::WakeKept(_)
+                | Cmd::WakeStored { .. }
+                | Cmd::Search { .. }
+                | Cmd::Leave
         ) {
             self.close_fast();
         }
@@ -2963,6 +3007,34 @@ impl Worker {
                 }
                 r => self.unexpected(r),
             },
+            // (v432) Comme `WakeKept`, ou « pas encore prêt » : le jeu redemande.
+            Cmd::WakeStored { home, world } => {
+                match self.request(&Request::WakeStored { home, world })? {
+                    Response::Joined {
+                        room,
+                        host,
+                        map,
+                        map_sig,
+                        world,
+                        terrain,
+                    } => {
+                        self.emit_world(world);
+                        self.emit(Event::WorldTerrain(terrain));
+                        self.emit(Event::Joined {
+                            room,
+                            host,
+                            map,
+                            map_sig,
+                        });
+                        Ok(())
+                    }
+                    Response::Fetching { done, total } => {
+                        self.emit(Event::Fetching { done, total });
+                        Ok(())
+                    }
+                    r => self.unexpected(r),
+                }
+            }
             Cmd::Join(room) => match self.request(&Request::Join { room })? {
                 Response::Joined {
                     room,

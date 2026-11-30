@@ -1123,12 +1123,19 @@ fn note_far(
     far.truncate(FAR_MAX);
     changed |= far.len() != before;
     let mut off = HashSet::new();
+    // (v432) Un monde qu'on voit ailleurs en ce moment (rouvert depuis le dépôt sur un autre
+    // relais, ou ici) : pas en double.
+    let live_worlds: HashSet<String> = list
+        .iter()
+        .filter(|e| !e.world.is_empty())
+        .map(|e| e.world.clone())
+        .collect();
     for f in far.iter() {
         if live.contains(&f.key) || Some(f.key) == here {
             continue;
         }
         off.insert(f.key);
-        for w in &f.worlds {
+        for w in f.worlds.iter().filter(|w| w.world.is_empty() || !live_worlds.contains(&w.world)) {
             let mut e = w.clone();
             e.id = 0;
             e.players = 0;
@@ -1137,6 +1144,17 @@ fn note_far(
         }
     }
     (changed, off)
+}
+
+/// (v432) Un réveil par le dépôt en cours : le monde, son relais, son nom, jusqu'à quand on
+/// attend, quand redemander, et les morceaux déjà lus.
+struct StoredWake {
+    home: [u8; 32],
+    world: String,
+    name: String,
+    until: std::time::Instant,
+    next: Option<std::time::Instant>,
+    seen: (u32, u32),
 }
 
 pub struct Accounts {
@@ -1239,6 +1257,13 @@ pub struct Accounts {
     servers_base: Vec<ServerEntry>,
     far: Option<Vec<FarRelay>>,
     far_off: HashSet<[u8; 32]>,
+    /// (v432) Réveil en cours par le dépôt (`wake_stored`) : le relais répond « pas encore »
+    /// (`Event::Fetching`) et le jeu redemande ; ce qu'il en dit au joueur (`take_fetch_note`).
+    stored_wake: Option<StoredWake>,
+    fetch_note: Option<String>,
+    /// (v432) Le dernier réveil par le relais de ce monde a échoué faute de copie au relais : un
+    /// second clic prend celle du PC (`stored_failed`).
+    stored_failed: Option<(String, std::time::Instant)>,
     /// (v344) Compte copié sur ce relais (il ne l'avait pas) alors qu'il a la double
     /// authentification ailleurs : le nom du relais, dit au joueur à l'entrée.
     copied_without_totp: Option<String>,
@@ -1383,6 +1408,9 @@ impl Accounts {
             servers_base: Vec::new(),
             far: None,
             far_off: HashSet::new(),
+            stored_wake: None,
+            fetch_note: None,
+            stored_failed: None,
             copied_without_totp: None,
             lan_before: false,
             sent: None,
@@ -1744,6 +1772,7 @@ impl Accounts {
     pub fn poll(&mut self) {
         self.passkey_upkeep();
         self.lan_upkeep();
+        self.stored_upkeep();
         if !self.auto_tried {
             self.auto_tried = true;
             // (v425) La connexion gardée sur ce PC s'ouvre avec la clé liée à son matériel, lu
@@ -2165,6 +2194,13 @@ impl Accounts {
                     self.game_events.push(e);
                 }
                 Event::Error(m) => {
+                    // (v432) Le réveil par le dépôt s'arrête là ; sans copie au relais, un second
+                    // clic prendra celle du PC.
+                    if let Some(w) = self.stored_wake.take() {
+                        if m.contains("n'a pas gardé ce monde") {
+                            self.stored_failed = Some((w.world, std::time::Instant::now()));
+                        }
+                    }
                     go_home |= self.join_after_login.take().is_some()
                         | self.wake_after_login.take().is_some();
                     self.passkey_login = false;
@@ -2205,7 +2241,24 @@ impl Accounts {
                     self.relay_at = Some((addr, key));
                     self.relay_level = 0;
                 }
+                Event::Joined { .. } => {
+                    self.stored_wake = None;
+                    self.game_events.push(e);
+                }
                 Event::RelayLevel(level) => self.relay_level = level,
+                // (v432) Le monde n'est pas encore prêt : on redemande dans une seconde.
+                Event::Fetching { done, total } => {
+                    if let Some(w) = &mut self.stored_wake {
+                        w.next = Some(std::time::Instant::now() + Duration::from_secs(1));
+                        if (done, total) != w.seen && total > 0 {
+                            w.seen = (done, total);
+                            self.fetch_note = Some(format!(
+                                "« {} » : sa copie se lit chez les gardiens du dépôt ({done}/{total})…",
+                                w.name
+                            ));
+                        }
+                    }
+                }
                 Event::AccountBackup { pseudo, vault } => {
                     let p = self.backup_path(&pseudo);
                     if let Some(d) = p.parent() {
@@ -2343,7 +2396,6 @@ impl Accounts {
                 | Event::MapFailed(..)
                 | Event::Zones { .. }
                 | Event::FromZone { .. }
-                | Event::Joined { .. }
                 | Event::PartyGo { .. }
                 | Event::Skin { .. }
                 | Event::SkinChanged(_)
@@ -2878,6 +2930,66 @@ impl Accounts {
         self.relay_level >= minelib_net::proto::RELAY_KEEPS_WORLDS
     }
 
+    /// (v432) Le relais connecté garde ses mondes publics au dépôt, et rouvre ceux d'un relais
+    /// éteint depuis leur copie (`Cmd::WakeStored`) ?
+    pub fn relay_stores_worlds(&self) -> bool {
+        self.relay_level >= minelib_net::proto::WORLDS_STORED_LEVEL
+    }
+
+    /// (v432) Réveille le monde endormi `world` par le relais connecté, au besoin depuis sa
+    /// copie au dépôt : `home`, le relais du monde (zéro : celui-ci). Le jeu redemande tant que
+    /// le relais répond « pas encore » (deux minutes au plus).
+    pub fn wake_stored(&mut self, home: [u8; 32], world: &str, name: &str) {
+        self.stored_failed = None;
+        self.stored_wake = Some(StoredWake {
+            home,
+            world: world.to_string(),
+            name: name.to_string(),
+            until: std::time::Instant::now() + Duration::from_secs(120),
+            next: None,
+            seen: (0, 0),
+        });
+        log::info!("réveil du monde {world} par le relais (copie au dépôt au besoin)");
+        self.room(Cmd::WakeStored {
+            home,
+            world: world.to_string(),
+        });
+    }
+
+    /// (v432) Le dernier réveil de ce monde par le relais a-t-il échoué faute de copie au
+    /// relais, il y a moins de dix secondes ? (Un second clic prend alors la copie du PC.)
+    pub fn stored_failed(&self, world: &str) -> bool {
+        self.stored_failed
+            .as_ref()
+            .is_some_and(|(w, t)| w == world && t.elapsed() < Duration::from_secs(10))
+    }
+
+    /// (v432) Ce que le réveil par le dépôt a à dire au joueur (une fois).
+    pub fn take_fetch_note(&mut self) -> Option<String> {
+        self.fetch_note.take()
+    }
+
+    /// (v432) Redemande le monde quand il est temps, ou abandonne passé le délai.
+    fn stored_upkeep(&mut self) {
+        let now = std::time::Instant::now();
+        let Some(w) = &mut self.stored_wake else {
+            return;
+        };
+        if now >= w.until {
+            let name = w.name.clone();
+            self.stored_wake = None;
+            let m = format!("« {name} » ne s'est pas ouvert à temps : réessaie dans un moment.");
+            self.error = Some(m.clone());
+            self.game_events.push(Event::Error(m));
+            return;
+        }
+        if w.next.is_some_and(|t| now >= t) {
+            w.next = None;
+            let (home, world) = (w.home, w.world.clone());
+            self.room(Cmd::WakeStored { home, world });
+        }
+    }
+
     pub fn relay_hex(&self) -> String {
         self.world_at
             .as_ref()
@@ -3085,6 +3197,14 @@ impl Accounts {
         if self.lan_found.0 == self.servers_kind && minelib_net::lan::enabled() {
             merge_lan(&mut list, &self.lan_found.1);
         }
+        // (v432) Un monde ouvert en ce moment sur un autre relais (rouvert depuis le dépôt) :
+        // sa fiche endormie d'ici n'apparaît pas en double.
+        let ouverts: HashSet<String> = list
+            .iter()
+            .filter(|e| e.elsewhere() && !e.asleep && !e.world.is_empty())
+            .map(|e| e.world.clone())
+            .collect();
+        list.retain(|e| e.elsewhere() || !e.asleep || !ouverts.contains(&e.world));
         self.far_off.clear();
         if self.servers_kind == 1 && self.logged_in() {
             let path = self.relay_dir.with_file_name("mondes_ailleurs.json");

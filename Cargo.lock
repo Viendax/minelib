@@ -3221,6 +3221,7 @@ dependencies = [
  "base64 0.22.1",
  "ed25519-dalek 2.2.0",
  "env_logger",
+ "flate2",
  "libc",
  "log",
  "minelib-net",
