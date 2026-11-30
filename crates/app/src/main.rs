@@ -417,6 +417,14 @@ struct Game {
     limit_ask: Option<LimitAsk>,
     /// (v329) Liens directs demandés : la confirmation est à l'écran.
     direct_confirm: bool,
+    /// (v427) Mode local demandé (PC de la maison en direct) : la confirmation est à l'écran.
+    lan_confirm: bool,
+    /// (v427) Liste des serveurs : dernière demande (relue toute seule, voir
+    /// `servers_screen`), dernière liste vue, et ce qui était choisi (le même monde, pas le
+    /// même rang, quand la liste change).
+    servers_asked: f32,
+    servers_rev_seen: u64,
+    server_pick: Option<PickKey>,
     /// (v370) Contenu du jeu et contrôle parental (Paramètres avancés).
     parental: ParentalUi,
     fps_status: Option<String>,
@@ -596,6 +604,17 @@ struct Game {
     quit: bool,
 }
 
+/// (v427) Liste des serveurs à l'écran : relue toutes les 5 s (voir `servers_screen`).
+const SERVERS_EVERY: f32 = 5.0;
+
+/// (v427) Ce qui désigne une ligne de la liste des serveurs d'une liste à l'autre : son relais
+/// (zéro : celui où l'on est), son numéro de partie, son monde et son nom.
+type PickKey = ([u8; 32], u64, String, String);
+
+fn pick_key(e: &minelib_net::proto::ServerEntry) -> PickKey {
+    (e.relay_key, e.id, e.world.clone(), e.name.clone())
+}
+
 /// (v409) Début du processus du jeu (tout en haut de `main`).
 static PROCESS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
@@ -672,6 +691,8 @@ impl Game {
             if verrous.standard { " ; compte Windows standard" } else { "" }
         );
         minelib_p2p::set_hosts_direct(options.host_direct);
+        // (v427) Entre les PC de la maison : par le réseau (par défaut) ou en local.
+        minelib_net::lan::set_enabled(options.local_network);
         // (v329) Les nœuds du jeu prennent une adresse chez un serveur TURN
         // (`relais_turn.txt`) : un chemin de plus pour les tunnels, sans passeur.
         minelib_p2p::enable_turn();
@@ -760,6 +781,10 @@ impl Game {
             wake_confirm: None,
             limit_ask: None,
             direct_confirm: false,
+            lan_confirm: false,
+            servers_asked: -100.0,
+            servers_rev_seen: 0,
+            server_pick: None,
             parental: ParentalUi {
                 verrous: verrous.clone(),
                 ..Default::default()
@@ -3583,7 +3608,9 @@ impl Game {
         let creator = e.creator.eq_ignore_ascii_case(&me) || e.host.eq_ignore_ascii_case(&me);
         let keeper = !e.keeper.is_empty() && e.keeper.eq_ignore_ascii_case(&me);
         if e.elsewhere() {
-            self.notify("Ce monde dort sur un autre relais : réveille-le depuis ce relais.");
+            // (v427) On passe sur son relais, qui le réveille depuis la copie qu'il en garde.
+            self.notify(format!("Réveil de « {} » sur son relais…", e.name));
+            self.accounts.wake_elsewhere(e);
             return;
         }
         // (v350) Le relais garde les mondes endormis : tout joueur qui peut y entrer le
@@ -3896,7 +3923,9 @@ impl Game {
             multiplayer::Action::Open(multiplayer::Kind::Fps) => self.open_fps_home(),
             multiplayer::Action::Open(kind) => {
                 self.server_selected = None;
+                self.server_pick = None;
                 self.accounts.refresh_servers(kind as u8);
+                self.servers_asked = self.time;
                 self.screen = Screen::Servers(kind);
             }
             multiplayer::Action::Back => self.screen = Screen::Title,
@@ -3909,6 +3938,21 @@ impl Game {
     }
 
     fn servers_screen(&mut self, input: &Input, size: (u32, u32), kind: multiplayer::Kind) {
+        // (v427) La liste se relit toute seule tant qu'elle est à l'écran : les mondes des
+        // autres relais (l'autre PC de la maison) y arrivent quelques secondes après
+        // l'ouverture, sans cliquer sur « Actualiser ».
+        if self.time - self.servers_asked > SERVERS_EVERY {
+            self.servers_asked = self.time;
+            self.accounts.refresh_servers(kind as u8);
+        }
+        // (v427) La liste a changé : la ligne choisie reste sur le même monde.
+        if self.accounts.servers_rev != self.servers_rev_seen {
+            self.servers_rev_seen = self.accounts.servers_rev;
+            self.server_selected = self
+                .server_pick
+                .as_ref()
+                .and_then(|k| self.accounts.servers.iter().position(|e| pick_key(e) == *k));
+        }
         self.servers = self
             .accounts
             .servers
@@ -3928,12 +3972,16 @@ impl Game {
                     let me = self.accounts.pseudo();
                     // (v350) Un relais qui garde les mondes endormis : tout joueur le
                     // réveille (le relais dit non s'il n'y entre pas ou n'en a pas la copie).
+                    // (v427) Pas sur un relais injoignable.
                     !me.is_empty()
+                        && !self.accounts.relay_off(e)
                         && (self.accounts.relay_keeps_worlds()
                             || e.creator.eq_ignore_ascii_case(&me)
                             || e.host.eq_ignore_ascii_case(&me)
                             || e.keeper.eq_ignore_ascii_case(&me))
                 },
+                other_relay: e.elsewhere(),
+                relay_off: self.accounts.relay_off(e),
             })
             .collect();
         let time = self.time;
@@ -3947,8 +3995,28 @@ impl Game {
             &mut self.server_search,
             time,
         );
+        self.server_pick = self
+            .server_selected
+            .and_then(|i| self.accounts.servers.get(i))
+            .map(pick_key);
         match action {
-            multiplayer::Action::Refresh => self.accounts.refresh_servers(kind as u8),
+            multiplayer::Action::Refresh => {
+                self.servers_asked = self.time;
+                self.accounts.refresh_servers(kind as u8);
+            }
+            multiplayer::Action::Join(i)
+                if self
+                    .accounts
+                    .servers
+                    .get(i)
+                    .is_some_and(|e| self.accounts.relay_off(e)) =>
+            {
+                // (v427) Sur un relais qui ne répond pas : rien à faire d'ici.
+                self.notify(
+                    "Ce monde est sur un relais qui ne répond pas (son PC est éteint, ou son jeu \
+                     fermé) : il s'ouvrira quand ce relais sera de retour.",
+                );
+            }
             multiplayer::Action::Join(i) => {
                 // (v325) Un monde endormi : « Réveiller ».
                 if let Some(e) = self.accounts.servers.get(i).cloned().filter(|e| e.asleep) {
@@ -4578,6 +4646,7 @@ impl Game {
         if advanced {
             self.screen = Screen::Advanced;
             self.direct_confirm = false;
+            self.lan_confirm = false;
             // (v370) Verrouillés de nouveau à chaque visite, le verrou relu.
             self.parental = ParentalUi {
                 verrous: parental::lire(),
@@ -4777,6 +4846,10 @@ impl Game {
             self.direct_confirm_screen(input, size, over_game);
             return;
         }
+        if self.lan_confirm {
+            self.lan_confirm_screen(input, size, over_game);
+            return;
+        }
         let mut c = Ctx::new(&mut self.ui, input, size);
         if over_game {
             c.dim(0.7);
@@ -4785,9 +4858,16 @@ impl Game {
         }
         let s = c.s;
         let ds = (s / 2.0).floor().max(1.0);
-        c.text_center("Paramètres avancés", c.h * 0.18, s * 2.0, WHITE);
+        // (v427) Six réglages : le titre monte, et l'écart entre eux se resserre quand la
+        // fenêtre est basse, pour que « Terminé » reste à l'écran (avant, il en sortait déjà
+        // sous 1000 pixels de haut).
+        let lines = 1 + 2 + 2 + 4 + 4 + 2;
+        let fixed = 6.0 * 23.0 * s + lines as f32 * 7.0 * ds + 20.0 * s;
+        let top = c.h * 0.2;
+        let gap = ((c.h - 6.0 * s - top - fixed) / 6.0).clamp(2.0 * s, 12.0 * s);
+        c.text_center("Paramètres avancés", c.h * 0.1, s * 2.0, WHITE);
         let cx = c.w / 2.0;
-        let mut y = c.h * 0.28;
+        let mut y = top;
         // (v370) Le contenu du jeu (paliers d'âge) et le contrôle parental.
         let label = format!(
             "Contenu du jeu : {}{}",
@@ -4803,7 +4883,7 @@ impl Game {
             ds,
             GREY,
         );
-        y += 7.0 * ds + 12.0 * s;
+        y += 7.0 * ds + gap;
         let share = self.options.share_netlog == Some(true);
         let label = if share {
             "Partager mon journal réseau : oui"
@@ -4819,7 +4899,7 @@ impl Game {
             c.text_center(line, y, ds, GREY);
             y += 7.0 * ds;
         }
-        y += 12.0 * s;
+        y += gap;
         let recv = self.options.receive_netlogs;
         let label = if recv {
             "Recevoir les journaux réseau des joueurs : oui"
@@ -4835,7 +4915,7 @@ impl Game {
             c.text_center(line, y, ds, GREY);
             y += 7.0 * ds;
         }
-        y += 12.0 * s;
+        y += gap;
         // (v308) Passeur.
         let pass = self.options.passeur == Some(true);
         let label = if pass {
@@ -4854,7 +4934,7 @@ impl Game {
             c.text_center(line, y, ds, GREY);
             y += 7.0 * ds;
         }
-        y += 12.0 * s;
+        y += gap;
         // (v327) Liens directs (`hote_direct`), avec ce qu'ils montrent.
         let direct = self.options.host_direct == Some(true);
         let label = if direct {
@@ -4873,7 +4953,24 @@ impl Game {
             c.text_center(line, y, ds, if direct { WHITE } else { GREY });
             y += 7.0 * ds;
         }
-        y += 14.0 * s;
+        y += gap;
+        // (v427) Entre les PC de la maison : par le réseau (par défaut), ou en local.
+        let lan = self.options.local_network;
+        let label = if lan {
+            "PC de la maison : en local"
+        } else {
+            "PC de la maison : par le réseau"
+        };
+        let flip_lan = c.button(label, cx, y, 300.0, true);
+        y += 23.0 * s;
+        for line in [
+            "Par le réseau : tes PC se joignent comme des joueurs du dehors, sans voir leurs adresses IP.",
+            "En local : en direct sur le réseau de ta maison, plus vite ; ils voient leurs adresses locales.",
+        ] {
+            c.text_center(line, y, ds, if lan { WHITE } else { GREY });
+            y += 7.0 * ds;
+        }
+        y += gap;
         let done = c.button("Terminé", cx, (c.h * 0.78).max(y), 200.0, true);
         if open_parental {
             self.parental.page = true;
@@ -4888,6 +4985,16 @@ impl Game {
         if flip_direct {
             self.options.host_direct = Some(false);
             minelib_p2p::set_hosts_direct(Some(false));
+        }
+        // (v427) Passer en local se confirme (ce que ça montre) ; revenir au réseau, non.
+        if flip_lan && !lan {
+            self.lan_confirm = true;
+            return;
+        }
+        if flip_lan {
+            self.options.local_network = false;
+            minelib_net::lan::set_enabled(false);
+            log::info!("PC de la maison : par le réseau");
         }
         if flip_pass {
             self.options.passeur = Some(!pass);
@@ -4905,6 +5012,7 @@ impl Game {
             || flip_recv
             || flip_pass
             || flip_direct
+            || flip_lan
             || done
             || input.pressed(KeyCode::Escape)
         {
@@ -5445,6 +5553,47 @@ impl Game {
             self.direct_confirm = false;
         } else if no || input.pressed(KeyCode::Escape) {
             self.direct_confirm = false;
+        }
+    }
+
+    /// (v427) Confirmation du mode local (PC de la maison en direct) : ce qu'il montre, puis
+    /// « Passer en local » ou « Annuler » (Échap aussi). Rien ne change sans « Passer en
+    /// local ».
+    fn lan_confirm_screen(&mut self, input: &Input, size: (u32, u32), over_game: bool) {
+        let mut c = Ctx::new(&mut self.ui, input, size);
+        if over_game {
+            c.dim(0.8);
+        } else {
+            c.background();
+        }
+        let s = c.s;
+        let ds = (s / 2.0).floor().max(1.0);
+        let cx = c.w / 2.0;
+        c.text_center("Passer en local ?", c.h * 0.22, s * 2.0, WHITE);
+        let mut y = c.h * 0.34;
+        for line in [
+            "Les jeux de tes PC se trouveront et se joindront en direct sur le réseau de ta maison :",
+            "c'est plus rapide, mais chacun verra l'adresse IP locale des autres (192.168…), et tout",
+            "appareil branché sur ce réseau (invités compris) verra qu'un relais du jeu tourne ici.",
+            "Les joueurs du dehors n'en voient rien de plus. À choisir sur chacun de tes PC.",
+            "Tu peux revenir à « par le réseau » ici à tout moment.",
+        ] {
+            c.text_center(line, y, ds, GREY);
+            y += 7.0 * ds;
+        }
+        y += 20.0 * s;
+        let yes = c.button("Passer en local", cx, y, 240.0, true);
+        let no = c.button("Annuler", cx, y + 24.0 * s, 240.0, true);
+        if yes {
+            self.options.local_network = true;
+            minelib_net::lan::set_enabled(true);
+            log::info!("PC de la maison : en local");
+            if let Err(e) = self.options.save(&self.paths.options) {
+                log::error!("options : {e:#}");
+            }
+            self.lan_confirm = false;
+        } else if no || input.pressed(KeyCode::Escape) {
+            self.lan_confirm = false;
         }
     }
 

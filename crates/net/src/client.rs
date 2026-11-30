@@ -1081,6 +1081,9 @@ pub fn whois(addr: &str, key: [u8; 32], pseudo: &str) -> Result<Option<[u8; 32]>
 /// Demande au relais `addr` (clé `key`) ses parties ouvertes (voir
 /// `Request::PeerServers`).
 pub fn peer_servers(addr: &str, key: [u8; 32], kind: u8) -> Result<Vec<proto::ServerEntry>> {
+    // (v427) Chaque réponse a son délai : un relais qui se tait ne retient plus la liste des
+    // autres (avant, on l'attendait sans fin).
+    const WAIT: Duration = Duration::from_secs(6);
     let (mut chan, got) = Channel::connect(addr, Duration::from_secs(4))?;
     if got != key {
         return Err(anyhow!("clé du relais inattendue"));
@@ -1089,14 +1092,16 @@ pub fn peer_servers(addr: &str, key: [u8; 32], kind: u8) -> Result<Vec<proto::Se
         protocol: proto::PROTOCOL,
         client: format!("relais minelib {}", env!("CARGO_PKG_VERSION")),
     })?;
-    match chan.recv::<Response>()? {
-        Response::Hello { .. } => {}
-        r => return Err(anyhow!("réponse inattendue : {r:?}")),
+    match chan.recv_timeout::<Response>(WAIT)? {
+        Some(Response::Hello { .. }) => {}
+        Some(r) => return Err(anyhow!("réponse inattendue : {r:?}")),
+        None => return Err(anyhow!("pas de réponse du relais")),
     }
     chan.send(&Request::PeerServers { kind })?;
-    match chan.recv::<Response>()? {
-        Response::Servers { list } => Ok(list),
-        r => Err(anyhow!("réponse inattendue : {r:?}")),
+    match chan.recv_timeout::<Response>(WAIT)? {
+        Some(Response::Servers { list }) => Ok(list),
+        Some(r) => Err(anyhow!("réponse inattendue : {r:?}")),
+        None => Err(anyhow!("pas de réponse du relais")),
     }
 }
 

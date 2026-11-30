@@ -265,6 +265,11 @@ impl Store {
     }
 
     /// Mondes endormis, ceux qui ont eu le plus de joueurs d'abord.
+    /// (v427) Mondes gardés (ouverts ou endormis).
+    pub fn count(&self) -> usize {
+        self.worlds.len()
+    }
+
     pub fn sleeping(&self) -> Vec<&World> {
         let mut v: Vec<&World> = self
             .worlds

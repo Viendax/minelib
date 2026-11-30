@@ -158,6 +158,12 @@ pub struct Options {
     /// jeu lui-même (`minelib_p2p::Node::start_game`) : sans `true`, il n'ouvre aucun lien
     /// direct, ni comme joueur ni comme relais, et ne montre donc son adresse IP à personne.
     pub host_direct: Option<bool>,
+    /// (v427) Entre les PC d'une même maison : par le réseau (`false`, par défaut : comme pour
+    /// un joueur du dehors, par des tunnels chiffrés, personne ne voit l'adresse IP d'un
+    /// autre), ou en local (`true` : les relais s'annoncent sur le réseau local et s'y
+    /// joignent en direct ; les PC de la maison voient leurs adresses IP locales).
+    /// `reseau_local=true` ou `false` (Paramètres avancés).
+    pub local_network: bool,
     /// (v298) Invitation reçue d'un ami : la ligne de son fichier `invitation.txt` (nœud et
     /// clé de son relais). Ce relais est joint directement, sans la liste du DHT.
     pub invitation: String,
@@ -238,6 +244,7 @@ impl Default for Options {
             relay: "auto".into(),
             garant: true,
             host_direct: None,
+            local_network: false,
             invitation: String::new(),
             share_netlog: None,
             receive_netlogs: false,
@@ -305,6 +312,9 @@ impl Options {
                     "false" => Some(false),
                     _ => None,
                 };
+            }
+            if let Some(v) = kv.get("reseau_local") {
+                o.local_network = v == "true";
             }
             if let Some(v) = kv.get("invitation") {
                 o.invitation = v.trim().to_string();
@@ -421,7 +431,7 @@ impl Options {
         fs::write(
             path,
             format!(
-                "resource_pack={}\nrender_distance={}\nreflex={}\nsensitivity={}\nreflets_raytracing={}\nrender_scale={}\ncpu_sharing={}\nfullscreen={}\nvolume={}\naudio_out={}\naudio_in={}\nvolume_mic={}\nvolume_tele={}\nvolume_voice={}\nfps_max={}\nrelay={}\nrelay_key={}\npseudo={}\ngarant={}\nsensitivity_fps={}\nfps_color={}\nlanguage={}\nmute_screens_menu={}\ntorches_ponctuelles={}\ncarte_integree={}\ninvisible={}\nvolume_meteo={}\nhote_direct={}\ninvitation={}\njournal_reseau={}\nrecevoir_journaux={}\npasseur={}\nequipe_fps={}\nplace_mondes_mo={}\npartage_cartes_mo={}\npartage_cartes_ko={}\ncouper_arriere_plan={}\npalier={}\ndepot_dehors={}\n",
+                "resource_pack={}\nrender_distance={}\nreflex={}\nsensitivity={}\nreflets_raytracing={}\nrender_scale={}\ncpu_sharing={}\nfullscreen={}\nvolume={}\naudio_out={}\naudio_in={}\nvolume_mic={}\nvolume_tele={}\nvolume_voice={}\nfps_max={}\nrelay={}\nrelay_key={}\npseudo={}\ngarant={}\nsensitivity_fps={}\nfps_color={}\nlanguage={}\nmute_screens_menu={}\ntorches_ponctuelles={}\ncarte_integree={}\ninvisible={}\nvolume_meteo={}\nhote_direct={}\ninvitation={}\njournal_reseau={}\nrecevoir_journaux={}\npasseur={}\nequipe_fps={}\nplace_mondes_mo={}\npartage_cartes_mo={}\npartage_cartes_ko={}\ncouper_arriere_plan={}\npalier={}\ndepot_dehors={}\nreseau_local={}\n",
                 self.resource_pack, self.render_distance, self.low_latency, self.sensitivity, self.raytracing, self.render_scale, if self.cpu_uniform { "uniform" } else { "reserved" }, self.fullscreen,
                 self.volume,
                 self.audio_out.replace('\n', " "),
@@ -466,6 +476,7 @@ impl Options {
                 self.mute_background,
                 self.palier,
                 self.depot_outside,
+                self.local_network,
             ),
         )?;
         Ok(())
@@ -1080,6 +1091,29 @@ fn read_zip(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (v427) Entre les PC de la maison : par le réseau sans la ligne (et avec tout autre chose
+    /// que `true`), en local avec `reseau_local=true` ; le choix se relit tel quel.
+    #[test]
+    fn le_choix_reseau_ou_local_se_relit() {
+        let dir = std::env::temp_dir().join(format!("minelib-local-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("options.txt");
+        assert!(!Options::load(&dir.join("absent.txt")).local_network);
+        for (texte, voulu) in [
+            ("reseau_local=true\n", true),
+            ("reseau_local=false\n", false),
+            ("reseau_local=oui\n", false),
+            ("volume=1\n", false),
+        ] {
+            fs::write(&f, texte).unwrap();
+            let o = Options::load(&f);
+            assert_eq!(o.local_network, voulu, "{texte}");
+            o.save(&f).unwrap();
+            assert_eq!(Options::load(&f).local_network, voulu, "{texte}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     /// (v213) Le son des écrans : 50 % par défaut ; l'ancien défaut (100 %) y passe, un
     /// réglage choisi reste, et la nouvelle clé est relue telle quelle.

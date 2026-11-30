@@ -838,9 +838,44 @@ impl Handle {
     }
 }
 
+/// (v427) Relais à interroger pour les relais fédérés : d'abord ceux que ce PC connaît sans
+/// la liste (`extra` : relais officiels, invitations, relais où l'on a joué), puis ceux de
+/// la liste du DHT vus depuis moins d'une heure ; chacun une fois, jamais ce relais (`me`),
+/// `max` au plus. (Avant, la liste du DHT seule : l'autre PC de la maison, absent de la
+/// liste ou pas encore relu, n'était pas interrogé.)
+fn federation_peers(
+    extra: &[minelib_p2p::Ad],
+    dht: &[minelib_p2p::Ad],
+    me: [u8; 32],
+    now: u64,
+    max: usize,
+) -> Vec<minelib_p2p::Ad> {
+    let fresh = dht.iter().filter(|a| now.saturating_sub(a.seen) < 3600);
+    let mut out: Vec<minelib_p2p::Ad> = Vec::new();
+    for a in extra.iter().chain(fresh) {
+        if out.len() >= max {
+            break;
+        }
+        if a.noise != me && !out.iter().any(|o| o.node == a.node || o.noise == a.noise) {
+            out.push(a.clone());
+        }
+    }
+    out
+}
+
 /// Recherche dans les autres relais du DHT (par tunnel iroh), sauf ce relais (`me`).
 /// La liste des relais est relue au plus toutes les 5 minutes.
 pub fn federated_whois(node: &'static minelib_p2p::Node, me: [u8; 32]) -> WhoisFn {
+    federated_whois_with(node, me, Vec::new())
+}
+
+/// (v427) Comme `federated_whois`, en demandant aussi aux relais de `extra` (voir
+/// `federation_peers`).
+pub fn federated_whois_with(
+    node: &'static minelib_p2p::Node,
+    me: [u8; 32],
+    extra: Vec<minelib_p2p::Ad>,
+) -> WhoisFn {
     let cache: Arc<Mutex<(Option<Instant>, Vec<minelib_p2p::Ad>)>> =
         Arc::new(Mutex::new((None, Vec::new())));
     Arc::new(move |pseudo: &str| {
@@ -857,11 +892,7 @@ pub fn federated_whois(node: &'static minelib_p2p::Node, me: [u8; 32]) -> WhoisF
         let now = minelib_p2p::now();
         let (tx, rx) = std::sync::mpsc::channel();
         let mut asked = 0;
-        for ad in ads
-            .into_iter()
-            .filter(|a| a.noise != me && now.saturating_sub(a.seen) < 3600)
-            .take(8)
-        {
+        for ad in federation_peers(&extra, &ads, me, now, 8) {
             asked += 1;
             let tx = tx.clone();
             let pseudo = pseudo.to_string();
@@ -887,9 +918,29 @@ pub fn federated_whois(node: &'static minelib_p2p::Node, me: [u8; 32]) -> WhoisF
 }
 
 /// Parties des autres relais du DHT (par tunnel iroh), sauf ce relais (`me`). Un fil de
-/// fond relit leurs listes toutes les 15 s tant que des joueurs les demandent ; la
-/// fonction rendue répond tout de suite avec la dernière liste connue.
+/// fond relit leurs listes tant que des joueurs les demandent ; la fonction rendue répond
+/// tout de suite avec la dernière liste connue.
 pub fn federated_servers(node: &'static minelib_p2p::Node, me: [u8; 32]) -> ServersFn {
+    federated_servers_with(node, me, Vec::new())
+}
+
+/// (v427) Comme `federated_servers`, avec aussi les relais de `extra` (voir
+/// `federation_peers`) : ceux que ce PC connaît sans la liste du DHT, l'autre PC de la
+/// maison par exemple. Ce qui change avec la v427 :
+///
+/// - les relais sont interrogés tous en même temps, chacun avec son délai (avant : l'un
+///   après l'autre, un relais éteint dont l'annonce traînait retenait les suivants jusqu'à
+///   20 s) ; un relais qui ne répond pas attend une minute avant d'être redemandé ;
+/// - le tunnel vers un relais est gardé d'un tour à l'autre (avant : un neuf à chaque tour) ;
+/// - tant qu'un joueur regarde la liste, celle du DHT est relue toutes les minutes (avant :
+///   toutes les 5 minutes), et le premier tour part une seconde après sa demande (avant : 3).
+///
+/// Rien ne change à ce qui passe : par des tunnels iroh, sans adresse IP de part et d'autre.
+pub fn federated_servers_with(
+    node: &'static minelib_p2p::Node,
+    me: [u8; 32],
+    extra: Vec<minelib_p2p::Ad>,
+) -> ServersFn {
     type Lists = HashMap<u8, Vec<proto::ServerEntry>>;
     let lists: Arc<Mutex<Lists>> = Arc::default();
     let asked: Arc<Mutex<Option<Instant>>> = Arc::default();
@@ -898,8 +949,10 @@ pub fn federated_servers(node: &'static minelib_p2p::Node, me: [u8; 32]) -> Serv
         .name("relais fédérés".into())
         .spawn(move || {
             let mut ads: (Option<Instant>, Vec<minelib_p2p::Ad>) = (None, Vec::new());
+            let tunnels: Arc<Mutex<HashMap<[u8; 32], std::net::SocketAddr>>> = Arc::default();
+            let mut down: HashMap<[u8; 32], Instant> = HashMap::new();
             loop {
-                std::thread::sleep(Duration::from_secs(3));
+                std::thread::sleep(Duration::from_secs(1));
                 // Personne ne regarde la liste des serveurs : rien à demander.
                 let wanted = a2
                     .lock()
@@ -908,42 +961,47 @@ pub fn federated_servers(node: &'static minelib_p2p::Node, me: [u8; 32]) -> Serv
                 if !wanted {
                     continue;
                 }
-                if ads.0.is_none_or(|t| t.elapsed() > Duration::from_secs(300)) {
+                if ads.0.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
                     if let Ok(list) = minelib_p2p::find_relays() {
                         ads.1 = list;
                     }
                     ads.0 = Some(Instant::now());
                 }
-                let now = minelib_p2p::now();
+                down.retain(|_, t| t.elapsed() < Duration::from_secs(60));
+                let peers: Vec<minelib_p2p::Ad> =
+                    federation_peers(&extra, &ads.1, me, minelib_p2p::now(), 12)
+                        .into_iter()
+                        .filter(|a| !down.contains_key(&a.node))
+                        .collect();
+                let (tx, rx) = std::sync::mpsc::channel();
+                let n = peers.len();
+                for ad in peers {
+                    let (tx, tunnels) = (tx.clone(), tunnels.clone());
+                    std::thread::spawn(move || {
+                        let _ = tx.send((ad.node, peer_lists(node, &tunnels, &ad)));
+                    });
+                }
+                drop(tx);
+                let end = Instant::now() + Duration::from_secs(15);
                 let mut fresh = Lists::new();
-                for ad in ads
-                    .1
-                    .iter()
-                    .filter(|a| a.noise != me && now.saturating_sub(a.seen) < 3600)
-                    .take(8)
-                {
-                    let Ok(addr) = node.tunnel(ad.node) else {
-                        continue;
+                for _ in 0..n {
+                    let left = end.saturating_duration_since(Instant::now());
+                    let Ok((peer, got)) = rx.recv_timeout(left) else {
+                        break;
                     };
-                    for kind in [0u8, 1] {
-                        let Ok(list) =
-                            minelib_net::client::peer_servers(&addr.to_string(), ad.noise, kind)
-                        else {
-                            break;
-                        };
-                        fresh
-                            .entry(kind)
-                            .or_default()
-                            .extend(list.into_iter().map(|mut e| {
-                                e.relay_node = ad.node;
-                                e.relay_key = ad.noise;
-                                e.relay_addr = String::new();
-                                e
-                            }));
+                    match got {
+                        Some(got) => {
+                            for (kind, list) in got {
+                                fresh.entry(kind).or_default().extend(list);
+                            }
+                        }
+                        None => {
+                            down.insert(peer, Instant::now());
+                        }
                     }
                 }
                 *l2.lock().unwrap() = fresh;
-                std::thread::sleep(Duration::from_secs(12));
+                std::thread::sleep(Duration::from_secs(8));
             }
         });
     Arc::new(move |kind: u8| {
@@ -955,6 +1013,113 @@ pub fn federated_servers(node: &'static minelib_p2p::Node, me: [u8; 32]) -> Serv
             .cloned()
             .unwrap_or_default()
     })
+}
+
+/// (v427) Les parties (0) et les mondes (1) du relais `ad`, par son tunnel (gardé dans
+/// `tunnels`, refait s'il ne sert plus), chacune avec de quoi joindre ce relais. `None` : il
+/// ne répond pas.
+fn peer_lists(
+    node: &'static minelib_p2p::Node,
+    tunnels: &Mutex<HashMap<[u8; 32], std::net::SocketAddr>>,
+    ad: &minelib_p2p::Ad,
+) -> Option<Vec<(u8, Vec<proto::ServerEntry>)>> {
+    for again in [false, true] {
+        let kept = tunnels.lock().unwrap().get(&ad.node).copied();
+        let addr = match kept {
+            Some(a) if !again => a,
+            _ => {
+                let a = node.tunnel(ad.node).ok()?;
+                tunnels.lock().unwrap().insert(ad.node, a);
+                a
+            }
+        };
+        let mut got = Vec::new();
+        for kind in [0u8, 1] {
+            match minelib_net::client::peer_servers(&addr.to_string(), ad.noise, kind) {
+                Ok(list) => got.push((kind, list)),
+                Err(_) => break,
+            }
+        }
+        if got.len() == 2 {
+            for (_, list) in &mut got {
+                for e in list.iter_mut() {
+                    e.relay_node = ad.node;
+                    e.relay_key = ad.noise;
+                    e.relay_addr = String::new();
+                }
+            }
+            return Some(got);
+        }
+        tunnels.lock().unwrap().remove(&ad.node);
+        // Un tunnel neuf ne s'essaie qu'une fois : il vient d'être fait.
+        if kept.is_none() {
+            break;
+        }
+    }
+    None
+}
+
+/// (v427) Mondes (ouverts ou endormis) que garde le relais de ce dossier (`mondes.bin`), sans
+/// le lancer. Un PC dont le relais en garde redevient ce relais au lancement, plutôt que d'en
+/// rejoindre un autre : sinon ses mondes ne sont plus servis par personne.
+pub fn kept_worlds(dir: &Path) -> usize {
+    mondes::Store::open(dir.join("mondes.bin")).count()
+}
+
+#[cfg(test)]
+mod federation_tests {
+    use super::*;
+
+    fn ad(node: u8, noise: u8, seen: u64) -> minelib_p2p::Ad {
+        minelib_p2p::Ad {
+            node: [node; 32],
+            noise: [noise; 32],
+            name: format!("relais {node}"),
+            since: 0,
+            seen,
+        }
+    }
+
+    /// (v427) Les relais connus sans la liste passent d'abord, puis ceux de la liste vus depuis
+    /// moins d'une heure ; chacun une fois (même nœud ou même clé), jamais ce relais, et pas
+    /// plus que demandé.
+    #[test]
+    fn known_relays_are_asked_first_then_the_fresh_ones_of_the_list() {
+        let now = 10_000;
+        let extra = vec![ad(1, 11, 0), ad(9, 99, 0)];
+        let dht = vec![
+            ad(2, 12, now - 10),
+            ad(1, 11, now),        // déjà connu : une fois
+            ad(3, 13, now - 4000), // vu il y a plus d'une heure : écarté
+            ad(4, 99, now),        // même clé qu'un relais connu : une fois
+            ad(5, 15, now - 60),
+        ];
+        let me = [99; 32];
+        let peers = federation_peers(&extra, &dht, [77; 32], now, 12);
+        let nodes: Vec<u8> = peers.iter().map(|a| a.node[0]).collect();
+        assert_eq!(nodes, vec![1, 9, 2, 5]);
+        // Ce relais lui-même (sa clé) n'est jamais interrogé, même connu, ni sous un autre
+        // nœud.
+        let peers = federation_peers(&extra, &dht, me, now, 12);
+        let nodes: Vec<u8> = peers.iter().map(|a| a.node[0]).collect();
+        assert_eq!(nodes, vec![1, 2, 5]);
+        assert_eq!(federation_peers(&extra, &dht, me, now, 2).len(), 2);
+    }
+
+    /// (v427) Le nombre de mondes gardés se lit dans le dossier du relais sans le lancer : 0
+    /// pour un dossier neuf, puis chaque monde ouvert ou endormi.
+    #[test]
+    fn the_worlds_kept_by_a_relay_are_counted_from_its_folder() {
+        let dir = std::env::temp_dir().join(format!("minelib-garde-{}", rand::random::<u32>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(kept_worlds(&dir), 0);
+        let mut s = mondes::Store::open(dir.join("mondes.bin"));
+        s.opened("fox/ile", "L'île", "ile", "Fox", "Fox");
+        s.opened("fox/mer", "La mer", "mer", "Fox", "Fox");
+        s.asleep("fox/mer", "Fox");
+        assert_eq!(kept_worlds(&dir), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// (v345) Ce que le relais de ce dossier garde d'un compte, pour qu'il déménage entier vers

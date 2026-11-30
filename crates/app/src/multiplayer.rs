@@ -48,6 +48,12 @@ pub struct ServerInfo {
     /// (v325) Endormi, ce joueur peut le réveiller (il l'a créé, ou il en garde le dernier
     /// état).
     pub can_wake: bool,
+    /// (v427) Sur un autre relais que celui où l'on est (l'autre PC de la maison, un relais
+    /// fédéré) : le jeu y passe pour y entrer. `relay_off` : ce relais ne répond pas (son PC
+    /// est éteint, ou son jeu fermé) ; le monde est dans la liste parce que ce PC l'y a déjà
+    /// vu, on n'y entre pas.
+    pub other_relay: bool,
+    pub relay_off: bool,
 }
 
 /// Le bouton pour entrer dans la partie ou le monde choisi (`None` : rien de choisi) : son
@@ -93,9 +99,17 @@ pub fn detail(sv: &ServerInfo, now: u64) -> String {
         if !sv.keeper.is_empty() {
             d += &format!(" - dernier état chez {}", sv.keeper);
         }
+        if sv.relay_off {
+            d += " - relais injoignable";
+        } else if sv.other_relay {
+            d += " - autre relais";
+        }
         return d;
     }
     let mut d = format!("{} - {}", sv.map, sv.region);
+    if sv.other_relay {
+        d += " (autre relais)";
+    }
     if sv.peak > sv.players {
         d += &format!(" - record {}", sv.peak);
     }
@@ -1735,6 +1749,8 @@ mod tests {
             asleep: false,
             keeper: String::new(),
             can_wake: false,
+            other_relay: false,
+            relay_off: false,
         };
         assert_eq!(
             detail(&sv, 10_030),
@@ -1756,6 +1772,14 @@ mod tests {
         sv.peak = 0;
         sv.keeper.clear();
         assert_eq!(detail(&sv, 5), "ile - endormi");
+        // (v427) Sur un autre relais (l'autre PC de la maison) : c'est dit ; injoignable aussi.
+        sv.other_relay = true;
+        assert_eq!(detail(&sv, 5), "ile - endormi - autre relais");
+        sv.relay_off = true;
+        assert_eq!(detail(&sv, 5), "ile - endormi - relais injoignable");
+        sv.relay_off = false;
+        sv.asleep = false;
+        assert_eq!(detail(&sv, 5), "ile - Relais (autre relais)");
     }
 
     /// (v381) Le bouton pour entrer garde son texte, « Rejoindre », avant d'avoir choisi, pour
@@ -1775,6 +1799,8 @@ mod tests {
             asleep: false,
             keeper: String::new(),
             can_wake: false,
+            other_relay: false,
+            relay_off: false,
         };
         assert_eq!(join_button(None), ("Rejoindre", false));
         assert_eq!(join_button(Some(&sv)), ("Rejoindre", true));

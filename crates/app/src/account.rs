@@ -660,6 +660,13 @@ const LOCAL_RELAY_WAIT: Duration = Duration::from_millis(100);
 /// local et inscrit dans le DHT). Le réseau local et le DHT sont interrogés en même
 /// temps, et un relais n'est retenu que s'il répond : jamais d'erreur « relais
 /// injoignable » à cause d'une vieille annonce.
+///
+/// (v427) **Un PC dont le relais garde des mondes le redevient**, sans chercher d'autre
+/// relais : avant, celui qui se lançait après un autre PC de la maison rejoignait le relais
+/// de cet autre PC, et ses propres mondes, gardés par son relais à lui, n'étaient plus servis
+/// par personne (« je vois plus mon monde en multi », Viendax, 30 novembre). Les mondes des
+/// autres relais restent dans la liste (relais fédérés, et en mode local ceux du réseau
+/// local). Le réseau local n'est écouté qu'en mode local (`minelib_net::lan::enabled`).
 fn auto_relay(
     dir: &std::path::Path,
     failed: &mut Vec<[u8; 32]>,
@@ -668,17 +675,32 @@ fn auto_relay(
     *CHOSEN.lock().unwrap() = None;
     let port = minelib_net::DEFAULT_PORT;
     let local = SocketAddr::from(([127, 0, 0, 1], port));
+    // (v427) Mondes gardés par le relais de ce PC (lu dans son dossier, sans le lancer).
+    let home = minelib_relay::kept_worlds(dir);
     // (v409) L'écoute du réseau local (elle ne fait qu'écouter les annonces) part avant
-    // l'essai sur ce PC : ses 1,2 s courent pendant ce temps.
+    // l'essai sur ce PC : ses 1,2 s courent pendant ce temps. (v427) Seulement en mode local,
+    // et pas pour un PC qui redevient son relais.
     let (lan_tx, lan_rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = lan_tx.send(minelib_net::lan::discover(Duration::from_millis(1200)));
-    });
+    if home == 0 && minelib_net::lan::enabled() {
+        std::thread::spawn(move || {
+            let _ = lan_tx.send(minelib_net::lan::discover(Duration::from_millis(1200)));
+        });
+    } else {
+        drop(lan_tx);
+    }
     // Un relais qui écoute sur ce PC accepte la connexion tout de suite ; quand il n'y en a
     // pas, Windows met une à deux secondes à le dire : 100 ms suffisent (300 avant, perdues
     // à chaque lancement sans relais sur ce PC).
     if TcpStream::connect_timeout(&local, LOCAL_RELAY_WAIT).is_ok() {
         return Ok((local.to_string(), None));
+    }
+    if home > 0 {
+        log::info!(
+            "le relais de ce PC garde {home} monde{} : ce PC le redevient, sans en chercher un \
+             autre",
+            if home > 1 { "s" } else { "" }
+        );
+        return become_relay(dir, t0);
     }
     // Réseau local et DHT en même temps.
     let (dht_tx, dht_rx) = std::sync::mpsc::channel();
@@ -809,6 +831,27 @@ fn auto_relay(
         }
     }
     // Personne : ce PC devient le relais.
+    become_relay(dir, t0)
+}
+
+/// (v427) Le relais que ce jeu est devenu (adresse locale, clé) : un nouvel appel de
+/// `auto_relay` (connexion perdue puis refaite) le retrouve au lieu d'en lancer un second sur
+/// le même dossier. Un PC qui redevient son relais à chaque fois rendait ce cas courant.
+static BECAME: std::sync::Mutex<Option<(SocketAddr, [u8; 32])>> = std::sync::Mutex::new(None);
+
+/// Ce PC devient le relais (`auto_relay`), visible du réseau local en mode local et inscrit
+/// dans le DHT ; renvoie de quoi s'y connecter.
+fn become_relay(
+    dir: &std::path::Path,
+    t0: std::time::Instant,
+) -> anyhow::Result<(String, Option<[u8; 32]>)> {
+    let running = *BECAME.lock().unwrap();
+    if let Some((addr, key)) = running {
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok() {
+            return Ok((addr.to_string(), Some(key)));
+        }
+    }
+    let port = minelib_net::DEFAULT_PORT;
     let h = minelib_relay::start(minelib_relay::Config {
         dir: dir.to_path_buf(),
         bind: format!("0.0.0.0:{port}"),
@@ -828,9 +871,11 @@ fn auto_relay(
         h.addr,
         t0.elapsed().as_secs_f32()
     );
+    // (v427) L'annonce ne part qu'en mode local (`minelib_net::lan::announce`).
     minelib_net::lan::announce(h.addr.port(), h.public);
     let mine = SocketAddr::from(([127, 0, 0, 1], h.addr.port()));
     let public = h.public;
+    *BECAME.lock().unwrap() = Some((mine, public));
     // Joignable de partout (tunnel iroh) et inscrit dans le DHT : en tâche de fond, le
     // joueur est connecté à son relais sans attendre.
     let dir = dir.to_path_buf();
@@ -843,9 +888,18 @@ fn auto_relay(
         if let Some(c) = node.cartes() {
             h.share_maps(c);
         }
-        // Pseudos uniques avec les autres relais du DHT.
-        h.set_whois(minelib_relay::federated_whois(node, public));
-        h.set_peer_servers(minelib_relay::federated_servers(node, public));
+        // Pseudos uniques avec les autres relais du DHT. (v427) Et avec ceux que ce PC
+        // connaît sans la liste du DHT (officiels, invitations, relais où l'on a joué : l'autre
+        // PC de la maison) : leurs mondes sont dans la liste, même quand le DHT ne les donne
+        // pas.
+        let mut extra = pinned_relays(&dir, node.id(), Some(public), &[]);
+        extra.extend(far_relays(&dir));
+        h.set_whois(minelib_relay::federated_whois_with(
+            node,
+            public,
+            extra.clone(),
+        ));
+        h.set_peer_servers(minelib_relay::federated_servers_with(node, public, extra));
         let ad = minelib_p2p::Ad {
             node: node.id(),
             noise: public,
@@ -905,6 +959,174 @@ pub fn own_first(list: &mut [ServerEntry], me: &str) {
         (false, true) => std::cmp::Ordering::Greater,
         (false, false) => std::cmp::Ordering::Equal,
     });
+}
+
+/// (v427) Mode local : les parties (`kind` 0) ou les mondes (1) des relais entendus sur le
+/// réseau local, sauf ceux de `skip`, demandés à chacun en même temps et en direct.
+fn lan_servers(kind: u8, skip: &[[u8; 32]]) -> Vec<ServerEntry> {
+    let found = minelib_net::lan::discover_all(Duration::from_millis(2300), skip);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let n = found.len();
+    for (addr, key) in found {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let list = minelib_net::client::peer_servers(&addr.to_string(), key, kind)
+                .unwrap_or_default();
+            let _ = tx.send(mark_lan(list, addr, key));
+        });
+    }
+    drop(tx);
+    let end = std::time::Instant::now() + Duration::from_secs(8);
+    let mut all = Vec::new();
+    for _ in 0..n {
+        match rx.recv_timeout(end.saturating_duration_since(std::time::Instant::now())) {
+            Ok(list) => all.extend(list),
+            Err(_) => break,
+        }
+    }
+    all
+}
+
+/// (v427) Les parties et mondes d'un relais du réseau local, avec de quoi le joindre en
+/// direct : son adresse locale et sa clé (pas de nœud : on n'y passe pas par le réseau).
+fn mark_lan(list: Vec<ServerEntry>, addr: SocketAddr, key: [u8; 32]) -> Vec<ServerEntry> {
+    list.into_iter()
+        .map(|mut e| {
+            e.relay_node = [0; 32];
+            e.relay_key = key;
+            e.relay_addr = addr.to_string();
+            e
+        })
+        .collect()
+}
+
+/// (v427) Ajoute à la liste du relais celles des relais du réseau local (`lan`) : celles d'un
+/// même relais arrivées aussi par le réseau (relais fédérés) sont remplacées par celles-ci,
+/// jointes en direct. (Seules les entrées du réseau local ont une adresse : le relais n'en
+/// donne jamais.)
+fn merge_lan(list: &mut Vec<ServerEntry>, lan: &[ServerEntry]) {
+    let keys: Vec<[u8; 32]> = lan.iter().map(|e| e.relay_key).collect();
+    // (Le nœud d'un relais connu aussi par le réseau reste : s'il ne répond pas en direct, on
+    // le joint par le réseau.)
+    let nodes: std::collections::HashMap<[u8; 32], [u8; 32]> = list
+        .iter()
+        .filter(|e| e.elsewhere() && e.relay_node != [0; 32])
+        .map(|e| (e.relay_key, e.relay_node))
+        .collect();
+    list.retain(|e| !e.elsewhere() || (e.relay_addr.is_empty() && !keys.contains(&e.relay_key)));
+    list.extend(lan.iter().cloned().map(|mut e| {
+        if let Some(n) = nodes.get(&e.relay_key) {
+            e.relay_node = *n;
+        }
+        e
+    }));
+}
+
+/// (v427) Mondes d'un autre relais vus dans la liste, gardés sur ce PC (`mondes_ailleurs.json`) :
+/// quand ce relais ne répond plus (l'autre PC de la maison éteint, ou son jeu fermé), ses
+/// mondes restent dans la liste, marqués injoignables, au lieu de disparaître (« même si
+/// Foxy est plus connecté je dois pouvoir voir son monde dans la liste », Viendax).
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+pub(crate) struct FarRelay {
+    key: [u8; 32],
+    /// Dernière fois qu'il était dans la liste (secondes depuis 1970).
+    seen: u64,
+    worlds: Vec<ServerEntry>,
+}
+
+/// (v427) Les relais dont ce PC a déjà vu les mondes (`FarRelay`, par le réseau) : le relais
+/// de ce PC les interroge aussi pour la liste, même quand la liste du DHT ne les donne pas.
+/// (Ceux du réseau local seulement n'ont pas de nœud : pas ici.)
+fn far_relays(dir: &std::path::Path) -> Vec<minelib_p2p::Ad> {
+    let far: Vec<FarRelay> = std::fs::read(dir.with_file_name("mondes_ailleurs.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    far.into_iter()
+        .filter_map(|f| {
+            let e = f.worlds.iter().find(|e| e.relay_node != [0; 32])?;
+            Some(minelib_p2p::Ad {
+                node: e.relay_node,
+                noise: f.key,
+                name: e.region.clone(),
+                since: 0,
+                seen: f.seen,
+            })
+        })
+        .collect()
+}
+
+/// (v427) Relais retenus au plus, et jours sans nouvelles au bout desquels un relais est
+/// oublié.
+const FAR_MAX: usize = 16;
+const FAR_DAYS: u64 = 30;
+
+/// (v427) Retient les mondes des autres relais présents dans `list`, puis y ajoute ceux des
+/// relais retenus qui n'y sont pas (sauf `here`, celui où l'on est), endormis : rend s'il faut
+/// réécrire le fichier, et ces relais injoignables.
+fn note_far(
+    far: &mut Vec<FarRelay>,
+    list: &mut Vec<ServerEntry>,
+    here: Option<[u8; 32]>,
+    now: u64,
+) -> (bool, HashSet<[u8; 32]>) {
+    let sum = |v: &[ServerEntry]| -> Vec<(String, String, bool, u64, u32)> {
+        v.iter()
+            .map(|e| (e.world.clone(), e.name.clone(), e.asleep, e.active, e.peak))
+            .collect()
+    };
+    let mut live: Vec<[u8; 32]> = Vec::new();
+    for e in list.iter().filter(|e| e.elsewhere()) {
+        if !live.contains(&e.relay_key) {
+            live.push(e.relay_key);
+        }
+    }
+    let mut changed = false;
+    for key in &live {
+        let worlds: Vec<ServerEntry> = list
+            .iter()
+            .filter(|e| e.relay_key == *key)
+            .cloned()
+            .collect();
+        match far.iter_mut().find(|f| f.key == *key) {
+            Some(f) => {
+                // (Réécrit seulement si ses mondes ont changé, ou toutes les heures.)
+                if sum(&f.worlds) != sum(&worlds) || now.saturating_sub(f.seen) > 3600 {
+                    changed = true;
+                }
+                f.worlds = worlds;
+                f.seen = now;
+            }
+            None => {
+                far.push(FarRelay {
+                    key: *key,
+                    seen: now,
+                    worlds,
+                });
+                changed = true;
+            }
+        }
+    }
+    let before = far.len();
+    far.retain(|f| now.saturating_sub(f.seen) < FAR_DAYS * 86_400);
+    far.sort_by_key(|f| std::cmp::Reverse(f.seen));
+    far.truncate(FAR_MAX);
+    changed |= far.len() != before;
+    let mut off = HashSet::new();
+    for f in far.iter() {
+        if live.contains(&f.key) || Some(f.key) == here {
+            continue;
+        }
+        off.insert(f.key);
+        for w in &f.worlds {
+            let mut e = w.clone();
+            e.id = 0;
+            e.players = 0;
+            e.asleep = true;
+            list.push(e);
+        }
+    }
+    (changed, off)
 }
 
 pub struct Accounts {
@@ -989,6 +1211,24 @@ pub struct Accounts {
     sent: Option<(String, String)>,
     /// Partie à rejoindre dès la connexion à son relais (voir `join_elsewhere`).
     join_after_login: Option<u64>,
+    /// (v427) Monde endormi d'un autre relais à réveiller dès la connexion à ce relais (voir
+    /// `wake_elsewhere`).
+    wake_after_login: Option<String>,
+    /// (v427) Genre de la dernière liste demandée (0 : parties FPS, 1 : mondes), et numéro de
+    /// la liste reçue (le jeu y retrouve ce que le joueur avait choisi).
+    servers_kind: u8,
+    pub servers_rev: u64,
+    /// (v427) Mode local : la lecture en cours des relais du réseau local (par ce jeu
+    /// lui-même, en direct), et la dernière lue (genre de liste, parties ou mondes).
+    lan_list: Option<std::sync::mpsc::Receiver<(u8, Vec<ServerEntry>)>>,
+    lan_found: (u8, Vec<ServerEntry>),
+    /// (v427) La liste telle que le relais l'a donnée (`servers` y ajoute celles du réseau
+    /// local et celles des relais injoignables), les mondes des autres relais déjà vus
+    /// (`FarRelay`, gardés sur ce PC, lus au premier besoin), et les relais injoignables de
+    /// la liste affichée.
+    servers_base: Vec<ServerEntry>,
+    far: Option<Vec<FarRelay>>,
+    far_off: HashSet<[u8; 32]>,
     /// (v344) Compte copié sur ce relais (il ne l'avait pas) alors qu'il a la double
     /// authentification ailleurs : le nom du relais, dit au joueur à l'entrée.
     copied_without_totp: Option<String>,
@@ -1125,6 +1365,14 @@ impl Accounts {
             maps: Vec::new(),
             lan_relay: false,
             join_after_login: None,
+            wake_after_login: None,
+            servers_kind: 1,
+            servers_rev: 0,
+            lan_list: None,
+            lan_found: (1, Vec::new()),
+            servers_base: Vec::new(),
+            far: None,
+            far_off: HashSet::new(),
             copied_without_totp: None,
             lan_before: false,
             sent: None,
@@ -1477,6 +1725,7 @@ impl Accounts {
 
     pub fn poll(&mut self) {
         self.passkey_upkeep();
+        self.lan_upkeep();
         if !self.auto_tried {
             self.auto_tried = true;
             // (v425) La connexion gardée sur ce PC s'ouvre avec la clé liée à son matériel, lu
@@ -1696,6 +1945,12 @@ impl Accounts {
                     if let (Some(room), Some(c)) = (self.join_after_login.take(), &self.client) {
                         c.send(Cmd::Join(room));
                     }
+                    // (v427) Un monde endormi de ce relais, choisi depuis un autre : réveillé
+                    // ici, depuis la copie que ce relais en garde (comme `wake_world`).
+                    if let (Some(world), Some(c)) = (self.wake_after_login.take(), &self.client) {
+                        log::info!("réveil du monde {world} depuis la copie de son relais");
+                        c.send(Cmd::WakeKept(world));
+                    }
                     // (v231) Invisible pour ses amis : le relais l'apprend à chaque connexion.
                     // Liste d'amis demandée tout de suite : les demandes d'ami reçues hors
                     // ligne sont annoncées.
@@ -1796,10 +2051,10 @@ impl Accounts {
                         self.copied_without_totp = Some(relay);
                     }
                 }
-                Event::Servers(mut list) => {
+                Event::Servers(list) => {
                     self.busy = None;
-                    own_first(&mut list, &self.pseudo());
-                    self.servers = list;
+                    self.servers_base = list;
+                    self.compose_servers();
                 }
                 // (v240) Clés d'accès : défi reçu (connexion), clé vérifiée par le relais
                 // (on se connecte avec les clés du compte de son coffre), clés du compte.
@@ -1892,7 +2147,8 @@ impl Accounts {
                     self.game_events.push(e);
                 }
                 Event::Error(m) => {
-                    go_home |= self.join_after_login.take().is_some();
+                    go_home |= self.join_after_login.take().is_some()
+                        | self.wake_after_login.take().is_some();
                     self.passkey_login = false;
                     self.passkey_key = None;
                     self.busy = None;
@@ -1918,7 +2174,8 @@ impl Accounts {
                     );
                 }
                 Event::Offline(m) => {
-                    go_home |= self.join_after_login.take().is_some();
+                    go_home |= self.join_after_login.take().is_some()
+                        | self.wake_after_login.take().is_some();
                     self.busy = None;
                     self.sent = None;
                     self.auto_pending = false;
@@ -2287,6 +2544,7 @@ impl Accounts {
             || self.standby.is_some()
             || self.party.0 != 0
             || self.join_after_login.is_some()
+            || self.wake_after_login.is_some()
             || self.room_at.is_some_and(|t| t.elapsed() < Duration::from_secs(20))
             || self.move_next.is_some_and(|t| now < t)
             || !minelib_net::fast::passeurs_known()
@@ -2689,27 +2947,56 @@ impl Accounts {
     /// avec le même compte (il y est inscrit avec le coffre gardé sur ce PC s'il n'y est
     /// pas connu), puis entre dans la partie.
     pub fn join_elsewhere(&mut self, e: &ServerEntry) {
+        if self.go_elsewhere(e) {
+            self.join_after_login = Some(e.id);
+        }
+    }
+
+    /// (v427) Réveille un monde endormi d'un autre relais : le jeu passe sur ce relais avec
+    /// le même compte (comme `join_elsewhere`), puis le réveille depuis la copie que ce relais
+    /// en garde. Avant, il fallait être déjà connecté à ce relais-là (« Ce monde dort sur un
+    /// autre relais : réveille-le depuis ce relais. »), ce qui n'arrive plus quand chaque PC
+    /// est son propre relais.
+    pub fn wake_elsewhere(&mut self, e: &ServerEntry) {
+        if self.go_elsewhere(e) {
+            self.wake_after_login = Some(e.world.clone());
+        }
+    }
+
+    /// Passe sur le relais de `e` avec le même compte (voir `join_elsewhere`) : faux si le
+    /// compte n'est pas gardé sur ce PC (rien n'est fait).
+    fn go_elsewhere(&mut self, e: &ServerEntry) -> bool {
         let Some((pseudo, password)) = self.login_secret.clone().or_else(|| self.remembered())
         else {
             self.error = Some("Reconnecte-toi pour rejoindre une partie d'un autre relais.".into());
-            return;
+            return false;
         };
         let backup = std::fs::read(self.backup_path(&pseudo)).ok();
         let device = self.device(&pseudo);
         let (addr, key, node) = (e.relay_addr.clone(), e.relay_key, e.relay_node);
         let dir = self.relay_dir.clone();
         log::info!(
-            "partie « {} » sur le relais « {} » : on y passe",
+            "« {} » sur le relais « {} » : on y passe ({})",
             e.name,
-            e.region
+            e.region,
+            if addr.is_empty() {
+                "par le réseau"
+            } else {
+                "en direct, réseau local"
+            }
         );
-        // Directement s'il donne une adresse joignable, sinon par un tunnel vers son nœud.
+        // Directement s'il donne une adresse joignable (un relais du réseau local, en mode
+        // local seulement), sinon par un tunnel vers son nœud.
+        let direct = minelib_net::lan::enabled();
         self.link_auto = false;
         self.client = Some(Client::spawn_resolved(Box::new(move || {
-            if let Ok(a) = addr.parse::<SocketAddr>() {
+            if let Some(a) = addr.parse::<SocketAddr>().ok().filter(|_| direct) {
                 if TcpStream::connect_timeout(&a, Duration::from_millis(800)).is_ok() {
                     return Ok((addr.clone(), Some(key)));
                 }
+            }
+            if node == [0; 32] {
+                anyhow::bail!("relais du réseau local injoignable");
             }
             let n = p2p_node(&dir).ok_or_else(|| anyhow::anyhow!("relais injoignable"))?;
             Ok((n.tunnel(node)?.to_string(), Some(key)))
@@ -2720,8 +3007,12 @@ impl Accounts {
         self.link = None;
         self.relay_at = None;
         self.servers.clear();
+        self.servers_base.clear();
+        self.far_off.clear();
+        self.servers_rev += 1;
         self.party = (0, Vec::new());
-        self.join_after_login = Some(e.id);
+        self.join_after_login = None;
+        self.wake_after_login = None;
         self.sent = Some((pseudo.clone(), password.clone()));
         self.busy = Some(format!("Passage sur le relais « {} »…", e.region));
         if let Some(c) = &self.client {
@@ -2733,11 +3024,93 @@ impl Accounts {
                 device,
             });
         }
+        true
     }
 
     pub fn refresh_servers(&mut self, kind: u8) {
         if self.logged_in() {
+            self.servers_kind = kind;
             self.client().send(Cmd::Servers(kind));
+            self.look_on_lan(kind);
+        }
+    }
+
+    /// (v427) Mode local : ce jeu demande lui-même leurs parties et leurs mondes aux relais des
+    /// autres PC du réseau local, en direct (rien ne sort de la maison), sauf à celui de ce
+    /// PC et à celui où il est déjà (leur liste est celle du relais). Une lecture à la fois ;
+    /// en mode réseau, rien.
+    fn look_on_lan(&mut self, kind: u8) {
+        if !minelib_net::lan::enabled() {
+            self.lan_list = None;
+            self.lan_found = (kind, Vec::new());
+            return;
+        }
+        if self.lan_list.is_some() {
+            return;
+        }
+        let mut skip: Vec<[u8; 32]> = minelib_relay::public_key(&self.relay_dir)
+            .into_iter()
+            .collect();
+        skip.extend(self.relay_at.as_ref().map(|r| r.1).or(self.relay_key));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send((kind, lan_servers(kind, &skip)));
+        });
+        self.lan_list = Some(rx);
+    }
+
+    /// (v427) La liste affichée : celle du relais, avec (mode local) celles des relais du
+    /// réseau local, et (mondes) ceux des autres relais déjà vus qui n'y sont plus, marqués
+    /// injoignables (`relay_off`).
+    fn compose_servers(&mut self) {
+        let mut list = self.servers_base.clone();
+        if self.lan_found.0 == self.servers_kind && minelib_net::lan::enabled() {
+            merge_lan(&mut list, &self.lan_found.1);
+        }
+        self.far_off.clear();
+        if self.servers_kind == 1 && self.logged_in() {
+            let path = self.relay_dir.with_file_name("mondes_ailleurs.json");
+            let far = self.far.get_or_insert_with(|| {
+                std::fs::read(&path)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice(&b).ok())
+                    .unwrap_or_default()
+            });
+            let here = self.relay_at.as_ref().map(|r| r.1).or(self.relay_key);
+            let (changed, off) = note_far(far, &mut list, here, crate::save::now());
+            if changed {
+                if let Ok(b) = serde_json::to_vec(far) {
+                    let _ = std::fs::write(&path, b);
+                }
+            }
+            self.far_off = off;
+        }
+        own_first(&mut list, &self.pseudo());
+        self.servers = list;
+        self.servers_rev += 1;
+    }
+
+    /// (v427) Ce monde est-il sur un relais injoignable (l'autre PC éteint, ou son jeu fermé) ?
+    /// Il est dans la liste parce que ce PC l'y a déjà vu ; on n'y entre pas.
+    pub fn relay_off(&self, e: &ServerEntry) -> bool {
+        e.elsewhere() && self.far_off.contains(&e.relay_key)
+    }
+
+    /// (v427) La lecture des relais du réseau local est finie : ajoutée à la liste affichée.
+    fn lan_upkeep(&mut self) {
+        let Some(rx) = &self.lan_list else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(found) => {
+                self.lan_list = None;
+                self.lan_found = found;
+                if self.lan_found.0 == self.servers_kind {
+                    self.compose_servers();
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.lan_list = None,
         }
     }
 
@@ -3738,6 +4111,85 @@ mod list_tests {
         assert_eq!(names, ["neuf", "vieux", "a", "b", "c"]);
         own_first(&mut l, "");
         assert_eq!(l[2].name, "a", "sans compte : rien ne bouge");
+    }
+
+    fn far_entry(name: &str, relay: u8) -> ServerEntry {
+        let mut e = entry(name, "Foxy", 10);
+        e.relay_key = [relay; 32];
+        e.relay_node = [relay + 100; 32];
+        e.world = format!("foxy/{name}");
+        e
+    }
+
+    /// (v427) Mode local : les mondes d'un relais du réseau local s'ajoutent à la liste avec
+    /// son adresse (joint en direct) ; ceux du même relais arrivés aussi par le réseau partent
+    /// (une seule fois chacun) ; ceux d'ici et des autres relais restent.
+    #[test]
+    fn worlds_of_the_local_network_are_added_once_and_joined_directly() {
+        let mut list = vec![
+            entry("ici", "Fox", 50),
+            far_entry("par le réseau", 7),
+            far_entry("ailleurs", 8),
+        ];
+        let lan = mark_lan(
+            vec![entry("par le réseau", "Foxy", 10), entry("autre", "Foxy", 5)],
+            "192.168.1.30:27650".parse().unwrap(),
+            [7; 32],
+        );
+        assert!(lan.iter().all(|e| e.elsewhere() && e.relay_node == [0; 32]));
+        merge_lan(&mut list, &lan);
+        let got: Vec<(&str, &str)> = list
+            .iter()
+            .map(|e| (e.name.as_str(), e.relay_addr.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("ici", ""),
+                ("ailleurs", ""),
+                ("par le réseau", "192.168.1.30:27650"),
+                ("autre", "192.168.1.30:27650"),
+            ]
+        );
+        // Ce relais est connu aussi par le réseau : son nœud reste (s'il ne répond pas en
+        // direct, on le joint par le réseau).
+        assert!(list[2..].iter().all(|e| e.relay_node == [107; 32]));
+    }
+
+    /// (v427) Les mondes d'un autre relais déjà vus restent dans la liste quand il ne répond
+    /// plus (endormis, ce relais marqué injoignable), jamais ceux du relais où l'on est ; ils
+    /// reprennent leur état dès qu'il revient, et sont oubliés au bout de 30 jours.
+    #[test]
+    fn the_worlds_of_a_relay_that_stops_answering_stay_in_the_list() {
+        let mut far = Vec::new();
+        let now = 1_000_000;
+        let mut open = far_entry("ile", 7);
+        open.players = 2;
+        open.id = 42;
+        let mut list = vec![entry("ici", "Fox", 50), open.clone(), far_entry("mer", 8)];
+        let (changed, off) = note_far(&mut far, &mut list, None, now);
+        assert!(changed && off.is_empty());
+        assert_eq!(list.len(), 3, "tous joignables : rien d'ajouté");
+        // Le relais 7 ne répond plus : ses mondes restent, endormis ; pas ceux du relais 8,
+        // qui est celui où l'on est maintenant.
+        let mut list = vec![entry("ici", "Fox", 50)];
+        let (_, off) = note_far(&mut far, &mut list, Some([8; 32]), now + 60);
+        assert_eq!(off.into_iter().collect::<Vec<_>>(), vec![[7; 32]]);
+        let ile = list.iter().find(|e| e.name == "ile").expect("gardé dans la liste");
+        assert!(ile.asleep && ile.players == 0 && ile.id == 0 && ile.elsewhere());
+        assert!(!list.iter().any(|e| e.name == "mer"));
+        // Il revient : ses mondes tels qu'il les donne. Le relais 8, qui n'est plus celui où
+        // l'on est et n'est pas dans la liste, est injoignable à son tour.
+        let mut list = vec![open.clone()];
+        let (_, off) = note_far(&mut far, &mut list, None, now + 120);
+        assert_eq!(off.into_iter().collect::<Vec<_>>(), vec![[8; 32]]);
+        assert_eq!(list.len(), 2);
+        assert!(list[0].players == 2 && !list[0].asleep);
+        assert!(list[1].name == "mer" && list[1].asleep);
+        // 30 jours sans nouvelles : oubliés.
+        let mut list = Vec::new();
+        let (changed, off) = note_far(&mut far, &mut list, None, now + 31 * 86_400);
+        assert!(changed && off.is_empty() && list.is_empty() && far.is_empty());
     }
 }
 
