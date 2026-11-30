@@ -872,6 +872,11 @@ const F_HALF_LIGHT: u32 = 256;
 /// (v384) Partie graphique intégrée : toutes les lumières du jeu prennent leur ombre et leur
 /// teinte au plus simple (voir `DynGpu::economy`, `DL_ECONOMY` de dynlights.wgsl).
 const F_ECONOMY: u32 = 512;
+/// (v426) Une lumière du jeu au moins (`DynLight::wait_for_map`) : la part de chacune dans toute
+/// la lumière d'un point (`DL_MINOR`) n'est calculée que s'il y en a une. Sans elle, ce tour de
+/// toutes les lumières de chaque pixel ne servait à rien (sur scène, avec les machines de
+/// soirée : aucune lumière du jeu). Même image.
+const F_GAME_LIGHTS: u32 = 1024;
 
 impl crate::Renderer {
     /// (v384) Toutes les lumières du jeu avec leur ombre et leur teinte au plus simple (voir
@@ -1955,6 +1960,10 @@ pub(crate) struct DeferredPipes {
     /// (v220) Ombres des joueurs aux lumières : un peu de mouvement pour l'anticrénelage
     /// (`fs_shadow_motion`).
     motion: wgpu::RenderPipeline,
+    /// (v426) Le calcul exact et ce mouvement en une passe (`fs_deferred_moving`, deux images
+    /// écrites) : avec et sans le code des ombres douces.
+    exact_moving: wgpu::RenderPipeline,
+    exact_hard_moving: wgpu::RenderPipeline,
 }
 
 /// (v199) Groupes des passes de l'eau (voir `encode_water`), pour les images du TAA de
@@ -2531,6 +2540,19 @@ pub(crate) fn light_pipes(
             true,
             false,
         );
+        // (v426) Le calcul exact et le mouvement des ombres des joueurs en une passe.
+        let moving = |label: &'static str, hard: bool| {
+            sc.spawn(move || {
+                timed(label, || {
+                    deferred_moving_pipeline(device, label, def_layout, def_shader, additive, add, hard)
+                })
+            })
+        };
+        let exact_moving = moving("éclairage différé et mouvement des ombres des joueurs", false);
+        let exact_hard_moving = moving(
+            "éclairage différé et mouvement des ombres des joueurs (ombres nettes)",
+            true,
+        );
         // (v220) Ombres des joueurs : mouvement ajouté sur l'image des mouvements.
         let motion = sc.spawn(move || {
             timed("ombres des joueurs : mouvement", || {
@@ -2808,6 +2830,12 @@ pub(crate) fn light_pipes(
                 water: water_exact.join().expect("lumières sur l'eau"),
                 water_hard: water_exact_hard.join().expect("lumières sur l'eau"),
                 motion: motion.join().expect("ombres des joueurs : mouvement"),
+                exact_moving: exact_moving
+                    .join()
+                    .expect("éclairage différé et mouvement des ombres des joueurs"),
+                exact_hard_moving: exact_hard_moving
+                    .join()
+                    .expect("éclairage différé et mouvement des ombres des joueurs"),
             },
             arm.join().expect("pipeline du bras éclairé"),
         )
@@ -2932,6 +2960,59 @@ fn light_stencil(write: bool) -> wgpu::DepthStencilState {
         },
         bias: Default::default(),
     }
+}
+
+/// (v426) `fs_deferred_moving` : le calcul exact de l'éclairage différé (image du monde, comme
+/// `exact`) et le mouvement des ombres des joueurs (image des mouvements, comme `motion`) en
+/// une passe, chacun avec le mélange de sa passe d'avant. `hard` : sans le code des ombres
+/// douces.
+#[allow(clippy::too_many_arguments)]
+fn deferred_moving_pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    color_blend: Option<wgpu::BlendState>,
+    add: wgpu::BlendComponent,
+    hard: bool,
+) -> wgpu::RenderPipeline {
+    let motion_blend = Some(wgpu::BlendState { color: add, alpha: add });
+    let constants: &[(&str, f64)] = if hard { &[("DL_SOFT_SHADOWS", 0.0)] } else { &[] };
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_tiles"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: Default::default(),
+        depth_stencil: Some(light_stencil(false)),
+        multisample: Default::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_deferred_moving"),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants,
+                ..Default::default()
+            },
+            targets: &[
+                Some(wgpu::ColorTargetState {
+                    format: COLOR_FORMAT,
+                    blend: color_blend,
+                    write_mask: write_mask(COLOR_FORMAT, color_blend),
+                }),
+                Some(wgpu::ColorTargetState {
+                    format: crate::taa::MOTION_FORMAT,
+                    blend: motion_blend,
+                    write_mask: write_mask(crate::taa::MOTION_FORMAT, motion_blend),
+                }),
+            ],
+        }),
+        multiview: None,
+        cache: None,
+    })
 }
 
 /// Comme `fullscreen_variant`, avec le pochoir de l'éclairage différé (`light_stencil`).
@@ -3922,6 +4003,17 @@ impl DynGpu {
         }
         bin_tiles(&self.lights, view_proj, eye, &mut self.tiles);
         lit_rects(&self.tiles, &mut self.rects);
+        // (v426) Au journal (bilans de 10 s) : les lumières, leurs cartes et ce qui est refait à
+        // chaque image, pour savoir d'où vient le temps des passes des lumières.
+        crate::perf::gauge("lumières dynamiques", self.lights.len() as f32);
+        crate::perf::gauge("lumières dynamiques avec carte d'ombre", shadowed as f32);
+        crate::perf::gauge("cases d'ombre refaites par image", self.jobs.len() as f32);
+        crate::perf::gauge(
+            "cases de teinte refaites par image",
+            self.jobs.iter().filter(|j| j.2).count() as f32,
+        );
+        crate::perf::gauge("cases des ombres des joueurs par image", self.ent_jobs.len() as f32);
+        crate::perf::gauge("rectangles éclairés de l'écran", self.rects.len() as f32);
         // (v223) Rayons repris d'une image à l'autre : la caméra de cette image, et l'empreinte
         // des lumières posées à rayons (une lumière ajoutée, retirée, déplacée, changée, ou dont
         // la carte d'ombre est refaite : l'image d'avant ne vaut plus, elle est oubliée).
@@ -3977,6 +4069,9 @@ impl DynGpu {
         }
         if self.economy {
             flags |= F_ECONOMY;
+        }
+        if self.lights.iter().any(|l| l.wait_for_map) {
+            flags |= F_GAME_LIGHTS;
         }
         // Demi-résolution : seulement quand elle est plus rapide que le calcul exact ici.
         if !st.half_lighting {
@@ -4125,7 +4220,7 @@ impl DynGpu {
         encoder: &mut wgpu::CommandEncoder,
         pipeline: &wgpu::RenderPipeline,
         tint: &wgpu::RenderPipeline,
-        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+        timer: Option<&crate::gpu_timer::GpuTimer>,
     ) {
         let (Some(group), Some((_, atlas))) = (&self.bake_group, &self.atlas) else {
             return;
@@ -4144,7 +4239,7 @@ impl DynGpu {
                 }),
                 stencil_ops: None,
             }),
-            timestamp_writes: timestamps,
+            timestamp_writes: timer.and_then(|t| t.pass(crate::gpu_timer::BAKE)),
             occlusion_query_set: None,
         });
         pass.set_pipeline(pipeline);
@@ -4176,7 +4271,7 @@ impl DynGpu {
                 },
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes: timer.and_then(|t| t.pass(crate::gpu_timer::TINT)),
             occlusion_query_set: None,
         });
         pass.set_pipeline(tint);
@@ -4499,16 +4594,23 @@ impl DynGpu {
             pass.draw(0..6, 0..self.rects.len() as u32);
         }
         // 2. La moyenne des voisins là où elle suffit (pochoir à 1), le calcul exact ailleurs.
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("lumières (éclairage différé)"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: color,
+        // (v426) Calcul exact partout (demi-résolution décochée) et des ombres de joueurs : le
+        // mouvement de ces ombres dans la même passe (`fs_deferred_moving`), plus de passe à part.
+        let moving = self.any_player_shadow && !self.half_now;
+        fn attach(view: &wgpu::TextureView) -> Option<wgpu::RenderPassColorAttachment<'_>> {
+            Some(wgpu::RenderPassColorAttachment {
+                view,
                 resolve_target: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Load,
                     store: wgpu::StoreOp::Store,
                 },
-            })],
+            })
+        }
+        let both = [attach(color), attach(motion)];
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("lumières (éclairage différé)"),
+            color_attachments: if moving { &both[..] } else { &both[..1] },
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &t.stencil_view,
                 depth_ops: None,
@@ -4528,17 +4630,19 @@ impl DynGpu {
             pass.draw(0..6, 0..self.rects.len() as u32);
         }
         pass.set_stencil_reference(0);
-        pass.set_pipeline(if soft {
-            &pipes.exact
-        } else {
-            &pipes.exact_hard
+        pass.set_pipeline(match (soft, moving) {
+            (true, false) => &pipes.exact,
+            (false, false) => &pipes.exact_hard,
+            (true, true) => &pipes.exact_moving,
+            (false, true) => &pipes.exact_hard_moving,
         });
         pass.set_bind_group(1, &t.groups[depth_index], &[]);
         pass.draw(0..6, 0..self.rects.len() as u32);
         drop(pass);
         // (v220) 3. Ombres des joueurs : un peu de mouvement là où elles tombent (voir
-        // `fs_shadow_motion`), seulement si une lumière en a.
-        if self.any_player_shadow {
+        // `fs_shadow_motion`), seulement si une lumière en a. (v426) Dans la passe d'avant
+        // quand le calcul exact a fait tout l'écran.
+        if self.any_player_shadow && !moving {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("ombres des joueurs : mouvement"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -4550,7 +4654,7 @@ impl DynGpu {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: ts(crate::gpu_timer::SHADOW_MOTION),
                 occlusion_query_set: None,
             });
             pass.set_pipeline(&pipes.motion);
@@ -4818,7 +4922,7 @@ impl DynGpu {
                 label: Some("lumière volumétrique : reprise"),
                 color_attachments: &[attach(&t.hist_views[write]), attach(&t.combined_view)],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: ts(crate::gpu_timer::VL_RESUME),
                 occlusion_query_set: None,
             });
             pass.set_pipeline(&pipes.temporal);
@@ -5431,10 +5535,67 @@ mod tests {
         let src = include_str!("shaders/dynlights.wgsl");
         // (v384) Le drapeau de la partie graphique intégrée, le même des deux côtés.
         assert!(src.contains(&format!("const DL_ECONOMY: u32 = {F_ECONOMY}u;")));
-        assert!(src.contains("if (dh.vl_c.w & DL_ECONOMY) == 0u {"));
+        assert!(src.contains(&format!("const DL_GAME_LIGHTS: u32 = {F_GAME_LIGHTS}u;")));
+        assert!(src.contains("if (dh.vl_c.w & DL_ECONOMY) == 0u && (dh.vl_c.w & DL_GAME_LIGHTS) != 0u {"));
         assert!(src.contains("const DL_MINOR: f32 = 0.1;"));
         assert!(src.contains("L.tint.w > 0.5 && att * ndl"));
         assert!(src.contains("minor = DL_MINOR * total;"));
+    }
+
+    /// (v426) L'éclairage différé et le mouvement des ombres des joueurs en une passe
+    /// (`dyn_light_moving`, `fs_deferred_moving`) : chaque ligne de calcul de `dyn_light` s'y
+    /// retrouve (même lumière), et les conditions de `dl_player_shadowed` (même mouvement). Si
+    /// l'un change, l'autre doit suivre.
+    #[test]
+    fn the_merged_light_pass_keeps_the_light_and_the_shadow_motion() {
+        let src = include_str!("shaders/dynlights.wgsl");
+        let body = |name: &str| {
+            let i = src.find(&format!("fn {name}(")).expect(name);
+            let j = src[i..].find("\n}\n").expect(name);
+            &src[i..i + j]
+        };
+        let plain = body("dyn_light");
+        let moving = body("dyn_light_moving");
+        let shadowed = body("dl_player_shadowed");
+        let code = |b: &'static str| {
+            b.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with("//") && !l.starts_with("///"))
+        };
+        for line in code(plain).skip_while(|l| !l.starts_with("var o")) {
+            if line == "return o;" {
+                continue;
+            }
+            assert!(moving.contains(line), "dyn_light_moving n'a plus : {line}");
+        }
+        for needle in [
+            "(L.boxes.x | L.boxes.y | L.boxes.w)",
+            "if d2 >= r * r || d2 <= 1e-8 {",
+            "if dot(n, l) <= 0.0 || (L.dir_type.w > 0.5 && dot(-l, L.dir_type.xyz) < L.cone.x) {",
+            "if (L.boxes.x | L.boxes.y) != 0u && dl_box_shadow(L, q, entity, l, d) > 0.5 {",
+            "if !entity && L.boxes.w != 0u && dl_ent_shadow(L, dl_frame(L), q, l, d) < 0.5 {",
+            "let q = p + n * 0.02;",
+            "(dh.vl_c.w & DL_BOX_SHADOWS) == 0u",
+        ] {
+            assert!(shadowed.contains(needle), "dl_player_shadowed a changé : {needle}");
+        }
+        for needle in [
+            "motion_on && !moving && (L.boxes.x | L.boxes.y | L.boxes.w) != 0u",
+            "if d2 < r * r && d2 > 1e-8 {",
+            "if dot(n, l) > 0.0 && !(L.dir_type.w > 0.5 && dot(-l, L.dir_type.xyz) < L.cone.x) {",
+            "if (L.boxes.x | L.boxes.y) != 0u && dl_box_shadow(L, q, entity, l, d) > 0.5 {",
+            "} else if !entity && L.boxes.w != 0u && dl_ent_shadow(L, dl_frame(L), q, l, d) < 0.5 {",
+            "let q = p + n * 0.02;",
+            "let motion_on = (dh.vl_c.w & DL_BOX_SHADOWS) != 0u;",
+        ] {
+            assert!(moving.contains(needle), "dyn_light_moving n'a plus : {needle}");
+        }
+        // La passe à deux images : la lumière de `fs_deferred`, le mouvement de
+        // `fs_shadow_motion` (le même 0,02, rien là où il ne garde pas le pixel).
+        let def = include_str!("shaders/dyn_deferred.wgsl");
+        assert!(def.contains("fn fs_deferred_moving("));
+        assert!(def.contains("out.color = opaque_color(lit.o, a, s.b, spec);"));
+        assert_eq!(def.matches("vec4<f32>(0.02, 0.0, 0.0, 0.0)").count(), 3);
     }
 
     /// (v378) « Les lumières ponctuelles, je veux qu'elles chargent de plus loin » : quand il

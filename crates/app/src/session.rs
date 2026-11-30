@@ -15793,9 +15793,14 @@ impl Session {
             })
             .collect();
         renderer.set_screens(&screens);
-        for (id, _) in &screens {
-            if let Some((version, w, h, pixels)) = self.displays.frame(*id) {
-                renderer.set_screen_frame(*id, version, w, h, pixels);
+        {
+            // (v426) Au journal : le temps du processeur pour les images de la vidéo (copiées
+            // pour la carte à chaque nouvelle image).
+            let _s = minelib_render::perf::scope("écrans : images de la vidéo");
+            for (id, _) in &screens {
+                if let Some((version, w, h, pixels)) = self.displays.frame(*id) {
+                    renderer.set_screen_frame(*id, version, w, h, pixels);
+                }
             }
         }
         // (v217) Le relief au loin, pour le sol dessiné sous l'horizon au-delà du monde

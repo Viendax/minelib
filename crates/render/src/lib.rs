@@ -3556,8 +3556,15 @@ impl Renderer {
         let Some(pipes) = self.planar_pipes.try_get() else {
             return;
         };
-        for d in &self.planar.draws {
+        let count = self.planar.draws.len();
+        for (k, d) in self.planar.draws.iter().enumerate() {
             let group = &self.planar.groups[d.array][d.layer];
+            // (v426) Tous les miroirs en une mesure : début à la première passe, fin à la
+            // dernière.
+            let ts = self
+                .gpu_timer
+                .as_ref()
+                .and_then(|t| t.span(gpu_timer::MIRROR, k == 0, k + 1 == count));
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("miroir"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -3580,7 +3587,7 @@ impl Renderer {
                     }),
                     stencil_ops: None,
                 }),
-                timestamp_writes: None,
+                timestamp_writes: ts,
                 occlusion_query_set: None,
             });
             let [x, y, w, h] = d.scissor;
@@ -3985,7 +3992,7 @@ impl Renderer {
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
         // (v216) Quelques rangées de la carte des nuages (voir `sky`).
-        self.sky.encode(&mut encoder);
+        self.sky.encode(&mut encoder, self.gpu_timer.as_ref());
         if sun_map {
             self.encode_sun_map(&mut encoder);
         }
@@ -4376,24 +4383,22 @@ impl Renderer {
             t.frame_start(&mut encoder);
         }
         // (v216) Quelques rangées de la carte des nuages (voir `sky`).
-        self.sky.encode(&mut encoder);
+        self.sky.encode(&mut encoder, self.gpu_timer.as_ref());
         if sun_map {
             self.encode_sun_map(&mut encoder);
         }
         // Cartes d'ombre des lumières dynamiques (seulement celles qui ont changé).
         if let Some(l) = self.lit_pipes().filter(|_| self.dyn_gpu.bake_pending()) {
-            let ts = self
-                .gpu_timer
-                .as_ref()
-                .and_then(|t| t.pass(gpu_timer::BAKE));
-            self.dyn_gpu.encode_bake(&mut encoder, &l.bake, &l.tint, ts);
+            self.dyn_gpu
+                .encode_bake(&mut encoder, &l.bake, &l.tint, self.gpu_timer.as_ref());
         }
         // (v220) Atlas des ombres des joueurs : effacé, puis les joueurs à portée de chaque
         // lumière, dans ses cases (et seulement effacé quand il n'y a plus personne).
         if !self.dyn_gpu.ent_jobs.is_empty() || self.dyn_gpu.ent_dirty {
             if let Some((atlas, _)) = self.dyn_gpu.ent_target() {
                 let draw = !self.dyn_gpu.ent_jobs.is_empty();
-                self.entities.draw_light_casters(&mut encoder, atlas, draw);
+                self.entities
+                    .draw_light_casters(&mut encoder, atlas, draw, self.gpu_timer.as_ref());
             }
             self.dyn_gpu.ent_dirty = !self.dyn_gpu.ent_jobs.is_empty();
         }

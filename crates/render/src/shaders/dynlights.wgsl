@@ -99,6 +99,9 @@ const DL_BOX_SHADOWS: u32 = 128u;
 const DL_HALF_LIGHT: u32 = 256u;
 // (v384) Partie graphique intégrée : toutes les lumières du jeu au plus simple (`DL_MINOR`).
 const DL_ECONOMY: u32 = 512u;
+// (v426) Une lumière du jeu au moins (`tint.w`) : sans elle, `DL_MINOR` ne sert à rien et la
+// part de chaque lumière n'est pas calculée (`dyn_light`). Même image.
+const DL_GAME_LIGHTS: u32 = 1024u;
 
 // Variante compilée à part : sans ombres douces (aucune lumière n'en a), tout le code des
 // pénombres disparaît du shader, qui tient alors dans moins de registres (plus de pixels
@@ -822,7 +825,7 @@ fn dyn_light(
     // (v380) Toute la lumière qui arrive ici, à peu près (voir `DL_MINOR`). (v384) Sur une
     // partie graphique intégrée, toutes les lumières du jeu au plus simple : sans elle.
     var minor = 3.0e38;
-    if (dh.vl_c.w & DL_ECONOMY) == 0u {
+    if (dh.vl_c.w & DL_ECONOMY) == 0u && (dh.vl_c.w & DL_GAME_LIGHTS) != 0u {
         var total = 0.0;
         for (var w = 0u; w < words; w++) {
             var bits = dtiles[base + w] & dtiles[zbin + w];
@@ -862,6 +865,102 @@ fn dyn_light(
     o.diffuse *= dh.surf.x;
     o.specular *= dh.surf.x;
     return o;
+}
+
+/// (v426) La lumière de `dyn_light` et, dans le même tour des lumières, ce que dit
+/// `dl_player_shadowed` (un joueur fait de l'ombre en ce point à une des lumières de sa tuile).
+struct DynMoving {
+    o: DynOut,
+    moving: bool,
+};
+
+/// (v426) « Vise 175 FPS au plus bas et 200 de moyenne, sans dégrader le rendu » : l'éclairage
+/// différé et le mouvement des ombres des joueurs (`fs_shadow_motion`) faisaient chacun leur
+/// passe sur tout l'écran, chacune relisant le pixel et refaisant le tour des lumières de sa
+/// tuile. Ici, les deux en un : la lumière exactement comme `dyn_light` (mêmes lumières, même
+/// ordre, mêmes calculs), et pour chaque lumière, le test de `dl_player_shadowed` (mêmes
+/// conditions, mêmes calculs) tant qu'aucune n'a dit oui. Les lumières que ce test peut
+/// retenir passent toutes par cette boucle : à portée du point et devant sa face, elles sont
+/// dans sa tranche de distance (`bin_tiles` : leur sphère, qui contient leur cône, à un
+/// demi-bloc près). Même image, même mouvement.
+fn dyn_light_moving(
+    p: vec3<f32>,
+    n: vec3<f32>,
+    cam: vec3<f32>,
+    gloss: f32,
+    entity: bool,
+    frag: vec2<f32>,
+    size: vec2<f32>,
+) -> DynMoving {
+    var o = DynOut(vec3<f32>(0.0), vec3<f32>(0.0));
+    var moving = false;
+    let count = dh.counts.x;
+    if count == 0u {
+        return DynMoving(o, false);
+    }
+    let motion_on = (dh.vl_c.w & DL_BOX_SHADOWS) != 0u;
+    let base = dl_tile_base(frag, size);
+    let zbin = dl_zbin_base(distance(p, cam));
+    let words = dl_tile_words(count);
+    let v = normalize(cam - p);
+    let noise = dl_ign(frag);
+    var minor = 3.0e38;
+    if (dh.vl_c.w & DL_ECONOMY) == 0u && (dh.vl_c.w & DL_GAME_LIGHTS) != 0u {
+        var total = 0.0;
+        for (var w = 0u; w < words; w++) {
+            var bits = dtiles[base + w] & dtiles[zbin + w];
+            loop {
+                if bits == 0u {
+                    break;
+                }
+                let b = firstTrailingBit(bits);
+                bits = bits & (bits - 1u);
+                total += dl_rough(min(w * 32u + b, count - 1u), p, n);
+            }
+        }
+        minor = DL_MINOR * total;
+    }
+    let q = p + n * 0.02;
+    for (var w = 0u; w < words; w++) {
+        var bits = dtiles[base + w] & dtiles[zbin + w];
+        loop {
+            if bits == 0u {
+                break;
+            }
+            let b = firstTrailingBit(bits);
+            bits = bits & (bits - 1u);
+            let idx = min(w * 32u + b, count - 1u);
+            let pr = dlights[idx].pos_range;
+            let tl = pr.xyz - p;
+            if dot(tl, tl) >= pr.w * pr.w || dot(n, tl) <= 0.0 {
+                continue;
+            }
+            let c = dl_one(dlights[idx], p, n, v, gloss, entity, noise, true, minor);
+            o.diffuse += c.diffuse;
+            o.specular += c.specular;
+            // Le test de `dl_player_shadowed` pour cette lumière.
+            let L = dlights[idx];
+            if motion_on && !moving && (L.boxes.x | L.boxes.y | L.boxes.w) != 0u {
+                let to_l = L.pos_range.xyz - p;
+                let d2 = dot(to_l, to_l);
+                let r = L.pos_range.w;
+                if d2 < r * r && d2 > 1e-8 {
+                    let d = sqrt(d2);
+                    let l = to_l / d;
+                    if dot(n, l) > 0.0 && !(L.dir_type.w > 0.5 && dot(-l, L.dir_type.xyz) < L.cone.x) {
+                        if (L.boxes.x | L.boxes.y) != 0u && dl_box_shadow(L, q, entity, l, d) > 0.5 {
+                            moving = true;
+                        } else if !entity && L.boxes.w != 0u && dl_ent_shadow(L, dl_frame(L), q, l, d) < 0.5 {
+                            moving = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    o.diffuse *= dh.surf.x;
+    o.specular *= dh.surf.x;
+    return DynMoving(o, moving);
 }
 
 /// (v220) Un joueur fait-il de l'ombre en `p` (normale `n`) à une des lumières de sa tuile

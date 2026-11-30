@@ -369,6 +369,53 @@ fn fs_deferred(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     return opaque_color(deferred_light(px, s, a), a, s.b, spec);
 }
 
+/// (v426) `fs_deferred` et `fs_shadow_motion` en une seule passe (deux images écrites : la
+/// lumière, et le mouvement des ombres des joueurs), quand le calcul exact fait tout l'écran
+/// (demi-résolution décochée) : un seul tour des lumières par pixel pour les deux
+/// (`dyn_light_moving`). Même lumière que `fs_deferred`, même mouvement que `fs_shadow_motion`
+/// (rien ajouté là où celui-ci ne garde pas le pixel : les deux images s'additionnent).
+struct DeferredMoving {
+    @location(0) color: vec4<f32>,
+    @location(1) motion: vec4<f32>,
+};
+
+@fragment
+fn fs_deferred_moving(@builtin(position) frag: vec4<f32>) -> DeferredMoving {
+    let px = vec2<i32>(frag.xy);
+    var out: DeferredMoving;
+    out.color = vec4<f32>(0.0);
+    out.motion = vec4<f32>(0.0);
+    let depth = textureLoad(scene_depth, px, 0);
+    let s = textureLoad(gb_surf, px, 0);
+    let a = textureLoad(gb_albedo, px, 0);
+    let spec = gb_unpack_spec(s.a);
+    let fc = vec2<f32>(px) + 0.5;
+    let ndc = vec2<f32>(fc.x / g.screen.x * 2.0 - 1.0, 1.0 - fc.y / g.screen.y * 2.0);
+    let n = gb_oct_decode(s.rg);
+    let entity = a.a > 0.995;
+    if s.b <= 0.0 && spec.x <= 0.0 {
+        // Rien à éclairer ici : le mouvement seul, exactement comme `fs_shadow_motion`.
+        if depth > 0.0 {
+            let p = g.cam_pos.xyz + dl_view_offset(g.view_proj, ndc, depth);
+            if dl_player_shadowed(p, n, entity, fc, g.screen.xy) {
+                out.motion = vec4<f32>(0.02, 0.0, 0.0, 0.0);
+            }
+        }
+        return out;
+    }
+    // Comme `light_at` (le point, la brillance), avec le test du mouvement en plus.
+    let p = g.cam_pos.xyz + dl_view_offset(g.view_proj, ndc, max(depth, 1e-30));
+    let gloss = select(a.a / 0.99, 0.15, entity);
+    let lit = dyn_light_moving(p, n, g.cam_pos.xyz, gloss, entity, fc, g.screen.xy);
+    out.color = opaque_color(lit.o, a, s.b, spec);
+    // (Ciel, profondeur nulle : `fs_shadow_motion` ne garde pas le pixel. Une profondeur sous
+    // 1e-30 est des milliards de blocs plus loin que toute lumière : aucune ne l'atteint.)
+    if depth > 0.0 && lit.moving {
+        out.motion = vec4<f32>(0.02, 0.0, 0.0, 0.0);
+    }
+    return out;
+}
+
 /// (v199) Lumières sur l'eau, le verre et la glace : la face translucide de chaque pixel
 /// (dernière dessinée), éclairée comme l'opaque — un pixel sur quatre, la moyenne des
 /// voisins là où elle vaut le calcul exact, le calcul exact ailleurs — et ajoutée

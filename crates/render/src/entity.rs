@@ -608,6 +608,7 @@ impl Players {
         encoder: &mut wgpu::CommandEncoder,
         atlas: &wgpu::TextureView,
         draw: bool,
+        timer: Option<&crate::gpu_timer::GpuTimer>,
     ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("ombres des joueurs aux lumières"),
@@ -620,7 +621,7 @@ impl Players {
                 }),
                 stencil_ops: None,
             }),
-            timestamp_writes: None,
+            timestamp_writes: timer.and_then(|t| t.pass(crate::gpu_timer::ENT_SHADOWS)),
             occlusion_query_set: None,
         });
         if !draw || self.mesh_count == 0 || self.light_draws.is_empty() {
@@ -1011,8 +1012,9 @@ impl Entities {
         encoder: &mut wgpu::CommandEncoder,
         atlas: &wgpu::TextureView,
         draw: bool,
+        timer: Option<&crate::gpu_timer::GpuTimer>,
     ) {
-        self.players.draw_light_casters(encoder, atlas, draw);
+        self.players.draw_light_casters(encoder, atlas, draw, timer);
     }
 
     /// (v217) Passe de la carte d'ombre du soleil : les joueurs, vus du soleil.

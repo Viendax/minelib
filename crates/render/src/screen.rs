@@ -282,6 +282,9 @@ impl Screen {
             size,
         );
         entry.2 = version;
+        // (v426) Au journal : images de la vidéo envoyées à la carte, et leur poids.
+        crate::perf::count("écrans : images envoyées", 1);
+        crate::perf::count("écrans : Ko envoyés", u64::from(width * height * 4 / 1024));
     }
 
     /// Image suivante : renvoie les sommets si des écrans ont été posés ou retirés.

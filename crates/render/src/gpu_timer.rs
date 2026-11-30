@@ -28,7 +28,16 @@ pub const WATER_MIRROR: u32 = 10;
 pub const REFLECT: u32 = 11;
 pub const SUN: u32 = 12;
 pub const BALLS: u32 = 13;
-const PASSES: u32 = 14;
+/// (v426) Les passes qui restaient sans mesure (« du début à la fin » moins la somme des passes :
+/// 1,4 ms dans sa scène de soirée) : ombres des joueurs aux lumières, teinte des lumières par le
+/// verre, mouvement des ombres des joueurs, reprise des rayons, nuages, miroirs.
+pub const ENT_SHADOWS: u32 = 14;
+pub const TINT: u32 = 15;
+pub const SHADOW_MOTION: u32 = 16;
+pub const VL_RESUME: u32 = 17;
+pub const CLOUDS: u32 = 18;
+pub const MIRROR: u32 = 19;
+const PASSES: u32 = 20;
 /// (v316) Début et fin de toutes les commandes de l'image, passes sans mesure comprises
 /// (`frame_start`, `resolve`) : seulement si la carte sait horodater hors d'une passe.
 const WHOLE_BEGIN: u32 = PASSES * 2;
@@ -166,6 +175,21 @@ impl GpuTimer {
         })
     }
 
+    /// (v426) Une mesure étalée sur plusieurs passes de suite (les miroirs : une passe chacun) :
+    /// le début écrit par la première (`first`), la fin par la dernière (`last`).
+    pub fn span(&self, index: u32, first: bool, last: bool) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
+        self.slot?;
+        if !first && !last {
+            return None;
+        }
+        self.marks.fetch_or(1 << index, Ordering::Relaxed);
+        Some(wgpu::RenderPassTimestampWrites {
+            query_set: &self.set,
+            beginning_of_pass_write_index: first.then_some(index * 2),
+            end_of_pass_write_index: last.then_some(index * 2 + 1),
+        })
+    }
+
     /// (v316) Juste après la création des commandes de l'image, avant sa première passe :
     /// l'horodatage du début de tout son travail sur la carte (passes sans mesure comprises).
     pub fn frame_start(&self, encoder: &mut wgpu::CommandEncoder) {
@@ -285,6 +309,12 @@ impl GpuTimer {
                     reflect: ms(REFLECT),
                     sun: ms(SUN),
                     balls: ms(BALLS),
+                    ent_shadows: ms(ENT_SHADOWS),
+                    tint: ms(TINT),
+                    shadow_motion: ms(SHADOW_MOTION),
+                    vl_resume: ms(VL_RESUME),
+                    clouds: ms(CLOUDS),
+                    mirror: ms(MIRROR),
                     span: if last > first && first != 0 {
                         (last - first) as f32 * self.period_ns / 1e6
                     } else {

@@ -43,6 +43,12 @@ pub struct SysStats {
     /// (v356) Température du processeur (°C), d'après les zones thermiques que Windows donne
     /// sans droits d'administrateur (compteur « Thermal Zone Information ») : la plus chaude.
     pub cpu_temp: Option<f32>,
+    /// (v426) Moteur 3D de la carte du jeu (celle où il travaille le plus) : la part de ce
+    /// processus, et celle de chacun des autres programmes qui s'en servent (numéro de
+    /// processus, %), les plus gourmands d'abord. Le temps que la carte passe pour eux est pris
+    /// sur les images du jeu (« entre deux images » des bilans, à-coups dans les passes).
+    pub gpu3d_self: Option<f32>,
+    pub gpu3d_others: Vec<(u32, f32)>,
 }
 
 pub struct SysMonitor {
@@ -107,6 +113,8 @@ fn monitor_loop(
             .with_memory(MemoryRefreshKind::everything()),
     );
     let mut gpu = gpu::GpuProbe::new();
+    // (v426) Les autres programmes sur la carte du jeu, cumulés sur 10 s (voir `GpuShare`).
+    let mut share = GpuShare::default();
 
     while !stop.load(Ordering::Relaxed) {
         sys.refresh_cpu_usage();
@@ -138,6 +146,7 @@ fn monitor_loop(
         };
         let name = gpu_name.lock().unwrap().clone();
         gpu.sample(name.as_deref(), pid.map(|p| p.as_u32()), &mut s);
+        share.add(&mut sys, &s);
         *out.lock().unwrap() = s;
 
         // Attente de 1 s, interruptible.
@@ -147,6 +156,75 @@ fn monitor_loop(
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+}
+
+/// (v426) « Vise 175 FPS au plus bas et au moins 200 de moyenne » (Viendax, 30 novembre) : dans
+/// sa scène de soirée, la carte passe environ 2 ms par image hors du jeu (« entre deux images »
+/// des bilans) et des passes prennent d'un coup 3 à 5 ms. Toutes les 10 s, le journal dit quels
+/// programmes se servent du moteur 3D de la carte du jeu, et combien : le bureau de Windows
+/// (dwm), le navigateur des écrans (msedgewebview2), un enregistrement, un fond d'écran animé…
+#[derive(Default)]
+struct GpuShare {
+    samples: u32,
+    own: f64,
+    others: std::collections::HashMap<u32, f64>,
+    names: std::collections::HashMap<u32, String>,
+}
+
+impl GpuShare {
+    const EVERY: u32 = 10;
+
+    fn add(&mut self, sys: &mut System, s: &SysStats) {
+        let Some(own) = s.gpu3d_self else {
+            return;
+        };
+        self.samples += 1;
+        self.own += f64::from(own);
+        for (pid, v) in &s.gpu3d_others {
+            *self.others.entry(*pid).or_default() += f64::from(*v);
+        }
+        if self.samples < Self::EVERY {
+            return;
+        }
+        let n = f64::from(self.samples);
+        let mut list: Vec<(u32, f64)> = self.others.drain().map(|(p, v)| (p, v / n)).collect();
+        list.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let unknown: Vec<Pid> = list
+            .iter()
+            .filter(|(p, _)| !self.names.contains_key(p))
+            .map(|(p, _)| Pid::from_u32(*p))
+            .collect();
+        if !unknown.is_empty() {
+            sys.refresh_processes_specifics(
+                ProcessesToUpdate::Some(&unknown),
+                false,
+                ProcessRefreshKind::nothing(),
+            );
+            for p in unknown {
+                let name = sys
+                    .process(p)
+                    .map(|x| x.name().to_string_lossy().into_owned())
+                    .unwrap_or_else(|| format!("processus {}", p.as_u32()));
+                self.names.insert(p.as_u32(), name);
+            }
+        }
+        let total: f64 = list.iter().map(|(_, v)| v).sum();
+        let shown: Vec<String> = list
+            .iter()
+            .filter(|(_, v)| *v >= 0.5)
+            .take(6)
+            .map(|(p, v)| format!("{} {:.0} %", self.names.get(p).map_or("?", String::as_str), v))
+            .collect();
+        log::info!(
+            "carte graphique, moteur 3D (moyenne sur {} s) : ce jeu {:.0} %, autres programmes {:.0} %{}",
+            self.samples,
+            self.own / n,
+            total,
+            if shown.is_empty() { String::new() } else { format!(" ({})", shown.join(", ")) }
+        );
+        self.samples = 0;
+        self.own = 0.0;
     }
 }
 
@@ -311,6 +389,7 @@ mod gpu {
                 return;
             }
             if let Some(items) = read_array(self.engines) {
+                share_3d(&items, pid, s);
                 // Comme le Gestionnaire des tâches : somme par type de moteur, puis le max.
                 let tag = pid.map(|p| format!("pid_{p}_"));
                 let mut all: HashMap<String, f64> = HashMap::new();
@@ -349,6 +428,47 @@ mod gpu {
                 }
             }
         }
+    }
+
+    /// (v426) Le moteur 3D de la carte où ce processus (`pid`) travaille le plus : sa part, et
+    /// celle de chacun des autres programmes sur la même carte (voir `SysStats::gpu3d_others`).
+    /// Instances du compteur : « pid_1234_luid_0x…_0x…_phys_0_eng_0_engtype_3D ».
+    fn share_3d(items: &[(String, f64)], pid: Option<u32>, s: &mut SysStats) {
+        let Some(me) = pid else {
+            return;
+        };
+        fn parse(name: &str) -> Option<(u32, &str)> {
+            let rest = name.strip_prefix("pid_")?;
+            let (p, rest) = rest.split_once('_')?;
+            let luid = rest.strip_prefix("luid_")?;
+            let end = luid.find("_phys")?;
+            Some((p.parse().ok()?, &luid[..end]))
+        }
+        let mut per: HashMap<(u32, &str), f64> = HashMap::new();
+        for (name, v) in items {
+            if !name.ends_with("engtype_3D") {
+                continue;
+            }
+            if let Some(key) = parse(name) {
+                *per.entry(key).or_default() += v;
+            }
+        }
+        let Some(luid) = per
+            .iter()
+            .filter(|((p, _), _)| *p == me)
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|((_, l), _)| *l)
+        else {
+            return;
+        };
+        s.gpu3d_self = Some(per.get(&(me, luid)).copied().unwrap_or(0.0).min(100.0) as f32);
+        let mut others: Vec<(u32, f32)> = per
+            .iter()
+            .filter(|((p, l), v)| *p != me && *l == luid && **v > 0.0)
+            .map(|((p, _), v)| (*p, v.min(100.0) as f32))
+            .collect();
+        others.sort_by(|a, b| b.1.total_cmp(&a.1));
+        s.gpu3d_others = others;
     }
 
     impl Drop for Pdh {

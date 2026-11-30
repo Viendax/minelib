@@ -32,6 +32,14 @@ pub struct GpuTimes {
     pub reflect: f32,
     pub sun: f32,
     pub balls: f32,
+    /// (v426) Ombres des joueurs aux lumières, teinte des lumières par le verre, mouvement des
+    /// ombres des joueurs, reprise des rayons, nuages, miroirs : sans mesure jusqu'ici.
+    pub ent_shadows: f32,
+    pub tint: f32,
+    pub shadow_motion: f32,
+    pub vl_resume: f32,
+    pub clouds: f32,
+    pub mirror: f32,
     /// Du début de la scène à la fin de l'affichage, temps morts entre passes compris.
     pub span: f32,
     /// Entre la fin de l'image précédente et le début de celle-ci, pour la carte graphique
@@ -71,6 +79,12 @@ impl GpuTimes {
             + self.reflect
             + self.sun
             + self.balls
+            + self.ent_shadows
+            + self.tint
+            + self.shadow_motion
+            + self.vl_resume
+            + self.clouds
+            + self.mirror
     }
 
     /// Passes des lumières dynamiques et translucides, pour le journal (vide sans elles).
@@ -87,6 +101,12 @@ impl GpuTimes {
             ("reflets", self.reflect),
             ("ombres au soleil", self.sun),
             ("boules de lumière", self.balls),
+            ("ombres des joueurs aux lumières", self.ent_shadows),
+            ("teinte du verre", self.tint),
+            ("mouvement des ombres des joueurs", self.shadow_motion),
+            ("reprise des rayons", self.vl_resume),
+            ("nuages", self.clouds),
+            ("miroirs", self.mirror),
         ]
         .iter()
         .filter(|(_, v)| *v > 0.0)
@@ -305,6 +325,12 @@ pub fn gpu(t: GpuTimes) {
         p.window_gpu.0.reflect += t.reflect;
         p.window_gpu.0.sun += t.sun;
         p.window_gpu.0.balls += t.balls;
+        p.window_gpu.0.ent_shadows += t.ent_shadows;
+        p.window_gpu.0.tint += t.tint;
+        p.window_gpu.0.shadow_motion += t.shadow_motion;
+        p.window_gpu.0.vl_resume += t.vl_resume;
+        p.window_gpu.0.clouds += t.clouds;
+        p.window_gpu.0.mirror += t.mirror;
         p.window_gpu.0.span += t.span;
         p.window_gpu.0.gap += t.gap;
         p.window_gpu.0.gap_n += t.gap_n;

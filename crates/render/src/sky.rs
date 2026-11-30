@@ -1044,7 +1044,7 @@ impl Sky {
     }
 
     /// Dessine les rangées choisies par `prepare` dans la carte en cours.
-    pub fn encode(&mut self, encoder: &mut wgpu::CommandEncoder) {
+    pub fn encode(&mut self, encoder: &mut wgpu::CommandEncoder, timer: Option<&crate::gpu_timer::GpuTimer>) {
         let Some((target, row, end)) = self.draw.take() else {
             return;
         };
@@ -1059,7 +1059,7 @@ impl Sky {
                 },
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes: timer.and_then(|t| t.pass(crate::gpu_timer::CLOUDS)),
             occlusion_query_set: None,
         });
         pass.set_pipeline(&self.pipeline);
