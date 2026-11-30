@@ -14445,17 +14445,20 @@ impl Session {
         use minelib_world::registry::MachineKind;
         if matches!(m.kind, MachineKind::Laser | MachineKind::Strobe) {
             use crate::machines::IntensitySettings;
+            // (v423) Ses bornes et sa valeur par défaut : celles de sa sorte (un laser de 0 à
+            // 100 %, 20 % par défaut ; un stroboscope de 0 à 300 %, 100 %).
             let before = self
                 .world
                 .machine_data(at)
-                .and_then(IntensitySettings::from_data)
-                .unwrap_or_default();
+                .and_then(|d| IntensitySettings::from_data(d, m.kind))
+                .unwrap_or_else(|| IntensitySettings::default_for(m.kind));
             let mut after = before;
-            let default = IntensitySettings::default().intensity;
-            if self.lyre_panel.intensity_panel(ui, input, area, page.s, &mut after.intensity, default) {
-                after.sanitize();
+            let default = IntensitySettings::default_for(m.kind).intensity;
+            let max = IntensitySettings::max_for(m.kind);
+            if self.lyre_panel.intensity_panel(ui, input, area, page.s, &mut after.intensity, default, max) {
+                after.sanitize(m.kind);
                 if after != before {
-                    self.world.set_machine_data(at, &after.to_data());
+                    self.world.set_machine_data(at, &after.to_data(m.kind));
                     self.lyre_send = Some(at);
                 }
             }

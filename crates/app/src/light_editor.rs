@@ -2295,7 +2295,8 @@ impl Editor {
     }
 
     /// (v416) La page d'un laser, (v419) d'un stroboscope : son intensité
-    /// (`machines::IntensitySettings`, de 0 à 300 %), au curseur des lumières de l'éditeur, et
+    /// (`machines::IntensitySettings`, de 0 à `max` : (v423) 100 % pour un laser, 300 % pour un
+    /// stroboscope), au curseur des lumières de l'éditeur, et
     /// « Réinitialiser » (`default`). « Un réglage pour l'intensité du laser dans l'interface de
     /// la machine » (Viendax, 29 novembre, 23 h 23) ; « ajoute un curseur d'intensité au
     /// stroboscope » (30 novembre, 0 h 48). Vrai si elle a changé.
@@ -2307,6 +2308,7 @@ impl Editor {
         s: f32,
         intensity: &mut f32,
         default: f32,
+        max: f32,
     ) -> bool {
         if !input.mouse_held(Mouse::Left) {
             self.drag = None;
@@ -2314,7 +2316,6 @@ impl Editor {
         let mut p = page_panel(ui, input, area, s);
         let mut changed = false;
         let text = format!("{:.0} %", *intensity * 100.0);
-        let max = crate::machines::INTENSITY_MAX;
         if let Some(v) = self.slider(&mut p, 901, "Intensité", *intensity, 0.0, max, 1.0, &text) {
             *intensity = v;
             changed = true;

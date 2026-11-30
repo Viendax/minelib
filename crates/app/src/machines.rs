@@ -80,9 +80,14 @@ const LASER_HALF: f32 = 0.03;
 /// au bout, un trait vif (son cœur blanchi, au-dessus de 1 : plein, comme un tube). (v418) 0,6
 /// (0,3 avant), avec un trait deux fois plus large (`LASER_HALF`).
 const LASER_LIGHT: f32 = 0.6;
-/// (v416) Intensité d'un laser réglée sur sa page (`IntensitySettings`) : de 0 à 3 (300 %), 1
-/// par défaut (ses traits et ses taches de la v412). (v419) Celle d'un stroboscope aussi.
-pub const INTENSITY_MAX: f32 = 3.0;
+/// (v423) Intensité d'un laser réglée sur sa page (`IntensitySettings`) : de 0 à 1 (100 % : ses
+/// traits et ses taches de la v418), 0,2 (20 %) par défaut. « Laser intensité max 100 % et mets
+/// 20 % par défaut » (Viendax, 30 novembre, 1 h 38). De la v416 à la v422 : de 0 à 300 %, 100 %
+/// par défaut.
+pub const LASER_INTENSITY_MAX: f32 = 1.0;
+pub const LASER_INTENSITY_DEFAULT: f32 = 0.2;
+/// (v419) Celle d'un stroboscope : de 0 à 3 (300 %), 1 par défaut.
+pub const STROBE_INTENSITY_MAX: f32 = 3.0;
 /// (v419) La lumière d'un éclat de stroboscope à 100 % : son intensité et sa portée (blocs),
 /// celles d'avant la v419 (`strobe_light`).
 const STROBE_INTENSITY: f32 = 5.0;
@@ -1033,42 +1038,64 @@ impl LyreLight {
 /// ceux d'une lyre (`World::machine_data`, en texte court : enregistrés avec le monde, avec la
 /// carte, partagés en ligne) ; rien pour ceux par défaut. (v419) Ceux d'un stroboscope aussi,
 /// le même code : « ajoute un curseur d'intensité au stroboscope » (30 novembre, 0 h 48).
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
+///
+/// (v423) Leurs bornes et leur valeur par défaut dépendent de la machine (`max_for`,
+/// `default_for`) : un laser de 0 à 100 %, 20 % par défaut ; un stroboscope de 0 à 300 %, 100 %
+/// par défaut. Un texte sans intensité : celle par défaut de la machine.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
 pub struct IntensitySettings {
-    /// Intensité : 1 (100 %) par défaut, de 0 à `INTENSITY_MAX`. Un laser : celle de ses traits
-    /// et de leurs taches (la v412 à 100 %). Un stroboscope : celle de ses éclats et la distance
-    /// où porte leur lumière (`strobe_light`).
+    /// Intensité, de 0 à `max_for` de la machine. Un laser : celle de ses traits et de leurs
+    /// taches (1 : la v418). Un stroboscope : celle de ses éclats et la distance où porte leur
+    /// lumière (`strobe_light`, 1 : la v418).
     #[serde(rename = "i")]
     pub intensity: f32,
 }
 
-impl Default for IntensitySettings {
-    fn default() -> Self {
-        Self { intensity: 1.0 }
-    }
-}
-
 impl IntensitySettings {
-    /// Ramenés dans leurs bornes.
-    pub fn sanitize(&mut self) {
+    /// (v423) Ceux d'une machine de cette sorte sans réglages.
+    pub fn default_for(kind: MachineKind) -> Self {
+        let intensity = match kind {
+            MachineKind::Laser => LASER_INTENSITY_DEFAULT,
+            _ => 1.0,
+        };
+        Self { intensity }
+    }
+
+    /// (v423) L'intensité la plus haute d'une machine de cette sorte.
+    pub fn max_for(kind: MachineKind) -> f32 {
+        match kind {
+            MachineKind::Laser => LASER_INTENSITY_MAX,
+            _ => STROBE_INTENSITY_MAX,
+        }
+    }
+
+    /// Ramenés dans les bornes d'une machine de cette sorte.
+    pub fn sanitize(&mut self, kind: MachineKind) {
         self.intensity = if self.intensity.is_finite() {
-            self.intensity.clamp(0.0, INTENSITY_MAX)
+            self.intensity.clamp(0.0, Self::max_for(kind))
         } else {
-            1.0
+            Self::default_for(kind).intensity
         };
     }
 
-    /// Lus du texte d'une machine (`World::machine_data`) ; illisibles : `None`.
-    pub fn from_data(data: &[u8]) -> Option<Self> {
-        let mut l: Self = serde_json::from_slice(data).ok()?;
-        l.sanitize();
+    /// Lus du texte d'une machine de cette sorte (`World::machine_data`) ; illisibles : `None`.
+    pub fn from_data(data: &[u8], kind: MachineKind) -> Option<Self> {
+        #[derive(serde::Deserialize)]
+        struct Text {
+            #[serde(rename = "i")]
+            i: Option<f32>,
+        }
+        let t: Text = serde_json::from_slice(data).ok()?;
+        let mut l = Self {
+            intensity: t.i.unwrap_or(Self::default_for(kind).intensity),
+        };
+        l.sanitize(kind);
         Some(l)
     }
 
-    /// Son texte (court, sur une ligne) ; vide pour les réglages par défaut.
-    pub fn to_data(self) -> Vec<u8> {
-        if self == Self::default() {
+    /// Son texte (court, sur une ligne) ; vide pour ceux par défaut de la machine.
+    pub fn to_data(self, kind: MachineKind) -> Vec<u8> {
+        if self == Self::default_for(kind) {
             return Vec::new();
         }
         serde_json::to_vec(&self).unwrap_or_default()
@@ -1081,12 +1108,14 @@ fn intensity_of(
     cache: &mut HashMap<[i32; 3], (Vec<u8>, IntensitySettings)>,
     world: &World,
     pos: [i32; 3],
+    kind: MachineKind,
 ) -> IntensitySettings {
     let data = world.machine_data(pos).unwrap_or(&[]);
     match cache.get(&pos) {
         Some((d, l)) if d.as_slice() == data => *l,
         _ => {
-            let l = IntensitySettings::from_data(data).unwrap_or_default();
+            let l = IntensitySettings::from_data(data, kind)
+                .unwrap_or_else(|| IntensitySettings::default_for(kind));
             cache.insert(pos, (data.to_vec(), l));
             l
         }
@@ -1625,7 +1654,7 @@ impl Rig {
                     *hush = if running && h.dark && quiet(h.sound) { *hush + dt } else { 0.0 };
                     let on = running && *hush < LASER_QUIET_S;
                     // (v416) Son intensité, réglée sur sa page.
-                    let power = intensity_of(&mut self.intensities, world, f.pos).intensity;
+                    let power = intensity_of(&mut self.intensities, world, f.pos, MachineKind::Laser).intensity;
                     let first = pal.colors[sound.beats as usize % pal.count.max(1)];
                     if model {
                         emit(&mut self.show.model, base, &LASER_BASE, light);
@@ -1657,7 +1686,7 @@ impl Rig {
                     // (v419) Son intensité, réglée sur sa page : la force de ses éclats (leur
                     // lumière, l'éclat de sa lampe) et la distance où elle porte, d'un seul
                     // curseur (`strobe_light`). À 0 % : éteint.
-                    let power = intensity_of(&mut self.intensities, world, f.pos).intensity;
+                    let power = intensity_of(&mut self.intensities, world, f.pos, MachineKind::Strobe).intensity;
                     let flash = if running {
                         strobe_flash(f.machine, clock, &sound) * power
                     } else {
@@ -1733,7 +1762,7 @@ fn follow_open(open: f32, target: f32, dt: f32) -> f32 {
 }
 
 /// (v419) La lumière d'un éclat de stroboscope de force `flash` (déjà multipliée par son
-/// intensité `power`, de 0 à `INTENSITY_MAX`) : son intensité et sa portée (blocs). « Un curseur
+/// intensité `power`, de 0 à `STROBE_INTENSITY_MAX`) : son intensité et sa portée (blocs). « Un curseur
 /// d'intensité au stroboscope, d'intensité/distance en une intensité » (Viendax, 30 novembre,
 /// 0 h 48) : un seul curseur pour la force et la distance. Une lumière du jeu ne baisse pas avec
 /// le carré de la distance (elle s'éteint à sa portée, fenêtre de Frostbite) : sa portée suit la
@@ -2927,12 +2956,16 @@ mod tests {
     /// allumé.
     #[test]
     fn a_laser_has_its_intensity_and_goes_out_with_a_quiet_black_screen() {
-        assert!(IntensitySettings::default().to_data().is_empty());
-        let l = IntensitySettings { intensity: 2.0 };
-        assert_eq!(IntensitySettings::from_data(&l.to_data()), Some(l));
-        assert_eq!(IntensitySettings::from_data(br#"{"i":9}"#).unwrap().intensity, INTENSITY_MAX);
-        assert_eq!(IntensitySettings::from_data(br#"{"i":-1}"#).unwrap().intensity, 0.0);
-        assert_eq!(IntensitySettings::from_data(b"x"), None);
+        // (v423) De 0 à 100 %, 20 % par défaut (rien d'écrit pour lui).
+        let laser = MachineKind::Laser;
+        assert_eq!(IntensitySettings::default_for(laser).intensity, 0.2);
+        assert!(IntensitySettings::default_for(laser).to_data(laser).is_empty());
+        let l = IntensitySettings { intensity: 0.6 };
+        assert_eq!(IntensitySettings::from_data(&l.to_data(laser), laser), Some(l));
+        assert_eq!(IntensitySettings::from_data(br#"{"i":9}"#, laser).unwrap().intensity, 1.0);
+        assert_eq!(IntensitySettings::from_data(br#"{"i":-1}"#, laser).unwrap().intensity, 0.0);
+        assert_eq!(IntensitySettings::from_data(br#"{}"#, laser).unwrap().intensity, 0.2);
+        assert_eq!(IntensitySettings::from_data(b"x", laser), None);
         let mut w = world();
         let f = found(MachineKind::Laser, 1, 2, 0);
         w.set(f.pos[0], f.pos[1], f.pos[2], registry::machine_block(f.machine));
@@ -2954,11 +2987,11 @@ mod tests {
         let loud = Sound { bass: 0.9, mid: 0.8, treble: 0.7, beat: 0.0, beats: 0, bpm: 120.0 };
         let calm = Sound { bass: 0.2, mid: 0.15, treble: 0.1, ..loud };
         let base = run(&w, Some(loud), false, 30);
-        assert!((base - 0.6 * LASER_LIGHT).abs() < 1e-5, "{base}");
-        w.set_machine_data(f.pos, &IntensitySettings { intensity: 2.0 }.to_data());
-        let twice = run(&w, Some(loud), false, 30);
-        assert!((twice - 2.0 * base).abs() < 1e-5, "{twice} / {base}");
-        w.set_machine_data(f.pos, &IntensitySettings { intensity: 0.0 }.to_data());
+        assert!((base - 0.6 * LASER_LIGHT * LASER_INTENSITY_DEFAULT).abs() < 1e-5, "{base}");
+        w.set_machine_data(f.pos, &IntensitySettings { intensity: 1.0 }.to_data(laser));
+        let full = run(&w, Some(loud), false, 30);
+        assert!((full - 5.0 * base).abs() < 1e-5, "100 % : cinq fois 20 %, {full} / {base}");
+        w.set_machine_data(f.pos, &IntensitySettings { intensity: 0.0 }.to_data(laser));
         assert_eq!(run(&w, Some(loud), false, 30), 0.0);
         w.set_machine_data(f.pos, &[]);
         assert_eq!(run(&w, Some(calm), true, 60), 0.0, "noir et calme : éteint");
@@ -2999,7 +3032,9 @@ mod tests {
                         // (v412) Léger, de la même force jusqu'au point touché. (v418) Un trait
                         // fin d'un vingtième de bloc au plus (0,03 de demi-largeur), pas un tube.
                         assert!(r.width_a <= 0.03 + 1e-6 && r.width_a > 0.02 && r.force_a == r.force_b);
-                        assert!(r.force_a >= 0.6 * LASER_LIGHT - 1e-6 && r.force_a <= LASER_LIGHT + 1e-6);
+                        // (v423) À 20 % par défaut.
+                        let k = LASER_INTENSITY_DEFAULT;
+                        assert!(r.force_a >= 0.6 * LASER_LIGHT * k - 1e-6 && r.force_a <= LASER_LIGHT * k + 1e-6);
                         // Jamais sous le sol (plein, à y = 11), ni plus long que sa portée.
                         assert!(b.y > 10.95 && a.distance(b) <= LASER_REACH + 0.01, "{b}");
                         // Rouge ou cyan (linéaire).
@@ -3298,18 +3333,21 @@ mod tests {
             panic!("un stroboscope fixe éclaire");
         };
         assert!((r1 - STROBE_RANGE).abs() < 1e-5 && i1 > 0.0 && i1 <= STROBE_INTENSITY, "{i1} {r1}");
-        w.set_machine_data(f.pos, &IntensitySettings { intensity: 2.0 }.to_data());
+        let strobe = MachineKind::Strobe;
+        assert_eq!(IntensitySettings::default_for(strobe).intensity, 1.0);
+        assert_eq!(IntensitySettings::from_data(br#"{"i":9}"#, strobe).unwrap().intensity, STROBE_INTENSITY_MAX);
+        w.set_machine_data(f.pos, &IntensitySettings { intensity: 2.0 }.to_data(strobe));
         let (Some((i2, r2)), g2) = flash(&w) else {
             panic!("à 200 % aussi");
         };
         assert!((i2 - 2.0 * i1).abs() < 1e-4 && (r2 - STROBE_RANGE * 2f32.sqrt()).abs() < 1e-4, "{i2} {r2}");
         assert!((g2 - 2.0 * g1).abs() < 1e-4, "l'éclat de sa lampe : {g2} / {g1}");
-        w.set_machine_data(f.pos, &IntensitySettings { intensity: INTENSITY_MAX }.to_data());
+        w.set_machine_data(f.pos, &IntensitySettings { intensity: STROBE_INTENSITY_MAX }.to_data(strobe));
         let (Some((_, r3)), _) = flash(&w) else {
             panic!("à 300 % aussi");
         };
         assert!((r3 - 24.25).abs() < 0.01, "{r3}");
-        w.set_machine_data(f.pos, &IntensitySettings { intensity: 0.0 }.to_data());
+        w.set_machine_data(f.pos, &IntensitySettings { intensity: 0.0 }.to_data(strobe));
         assert_eq!(flash(&w), (None, 0.0), "0 % : éteint");
         let lamp = strobe_parts([1.0; 3], 0.0);
         assert!(!lamp[1].3 && !lamp[2].3, "sa lampe éteinte");
