@@ -1781,26 +1781,12 @@ fn beam(from: Vec3, to: Vec3, color: [f32; 3], force_a: f32, force_b: f32, half:
     }
 }
 
-/// De combien (seizièmes) ce qui porte la machine fixée par `mount` en `p` est en retrait du
-/// bord de sa case : 0 pour un bloc plein ; 4 pour une poutre de scène ou un muret (leur
-/// poteau, leur poutre couchée, font 8 pixels au milieu de leur case). Rien derrière elle, ou
-/// une autre machine : 0. Jamais plus d'une demi-case.
+/// De combien (seizièmes) la machine fixée par `mount` en `p` avance vers ce qui la porte
+/// (`registry::machine_gap`, d'où part aussi sa boîte : on vise ce qu'on voit).
 fn gap_to_support(world: &World, p: [i32; 3], mount: u8) -> f32 {
     let n = registry::machine_normal(mount);
     let support = world.get(p[0] - n[0], p[1] - n[1], p[2] - n[2]);
-    if registry::is_machine(support) {
-        return 0.0;
-    }
-    // La face de ce qui la porte la plus proche d'elle, le long de l'axe où elle est fixée.
-    let axis = n.iter().position(|v| *v != 0).unwrap_or(1);
-    let toward = n[axis] > 0;
-    support
-        .def()
-        .boxes()
-        .iter()
-        .map(|(min, max)| if toward { 16 - max[axis] } else { min[axis] })
-        .min()
-        .map_or(0.0, |g| f32::from(g.min(8)))
+    f32::from(registry::machine_gap(support, mount))
 }
 
 /// Le sens (`Machine::yaw`) d'une machine fixée par `mount` dont le devant doit regarder au
@@ -3335,6 +3321,61 @@ mod tests {
     /// pied est au milieu de la face qui la porte (sol, plafond, mur), son dessus à l'opposé,
     /// son devant où on l'a tourné ; contre une poutre de scène (plus étroite que sa case),
     /// elle avance jusqu'à la toucher.
+    /// (v419) « Tu peux facilement gratter 0,5 bloc de moins vers là où est posée la machine pour
+    /// que la hitbox soit plus petite et plus proche de la machine » (Viendax, 30 novembre,
+    /// 1 h 04). La boîte de chaque machine (`MachineKind::reach`) va jusqu'au haut de son modèle,
+    /// la tête de la lyre dans toutes ses positions : jamais plus court (on viserait à travers),
+    /// au plus un pixel au-delà. Posée sous une poutre de scène, elle part d'où la machine la
+    /// touche et s'arrête sous elle.
+    #[test]
+    fn the_box_of_a_machine_stops_at_the_top_of_its_model() {
+        // Le plus haut point des pièces `parts` placées par `xf` (seizièmes, depuis le pied).
+        fn top(xf: Mat4, parts: &[Part]) -> f32 {
+            parts
+                .iter()
+                .flat_map(|(a, b, _, _)| {
+                    (0..8).map(move |i| {
+                        Vec3::new(
+                            if i & 1 == 0 { a[0] } else { b[0] },
+                            if i & 2 == 0 { a[1] } else { b[1] },
+                            if i & 4 == 0 { a[2] } else { b[2] },
+                        )
+                    })
+                })
+                .map(|c| xf.transform_point3(c).y)
+                .fold(f32::MIN, f32::max)
+        }
+        let mut lyre = top(Mat4::IDENTITY, &lyre_base());
+        // Sa tête bascule jusqu'à 135° de chaque côté (sa rotation ne change pas sa hauteur).
+        for k in -135..=135 {
+            let (yoke, head) = lyre_head(Mat4::IDENTITY, 1.0, (k as f32).to_radians());
+            lyre = lyre.max(top(yoke, &LYRE_YOKE)).max(top(head, &lyre_head_parts(WHITE, 1.0)));
+        }
+        let laser = top(Mat4::IDENTITY, &LASER_BASE)
+            .max(top(laser_body(Mat4::IDENTITY), &laser_parts(WHITE, true)));
+        let strobe = top(Mat4::IDENTITY, &STROBE_BASE)
+            .max(top(strobe_body(Mat4::IDENTITY), &strobe_parts(WHITE, 1.0)));
+        for (kind, h) in [(MachineKind::Lyre, lyre), (MachineKind::Laser, laser), (MachineKind::Strobe, strobe)] {
+            let reach = f32::from(kind.reach());
+            assert!(h <= reach && h > reach - 1.0, "{kind:?} : modèle de {h} pixels, boîte de {reach}");
+        }
+        // Une lyre suspendue sous une poutre couchée : son pied est 4 pixels plus haut que sa
+        // case (dans la poutre) ; sa boîte va du haut de sa case jusqu'à sa tête, 6 pixels plus
+        // court qu'avant (10 pixels au lieu de 16).
+        let mut w = world();
+        w.set(20, 16, 4, registry::registry().by_key("truss:x").unwrap());
+        let m = Machine { kind: MachineKind::Lyre, preset: 0, color: 0, mount: 1, yaw: 0 };
+        w.set(20, 15, 4, registry::machine_block(m));
+        let mut rig = Rig::default();
+        rig.scan(&w, Vec3::new(20.0, 14.0, 4.0), 0.1);
+        let f = *rig.found.iter().find(|f| f.pos == [20, 15, 4]).unwrap();
+        let (lo, hi) = minelib_world::raycast::selection_box(&w, [20, 15, 4]);
+        let tip = f.frame().transform_point3(Vec3::new(0.0, lyre, 0.0)).y;
+        assert!(lo[1] <= tip && tip - lo[1] < 1.0 / 16.0, "boîte de {} à {}, tête à {tip}", lo[1], hi[1]);
+        assert!((hi[1] - 16.0).abs() < 1e-5 && (hi[1] - lo[1] - 10.0 / 16.0).abs() < 1e-5);
+        assert!(f.frame().transform_point3(Vec3::ZERO).y > hi[1], "le pied touche la poutre");
+    }
+
     #[test]
     fn machines_are_found_and_fixed_on_any_side_against_what_carries_them() {
         let mut w = world();

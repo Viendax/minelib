@@ -381,6 +381,12 @@ pub fn shape_boxes(
     id: BlockId,
     get: impl Fn(i32, i32, i32) -> BlockId,
 ) -> Vec<([u8; 3], [u8; 3])> {
+    // (v419) Une machine : sa boîte part de là où elle touche ce qui la porte (`machine_box`).
+    if let Some(m) = machine_of(id) {
+        let n = machine_normal(m.mount);
+        let gap = machine_gap(get(-n[0], -n[1], -n[2]), m.mount);
+        return vec![machine_box(m, gap)];
+    }
     let mut boxes = placed_boxes(id, &get);
     if let Shape::Post(kind) = id.def().shape {
         let mut any = false;
@@ -2161,6 +2167,19 @@ impl MachineKind {
             MachineKind::Strobe => "stroboscope",
         }
     }
+
+    /// (v419) Jusqu'où va son modèle depuis son pied, le long de son axe (seizièmes, arrondi
+    /// au-dessus) : le haut de la tête de la lyre dans toutes ses positions (13,5), du boîtier
+    /// relevé du laser (9,6), du caisson du stroboscope (10,3). Sa boîte s'arrête là
+    /// (`machine_box`). L'essai `the_box_of_a_machine_stops_at_the_top_of_its_model`
+    /// (`machines.rs`) le recalcule d'après les modèles.
+    pub fn reach(self) -> u8 {
+        match self {
+            MachineKind::Lyre => 14,
+            MachineKind::Laser => 10,
+            MachineKind::Strobe => 11,
+        }
+    }
 }
 
 /// (v377) Préconfigurations d'une machine (son programme), couleurs au choix (la première :
@@ -2271,18 +2290,48 @@ pub fn is_machine(id: BlockId) -> bool {
     machine_of(id).is_some()
 }
 
-/// (v377) La boîte d'une machine (seizièmes) fixée par `mount` : ce qu'on vise et ce qui
-/// arrête. De la face qui la porte à la face d'en face, au milieu de sa case (elle « tient
-/// dans un bloc »).
-pub fn machine_box(mount: u8) -> ([u8; 3], [u8; 3]) {
-    let n = machine_normal(mount);
+/// (v377) La boîte d'une machine (seizièmes) : ce qu'on vise, son contour, ce qui arrête.
+/// 12 pixels de large au milieu de sa case. (v419) Le long de son axe, de la face qui la porte
+/// jusqu'au haut de son modèle (`MachineKind::reach`), moins `gap` : ce dont elle avance vers
+/// ce qui la porte (`machine_gap`). Viendax, 30 novembre, 1 h 04 : « tu peux facilement gratter
+/// 0,5 bloc de moins vers là où est posée la machine pour que la hitbox soit plus petite et plus
+/// proche de la machine ». Avant, elle allait jusqu'à la face d'en face : sous une poutre de
+/// scène, 6 à 10 pixels de vide sous la machine ; sur un bloc plein, 2 à 6 au-dessus d'elle.
+pub fn machine_box(m: Machine, gap: u8) -> ([u8; 3], [u8; 3]) {
+    let n = machine_normal(m.mount);
+    let len = m.kind.reach().saturating_sub(gap).clamp(1, 16);
     let (mut min, mut max) = ([2u8; 3], [14u8; 3]);
     for (a, along) in n.iter().enumerate() {
-        if *along != 0 {
-            (min[a], max[a]) = (0, 16);
+        match along.signum() {
+            // Son dessus vers +axe : ce qui la porte est du côté 0 de sa case.
+            1 => (min[a], max[a]) = (0, len),
+            -1 => (min[a], max[a]) = (16 - len, 16),
+            _ => {}
         }
     }
     (min, max)
+}
+
+/// (v419) De combien (seizièmes) une machine fixée par `mount` avance vers `support`, le bloc
+/// qui la porte : son retrait du bord de sa case, du côté de la machine. 0 pour un bloc plein ;
+/// 4 pour une poutre de scène ou un muret (leur poteau, leur poutre couchée, font 8 pixels au
+/// milieu de leur case). Rien derrière elle, ou une autre machine : 0. Jamais plus d'une
+/// demi-case. Le modèle (`machines::Found::gap`) et la boîte (`machine_box`) en partent.
+pub fn machine_gap(support: BlockId, mount: u8) -> u8 {
+    if is_machine(support) {
+        return 0;
+    }
+    let n = machine_normal(mount);
+    // La face de ce qui la porte la plus proche d'elle, le long de l'axe où elle est fixée.
+    let axis = n.iter().position(|v| *v != 0).unwrap_or(1);
+    let toward = n[axis] > 0;
+    support
+        .def()
+        .boxes()
+        .iter()
+        .map(|(min, max)| if toward { 16 - max[axis] } else { min[axis] })
+        .min()
+        .map_or(0, |g| g.min(8))
 }
 
 fn party_machines(b: &mut Builder) {
@@ -2297,7 +2346,9 @@ fn party_machines(b: &mut Builder) {
             } else {
                 format!("{}:{}:{}:{}:{}", kind.key(), m.preset, m.color, m.mount, m.yaw)
             };
-            let (min, max) = machine_box(m.mount);
+            // (Sans ce qui la porte : contre un bloc plein. Posée, `shape_boxes` la recule de
+            // ce dont elle avance vers lui.)
+            let (min, max) = machine_box(m, 0);
             let id = b.add(key, kind.name().into(), Shape::Box { min, max }, &tex, PART);
             // Pas dessinée par le maillage du monde : le jeu la dessine en volume, sa tête
             // tournée (comme les têtes des cartes).
@@ -5151,7 +5202,7 @@ mod lying_wall_tests {
                             assert_eq!(d.name, kind.name());
                             assert!(d.key == kind.key() || d.key.starts_with(&format!("{}:", kind.key())));
                             assert!(d.hidden && d.solid && d.target && !d.full && d.light.is_none());
-                            assert_eq!(d.boxes(), vec![machine_box(mount)]);
+                            assert_eq!(d.boxes(), vec![machine_box(m, 0)]);
                             // Rien dans la grille des reflets tracés.
                             assert_eq!(rt_stand_in(id), BlockId::AIR);
                         }
@@ -5168,15 +5219,26 @@ mod lying_wall_tests {
             assert!(!is_machine(other));
         }
         // « Peu importe le sens » : les 24 façons de poser un cube, toutes différentes ; le
-        // devant est toujours à angle droit du dessus ; la boîte va de la face qui porte la
-        // machine à la face d'en face.
+        // devant est toujours à angle droit du dessus. (v419) La boîte va de la face qui porte la
+        // machine jusqu'au haut de son modèle, moins ce dont elle avance vers ce qui la porte.
         let mut ways = std::collections::HashSet::new();
         for mount in 0..MACHINE_MOUNTS {
             let n = machine_normal(mount);
             assert_eq!(machine_mount(n), mount);
-            let (min, max) = machine_box(mount);
-            for (a, along) in n.iter().enumerate() {
-                assert_eq!((min[a], max[a]), if *along != 0 { (0, 16) } else { (2, 14) });
+            for kind in MachineKind::ALL {
+                let m = Machine { kind, preset: 0, color: 0, mount, yaw: 0 };
+                for gap in [0u8, 4, 8] {
+                    let len = kind.reach() - gap;
+                    let (min, max) = machine_box(m, gap);
+                    for (a, along) in n.iter().enumerate() {
+                        let want = match along {
+                            1 => (0, len),
+                            -1 => (16 - len, 16),
+                            _ => (2, 14),
+                        };
+                        assert_eq!((min[a], max[a]), want, "{kind:?}, face {mount}, recul {gap}");
+                    }
+                }
             }
             for yaw in 0..MACHINE_YAWS {
                 let f = machine_front(mount, yaw);

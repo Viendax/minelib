@@ -224,6 +224,41 @@ mod tests {
         assert_eq!((lo, hi), ([5.375, 100.0, 2.375], [5.625, 100.8125, 2.625]));
     }
 
+    #[test]
+    fn a_machine_is_aimed_and_outlined_close_to_its_model() {
+        // (v419) « Gratter 0,5 bloc de moins vers là où est posée la machine pour que la hitbox
+        // soit plus petite et plus proche de la machine » (Viendax, 30 novembre, 1 h 04).
+        use crate::registry::{machine_block, registry, Machine, MachineKind};
+        let mut w = World::new(0);
+        w.insert_empty(ChunkPos { x: 0, z: 0 });
+        // Une lyre suspendue (dessus vers −Y) sous une poutre de scène couchée : la poutre fait
+        // 8 pixels au milieu de sa case, la lyre monte de 4 pour la toucher. Sa boîte va du haut
+        // de sa case jusqu'à 10 pixels plus bas (14 de lyre moins 4) : 6 pixels de moins.
+        w.set(4, 101, 4, registry().by_key("truss:x").unwrap());
+        let lyre = Machine { kind: MachineKind::Lyre, preset: 0, color: 0, mount: 1, yaw: 0 };
+        w.set(4, 100, 4, machine_block(lyre));
+        assert_eq!(
+            selection_box(&w, [4, 100, 4]),
+            ([4.125, 100.375, 4.125], [4.875, 101.0, 4.875])
+        );
+        // Visée par-dessous : touchée là où elle s'arrête, plus au bas de sa case.
+        let h = raycast(&w, [4.5, 98.5, 4.5], [0.0, 1.0, 0.0], 10.0).unwrap();
+        assert_eq!((h.block, h.normal), ([4, 100, 4], [0, -1, 0]));
+        assert!((h.distance - (100.375 - 98.5)).abs() < 1e-4, "{}", h.distance);
+        // Un laser posé sur un bloc plein : de sa face jusqu'au haut de son boîtier (10 pixels).
+        w.set(8, 100, 4, BlockId::STONE);
+        let laser = Machine { kind: MachineKind::Laser, preset: 0, color: 0, mount: 0, yaw: 0 };
+        w.set(8, 101, 4, machine_block(laser));
+        assert_eq!(
+            selection_box(&w, [8, 101, 4]),
+            ([8.125, 101.0, 4.125], [8.875, 101.625, 4.875])
+        );
+        // Au-dessus de son boîtier, on vise ce qu'il y a derrière.
+        w.set(8, 103, 4, BlockId::STONE);
+        let h = raycast(&w, [8.5, 101.8, 4.5], [0.0, 1.0, 0.0], 10.0).unwrap();
+        assert_eq!(h.block, [8, 103, 4]);
+    }
+
     /// (v251) « Les vitres font les hitbox correctement pour la place qu'elles prennent » : on
     /// touche une vitre sur toute sa plaque (pas seulement son poteau du milieu), son contour
     /// est sa plaque, et une vitre seule se vise sur toute sa croix.
