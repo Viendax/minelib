@@ -14440,17 +14440,19 @@ impl Session {
         let Some(area) = page.light else {
             return;
         };
-        // (v416) Un laser : son intensité, gardée et envoyée comme les réglages d'une lyre.
-        if m.kind == minelib_world::registry::MachineKind::Laser {
-            use crate::machines::LaserSettings;
+        // (v416) Un laser, (v419) un stroboscope : son intensité, gardée et envoyée comme les
+        // réglages d'une lyre.
+        use minelib_world::registry::MachineKind;
+        if matches!(m.kind, MachineKind::Laser | MachineKind::Strobe) {
+            use crate::machines::IntensitySettings;
             let before = self
                 .world
                 .machine_data(at)
-                .and_then(LaserSettings::from_data)
+                .and_then(IntensitySettings::from_data)
                 .unwrap_or_default();
             let mut after = before;
-            let default = LaserSettings::default().intensity;
-            if self.lyre_panel.laser_panel(ui, input, area, page.s, &mut after.intensity, default) {
+            let default = IntensitySettings::default().intensity;
+            if self.lyre_panel.intensity_panel(ui, input, area, page.s, &mut after.intensity, default) {
                 after.sanitize();
                 if after != before {
                     self.world.set_machine_data(at, &after.to_data());
@@ -14466,8 +14468,11 @@ impl Session {
             .unwrap_or_default();
         let mut l = before.to_placed();
         let defaults = crate::machines::LyreLight::default().to_placed();
-        if self.lyre_panel.lyre_panel(ui, input, area, page.s, &mut l, &defaults) {
-            let after = crate::machines::LyreLight::from_placed(&l, &before);
+        // (v419) Son bouton « Angle selon le son ».
+        let mut sound_angle = before.sound_angle;
+        if self.lyre_panel.lyre_panel(ui, input, area, page.s, &mut l, &defaults, &mut sound_angle) {
+            let mut after = crate::machines::LyreLight::from_placed(&l, &before);
+            after.sound_angle = sound_angle;
             if after != before {
                 self.world.set_machine_data(at, &after.to_data());
                 self.lyre_send = Some(at);

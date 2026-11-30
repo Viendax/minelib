@@ -242,17 +242,21 @@ fn vl_keep(ray: vec3<f32>) -> VlTap {
 /// diffuse vers l'œil le long du regard, à peu près : sa force, sa baisse avec la distance, et
 /// l'intégrale de 1 / (b² + t²) sur la part du regard dans sa sphère (devant la surface) — près
 /// de sa pointe, une lumière l'emporte sur toute autre plus loin du regard.
-fn vl_main_light(ray: vec3<f32>, z: f32) -> i32 {
+///
+/// (v419) Et la suivante, avec sa part (son poids sur celui de la première) : là où deux comptent
+/// presque autant, leurs faisceaux sont mêlés (`vl_mix_half`).
+fn vl_main_light(ray: vec3<f32>, z: f32) -> VlMain {
+    var m = VlMain(-1, -1, 0.0);
     let n = u32(vf.epi.x);
     if n == 0u {
-        return -1;
+        return m;
     }
     let len = length(ray);
     let d = ray / max(len, 1e-6);
     // Distance de la surface le long du regard (ciel : sans fin).
     let t_surf = select(1e9, len * vf.cur_rel[3][2] / z, z > 0.0);
     var best = 0.0;
-    var bi = -1;
+    var next = 0.0;
     for (var i = 0u; i < 16u; i++) {
         if i >= n {
             break;
@@ -285,11 +289,51 @@ fn vl_main_light(ray: vec3<f32>, z: f32) -> i32 {
             w = max(w * tip, vl_cone_weight(full, r, a.xyz, d, vl_oct_decode(li.yz), li.w, ta, tb, t0, sqrt(b2)));
         }
         if w > best {
+            next = best;
+            m.second = m.best;
             best = w;
-            bi = i32(i);
+            m.best = i32(i);
+        } else if w > next {
+            next = w;
+            m.second = i32(i);
         }
     }
-    return bi;
+    m.share = select(0.0, next / best, best > 0.0);
+    return m;
+}
+
+/// (v419) La lumière qui guide le lissage d'un pixel (`best`, −1 : aucune), la suivante
+/// (`second`, −1 : aucune) et sa part (`share`, de 0 à 1).
+struct VlMain {
+    best: i32,
+    second: i32,
+    share: f32,
+};
+
+/// (v419) Part de la deuxième lumière, et écart de leurs droites (1 − |cos|), où le lissage
+/// commence à se raccourcir et où il est le plus court ; la demi-longueur qui reste au plus
+/// court (pixels des rayons). Le même calcul dans lights.rs (`vl_mix_half`) pour les essais.
+const VL_MIX_SHARE_LO: f32 = 0.05;
+const VL_MIX_SHARE_HI: f32 = 0.4;
+const VL_MIX_CROSS_LO: f32 = 0.01;
+const VL_MIX_CROSS_HI: f32 = 0.06;
+const VL_MIX_FLOOR: f32 = 2.0;
+
+/// (v419) Demi-longueur du lissage du pixel `p` le long de la droite `ep` de la première lumière
+/// de `m`. « Le projecteur à droite […] et ça bave aussi. Avec les deux mélangés, c'est plus très
+/// lisse » (Viendax, 30 novembre, 0 h 25) : là où deux faisceaux se mêlent (la deuxième lumière
+/// compte presque autant) et que leurs droites se croisent, lisser le long des droites de l'une
+/// étale l'autre en travers de ses bords, jusqu'à 8 pixels des rayons de chaque côté. Le lissage
+/// y est raccourci, jusqu'à `VL_MIX_FLOOR` (un peu plus de grain, plus de bavure).
+fn vl_mix_half(m: VlMain, ep: vec3<f32>, p: vec2<f32>) -> f32 {
+    if m.second < 0 || ep.z < 1.0 {
+        return ep.z;
+    }
+    let e2 = vl_epipolar(m.second, p);
+    let cross = 1.0 - abs(dot(ep.xy, e2.xy));
+    let mixed = smoothstep(VL_MIX_SHARE_LO, VL_MIX_SHARE_HI, m.share)
+        * smoothstep(VL_MIX_CROSS_LO, VL_MIX_CROSS_HI, cross);
+    return max(ep.z * (1.0 - mixed), min(ep.z, VL_MIX_FLOOR));
 }
 
 /// (v406) Distance au sommet d'un projecteur (blocs) où, hors de son cône, il ne compte plus que
@@ -604,7 +648,9 @@ fn fs_temporal(@builtin(position) frag: vec4<f32>) -> TemporalOut {
     // droite épipolaire de la lumière qui compte le plus ici (les faisceaux restent nets en
     // travers), et l'historique est borné par ce qu'elle y montre (moyenne ± 1,5 écart type) :
     // des rayons d'avant mal repris en se déplaçant ne restent pas à côté des nouveaux.
-    let ep = vl_epipolar(main_n, vec2<f32>(c));
+    var ep = vl_epipolar(main_n.best, vec2<f32>(c));
+    // (v419) Raccourci là où deux faisceaux se mêlent en se croisant.
+    ep.z = vl_mix_half(main_n, ep, vec2<f32>(c));
     if ep.z >= 1.0 {
         let line = vl_line(c, s, ep, margin_now);
         cur_n = line.n;

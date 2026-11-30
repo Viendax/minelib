@@ -567,7 +567,7 @@ impl P<'_> {
 
 /// (v401) Le panneau des réglages d'une machine de soirée dans `area` de sa page, à l'échelle
 /// `s` : ses lignes, ses clics, la molette sur lui (une lyre : `Editor::lyre_panel` ; (v416) un
-/// laser : `Editor::laser_panel`).
+/// laser, (v419) un stroboscope : `Editor::intensity_panel`).
 fn page_panel<'a>(ui: &'a mut Ui, input: &Input, area: (f32, f32, f32, f32), s: f32) -> P<'a> {
     let (x, y, w, h) = area;
     let cursor = input.cursor;
@@ -1919,7 +1919,7 @@ impl Editor {
                     DIM,
                 );
             }
-            _ => changed |= self.light_tab(p, l, false),
+            _ => changed |= self.light_tab(p, l, false, None),
         }
         if changed {
             lights.scene[i].sanitize();
@@ -1930,7 +1930,15 @@ impl Editor {
     /// Les réglages d'une lumière des onglets Base, Rayons et Ombres (l'onglet `self.tab`).
     /// (v401) Aussi pour la page d'une lyre (`lyre`) : sans sa couleur ni sa teinte. Renvoie
     /// vrai si un réglage a changé.
-    fn light_tab(&mut self, p: &mut P, l: &mut PlacedLight, lyre: bool) -> bool {
+    /// (v419) `sound_angle` : une lyre, son bouton « Angle selon le son », sous l'angle du
+    /// faisceau (`machines::LyreLight::sound_angle`).
+    fn light_tab(
+        &mut self,
+        p: &mut P,
+        l: &mut PlacedLight,
+        lyre: bool,
+        sound_angle: Option<&mut bool>,
+    ) -> bool {
         let (row, ts) = (p.row, p.ts);
         let mut changed = false;
         match self.tab {
@@ -2069,6 +2077,10 @@ impl Editor {
                     // Le bout du curseur (à partir de 356°) : tout autour.
                     l.set_beam_angle(if v >= 356.0 { lights::ANGLE_ALL } else { v.round() });
                     changed = true;
+                }
+                // (v419) Une lyre : son angle suit l'intensité du son de la télé, au plus celui-ci.
+                if let Some(b) = sound_angle {
+                    changed |= self.check(p, "Angle selon le son", b);
                 }
                 if l.kind == Kind::Spot {
                     if let Some(v) = self.slider(
@@ -2253,6 +2265,7 @@ impl Editor {
         s: f32,
         l: &mut PlacedLight,
         defaults: &PlacedLight,
+        sound_angle: &mut bool,
     ) -> bool {
         if !input.mouse_held(Mouse::Left) {
             self.drag = None;
@@ -2267,24 +2280,26 @@ impl Editor {
         match p.buttons(&["Base", "Rayons", "Ombres", "Réinitialiser"], cur) {
             Some(3) => {
                 *l = defaults.clone();
+                *sound_angle = false;
                 changed = true;
             }
             Some(k) => self.tab = TABS[k].1,
             None => {}
         }
         p.y += p.pad;
-        changed |= self.light_tab(&mut p, l, true);
+        changed |= self.light_tab(&mut p, l, true, Some(sound_angle));
         if changed {
             l.sanitize();
         }
         changed
     }
 
-    /// (v416) La page d'un laser : son intensité (`machines::LaserSettings`, de 0 à 300 %), au
-    /// curseur des lumières de l'éditeur, et « Réinitialiser » (`default`). « Un réglage pour
-    /// l'intensité du laser dans l'interface de la machine » (Viendax, 29 novembre, 23 h 23).
-    /// Vrai si elle a changé.
-    pub fn laser_panel(
+    /// (v416) La page d'un laser, (v419) d'un stroboscope : son intensité
+    /// (`machines::IntensitySettings`, de 0 à 300 %), au curseur des lumières de l'éditeur, et
+    /// « Réinitialiser » (`default`). « Un réglage pour l'intensité du laser dans l'interface de
+    /// la machine » (Viendax, 29 novembre, 23 h 23) ; « ajoute un curseur d'intensité au
+    /// stroboscope » (30 novembre, 0 h 48). Vrai si elle a changé.
+    pub fn intensity_panel(
         &mut self,
         ui: &mut Ui,
         input: &Input,
@@ -2299,7 +2314,7 @@ impl Editor {
         let mut p = page_panel(ui, input, area, s);
         let mut changed = false;
         let text = format!("{:.0} %", *intensity * 100.0);
-        let max = crate::machines::LASER_INTENSITY_MAX;
+        let max = crate::machines::INTENSITY_MAX;
         if let Some(v) = self.slider(&mut p, 901, "Intensité", *intensity, 0.0, max, 1.0, &text) {
             *intensity = v;
             changed = true;
@@ -3313,29 +3328,35 @@ mod tests {
             input
         };
         let mut ui = Ui::default();
+        let mut sound = false;
         // La première ligne sous les onglets : la saturation (le bas de sa barre : 0 %).
         let first = area.1 + row + 3.0 * s + row / 2.0;
         let bar = area.0 + area.2 * LABEL + 1.0;
-        assert!(ed.lyre_panel(&mut ui, &click((bar, first)), area, s, &mut l, &defaults));
+        assert!(ed.lyre_panel(&mut ui, &click((bar, first)), area, s, &mut l, &defaults, &mut sound));
         let (_, sat, val) = rgb_to_hsv(l.color);
         assert!(sat < 0.01 && val > 0.99, "{:?}", l.color);
         // La quatrième : la portée (au bout de sa barre : 128 blocs).
         ed.drag = None;
         let end = area.0 + area.2 - 1.0;
-        assert!(ed.lyre_panel(&mut ui, &click((end, first + 3.0 * row)), area, s, &mut l, &defaults));
+        assert!(ed.lyre_panel(&mut ui, &click((end, first + 3.0 * row)), area, s, &mut l, &defaults, &mut sound));
         assert!(l.reach() > crate::lights::REACH_MAX - 1.0, "{}", l.reach());
-        // Réinitialiser, au bout de la rangée des onglets.
+        // (v419) La sixième, sous l'angle du faisceau : « Angle selon le son », un bouton.
         ed.drag = None;
-        assert!(ed.lyre_panel(&mut ui, &click((end, area.1 + row / 2.0)), area, s, &mut l, &defaults));
+        assert!(ed.lyre_panel(&mut ui, &click((area.0 + 10.0, first + 5.0 * row)), area, s, &mut l, &defaults, &mut sound));
+        assert!(sound);
+        // Réinitialiser, au bout de la rangée des onglets (le bouton aussi).
+        ed.drag = None;
+        assert!(ed.lyre_panel(&mut ui, &click((end, area.1 + row / 2.0)), area, s, &mut l, &defaults, &mut sound));
         assert_eq!(l, defaults);
+        assert!(!sound);
         // L'onglet Rayons (le deuxième) : sa première ligne coupe les rayons.
         let mut input = Input::default();
         input.cursor = Some((area.0 + area.2 * 0.22, area.1 + row / 2.0));
         input.press_mouse(Mouse::Left);
-        ed.lyre_panel(&mut ui, &input, area, s, &mut l, &defaults);
+        ed.lyre_panel(&mut ui, &input, area, s, &mut l, &defaults, &mut sound);
         assert_eq!(ed.tab, Tab::Volume);
         assert!(l.volumetric);
-        assert!(ed.lyre_panel(&mut ui, &click((area.0 + 10.0, first)), area, s, &mut l, &defaults));
+        assert!(ed.lyre_panel(&mut ui, &click((area.0 + 10.0, first)), area, s, &mut l, &defaults, &mut sound));
         assert!(!l.volumetric);
     }
 }

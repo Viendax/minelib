@@ -1226,6 +1226,16 @@ const TABLE: &[[&str; 7]] = &[
         "Suavidade da borda",
         "Zachtheid van de rand",
     ],
+    // (v419) Le bouton d'une lyre : l'angle de son faisceau suit l'intensité du son de la télé.
+    [
+        "Angle selon le son",
+        "Angle follows the sound",
+        "Ángulo según el sonido",
+        "Winkel folgt dem Ton",
+        "Angolo secondo il suono",
+        "Ângulo conforme o som",
+        "Hoek volgt het geluid",
+    ],
     [
         "Rayon",
         "Radius",

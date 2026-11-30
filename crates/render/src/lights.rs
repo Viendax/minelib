@@ -306,6 +306,75 @@ fn vl_main_light_with(found: &[([f32; 4], [f32; 4])], d: Vec3, cones: bool) -> O
     best.1
 }
 
+/// (v419) `vl_main_light` de vl_composite.wgsl pour le ciel, comme `vl_main_light_with` : la
+/// lumière qui compte le plus le long du regard `d`, la suivante, et sa part (son poids sur celui
+/// de la première).
+#[cfg(test)]
+fn vl_main_two(found: &[([f32; 4], [f32; 4])], d: Vec3) -> (Option<usize>, Option<usize>, f32) {
+    let (mut first, mut next) = ((0.0f32, None), (0.0f32, None));
+    for (i, (a, l)) in found.iter().enumerate() {
+        let strength = l[0];
+        let rel = Vec3::new(a[0], a[1], a[2]);
+        let r = a[3].max(1e-3);
+        let t0 = rel.dot(d);
+        let b2 = (rel.length_squared() - t0 * t0).max(0.0);
+        if b2 >= r * r {
+            continue;
+        }
+        let h = (r * r - b2).sqrt();
+        let (ta, tb) = ((t0 - h).max(0.0), t0 + h);
+        if tb <= ta {
+            continue;
+        }
+        let mut w = vl_main_weight(strength, r, b2.sqrt(), ta - t0, tb - t0);
+        if l[3] < 1.5 {
+            let axis = vl_oct_decode([l[1], l[2]]);
+            let full = strength / (0.5 * (1.0 - l[3])).max(1e-6);
+            let cone = VlCone { p: rel, axis, cs: l[3], px_per_rad: VL_TEST_PX_PER_RAD, half: VL_EPI_HALF };
+            let tip = 1.0 / (1.0 + b2 / (VL_TIP * VL_TIP));
+            w = (w * tip).max(vl_cone_weight(full, r, &cone, d, ta, tb, t0, b2.sqrt()));
+        }
+        if w > first.0 {
+            next = first;
+            first = (w, Some(i));
+        } else if w > next.0 {
+            next = (w, Some(i));
+        }
+    }
+    let share = if first.0 > 0.0 { next.0 / first.0 } else { 0.0 };
+    (first.1, next.1, share)
+}
+
+/// (v419) Pour les essais : la droite épipolaire de la lumière vue en `rel` au pixel du milieu de
+/// l'écran, qui regarde vers `d` (sa direction dans le plan de l'écran : vers le point de l'écran
+/// de la lumière), et la demi-longueur de son lissage (`vl_epipolar` : la moitié de la distance à
+/// ce point au plus, `VL_EPI_HALF` au plus).
+#[cfg(test)]
+fn vl_line_at(rel: Vec3, d: Vec3) -> (Vec3, f32) {
+    let p = rel - d * rel.dot(d);
+    let pl = p.length();
+    if pl < 1e-6 {
+        return (Vec3::ZERO, 0.0);
+    }
+    let dist = VL_TEST_PX_PER_RAD * pl / rel.dot(d).abs().max(1e-6);
+    (p / pl, VL_EPI_HALF.min(0.5 * dist))
+}
+
+/// (v419) `vl_mix_half` de vl_composite.wgsl et ses constantes : la demi-longueur `half` du
+/// lissage le long des droites de la première lumière, raccourcie selon la part `share` de la
+/// deuxième et l'écart `cross` (1 − |cos|) de leurs droites.
+#[cfg(test)]
+const VL_MIX: [f32; 5] = [0.05, 0.4, 0.01, 0.06, 2.0];
+
+#[cfg(test)]
+fn vl_mix_half(half: f32, share: f32, cross: f32) -> f32 {
+    if half < 1.0 {
+        return half;
+    }
+    let mixed = smoothstep(VL_MIX[0], VL_MIX[1], share) * smoothstep(VL_MIX[2], VL_MIX[3], cross);
+    (half * (1.0 - mixed)).max(half.min(VL_MIX[4]))
+}
+
 #[cfg(test)]
 fn vl_main_light(found: &[([f32; 4], [f32; 4])], d: Vec3) -> Option<usize> {
     vl_main_light_with(found, d, true)
@@ -466,14 +535,43 @@ pub enum LightChange {
     Boxes(Vec<(Vec3, Vec3)>),
 }
 
+/// (v419) Boîte (monde : coins bas et haut) de ce qu'éclaire une lumière en `pos`, de portée
+/// `range` : sa sphère (± portée), ou pour un projecteur de demi-angle `half` (radians, moins de
+/// 90°) autour de `dir`, son cône seulement (un secteur de sphère) : vers chaque direction ±X,
+/// ±Y, ±Z, toute la portée si elle est dans le cône, sinon jusqu'au bord du cône le plus proche
+/// d'elle, et la lumière elle-même. « Le projecteur à droite […], c'est plus très lisse »
+/// (Viendax, 30 novembre, 0 h 25) : une lyre qui tourne la tête à chaque image marquait pour
+/// l'anticrénelage toute la boîte de sa sphère (80 blocs de côté pour 40 blocs de portée :
+/// presque toute la scène, où chaque bord se remettait à onduler, `taa::TILES`) ; son faisceau
+/// étroit vers le bas n'en éclaire qu'une colonne de 8 blocs de large.
+pub(crate) fn light_box(pos: Vec3, dir: Vec3, range: f32, half: Option<f32>) -> (Vec3, Vec3) {
+    let r = range.max(0.0);
+    let d = dir.normalize_or_zero();
+    let Some(half) = half.filter(|h| *h < std::f32::consts::FRAC_PI_2 && d != Vec3::ZERO) else {
+        return (pos - Vec3::splat(r), pos + Vec3::splat(r));
+    };
+    // Jusqu'où va le secteur vers la direction d'axe dont le cosinus avec `dir` est `c`.
+    let reach = |c: f32| {
+        let a = c.clamp(-1.0, 1.0).acos();
+        r * if a <= half { 1.0 } else { (a - half).cos().max(0.0) }
+    };
+    let hi = Vec3::new(reach(d.x), reach(d.y), reach(d.z));
+    let lo = Vec3::new(reach(-d.x), reach(-d.y), reach(-d.z));
+    (pos - lo, pos + hi)
+}
+
+/// (v419) `light_box` d'une lumière : le cône d'un projecteur de moins de 180°, sinon la sphère.
+fn dyn_light_box(l: &DynLight) -> (Vec3, Vec3) {
+    let half = (l.kind == DynKind::Spot && l.outer_deg < 180.0).then(|| (l.outer_deg * 0.5).to_radians());
+    light_box(Vec3::from(l.pos), Vec3::from(l.dir), l.range, half)
+}
+
 /// (v374) Boîtes (centre ± portée) des lumières qui diffèrent entre deux listes, reconnues par
 /// leur identifiant : ajoutées, retirées, modifiées (alors celle d'avant et celle de
-/// maintenant). L'ordre de la liste ne compte pas.
+/// maintenant). L'ordre de la liste ne compte pas. (v419) Celle de son cône pour un projecteur
+/// (`light_box`).
 fn changed_light_boxes(old: &[DynLight], new: &[DynLight]) -> Vec<(Vec3, Vec3)> {
-    let around = |l: &DynLight| {
-        let c = Vec3::from(l.pos);
-        (c - Vec3::splat(l.range), c + Vec3::splat(l.range))
-    };
+    let around = dyn_light_box;
     let before: HashMap<u64, &DynLight> = old.iter().map(|l| (l.id, l)).collect();
     let mut seen = HashSet::with_capacity(new.len());
     let mut out = Vec::new();
@@ -3524,11 +3622,14 @@ impl DynGpu {
 
     /// (v374) Les lumières dont une carte d'ombre est refaite à cette image (`jobs`, remplies
     /// par `prepare`) : la boîte de chacune (centre ± portée). Leur ombre change alors que
-    /// rien d'autre ne bouge.
+    /// rien d'autre ne bouge. (v419) Celle de ce que voit la carte (`light_box`) : le cône d'un
+    /// projecteur jusqu'aux coins de sa carte carrée ; une face des six d'une lumière ponctuelle.
     pub fn baked_boxes(&self) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
         self.jobs.iter().map(|(_, j, _)| {
             let c = Vec3::new(j.pos_range[0], j.pos_range[1], j.pos_range[2]);
-            (c - Vec3::splat(j.pos_range[3]), c + Vec3::splat(j.pos_range[3]))
+            let f = Vec3::new(j.fwd[0], j.fwd[1], j.fwd[2]);
+            let corner = (j.fwd[3] * std::f32::consts::SQRT_2).atan();
+            light_box(c, f, j.pos_range[3], Some(corner))
         })
     }
 
@@ -4975,6 +5076,117 @@ mod tests {
         assert_eq!(vl_main_light(&found, (p - eye).normalize()), near);
     }
 
+    /// (v419) « Le projecteur à droite […] et ça bave aussi. Avec les deux mélangés, c'est plus
+    /// très lisse » (Viendax, 30 novembre, 0 h 25). Là où un faisceau passe dans le lissage guidé
+    /// par une autre lumière, il est étalé en travers de ses bords d'autant que la droite de
+    /// l'autre s'écarte de la sienne (demi-longueur × sinus de l'écart, en pixels des rayons). Ses
+    /// dix lyres dans 400 poses au hasard, vues de quatre places, le long des neuf faisceaux :
+    /// avant, 12,7 % des points étalés de plus de 2 pixels des rayons (8 de l'écran), 0,63 en
+    /// moyenne ; maintenant 5 % et 0,35, en gardant au moins 5 pixels de lissage partout (90 % de
+    /// celui de chaque faisceau le long de ses propres droites). Le shader a le même calcul.
+    #[test]
+    fn crossing_beams_are_smoothed_less_where_they_mix() {
+        let rows: [(f32, f32, f32, f32, f32, f32, f32); 10] = [
+            (-83.0, -53.0, 11.0, 6.0, 1.0, 0.05, 40.0),
+            (-83.0, -57.0, 30.0, 6.0, 5.0, 0.05, 40.0),
+            (-83.0, -60.0, 11.0, 6.0, 2.0, 0.05, 40.0),
+            (-83.0, -72.0, 11.0, 6.0, 2.0, 0.05, 40.0),
+            (-83.0, -75.0, 30.0, 6.0, 5.0, 0.05, 40.0),
+            (-83.0, -79.0, 11.0, 6.0, 1.0, 0.05, 40.0),
+            (-87.0, -49.0, 23.0, 20.0, 5.0, 0.5, 73.5),
+            (-87.0, -83.0, 11.0, 20.0, 1.0, 0.05, 40.0),
+            (-93.0, -49.0, 11.0, 6.0, 2.0, 0.05, 40.0),
+            (-93.0, -83.0, 11.0, 12.0, 2.0, 0.05, 45.1),
+        ];
+        let eyes = [
+            Vec3::new(-101.6, 132.6, -64.8),
+            Vec3::new(-110.0, 133.0, -40.0),
+            Vec3::new(-115.0, 133.0, -90.0),
+            Vec3::new(-125.0, 140.0, -66.0),
+        ];
+        let mut seed = 12345u64;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % 10000) as f32 / 10000.0
+        };
+        let (mut n, mut own) = (0usize, 0usize);
+        let (mut smear_old, mut smear_new, mut big_old, mut big_new, mut kept) = (0.0, 0.0, 0, 0, 0.0);
+        for trial in 0..400 {
+            let lights: Vec<DynLight> = rows
+                .iter()
+                .enumerate()
+                .map(|(k, r)| {
+                    let turn = rnd() * std::f32::consts::TAU;
+                    let tilt = (rnd() * 70.0).to_radians();
+                    DynLight {
+                        id: k as u64 + 1,
+                        kind: DynKind::Spot,
+                        pos: [r.0 + 0.5, 148.6, r.1 + 0.5],
+                        dir: [tilt.sin() * turn.cos(), -tilt.cos(), tilt.sin() * turn.sin()],
+                        color: [1.0, 0.3, 0.6],
+                        intensity: r.3,
+                        beam: r.4,
+                        density: r.5,
+                        range: r.6,
+                        outer_deg: r.2,
+                        inner_deg: r.2 * 0.6,
+                        ..Default::default()
+                    }
+                })
+                .collect();
+            let eye = eyes[trial % 4];
+            let found = vl_epi_lights(&lights, eye);
+            let rel = |i: usize| Vec3::new(found[i].0[0], found[i].0[1], found[i].0[2]);
+            for (k, l) in lights.iter().enumerate() {
+                if k == 6 {
+                    continue; // la lyre dense : ses rayons s'éteignent près d'elle
+                }
+                let me = (0..found.len()).find(|&i| (rel(i) + eye - Vec3::from(l.pos)).length() < 1e-3).unwrap();
+                let dir = Vec3::from(l.dir).normalize();
+                for i in 1..=24 {
+                    let p = Vec3::from(l.pos) + dir * (i as f32 * 0.75);
+                    if p.y < 131.0 {
+                        break;
+                    }
+                    let d = (p - eye).normalize();
+                    let (Some(g), second, share) = vl_main_two(&found, d) else {
+                        continue;
+                    };
+                    assert_eq!(Some(g), vl_main_light(&found, d), "la même première lumière");
+                    n += 1;
+                    let (eg, half) = vl_line_at(rel(g), d);
+                    let cross = second.map_or(0.0, |s| 1.0 - eg.dot(vl_line_at(rel(s), d).0).abs());
+                    let mixed = vl_mix_half(half, share, cross);
+                    if g == me {
+                        own += 1;
+                        kept += if half >= 1.0 { mixed / half } else { 1.0 };
+                    } else {
+                        let c = eg.dot(vl_line_at(rel(me), d).0).abs().min(1.0);
+                        let sin = (1.0 - c * c).sqrt();
+                        smear_old += half * sin;
+                        smear_new += mixed * sin;
+                        big_old += usize::from(half * sin > 2.0);
+                        big_new += usize::from(mixed * sin > 2.0);
+                    }
+                }
+            }
+        }
+        let pct = |k: usize| 100.0 * k as f32 / n as f32;
+        let (mean_old, mean_new) = (smear_old / n as f32, smear_new / n as f32);
+        assert!(pct(big_old) > 12.0 && mean_old > 0.6, "avant : {:.1} %, {mean_old:.2}", pct(big_old));
+        assert!(pct(big_new) < 5.5 && mean_new < 0.38, "maintenant : {:.1} %, {mean_new:.2}", pct(big_new));
+        assert!(kept / own as f32 > 0.88, "le lissage de chaque faisceau le long de ses droites : {:.2}", kept / own as f32);
+        // Le shader a le même calcul et les mêmes constantes.
+        let shader = include_str!("shaders/vl_composite.wgsl");
+        for (name, v) in ["VL_MIX_SHARE_LO", "VL_MIX_SHARE_HI", "VL_MIX_CROSS_LO", "VL_MIX_CROSS_HI", "VL_MIX_FLOOR"].iter().zip(VL_MIX) {
+            assert!(shader.contains(&format!("const {name}: f32 = {v:?};")), "{name} = {v:?}");
+        }
+        assert!(shader.contains("return max(ep.z * (1.0 - mixed), min(ep.z, VL_MIX_FLOOR));"));
+        assert!(shader.contains("ep.z = vl_mix_half(main_n, ep, vec2<f32>(c));"));
+    }
+
     #[test]
     fn the_rays_of_a_lyre_beam_follow_it_to_the_end() {
         let light = |pos: [f32; 3], dir: [f32; 3], color: [f32; 3], intensity, beam, density, range, outer| DynLight {
@@ -5849,6 +6061,57 @@ mod tests {
             (0..3).all(|k| lo[k] <= w[k] && w[k] < hi[k]),
             "{lo:?} {hi:?} {w:?}"
         );
+    }
+
+    /// (v419) La boîte d'un projecteur est celle de son cône : elle contient tout ce qu'il
+    /// éclaire (des points au hasard dans son cône) et bien moins que sa sphère ; une lyre étroite
+    /// vers le bas, une colonne de sa largeur ; une lumière ponctuelle (ou un cône de 180° et
+    /// plus), sa sphère ; les six faces d'une carte cubique, ensemble, la sphère.
+    #[test]
+    fn a_spot_light_box_is_its_cone() {
+        let p = Vec3::new(10.0, 149.0, -5.0);
+        let (lo, hi) = light_box(p, -Vec3::Y, 40.0, Some(5.5f32.to_radians()));
+        let w = 40.0 * 5.5f32.to_radians().sin();
+        assert!((lo - Vec3::new(p.x - w, p.y - 40.0, p.z - w)).abs().max_element() < 1e-3, "{lo}");
+        assert!((hi - Vec3::new(p.x + w, p.y, p.z + w)).abs().max_element() < 1e-3, "{hi}");
+        let mut seed = 99u64;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % 100_000) as f32 / 100_000.0
+        };
+        for _ in 0..200 {
+            let dir = Vec3::new(rnd() - 0.5, rnd() - 0.5, rnd() - 0.5).normalize();
+            let half = (rnd() * 80.0 + 1.0).to_radians();
+            let (lo, hi) = light_box(p, dir, 30.0, Some(half));
+            let sphere = 60.0f32.powi(3);
+            let size = hi - lo;
+            assert!(size.x * size.y * size.z < sphere + 1.0);
+            // Un repère autour de l'axe : des points du cône, jusqu'à son bord, à toute distance.
+            let side = dir.any_orthonormal_vector();
+            let up = dir.cross(side);
+            for _ in 0..50 {
+                let a = rnd() * half;
+                let turn = rnd() * std::f32::consts::TAU;
+                let u = dir * a.cos() + (side * turn.cos() + up * turn.sin()) * a.sin();
+                let q = p + u * 30.0 * rnd().sqrt();
+                assert!(q.cmpge(lo - 1e-3).all() && q.cmple(hi + 1e-3).all(), "{q} hors de {lo} {hi}");
+            }
+        }
+        let point = DynLight { pos: p.into(), range: 12.0, ..Default::default() };
+        assert_eq!(dyn_light_box(&point), (p - Vec3::splat(12.0), p + Vec3::splat(12.0)));
+        let wide = DynLight { kind: DynKind::Spot, outer_deg: 200.0, ..point };
+        assert_eq!(dyn_light_box(&wide), dyn_light_box(&point));
+        // Les six faces d'une carte cubique : toute la sphère, ensemble.
+        let (mut lo, mut hi) = (p, p);
+        for f in 0..6 {
+            let (_, _, fwd) = face_basis(f);
+            let b = light_box(p, fwd, 12.0, Some(std::f32::consts::SQRT_2.atan()));
+            lo = lo.min(b.0);
+            hi = hi.max(b.1);
+        }
+        assert!((lo - (p - Vec3::splat(12.0))).abs().max_element() < 1e-3 && (hi - (p + Vec3::splat(12.0))).abs().max_element() < 1e-3);
     }
 
     /// (v374) Un envoi des lumières ne dit à l'anticrénelage que ce qui a changé : rien pour la

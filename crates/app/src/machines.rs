@@ -80,9 +80,13 @@ const LASER_HALF: f32 = 0.03;
 /// au bout, un trait vif (son cœur blanchi, au-dessus de 1 : plein, comme un tube). (v418) 0,6
 /// (0,3 avant), avec un trait deux fois plus large (`LASER_HALF`).
 const LASER_LIGHT: f32 = 0.6;
-/// (v416) Intensité d'un laser réglée sur sa page (`LaserSettings`) : de 0 à 3 (300 %), 1 par
-/// défaut (ses traits et ses taches de la v412).
-pub const LASER_INTENSITY_MAX: f32 = 3.0;
+/// (v416) Intensité d'un laser réglée sur sa page (`IntensitySettings`) : de 0 à 3 (300 %), 1
+/// par défaut (ses traits et ses taches de la v412). (v419) Celle d'un stroboscope aussi.
+pub const INTENSITY_MAX: f32 = 3.0;
+/// (v419) La lumière d'un éclat de stroboscope à 100 % : son intensité et sa portée (blocs),
+/// celles d'avant la v419 (`strobe_light`).
+const STROBE_INTENSITY: f32 = 5.0;
+const STROBE_RANGE: f32 = 14.0;
 /// (v416) Un son « faible » : ses trois bandes sous ce niveau (de 0 à 1, sur l'échelle de
 /// l'oreille qui suit le plus fort récent : un passage calme, une vingtaine de décibels sous
 /// lui en bas, 0,35 vers douze décibels sous lui), ou plus rien d'entendu.
@@ -853,6 +857,12 @@ pub struct LyreLight {
     pub entities_only: bool,
     #[serde(rename = "bl")]
     pub blocks_only: bool,
+    /// (v419) L'angle de son faisceau suit l'intensité du son de la télé : celui réglé ici au
+    /// plus fort, `SOUND_ANGLE_MIN` de lui au silence (`sound_open`, `opened`). « Un bouton pour
+    /// activer/désactiver que l'angle du faisceau varie selon l'intensité du son de la télé,
+    /// angle maximum celui qui est réglé par le joueur » (Viendax, 30 novembre, 0 h 55).
+    #[serde(rename = "sa")]
+    pub sound_angle: bool,
 }
 
 impl Default for LyreLight {
@@ -878,6 +888,7 @@ impl Default for LyreLight {
             bulb: 0.0,
             entities_only: false,
             blocks_only: false,
+            sound_angle: false,
         }
     }
 }
@@ -963,6 +974,18 @@ impl LyreLight {
             bulb: l.bulb,
             entities_only: l.entities_only,
             blocks_only: l.blocks_only,
+            // (v419) Pas dans le panneau de l'éditeur : celui d'avant.
+            sound_angle: before.sound_angle,
+        }
+    }
+
+    /// (v419) Cette lumière, son faisceau ouvert à la part `open` de son angle (et de la douceur
+    /// de son bord) : celle d'une lyre dont l'angle suit le son (`sound_angle`).
+    pub fn opened(self, open: f32) -> Self {
+        Self {
+            angle: (self.angle * open).max(1.0),
+            edge: self.edge * open,
+            ..self
         }
     }
 
@@ -1008,27 +1031,29 @@ impl LyreLight {
 /// (v416) Les réglages d'un laser, sur sa page : son intensité. « Un réglage pour l'intensité
 /// du laser dans l'interface de la machine » (Viendax, 29 novembre, 23 h 23). Gardés comme
 /// ceux d'une lyre (`World::machine_data`, en texte court : enregistrés avec le monde, avec la
-/// carte, partagés en ligne) ; rien pour ceux par défaut.
+/// carte, partagés en ligne) ; rien pour ceux par défaut. (v419) Ceux d'un stroboscope aussi,
+/// le même code : « ajoute un curseur d'intensité au stroboscope » (30 novembre, 0 h 48).
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
-pub struct LaserSettings {
-    /// Intensité de ses traits et de leurs taches : 1 (100 %), celle de la v412 ; de 0 à
-    /// `LASER_INTENSITY_MAX`.
+pub struct IntensitySettings {
+    /// Intensité : 1 (100 %) par défaut, de 0 à `INTENSITY_MAX`. Un laser : celle de ses traits
+    /// et de leurs taches (la v412 à 100 %). Un stroboscope : celle de ses éclats et la distance
+    /// où porte leur lumière (`strobe_light`).
     #[serde(rename = "i")]
     pub intensity: f32,
 }
 
-impl Default for LaserSettings {
+impl Default for IntensitySettings {
     fn default() -> Self {
         Self { intensity: 1.0 }
     }
 }
 
-impl LaserSettings {
+impl IntensitySettings {
     /// Ramenés dans leurs bornes.
     pub fn sanitize(&mut self) {
         self.intensity = if self.intensity.is_finite() {
-            self.intensity.clamp(0.0, LASER_INTENSITY_MAX)
+            self.intensity.clamp(0.0, INTENSITY_MAX)
         } else {
             1.0
         };
@@ -1050,18 +1075,18 @@ impl LaserSettings {
     }
 }
 
-/// (v416) Les réglages du laser en `pos` : ceux de son texte, relu seulement quand il change ;
-/// sans texte (ou illisible), ceux par défaut.
-fn laser_settings_of(
-    cache: &mut HashMap<[i32; 3], (Vec<u8>, LaserSettings)>,
+/// (v416) Les réglages du laser (v419 : ou du stroboscope) en `pos` : ceux de son texte, relu
+/// seulement quand il change ; sans texte (ou illisible), ceux par défaut.
+fn intensity_of(
+    cache: &mut HashMap<[i32; 3], (Vec<u8>, IntensitySettings)>,
     world: &World,
     pos: [i32; 3],
-) -> LaserSettings {
+) -> IntensitySettings {
     let data = world.machine_data(pos).unwrap_or(&[]);
     match cache.get(&pos) {
         Some((d, l)) if d.as_slice() == data => *l,
         _ => {
-            let l = LaserSettings::from_data(data).unwrap_or_default();
+            let l = IntensitySettings::from_data(data).unwrap_or_default();
             cache.insert(pos, (data.to_vec(), l));
             l
         }
@@ -1335,8 +1360,12 @@ pub struct Rig {
     /// (v401) Les réglages de la lumière de chaque lyre, lus de leur texte quand il change
     /// (`World::machine_data`).
     lyre_lights: HashMap<[i32; 3], (Vec<u8>, LyreLight)>,
-    /// (v416) Les réglages de chaque laser (son intensité), lus de leur texte quand il change.
-    laser_settings: HashMap<[i32; 3], (Vec<u8>, LaserSettings)>,
+    /// (v419) L'ouverture du faisceau de chaque lyre dont l'angle suit le son (`sound_open`),
+    /// suivie image après image (`follow_open`).
+    lyre_open: HashMap<[i32; 3], f32>,
+    /// (v416) Les réglages de chaque laser (v419 : et de chaque stroboscope) : son intensité,
+    /// lue de leur texte quand il change.
+    intensities: HashMap<[i32; 3], (Vec<u8>, IntensitySettings)>,
     /// (v416) Depuis combien de secondes l'image de chaque laser est toute noire et son son
     /// faible (`LASER_QUIET_S` : il s'éteint).
     laser_quiet: HashMap<[i32; 3], f32>,
@@ -1455,7 +1484,8 @@ impl Rig {
         self.heads.retain(|p, _| self.found.iter().any(|f| f.pos == *p));
         self.spin.retain(|p, _| self.found.iter().any(|f| f.pos == *p));
         self.lyre_lights.retain(|p, _| self.found.iter().any(|f| f.pos == *p));
-        self.laser_settings.retain(|p, _| self.found.iter().any(|f| f.pos == *p));
+        self.lyre_open.retain(|p, _| self.found.iter().any(|f| f.pos == *p));
+        self.intensities.retain(|p, _| self.found.iter().any(|f| f.pos == *p));
         self.laser_quiet.retain(|p, _| self.found.iter().any(|f| f.pos == *p));
     }
 
@@ -1554,6 +1584,16 @@ impl Rig {
                     if !rays {
                         self.show.beams.push(beam(from, from + dir * len, c, 0.8 * dim, 0.3 * dim, LYRE_HALF));
                     }
+                    // (v419) Son angle (et la douceur de son bord) suit l'intensité du son de la
+                    // télé, si sa page le dit : l'angle réglé au plus fort.
+                    let ll = if ll.sound_angle {
+                        let open = self.lyre_open.entry(f.pos).or_insert(1.0);
+                        *open = follow_open(*open, sound_open(&sound), dt);
+                        ll.opened(*open)
+                    } else {
+                        self.lyre_open.remove(&f.pos);
+                        ll
+                    };
                     // (v411) Le projecteur de l'éditeur qu'elle est à cet instant : sa lumière,
                     // ses rayons et sa boule, par le code des projecteurs de l'éditeur.
                     let p = ll.projector(id, from, dir, color, dim);
@@ -1585,7 +1625,7 @@ impl Rig {
                     *hush = if running && h.dark && quiet(h.sound) { *hush + dt } else { 0.0 };
                     let on = running && *hush < LASER_QUIET_S;
                     // (v416) Son intensité, réglée sur sa page.
-                    let power = laser_settings_of(&mut self.laser_settings, world, f.pos).intensity;
+                    let power = intensity_of(&mut self.intensities, world, f.pos).intensity;
                     let first = pal.colors[sound.beats as usize % pal.count.max(1)];
                     if model {
                         emit(&mut self.show.model, base, &LASER_BASE, light);
@@ -1614,8 +1654,12 @@ impl Rig {
                 }
                 MachineKind::Strobe => {
                     let body = strobe_body(base);
+                    // (v419) Son intensité, réglée sur sa page : la force de ses éclats (leur
+                    // lumière, l'éclat de sa lampe) et la distance où elle porte, d'un seul
+                    // curseur (`strobe_light`). À 0 % : éteint.
+                    let power = intensity_of(&mut self.intensities, world, f.pos).intensity;
                     let flash = if running {
-                        strobe_flash(f.machine, clock, &sound)
+                        strobe_flash(f.machine, clock, &sound) * power
                     } else {
                         0.0
                     };
@@ -1645,14 +1689,15 @@ impl Rig {
                     if lit {
                         lamps += 1;
                         let front = body.transform_vector3(Vec3::Z).normalize_or_zero();
+                        let (intensity, range) = strobe_light(flash, power);
                         self.show.lights.push(DynLight {
                             id,
                             kind: DynKind::Point,
                             pos: (at + front * 0.25).to_array(),
                             dir: front.to_array(),
                             color: c,
-                            intensity: 5.0 * flash,
-                            range: 14.0,
+                            intensity,
+                            range,
                             shadows: false,
                             beam: 0.0,
                             ..Default::default()
@@ -1663,6 +1708,39 @@ impl Rig {
         }
         self.found = found;
     }
+}
+
+/// (v419) Ouverture du faisceau d'une lyre dont l'angle suit le son (`LyreLight::sound_angle`),
+/// en part de l'angle réglé sur sa page : au silence, et au plus fort (1). Elle s'ouvre vite
+/// (`SOUND_OPEN_RISE`, secondes) et se referme plus doucement (`SOUND_OPEN_FALL`) : elle bat avec
+/// la musique sans trembler.
+const SOUND_ANGLE_MIN: f32 = 0.25;
+const SOUND_OPEN_RISE: f32 = 0.04;
+const SOUND_OPEN_FALL: f32 = 0.25;
+
+/// (v419) L'ouverture que demande le son `s` : son intensité (la moyenne de ses trois bandes, de
+/// 0 à 1 sur l'échelle de l'oreille, qui suit le plus fort récent), de 0,1 (calme) à 0,8 (fort),
+/// de `SOUND_ANGLE_MIN` à 1.
+fn sound_open(s: &Sound) -> f32 {
+    let loud = (s.bass + s.mid + s.treble) / 3.0;
+    SOUND_ANGLE_MIN + (1.0 - SOUND_ANGLE_MIN) * ((loud - 0.1) / 0.7).clamp(0.0, 1.0)
+}
+
+/// (v419) L'ouverture `open` suivie vers `target` pendant `dt` secondes.
+fn follow_open(open: f32, target: f32, dt: f32) -> f32 {
+    let tau = if target > open { SOUND_OPEN_RISE } else { SOUND_OPEN_FALL };
+    open + (target - open) * (1.0 - (-dt.max(0.0) / tau).exp())
+}
+
+/// (v419) La lumière d'un éclat de stroboscope de force `flash` (déjà multipliée par son
+/// intensité `power`, de 0 à `INTENSITY_MAX`) : son intensité et sa portée (blocs). « Un curseur
+/// d'intensité au stroboscope, d'intensité/distance en une intensité » (Viendax, 30 novembre,
+/// 0 h 48) : un seul curseur pour la force et la distance. Une lumière du jeu ne baisse pas avec
+/// le carré de la distance (elle s'éteint à sa portée, fenêtre de Frostbite) : sa portée suit la
+/// racine de l'intensité, comme la distance où une vraie lampe éclaire autant. 100 % : celles
+/// d'avant (5 et 14 blocs) ; 300 % : trois fois plus forte, jusqu'à 24 blocs ; 25 % : 7 blocs.
+fn strobe_light(flash: f32, power: f32) -> (f32, f32) {
+    (STROBE_INTENSITY * flash, STROBE_RANGE * power.max(0.0).sqrt())
 }
 
 /// (v387) La tache d'un rayon de laser de couleur `color` (linéaire) et de force `force`, de
@@ -1864,8 +1942,8 @@ pub struct Page {
     /// (v405) Le bouton « Tester », à gauche de « Fermer ».
     pub test: (f32, f32, f32, f32),
     /// (v401) Une lyre : la place des réglages de sa lumière, sous ce qu'elle entend
-    /// (`light_editor::Editor::lyre_panel`). (v416) Un laser : celle de son intensité
-    /// (`light_editor::Editor::laser_panel`).
+    /// (`light_editor::Editor::lyre_panel`). (v416) Un laser, (v419) un stroboscope : celle de
+    /// son intensité (`light_editor::Editor::intensity_panel`).
     pub light: Option<(f32, f32, f32, f32)>,
 }
 
@@ -1873,8 +1951,8 @@ pub struct Page {
 /// l'échelle 1) : quinze lignes, la page tient toujours dans la fenêtre ((v405) 346 sur 360).
 const LYRE_PANEL_H: f32 = 196.0;
 /// (v416) Hauteur ajoutée à la page d'un laser pour son intensité (pixels à l'échelle 1) :
-/// deux lignes (le curseur, « Réinitialiser »).
-const LASER_PANEL_H: f32 = 40.0;
+/// deux lignes (le curseur, « Réinitialiser »). (v419) Celle d'un stroboscope aussi.
+const INTENSITY_PANEL_H: f32 = 40.0;
 
 impl Page {
     /// La page d'une machine de cette sorte dans une fenêtre de taille `size`.
@@ -1882,8 +1960,7 @@ impl Page {
         let s = (size.1 / 360.0).floor().max(1.0);
         let extra = match kind {
             MachineKind::Lyre => LYRE_PANEL_H * s,
-            MachineKind::Laser => LASER_PANEL_H * s,
-            MachineKind::Strobe => 0.0,
+            MachineKind::Laser | MachineKind::Strobe => INTENSITY_PANEL_H * s,
         };
         // (Un nom de programme fait neuf lettres au plus, de 8 pixels : 72 par bouton.)
         // (v405) 150 de haut (136 avant) : ce qu'elle entend tient sur deux lignes, au-dessus des
@@ -2838,6 +2915,8 @@ mod tests {
             saturation: 0.25,
             value: 0.75,
             volumetric: false,
+            // (v419)
+            sound_angle: true,
         };
         let data = set.to_data();
         assert!(!data.is_empty() && data.len() <= minelib_world::MACHINE_DATA_MAX && !data.contains(&b'\n'));
@@ -2862,12 +2941,12 @@ mod tests {
     /// allumé.
     #[test]
     fn a_laser_has_its_intensity_and_goes_out_with_a_quiet_black_screen() {
-        assert!(LaserSettings::default().to_data().is_empty());
-        let l = LaserSettings { intensity: 2.0 };
-        assert_eq!(LaserSettings::from_data(&l.to_data()), Some(l));
-        assert_eq!(LaserSettings::from_data(br#"{"i":9}"#).unwrap().intensity, LASER_INTENSITY_MAX);
-        assert_eq!(LaserSettings::from_data(br#"{"i":-1}"#).unwrap().intensity, 0.0);
-        assert_eq!(LaserSettings::from_data(b"x"), None);
+        assert!(IntensitySettings::default().to_data().is_empty());
+        let l = IntensitySettings { intensity: 2.0 };
+        assert_eq!(IntensitySettings::from_data(&l.to_data()), Some(l));
+        assert_eq!(IntensitySettings::from_data(br#"{"i":9}"#).unwrap().intensity, INTENSITY_MAX);
+        assert_eq!(IntensitySettings::from_data(br#"{"i":-1}"#).unwrap().intensity, 0.0);
+        assert_eq!(IntensitySettings::from_data(b"x"), None);
         let mut w = world();
         let f = found(MachineKind::Laser, 1, 2, 0);
         w.set(f.pos[0], f.pos[1], f.pos[2], registry::machine_block(f.machine));
@@ -2890,10 +2969,10 @@ mod tests {
         let calm = Sound { bass: 0.2, mid: 0.15, treble: 0.1, ..loud };
         let base = run(&w, Some(loud), false, 30);
         assert!((base - 0.6 * LASER_LIGHT).abs() < 1e-5, "{base}");
-        w.set_machine_data(f.pos, &LaserSettings { intensity: 2.0 }.to_data());
+        w.set_machine_data(f.pos, &IntensitySettings { intensity: 2.0 }.to_data());
         let twice = run(&w, Some(loud), false, 30);
         assert!((twice - 2.0 * base).abs() < 1e-5, "{twice} / {base}");
-        w.set_machine_data(f.pos, &LaserSettings { intensity: 0.0 }.to_data());
+        w.set_machine_data(f.pos, &IntensitySettings { intensity: 0.0 }.to_data());
         assert_eq!(run(&w, Some(loud), false, 30), 0.0);
         w.set_machine_data(f.pos, &[]);
         assert_eq!(run(&w, Some(calm), true, 60), 0.0, "noir et calme : éteint");
@@ -3167,6 +3246,89 @@ mod tests {
         assert!(rig.show.lights.is_empty() && rig.show.beams.is_empty() && !rig.show.model.is_empty());
     }
 
+    /// (v419) « Un bouton pour activer/désactiver que l'angle du faisceau varie selon l'intensité
+    /// du son de la télé, angle maximum celui qui est réglé par le joueur » : gardé dans ses
+    /// réglages (rien par défaut) ; allumé, une lyre de 30° s'ouvre à 30° sur un son fort et se
+    /// referme au quart sur un son calme (son bord aussi), vite à l'ouverture, plus doucement à la
+    /// fermeture ; éteint, 30° toujours.
+    #[test]
+    fn the_beam_of_a_lyre_follows_the_sound_when_asked() {
+        assert!(!LyreLight::default().sound_angle);
+        let set = LyreLight { angle: 30.0, edge: 8.0, sound_angle: true, ..Default::default() };
+        assert!(String::from_utf8(set.to_data()).unwrap().contains(r#""sa":true"#));
+        assert_eq!(LyreLight::from_data(&set.to_data()), Some(set));
+        assert!(LyreLight::from_data(br#"{"a":20}"#).is_some_and(|l| !l.sound_angle), "réglages d'avant la v419");
+        // Ce que garde la page (le panneau de l'éditeur ne le connaît pas).
+        assert!(LyreLight::from_placed(&set.to_placed(), &set).sound_angle);
+        let loud = Sound { bass: 0.95, mid: 0.9, treble: 0.85, beat: 0.0, beats: 0, bpm: 120.0 };
+        let calm = Sound { bass: 0.05, mid: 0.05, treble: 0.02, ..loud };
+        assert_eq!((sound_open(&loud), sound_open(&calm)), (1.0, SOUND_ANGLE_MIN));
+        assert!(follow_open(SOUND_ANGLE_MIN, 1.0, 0.1) > 0.9, "s'ouvre vite");
+        assert!(follow_open(1.0, SOUND_ANGLE_MIN, 0.1) > 0.7, "se referme doucement");
+        let mut w = world();
+        let f = found(MachineKind::Lyre, 5, 2, 0);
+        w.set(f.pos[0], f.pos[1], f.pos[2], registry::machine_block(f.machine));
+        let cam = Vec3::new(4.5, 12.0, 0.0);
+        let day = |_: Vec3| [1.0; 3];
+        let run = |w: &World, s: Sound| {
+            let heard = move |_: &Found| Heard { playing: true, sound: Some(s), ..Default::default() };
+            let mut rig = Rig { found: vec![f], rays: true, ..Default::default() };
+            for _ in 0..90 {
+                rig.update(w, cam, 1.0 / 60.0, 5.0, &heard, &day, true);
+            }
+            let l = rig.show.lights[0];
+            (l.outer_deg, l.outer_deg - l.inner_deg)
+        };
+        w.set_machine_data(f.pos, &set.to_data());
+        let (a, e) = run(&w, loud);
+        assert!((a - 30.0).abs() < 0.1 && (e - 8.0).abs() < 0.1, "fort : {a}° (bord {e}°)");
+        let (a, e) = run(&w, calm);
+        assert!((a - 7.5).abs() < 0.1 && (e - 2.0).abs() < 0.1, "calme : {a}° (bord {e}°)");
+        w.set_machine_data(f.pos, &LyreLight { sound_angle: false, ..set }.to_data());
+        assert!((run(&w, calm).0 - 30.0).abs() < 0.1, "bouton éteint : l'angle réglé");
+    }
+
+    /// (v419) « Ajoute un curseur d'intensité au stroboscope, d'intensité/distance en une
+    /// intensité » (Viendax, 30 novembre, 0 h 48) : ses réglages sont ceux d'un laser (le même
+    /// texte court) ; à 100 %, son éclat d'avant (intensité 5, 14 blocs) ; à 200 %, deux fois
+    /// plus fort et √2 fois plus loin, l'éclat de sa lampe aussi ; à 300 %, 24 blocs ; à 0 % :
+    /// ni lumière ni éclat, sa lampe éteinte.
+    #[test]
+    fn a_strobe_has_one_intensity_for_its_flashes_and_their_reach() {
+        let mut w = world();
+        let f = found(MachineKind::Strobe, 5, 1, 0); // « Fixe » : toujours allumé
+        w.set(f.pos[0], f.pos[1], f.pos[2], registry::machine_block(f.machine));
+        let day = |_: Vec3| [1.0; 3];
+        let cam = Vec3::new(4.5, 12.0, 0.0);
+        let playing = |_: &Found| Heard { playing: true, ..Default::default() };
+        let flash = |w: &World| {
+            let mut rig = Rig { found: vec![f], ..Default::default() };
+            rig.update(w, cam, 1.0 / 60.0, 10.0, &playing, &day, true);
+            let light = rig.show.lights.first().map(|l| (l.intensity, l.range));
+            let glow = rig.show.beams.first().map_or(0.0, |b| b.force_a);
+            (light, glow)
+        };
+        let (Some((i1, r1)), g1) = flash(&w) else {
+            panic!("un stroboscope fixe éclaire");
+        };
+        assert!((r1 - STROBE_RANGE).abs() < 1e-5 && i1 > 0.0 && i1 <= STROBE_INTENSITY, "{i1} {r1}");
+        w.set_machine_data(f.pos, &IntensitySettings { intensity: 2.0 }.to_data());
+        let (Some((i2, r2)), g2) = flash(&w) else {
+            panic!("à 200 % aussi");
+        };
+        assert!((i2 - 2.0 * i1).abs() < 1e-4 && (r2 - STROBE_RANGE * 2f32.sqrt()).abs() < 1e-4, "{i2} {r2}");
+        assert!((g2 - 2.0 * g1).abs() < 1e-4, "l'éclat de sa lampe : {g2} / {g1}");
+        w.set_machine_data(f.pos, &IntensitySettings { intensity: INTENSITY_MAX }.to_data());
+        let (Some((_, r3)), _) = flash(&w) else {
+            panic!("à 300 % aussi");
+        };
+        assert!((r3 - 24.25).abs() < 0.01, "{r3}");
+        w.set_machine_data(f.pos, &IntensitySettings { intensity: 0.0 }.to_data());
+        assert_eq!(flash(&w), (None, 0.0), "0 % : éteint");
+        let lamp = strobe_parts([1.0; 3], 0.0);
+        assert!(!lamp[1].3 && !lamp[2].3, "sa lampe éteinte");
+    }
+
     /// Le jeu retrouve les machines des chunks chargés (chacun tient la liste des siennes),
     /// de la plus proche à la plus lointaine. « Les machines peuvent aussi se poser contre le
     /// mur et être allongées et collées contre la poutre de scène, peu importe le sens » : son
@@ -3287,9 +3449,9 @@ mod tests {
             rects.push(p.close);
             rects.push(p.test);
             // (v401) Une lyre : la place des réglages de sa lumière, sur sa page, sous ce
-            // qu'elle entend, au-dessus de « Fermer », d'au moins douze lignes. (v416) Un laser :
-            // celle de son intensité, deux lignes. Pas le stroboscope.
-            assert_eq!(p.light.is_some(), kind != MachineKind::Strobe);
+            // qu'elle entend, au-dessus de « Fermer », d'au moins douze lignes. (v416) Un laser,
+            // (v419) un stroboscope : celle de son intensité, deux lignes.
+            assert!(p.light.is_some());
             if let Some(r) = p.light {
                 let rows = if kind == MachineKind::Lyre { 12.0 } else { 2.0 };
                 assert!(r.1 >= p.panel.1 + 116.0 * p.s && r.3 >= rows * 12.0 * p.s, "{size:?} : {r:?}");
