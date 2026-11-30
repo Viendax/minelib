@@ -33,6 +33,8 @@ mod planar;
 mod rain;
 pub mod rt;
 mod screen;
+#[cfg(windows)]
+mod screen_copy;
 pub mod sky;
 mod taa;
 pub mod textures;

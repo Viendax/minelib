@@ -56,6 +56,16 @@ pub struct Screen {
     sampler: wgpu::Sampler,
     /// Image de chaque écran (par numéro) : texture, groupe de liaison et version.
     textures: std::collections::HashMap<u32, (wgpu::Texture, wgpu::BindGroup, u64)>,
+    /// (v438) Sous DirectX 12 : l'image de chaque écran envoyée par la file de copie de la
+    /// carte (`screen_copy`), à la place de `textures`.
+    #[cfg(windows)]
+    fast: std::collections::HashMap<u32, crate::screen_copy::AsyncUpload>,
+    /// (v438) La file de copie de la carte, partagée par les écrans (créée à la première image).
+    #[cfg(windows)]
+    copy_queue: Option<crate::screen_copy::CopyQueue>,
+    /// (v438) La file de copie a échoué une fois : `write_texture` pour toute la partie.
+    #[cfg(windows)]
+    fast_off: bool,
     /// Écrans posés : numéro et emplacement.
     anchors: Vec<(u32, ScreenAnchor)>,
     /// Écrans dont les sommets ont été envoyés (`None` : rien d'envoyé).
@@ -192,6 +202,12 @@ impl Screen {
             bgl,
             sampler,
             textures: std::collections::HashMap::new(),
+            #[cfg(windows)]
+            fast: std::collections::HashMap::new(),
+            #[cfg(windows)]
+            copy_queue: None,
+            #[cfg(windows)]
+            fast_off: false,
             anchors: Vec::new(),
             uploaded: None,
         }
@@ -206,6 +222,8 @@ impl Screen {
                 .extend_from_slice(&anchors[..anchors.len().min(MAX_SCREENS)]);
             let ids: std::collections::HashSet<u32> = self.anchors.iter().map(|a| a.0).collect();
             self.textures.retain(|id, _| ids.contains(id));
+            #[cfg(windows)]
+            self.fast.retain(|id, _| ids.contains(id));
         }
     }
 
@@ -223,11 +241,16 @@ impl Screen {
         pixels: &[u8],
     ) {
         if self.textures.get(&id).is_some_and(|t| t.2 == version)
+            || self.sent_fast(id) == Some(version)
             || width == 0
             || height == 0
             || pixels.len() < (width * height * 4) as usize
             || !self.anchors.iter().any(|a| a.0 == id)
         {
+            return;
+        }
+        #[cfg(windows)]
+        if self.send_fast(device, id, version, width, height, pixels) {
             return;
         }
         let size = wgpu::Extent3d {
@@ -287,8 +310,74 @@ impl Screen {
         crate::perf::count("écrans : Ko envoyés", u64::from(width * height * 4 / 1024));
     }
 
+    /// (v438) Dernière version envoyée par la file de copie pour l'écran `id`.
+    fn sent_fast(&self, id: u32) -> Option<u64> {
+        #[cfg(windows)]
+        {
+            self.fast.get(&id).and_then(|f| f.sent)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = id;
+            None
+        }
+    }
+
+    /// (v438) L'image par la file de copie (`screen_copy`) : vrai si elle est prise en charge
+    /// (envoyée, ou à reprendre à l'image suivante du jeu parce qu'une copie est en cours).
+    #[cfg(windows)]
+    fn send_fast(&mut self, device: &wgpu::Device, id: u32, version: u64, width: u32, height: u32, pixels: &[u8]) -> bool {
+        if self.fast_off {
+            return false;
+        }
+        if self.fast.get(&id).is_some_and(|f| f.width != width || f.height != height) {
+            self.fast.remove(&id);
+        }
+        if self.copy_queue.is_none() {
+            self.copy_queue = crate::screen_copy::CopyQueue::new(device);
+            if self.copy_queue.is_none() {
+                self.fast_off = true;
+                return false;
+            }
+        }
+        if !self.fast.contains_key(&id) {
+            let Some(cq) = self.copy_queue.as_ref() else {
+                return false;
+            };
+            match crate::screen_copy::AsyncUpload::new(cq, device, width, height, &self.bgl, &self.sampler) {
+                Some(f) => {
+                    log::info!("écrans : images de la vidéo par la file de copie de la carte ({width}×{height})");
+                    self.fast.insert(id, f);
+                }
+                None => {
+                    // Tous les écrans comme avant (aucun ne garde une image de la file de copie).
+                    self.fast_off = true;
+                    self.fast.clear();
+                    return false;
+                }
+            }
+        }
+        let Some(f) = self.fast.get_mut(&id) else {
+            return false;
+        };
+        if f.send(version, &pixels[..(width * height * 4) as usize]) {
+            crate::perf::count("écrans : images envoyées", 1);
+            crate::perf::count("écrans : Ko envoyés", u64::from(width * height * 4 / 1024));
+        } else {
+            crate::perf::count("écrans : images en attente d'une copie", 1);
+        }
+        // Montrée par la file de copie : l'ancienne texture ne sert plus.
+        self.textures.remove(&id);
+        true
+    }
+
     /// Image suivante : renvoie les sommets si des écrans ont été posés ou retirés.
     pub fn update(&mut self, queue: &wgpu::Queue) {
+        // (v438) Les copies finies : leur image est montrée à partir de celle-ci.
+        #[cfg(windows)]
+        for f in self.fast.values_mut() {
+            f.poll();
+        }
         if self.uploaded.as_deref() == Some(&self.anchors[..]) {
             return;
         }
@@ -333,7 +422,11 @@ impl Screen {
         pass.set_pipeline(if taa { &self.taa } else { &self.plain });
         pass.set_vertex_buffer(0, self.vbuf.slice(..));
         for (k, (id, _)) in self.anchors.iter().enumerate() {
-            if let Some((_, group, _)) = self.textures.get(id) {
+            #[cfg(windows)]
+            let fast = self.fast.get(id).and_then(|f| f.group());
+            #[cfg(not(windows))]
+            let fast: Option<&wgpu::BindGroup> = None;
+            if let Some(group) = fast.or_else(|| self.textures.get(id).map(|t| &t.1)) {
                 pass.set_bind_group(1, group, &[]);
                 let first = 6 * k as u32;
                 pass.draw(first..first + 6, 0..1);
