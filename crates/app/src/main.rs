@@ -84,6 +84,7 @@ mod audio;
 mod bot_skin;
 mod bots;
 mod bucket;
+mod casque;
 mod buildnet;
 mod chat;
 mod cmdhelp;
@@ -291,6 +292,70 @@ enum Open {
     Replacing { world: String, code: Option<u32> },
     /// Le monde endormi `world` réveillé, sous son nom `title`.
     Wake { title: String, world: String },
+}
+
+/// (v445) Un monde qu'on rejoint ou qu'on réveille, avant que sa partie n'existe : « quand
+/// je lance un monde j'ai un message puis le chargement du monde ; je dois voir
+/// instantanément le chargement du monde et les étapes chargées s'il y en a, peu importe
+/// comment je rejoins un monde quand je le peux » (Viendax, 5 décembre). L'écran de
+/// chargement est montré dès le clic (avant : la liste restait, avec « Réveil de … » en
+/// rouge, 2 à 3 s), avec ces étapes ; elles restent affichées pendant le chargement du
+/// monde lui-même (`world_loading_screen`). Échap : on n'y va plus (`Game::cancel_joining`).
+struct Joining {
+    /// Le nom du monde, montré au-dessus du titre (vide : pas connu).
+    name: String,
+    /// Les étapes, dans l'ordre : (nom, où elle en est). La dernière est en cours tant que
+    /// la partie n'existe pas.
+    steps: Vec<(&'static str, String)>,
+    /// Le clic (`Game::time`), et la partie ouverte (depuis le clic, en s).
+    since: f32,
+    opened: Option<f32>,
+}
+
+/// (v445) Où en est une étape de `Joining`.
+const STEP_RUNNING: &str = "en cours…";
+const STEP_DONE: &str = "fait";
+
+impl Joining {
+    fn new(name: &str, step: &'static str, time: f32) -> Self {
+        Self {
+            name: name.to_string(),
+            steps: vec![(step, STEP_RUNNING.to_string())],
+            since: time,
+            opened: None,
+        }
+    }
+
+    /// L'étape `step` en est à `state` ; une nouvelle étape finit celles d'avant.
+    fn step(&mut self, step: &'static str, state: impl Into<String>) {
+        let state = state.into();
+        if let Some(at) = self.steps.iter().position(|(n, _)| *n == step) {
+            self.steps[at].1 = state;
+            return;
+        }
+        for (_, st) in &mut self.steps {
+            *st = STEP_DONE.to_string();
+        }
+        self.steps.push((step, state));
+    }
+
+    /// La partie est ouverte : toutes les étapes d'avant sont faites.
+    fn finish(&mut self, time: f32) {
+        for (_, st) in &mut self.steps {
+            *st = STEP_DONE.to_string();
+        }
+        self.opened.get_or_insert(time - self.since);
+    }
+
+    /// La ligne des étapes, chaque morceau passé par `tr` : « Réveil du monde : fait ·
+    /// Téléchargement de la carte : 45 % ».
+    fn line(&self, tr: impl Fn(&str) -> String) -> String {
+        self.steps
+            .iter()
+            .map(|(n, st)| tr(&format!("{n} : {st}")))
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
 }
 
 /// (v370) Paramètres avancés : le contenu du jeu et le contrôle parental (voir `parental`).
@@ -509,6 +574,10 @@ struct Game {
     /// (v215) Relevé des sorties et micros en arrière-plan, et quand il a été demandé.
     sound_scan: DeviceScan,
     sound_scan_at: f32,
+    /// (v445) Reprise du casque Bluetooth en cours (`casque`), et ce qu'elle a donné (montré
+    /// sous le réglage, Paramètres → Son).
+    bt_job: Option<std::sync::mpsc::Receiver<casque::Reclaim>>,
+    bt_note: Option<String>,
     /// (v215) Fréquence de l'écran où est la fenêtre (Hz), relue toutes les 3 s.
     refresh_hz: Option<f32>,
     /// (v215) Paramètres graphiques → Lumières hors d'une partie : les réglages relus de
@@ -542,7 +611,6 @@ struct Game {
     time: f32,
     frame_times: VecDeque<f32>,
     last_stats: FrameStats,
-    title_timer: f32,
     exit_after: Option<f32>,
     /// Images dessinées depuis le lancement (la fenêtre apparaît après les premières).
     frames_drawn: u32,
@@ -594,6 +662,10 @@ struct Game {
     auto_join: Option<String>,
     auto_join_asked: f32,
     pending_open: Option<(PathBuf, u32)>,
+    /// (v445) Le monde qu'on rejoint, avant que sa partie n'existe (`Joining`) ; et un
+    /// monde qu'on a renoncé à rejoindre (Échap) : s'il s'ouvre quand même, on en repart.
+    joining: Option<Joining>,
+    join_cancelled: bool,
     /// (v309) La partie doit repartir d'une origine plus proche du joueur (`Session::
     /// wants_rebase`) : faite en fin d'image (`rebase_world`).
     rebase: bool,
@@ -830,6 +902,8 @@ impl Game {
             sound_devices: (Vec::new(), Vec::new()),
             sound_scan: DeviceScan::started(),
             sound_scan_at: 0.0,
+            bt_job: None,
+            bt_note: None,
             refresh_hz: None,
             menu_lights: None,
             menu_light_editor: light_editor::Editor::default(),
@@ -857,7 +931,6 @@ impl Game {
             time: 0.0,
             frame_times: VecDeque::new(),
             last_stats: FrameStats::default(),
-            title_timer: 0.0,
             exit_after: env_parse("MINELIB_EXIT_AFTER"),
             shot_at: env_parse("MINELIB_SHOT_AT"),
             last_shot: None,
@@ -887,6 +960,8 @@ impl Game {
                 .filter(|s| !s.trim().is_empty()),
             auto_join_asked: -10.0,
             pending_open: None,
+            joining: None,
+            join_cancelled: false,
             rebase: false,
             next_origin: None,
             clear_meshes: false,
@@ -1144,6 +1219,7 @@ impl Game {
 
     fn play(&mut self, dir: PathBuf) {
         self.world_key = None;
+        self.joining = None;
         self.play_with(dir, true);
     }
 
@@ -1203,8 +1279,17 @@ impl Game {
                 }
                 self.session = Some(s);
                 self.screen = Screen::Playing;
+                // (v445) Le monde qu'on rejoignait : sa partie existe, son chargement suit.
+                if let Some(j) = &mut self.joining {
+                    j.finish(self.time);
+                    log::info!(
+                        "rejoindre « {} » : partie ouverte {:.1} s après le clic",
+                        j.name,
+                        self.time - j.since
+                    );
+                }
             }
-            Err(e) => self.notify(format!("Impossible d'ouvrir le monde : {e:#}")),
+            Err(e) => self.join_failed(format!("Impossible d'ouvrir le monde : {e:#}")),
         }
     }
 
@@ -1341,6 +1426,8 @@ impl Game {
                     .into_iter()
                     .partition(|i| i.open && i.room == room);
                 self.accounts.world_invites = keep;
+                // (v445) Le nom du monde, pour l'écran de chargement (`Joining`).
+                let name = done.first().map_or_else(String::new, |i| i.name.clone());
                 for inv in done {
                     self.accounts.room(Cmd::InviteReply {
                         from: inv.from,
@@ -1351,6 +1438,9 @@ impl Game {
                 if self.session.is_some() {
                     self.leave_world();
                 }
+                // (v445) L'écran de chargement tout de suite (`Joining`), sous le nom du monde
+                // de l'invitation s'il y en a une.
+                self.start_joining(&name, "Connexion au monde");
                 self.accounts.room(Cmd::Join(room));
                 self.friends_note = Some(("Connexion au monde…".into(), self.time));
             }
@@ -1400,6 +1490,7 @@ impl Game {
     /// Enregistre et ferme le monde en cours.
     fn leave_world(&mut self) {
         self.current_room = None;
+        self.joining = None;
         if let Some(mut s) = self.session.take() {
             // Partie en ligne : on la quitte ; un invité n'enregistre pas la carte de l'hôte.
             // Partie FPS en ligne : la carte ne change pas (sa signature non plus).
@@ -1916,11 +2007,12 @@ impl Game {
                             let _ = std::fs::remove_dir_all(&h.dir);
                         }
                     }
-                    self.notify(m.clone());
+                    self.join_failed(m.clone());
                 }
                 // (v326) Ce nouveau monde ne s'ouvre qu'en supprimant le plus ancien endormi :
                 // on n'y reste pas, la copie attend la confirmation du joueur.
                 Event::WorldLimit { world, name, totp } => {
+                    self.joining = None;
                     if let Some(h) = self.hosting.take() {
                         if self.session.as_ref().is_some_and(|s| s.dir == h.dir) {
                             self.session = None;
@@ -1946,6 +2038,17 @@ impl Game {
                         self.screen = Screen::WorldLimit;
                     }
                 }
+                // (v445) Un réveil abandonné (Échap sur l'écran de chargement) a ouvert le monde
+                // quand même : on en repart.
+                Event::Hosted(room)
+                    if self.join_cancelled && self.searching.is_none() && self.session.is_none() =>
+                {
+                    log::info!("partie {room} ouverte après l'abandon du joueur : on en repart");
+                    self.join_cancelled = false;
+                    self.hosting = None;
+                    self.world_key = None;
+                    self.accounts.room(Cmd::Leave);
+                }
                 Event::Hosted(room) => {
                     self.current_room = Some(*room);
                     // (v326) Le monde supprimé pour faire place : sa copie sur ce PC aussi.
@@ -1969,10 +2072,9 @@ impl Game {
                             self.current_room = None;
                             self.world_key = None;
                             self.accounts.room(Cmd::Leave);
-                            self.notify(
+                            self.join_failed(
                                 "Le serveur ne connaît pas la graine de ce monde : son créateur \
-                                 doit le réveiller."
-                                    .to_string(),
+                                 doit le réveiller.",
                             );
                         }
                     }
@@ -2017,6 +2119,13 @@ impl Game {
                         );
                     }
                 }
+                // (v445) Un monde qu'on a renoncé à rejoindre (Échap sur l'écran de chargement)
+                // s'ouvre quand même : on en repart (même si l'on joue entre-temps ailleurs).
+                Event::Joined { room, .. } if self.join_cancelled && self.searching.is_none() => {
+                    log::info!("partie {room} rejointe après l'abandon du joueur : on en repart");
+                    self.join_cancelled = false;
+                    self.accounts.room(Cmd::Leave);
+                }
                 Event::Joined {
                     map,
                     host,
@@ -2036,6 +2145,7 @@ impl Game {
                         Some(dir) => self.join_build(dir, host.clone()),
                         None => {
                             // Monde pas encore sur ce PC : on le télécharge d'abord.
+                            self.join_step("Téléchargement de la carte", STEP_RUNNING);
                             self.fps_status = Some(format!("Téléchargement de « {map} »…"));
                             self.pending_build = Some((*map_sig, map.clone(), host.clone()));
                             self.accounts.room(Cmd::DownloadMap(*map_sig));
@@ -2047,6 +2157,8 @@ impl Game {
                     if self.session.is_some() {
                         self.leave_world();
                     }
+                    // (v445) La partie FPS prend la place d'un monde qu'on rejoignait.
+                    self.joining = None;
                     self.garant = None;
                     let dir = self.local_map(map_sig);
                     self.searching = Some((*map_sig, map.clone(), dir.clone()));
@@ -2138,6 +2250,9 @@ impl Game {
                     if self.session.is_none() {
                         let what = if *up { "Envoi" } else { "Téléchargement" };
                         self.fps_status = Some(format!("{what} de la carte : {:.0} %", f * 100.0));
+                        if !*up && self.pending_build.is_some() {
+                            self.join_step("Téléchargement de la carte", format!("{:.0} %", f * 100.0));
+                        }
                     }
                 }
                 Event::MapUploaded(sig) => {
@@ -2254,7 +2369,7 @@ impl Game {
                         self.accounts.room(Cmd::Leave);
                     }
                     self.fps_status = Some(format!("Carte : {m}"));
-                    self.notify(format!("Carte : {m}"));
+                    self.join_failed(format!("Carte : {m}"));
                 }
                 Event::Reported(p) => {
                     if let Some(s) = &mut self.session {
@@ -2479,6 +2594,10 @@ impl Game {
                     if online {
                         self.leave_world();
                         self.notify("L'hôte a fermé la partie.".to_string());
+                    } else if self.session.is_none() && self.pending_build.take().is_some() {
+                        // (v445) Fermé pendant qu'on téléchargeait sa carte.
+                        self.current_room = None;
+                        self.join_failed("Le monde s'est fermé avant que tu y entres.");
                     }
                 }
                 // Monde en pause : son relais n'entend plus assez de gardiens (rien n'y change,
@@ -2566,6 +2685,11 @@ impl Game {
                 Event::Error(m) => {
                     if self.searching.take().is_some() || self.screen == Screen::FpsHome {
                         self.fps_status = Some(m.clone());
+                    }
+                    // (v445) Le monde qu'on rejoignait ne s'ouvre pas : l'écran de chargement
+                    // s'en va, et on dit pourquoi.
+                    if self.session.is_none() && self.joining.is_some() {
+                        self.join_failed(m.clone());
                     }
                     // (v271) Réponse à un ami demandé (« Joueur « 1side » inconnu. Voulais-tu
                     // dire « lside »… ») : dans le panneau des amis, avec un bouton pour le
@@ -3598,8 +3722,74 @@ impl Game {
         self.host_online(dir, true, name, Open::New);
     }
 
+    /// (v445) L'écran de chargement du monde `name`, tout de suite (`Joining`) : sa première
+    /// étape, `step`, est en cours.
+    fn start_joining(&mut self, name: &str, step: &'static str) {
+        self.join_cancelled = false;
+        log::info!("rejoindre « {name} » : écran de chargement tout de suite ({step})");
+        self.joining = Some(Joining::new(name, step, self.time));
+    }
+
+    /// (v445) Une étape du monde qu'on rejoint (rien si on n'en rejoint pas).
+    fn join_step(&mut self, step: &'static str, state: impl Into<String>) {
+        if let Some(j) = &mut self.joining {
+            j.step(step, state);
+        }
+    }
+
+    /// (v445) Le monde qu'on rejoignait ne s'ouvre pas : retour à l'écran d'avant (la liste),
+    /// avec `why` en haut de l'écran.
+    fn join_failed(&mut self, why: impl Into<String>) {
+        let why = why.into();
+        if self.session.is_none() {
+            if let Some(j) = self.joining.take() {
+                log::info!(
+                    "rejoindre « {} » : pas ouvert, {:.1} s après le clic ({why})",
+                    j.name,
+                    self.time - j.since
+                );
+            }
+        }
+        self.notify(why);
+    }
+
+    /// (v445) Échap sur l'écran de chargement d'avant la partie : on n'y va plus. Ce qui était
+    /// demandé au relais est abandonné ; si le monde s'ouvre quand même, on en repart
+    /// (`join_cancelled`, vu à `Event::Joined` et `Event::Hosted`).
+    fn cancel_joining(&mut self) {
+        let Some(j) = self.joining.take() else {
+            return;
+        };
+        log::info!(
+            "rejoindre « {} » : abandonné par le joueur, {:.1} s après le clic",
+            j.name,
+            self.time - j.since
+        );
+        self.join_cancelled = true;
+        self.accounts.cancel_world_join();
+        // Déjà entré dans la partie, sa carte en téléchargement : on en repart.
+        if self.pending_build.take().is_some() {
+            self.join_cancelled = false;
+            self.current_room = None;
+            self.accounts.room(minelib_net::client::Cmd::Leave);
+        }
+    }
+
+    /// (v445) L'écran de chargement d'un monde qu'on rejoint, avant que sa partie n'existe :
+    /// à la place du menu d'où on l'a rejoint. Échap : on n'y va plus.
+    fn joining_screen(&mut self, input: &Input, size: (u32, u32)) {
+        if let Some(j) = &self.joining {
+            world_loading_screen(&mut self.ui, input, size, None, Some(j), self.time);
+        }
+        if input.pressed(KeyCode::Escape) {
+            self.cancel_joining();
+        }
+    }
+
     /// (v325) Réveille le monde endormi `e` (son entrée dans la liste), joué dans sa copie :
     /// celle que ce PC en garde, sinon (endormi avant la v325) là où il se jouait alors.
+    /// (v445) Le réveil demandé, l'écran de chargement est montré tout de suite (`Joining`),
+    /// à la place de « Réveil de … » en haut de la liste.
     fn wake_world(&mut self, e: &minelib_net::proto::ServerEntry) {
         if self.accounts.link.is_none() {
             self.notify("Connecte-toi d'abord à ton compte.".to_string());
@@ -3611,14 +3801,17 @@ impl Game {
         // (v432) Le relais de ce monde ne répond pas : le nôtre le rouvre depuis sa copie au
         // dépôt (tout joueur qui a le droit d'y entrer).
         if self.accounts.relay_off(e) {
-            self.notify(format!("Réveil de « {} » depuis sa copie au dépôt…", e.name));
+            self.start_joining(&e.name, "Réveil depuis sa copie au dépôt");
             self.accounts.wake_stored(e.relay_key, &e.world, &e.name);
             return;
         }
         if e.elsewhere() {
             // (v427) On passe sur son relais, qui le réveille depuis la copie qu'il en garde.
-            self.notify(format!("Réveil de « {} » sur son relais…", e.name));
-            self.accounts.wake_elsewhere(e);
+            if self.accounts.wake_elsewhere(e) {
+                self.start_joining(&e.name, "Réveil sur son relais");
+            } else if let Some(m) = self.accounts.error_text() {
+                self.notify(m);
+            }
             return;
         }
         // (v432) Le relais garde aussi ses mondes au dépôt : il les rouvre depuis sa copie,
@@ -3626,7 +3819,7 @@ impl Game {
         // récente (jouée ailleurs pendant son absence). Sa copie à lui ne sert plus qu'à
         // défaut : un second clic, quand le relais n'en a pas.
         if self.accounts.relay_stores_worlds() && !self.accounts.stored_failed(&e.world) {
-            self.notify(format!("Réveil de « {} »…", e.name));
+            self.start_joining(&e.name, "Réveil du monde");
             self.accounts.wake_stored([0; 32], &e.world, &e.name);
             return;
         }
@@ -3647,7 +3840,7 @@ impl Game {
                 self.wake_confirm = Some((e.world.clone(), self.time));
             }
             log::info!("réveil du monde {} depuis la copie du relais", e.world);
-            self.notify(format!("Réveil de « {} »…", e.name));
+            self.start_joining(&e.name, "Réveil du monde");
             self.accounts
                 .room(minelib_net::client::Cmd::WakeKept(e.world.clone()));
             return;
@@ -3712,6 +3905,10 @@ impl Game {
                 world: e.world.clone(),
             },
         );
+        // (v445) Une copie sans clé de terrain : la partie attend le réveil (`Event::Hosted`).
+        if self.session.is_none() && self.hosting.as_ref().is_some_and(|h| h.deferred) {
+            self.start_joining(&e.name, "Réveil du monde");
+        }
     }
 
     /// (v325) Propriétaire d'un monde en ligne qui s'en va : sa copie (`dir`) en garde le
@@ -3845,6 +4042,7 @@ impl Game {
     /// Monde de construction rejoint.
     fn join_build(&mut self, dir: PathBuf, host: String) {
         let Some(link) = self.accounts.link.clone() else {
+            self.join_failed("Connecte-toi d'abord à ton compte.");
             return;
         };
         // Jamais dans un monde solo de ce PC (même identique) : le serveur a sa copie à
@@ -3861,6 +4059,7 @@ impl Game {
                 Ok(d) => d,
                 Err(e) => {
                     log::warn!("copie du monde du serveur : {e:#}");
+                    self.join_failed(format!("Copie du monde impossible : {e:#}"));
                     return;
                 }
             }
@@ -3926,9 +4125,15 @@ impl Game {
                 && self.garant_worker.is_none(),
         );
         self.accounts.poll();
-        // (v432) Un monde qui se lit chez les gardiens du dépôt : où on en est.
+        // (v432) Un monde qui se lit chez les gardiens du dépôt : où on en est. (v445) Sur
+        // l'écran de chargement, s'il est montré.
         if let Some(n) = self.accounts.take_fetch_note() {
-            self.notify(n);
+            match self.accounts.fetch_progress() {
+                Some((done, total)) if self.joining.is_some() => {
+                    self.join_step("Copie lue chez les gardiens du dépôt", format!("{done}/{total}"));
+                }
+                _ => self.notify(n),
+            }
         }
         if self.accounts.take_link_moved() {
             self.garant_announced = None;
@@ -4062,9 +4267,15 @@ impl Game {
                 if let Some(e) = self.accounts.servers.get(i).cloned().filter(|e| e.asleep) {
                     self.wake_world(&e);
                 } else if let Some(e) = self.accounts.servers.get(i).cloned() {
+                    // (v445) L'écran de chargement tout de suite (`Joining`).
                     if e.elsewhere() {
-                        self.accounts.join_elsewhere(&e);
+                        if self.accounts.join_elsewhere(&e) {
+                            self.start_joining(&e.name, "Connexion à son relais");
+                        } else if let Some(m) = self.accounts.error_text() {
+                            self.notify(m);
+                        }
                     } else {
+                        self.start_joining(&e.name, "Connexion au monde");
                         self.accounts.room(minelib_net::client::Cmd::Join(e.id));
                     }
                 }
@@ -5641,6 +5852,30 @@ impl Game {
     /// par défaut » d'abord, puis ceux du système). Sous la sortie, le volume du jeu ; sous
     /// le micro, son volume. En dessous, le volume des écrans vidéo et, à sa droite, celui
     /// du tchat vocal entrant.
+    /// (v445) Le casque Bluetooth repris (`casque`) : liaison coupée puis refaite, sur un fil à
+    /// part. Rien si une reprise est déjà en cours.
+    fn bt_reclaim(&mut self) {
+        if self.bt_job.is_none() {
+            self.bt_note = Some("Reprise du casque en cours…".to_string());
+            self.bt_job = Some(casque::reclaim(self.options.audio_out.clone()));
+        }
+    }
+
+    /// (v445) Ce qu'a donné la reprise du casque, quand elle a fini.
+    fn bt_poll(&mut self) {
+        let Some(rx) = &self.bt_job else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(r) => {
+                self.bt_note = Some(r.note());
+                self.bt_job = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.bt_job = None,
+        }
+    }
+
     fn sound_screen(&mut self, input: &Input, size: (u32, u32), over_game: bool) {
         // (v215) Listes tenues à jour en arrière-plan (un casque branché apparaît), sans
         // jamais faire attendre l'écran.
@@ -5773,6 +6008,19 @@ impl Game {
         let wv = self.options.volume_weather;
         let label = format!("Volume de la météo : {} %", (wv * 100.0).round());
         let weather_vol = c.slider(23, &mut self.slider_drag, &label, wv, col[0], y3, 200.0);
+        // (v445) À droite : le casque Bluetooth relié à deux appareils (`casque`).
+        let bt_label = format!(
+            "Casque Bluetooth prioritaire : {}",
+            if self.options.bt_first { "oui" } else { "non" }
+        );
+        let bt_click = c.button(&bt_label, col[1], y3, 200.0, cfg!(windows));
+        let bt_text = self.bt_note.clone().unwrap_or_else(|| {
+            "Oui : au lancement, le son du PC passe avant celui de l'autre appareil.".to_string()
+        });
+        let small = (s / 2.0).floor().max(1.0);
+        let bt_text = crate::menu::fit(&bt_text, list_w, small);
+        let tw = Ui::text_width(&bt_text, small);
+        c.ui.text(col[1] - tw / 2.0, y3 + 21.0 * s, small, GREY, bt_text);
         // (v179) En dessous : couper le son des écrans quand on ouvre le menu du jeu.
         let y3 = y3 + 30.0 * s;
         let mute_label = format!(
@@ -5814,6 +6062,15 @@ impl Game {
         if bg_click {
             self.options.mute_background = !self.options.mute_background;
             crate::audio::set_mute_background(self.options.mute_background);
+        }
+        // (v445) Mis à oui : le casque est repris tout de suite (puis à chaque lancement).
+        if bt_click {
+            self.options.bt_first = !self.options.bt_first;
+            if self.options.bt_first {
+                self.bt_reclaim();
+            } else if self.bt_job.is_none() {
+                self.bt_note = None;
+            }
         }
         if let Some(name) = chosen[0].take() {
             crate::audio::set_output(&name);
@@ -6697,11 +6954,12 @@ impl GameLoop for Game {
                     .servers
                     .iter()
                     .find(|e| e.name.contains(want.as_str()))
-                    .map(|e| e.id);
+                    .map(|e| (e.id, e.name.clone()));
                 match found {
-                    Some(room) => {
+                    Some((room, name)) => {
                         self.auto_join = None;
                         log::info!("essai : serveur « {want} » rejoint");
+                        self.start_joining(&name, "Connexion au monde");
                         self.accounts.room(minelib_net::client::Cmd::Join(room));
                     }
                     None if self.time - self.auto_join_asked > 2.0 => {
@@ -6876,6 +7134,7 @@ impl GameLoop for Game {
         self.poll_accounts();
         self.doze_upkeep();
         self.handle_game_events();
+        self.bt_poll();
         self.skin_upkeep();
         self.maps_upkeep();
         self.updater.poll(!self.played);
@@ -7054,8 +7313,28 @@ impl GameLoop for Game {
                     s.light_editor_ui(&mut self.ui, sizef, input, renderer.dyn_stats());
                 }
             }
+            // (v445) Le monde qu'on rejoignait est chargé : ses étapes d'avant la partie
+            // (`Joining`) ont fini d'être montrées.
+            if loading.is_none() {
+                if let Some(j) = self.joining.take() {
+                    log::info!(
+                        "rejoindre « {} » : dans le monde {:.1} s après le clic (partie ouverte \
+                         à {:.1} s)",
+                        j.name,
+                        self.time - j.since,
+                        j.opened.unwrap_or(0.0)
+                    );
+                }
+            }
             if let Some(view) = loading {
-                world_loading_screen(&mut self.ui, input, size, &view);
+                world_loading_screen(
+                    &mut self.ui,
+                    input,
+                    size,
+                    Some(&view),
+                    self.joining.as_ref(),
+                    self.time,
+                );
             }
             // (v311) `/deleteworld` vient d'être tapé : l'écran de confirmation.
             if self
@@ -7099,17 +7378,20 @@ impl GameLoop for Game {
             } else {
                 renderer.render_ui(&self.ui);
             }
-            if let Some(s) = &self.session {
-                self.title_timer += dt;
-                if self.title_timer >= 0.5 {
-                    self.title_timer = 0.0;
-                    let fps = debug::frame_summary(&self.frame_times).fps;
-                    window.set_title(&format!("Minelib - {} - {fps:.0} FPS", s.meta.name));
-                }
-            }
+            // (v445) « Quand on passe la souris sur le lanceur ou le jeu dans la barre des
+            // tâches, écrit uniquement… » (Viendax, 5 décembre ; choix : « Minelib » pour le jeu) :
+            // le titre de la fenêtre reste « Minelib », sans le monde ni les FPS (ils sont dans le
+            // relevé F3 et le journal).
         } else {
             self.poll_accounts();
+            // (v445) Un monde qu'on rejoint, avant que sa partie n'existe : son écran de
+            // chargement, à la place du menu d'où on l'a rejoint.
+            let joining = self.session.is_none() && self.joining.is_some();
+            if joining {
+                self.joining_screen(input, size);
+            }
             match self.screen {
+                _ if joining => {}
                 Screen::Title => self.title_screen(input, size),
                 Screen::Solo => self.solo_screen(input, size),
                 Screen::NewWorld => self.new_world_screen(input, size),
@@ -7134,7 +7416,6 @@ impl GameLoop for Game {
             }
             self.draw_message(size, dt);
             renderer.render_ui(&self.ui);
-            window.set_title("Minelib");
         }
         // Conversion après avoir affiché au moins une image de l'écran d'attente.
         if self.screen == Screen::Loading {
@@ -7183,6 +7464,11 @@ impl GameLoop for Game {
 
     fn on_shown(&mut self) {
         let shown = boot_s();
+        // (v445) Casque Bluetooth prioritaire : repris au lancement (`casque`).
+        if self.options.bt_first {
+            log::info!("casque Bluetooth prioritaire : reprise au lancement");
+            self.bt_reclaim();
+        }
         // (v426) La connexion au compte a pu finir pendant l'image même où la fenêtre
         // s'affiche (elle n'est notée qu'au début d'une image) : notée ici. Sinon le journal
         // disait « compte à - », et le fichier du lanceur « pas finie », alors que la fenêtre
@@ -7264,25 +7550,61 @@ impl GameLoop for Game {
 /// L'écran de chargement d'un monde : son titre, sa barre, et (v413) où en est chacune des deux
 /// étapes, qui vont en même temps (« Monde : 804/804 chunks · Shaders : 60 % »). Avant, le
 /// titre disait « Préparation des shaders… » tant qu'ils n'étaient pas prêts.
+/// (v445) Et, pour un monde qu'on rejoint (`joining`), dès le clic : son nom, les étapes
+/// d'avant la partie (réveil, connexion, carte…), puis celles du chargement (`view`) sous
+/// elles. Avant que la partie n'existe (`view` absent), on ne sait pas combien de temps ça
+/// prendra : la barre va et vient (`time`).
 fn world_loading_screen(
     ui: &mut Ui,
     input: &Input,
     size: (u32, u32),
-    view: &session::LoadingView,
+    view: Option<&session::LoadingView>,
+    joining: Option<&Joining>,
+    time: f32,
 ) {
+    const BAR: [f32; 4] = [0.35, 0.85, 0.4, 1.0];
     let mut c = Ctx::new(ui, input, size);
     c.background();
     let s = c.s;
     c.text_center("Chargement du monde…", c.h * 0.42, s * 2.0, WHITE);
+    if let Some(name) = joining.map(|j| j.name.as_str()).filter(|n| !n.is_empty()) {
+        c.text_center(&format!("« {name} »"), c.h * 0.42 - 14.0 * s, s, GREY);
+    }
     let (w, h) = (160.0 * s, 4.0 * s);
     let (x, y) = ((c.w - w) / 2.0, c.h * 0.42 + 26.0 * s);
     c.ui.rect(x, y, w, h, [0.0, 0.0, 0.0, 0.6]);
-    c.ui.rect(x, y, w * view.bar.clamp(0.0, 1.0), h, [0.35, 0.85, 0.4, 1.0]);
-    let steps = view.steps(minelib_render::tr);
-    c.text_center(&steps, y + h + 10.0 * s, s, GREY);
-    if let Some(wait) = view.waiting(minelib_render::tr) {
-        c.text_center(&wait, y + h + 22.0 * s, s, GREY);
+    match view {
+        Some(view) => c.ui.rect(x, y, w * view.bar.clamp(0.0, 1.0), h, BAR),
+        None => {
+            let (part, k) = waiting_bar(time);
+            c.ui.rect(x + w * (1.0 - part) * k, y, w * part, h, BAR);
+        }
     }
+    let mut line = y + h + 10.0 * s;
+    if let Some(j) = joining {
+        c.text_center(&j.line(minelib_render::tr), line, s, GREY);
+        line += 12.0 * s;
+    }
+    match view {
+        Some(view) => {
+            let steps = view.steps(minelib_render::tr);
+            c.text_center(&steps, line, s, GREY);
+            if let Some(wait) = view.waiting(minelib_render::tr) {
+                c.text_center(&wait, line + 12.0 * s, s, GREY);
+            }
+        }
+        None => {
+            let small = (s / 2.0).floor().max(1.0);
+            c.text_center("Échap : annuler", c.h - 16.0 * s, small, GREY);
+        }
+    }
+}
+
+/// (v445) La barre d'un chargement dont on ne connaît pas la durée : un morceau (part de la
+/// barre) qui va et vient, en 2,4 s ; où il en est (0 : à gauche, 1 : à droite).
+fn waiting_bar(time: f32) -> (f32, f32) {
+    let k = (time / 2.4).rem_euclid(1.0);
+    (0.3, 1.0 - (1.0 - 2.0 * k).abs())
 }
 
 fn load_shared(root: &std::path::Path) -> std::collections::HashSet<[u8; 32]> {
@@ -7715,6 +8037,73 @@ mod boot_tests {
         let text = ready_text(&BootTimes::default(), 8.0, 40, false);
         assert!(text.contains("rendu pas prêt") && text.contains("pas finie"), "{text}");
         assert!(boot_s() >= 0.0);
+    }
+}
+
+/// (v445) « Je dois voir instantanément le chargement du monde et les étapes chargées s'il y
+/// en a, peu importe comment je rejoins un monde quand je le peux » (Viendax, 5 décembre).
+#[cfg(test)]
+mod joining_tests {
+    use super::*;
+
+    #[test]
+    fn the_loading_screen_shows_the_steps_before_the_world() {
+        let plain = |t: &str| t.to_string();
+        let mut j = Joining::new("Nouveau monde 18 (Fox)", "Réveil du monde", 10.0);
+        assert_eq!(j.line(plain), "Réveil du monde : en cours…");
+        j.step("Copie lue chez les gardiens du dépôt", "3/12");
+        j.step("Copie lue chez les gardiens du dépôt", "12/12");
+        assert_eq!(
+            j.line(plain),
+            "Réveil du monde : fait · Copie lue chez les gardiens du dépôt : 12/12"
+        );
+        j.finish(12.5);
+        j.finish(14.0);
+        assert_eq!(j.opened, Some(2.5), "ouverte au premier `finish`");
+        assert!(j.steps.iter().all(|(_, st)| st == STEP_DONE));
+        // Chaque étape est un « Libellé : valeur », traduit morceau par morceau.
+        for (n, _) in &j.steps {
+            assert!(i18n::lookup(1, n).is_some(), "{n}");
+        }
+        for st in [STEP_RUNNING, STEP_DONE] {
+            assert!(i18n::lookup(1, st).is_some(), "{st}");
+        }
+        // La barre d'une attente sans durée connue reste dans son cadre.
+        for i in 0..2000 {
+            let (part, k) = waiting_bar(i as f32 * 0.0137);
+            assert!((0.0..=1.0).contains(&k) && part > 0.0 && part < 1.0);
+        }
+    }
+
+    /// Chaque façon de rejoindre un monde montre l'écran de chargement dès la demande au
+    /// relais ; un refus le retire et dit pourquoi.
+    #[test]
+    fn every_way_to_join_a_world_shows_the_loading_screen_at_once() {
+        let src = include_str!("main.rs");
+        let body = |name: &str| {
+            let b = &src[src.find(name).unwrap()..];
+            &b[..b.find("\n    }\n").unwrap()]
+        };
+        let wake = body("fn wake_world(&mut self");
+        assert!(!wake.contains("Réveil de « {} »"), "plus de message en haut de la liste");
+        assert_eq!(wake.matches("self.start_joining(").count(), 5);
+        assert_eq!(body("fn servers_screen(&mut self").matches("self.start_joining(").count(), 2);
+        assert!(body("fn friends_act(&mut self").contains("self.start_joining(&name"));
+        let events = body("fn handle_game_events(&mut self)");
+        for hook in [
+            "self.join_failed(m.clone());",
+            "self.join_failed(format!(\"Carte : {m}\"));",
+            "Event::Joined { room, .. } if self.join_cancelled && self.searching.is_none() =>",
+            "if self.join_cancelled && self.searching.is_none() && self.session.is_none() =>",
+        ] {
+            assert!(events.contains(hook), "{hook}");
+        }
+        // L'écran est dessiné à la place du menu d'où on rejoint, et ses étapes restent
+        // affichées pendant le chargement du monde.
+        let frame = body("fn on_frame(&mut self");
+        assert!(frame.contains("self.joining_screen(input, size);"));
+        assert!(frame.contains("_ if joining => {}"));
+        assert!(frame.contains("self.joining.as_ref(),"));
     }
 }
 

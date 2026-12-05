@@ -16,10 +16,18 @@ Logo de Minelib (assets/logo/) : un cube néon et un fusil, sur des rayons de lu
   aplats (faces du cube de couleur unie, arêtes néon épaisses, losange blanc sur le dessus,
   fusil en silhouette de gros pixels avec un contour blanc, huit rayons courts), cadrée au
   plus près du cube et du fusil pour se voir de loin. Elle sert d'icône.
+- Version simplifiée, qui remplit l'icône (v445) : redessinée par script (icone.py). Le cube
+  du logo en vraie 3D (perspective à deux points de fuite, mêmes proportions que le grand
+  cube), qui remplit la hauteur, avec la texture du grand cube (faces sombres, tour, arêtes et
+  deux rayures par face en néon, anneau carré et cœur blanc sur le dessus), et le fusil en
+  silhouette noire à liseré blanc ; le cube seul dans les petites tailles (16 à 24 px). Chaque
+  taille de l'icône est dessinée à part. Aucune image extérieure : tout est tracé par le script.
 
 Fichiers :
 - minelib_logo.png : le logo entier, fond transparent, 1024 × 1024.
 - minelib_logo_simplifie.png : la version simplifiée, fond transparent, 1024 × 1024.
-- minelib.ico : tiré de la version simplifiée (16 à 256 px) ; l'icône de minelib.exe et de
-  minelib-launcher.exe, aussi celle de leurs fenêtres et de la barre des tâches de Windows.
+- minelib.ico : la version simplifiée (16 à 256 px, chaque taille dessinée à part) ; l'icône
+  de minelib.exe et de minelib-launcher.exe, aussi celle de leurs fenêtres et de la barre des
+  tâches de Windows.
+- icone.py : le script qui dessine minelib.ico et minelib_logo_simplifie.png (Pillow).
 - minelib_lanceur.png : le logo entier affiché dans la fenêtre du lanceur, 512 × 512.

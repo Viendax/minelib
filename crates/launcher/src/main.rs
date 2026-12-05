@@ -1135,8 +1135,10 @@ impl ApplicationHandler for App {
         if self.window.is_some() {
             return;
         }
+        // (v445) « Quand on passe la souris sur le lanceur dans la barre des tâches, écrit
+        // uniquement : Minelib - Launcher » (Viendax, 5 décembre).
         let attrs = Window::default_attributes()
-            .with_title("Minelib")
+            .with_title("Minelib - Launcher")
             .with_inner_size(LogicalSize::new(560.0, 340.0))
             .with_resizable(false)
             .with_visible(false);
@@ -1377,7 +1379,9 @@ fn span(i: usize, n: usize, src: usize) -> (usize, usize) {
 
 /// (v407) Le logo sur la fenêtre : barre de titre, barre des tâches, Alt+Tab. C'est l'icône
 /// de l'exécutable (ressource 1, `assets/logo/minelib.ico`) à la taille exacte pour
-/// l'échelle de l'écran.
+/// l'échelle de l'écran. (v445) La barre des tâches de Windows 11 montre ses icônes à 24 px
+/// × l'échelle (30 px à 125 %) : l'icône lui est donnée à cette taille, que le `.ico` a
+/// (avant : 32 × l'échelle, réduite par Windows, donc floue et plus petite).
 #[cfg(windows)]
 fn set_exe_icon(w: &Window) {
     use winit::platform::windows::{IconExtWindows, WindowExtWindows};
@@ -1388,7 +1392,7 @@ fn set_exe_icon(w: &Window) {
     if let Ok(icon) = winit::window::Icon::from_resource(1, at(16.0)) {
         w.set_window_icon(Some(icon));
     }
-    if let Ok(icon) = winit::window::Icon::from_resource(1, at(32.0)) {
+    if let Ok(icon) = winit::window::Icon::from_resource(1, at(24.0)) {
         w.set_taskbar_icon(Some(icon));
     }
 }

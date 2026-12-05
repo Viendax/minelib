@@ -4,7 +4,7 @@
 
 // (v407) Le logo (assets/logo/minelib.ico, de 16 à 256 px) : icône de l'exécutable,
 // reprise par le programme pour sa fenêtre et la barre des tâches. Chemin écrit par
-// build.rs.
+// build.rs. (v445) Le nom montré au survol d'un exécutable épinglé : « Minelib ».
 1 ICON "@ICO@"
 
 1 VERSIONINFO
@@ -18,7 +18,7 @@ BEGIN
     BLOCK "040C04B0"
     BEGIN
       VALUE "CompanyName",      "Minelib"
-      VALUE "FileDescription",  "Minelib - jeu de construction et FPS"
+      VALUE "FileDescription",  "Minelib"
       VALUE "FileVersion",      "v@V@"
       VALUE "InternalName",     "minelib"
       VALUE "LegalCopyright",   "Minelib, licence AGPL-3.0"

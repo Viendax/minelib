@@ -1,7 +1,8 @@
 //! Écrans vidéo : l'objet « Écran vidéo » qu'on pose sur un mur ou un sol (« utiliser »,
 //! clic droit), qu'on touche en le visant (« utiliser » : écran tactile) et qu'on casse
-//! comme un bloc (« casser », clic gauche ; l'objet revient, hors créatif). Accroupi,
-//! « utiliser » l'ignore et pose le bloc tenu devant.
+//! comme un bloc (« casser », clic gauche ; l'objet revient, hors créatif). (v441) Accroupi
+//! aussi, « utiliser » le touche ; aucun bloc ne se pose à travers lui, et (v445) aucun
+//! dans les cases qu'il traverse (`Placed::occupies`).
 //!
 //! Chaque écran posé a une hitbox : une boîte fine collée à son mur, qu'on vise (contour
 //! comme un bloc), qui arrête le joueur et qu'on casse. Les écrans sont enregistrés avec
@@ -142,6 +143,16 @@ impl Placed {
         let p0 = c - f * back - half;
         let p1 = c + f * front + half;
         (p0.min(p1), p0.max(p1))
+    }
+
+    /// (v445) L'écran prend-il de la place dans la case (bloc) `p` ? Oui si sa hitbox y entre
+    /// (rognée d'un millième : un écran qui ne fait que toucher une face de la case ne la
+    /// prend pas). « Je ne dois pas pouvoir poser de bloc dans les blocs de place que prend la
+    /// télé » (Viendax, 5 décembre) : aucune de ces cases ne reçoit de bloc.
+    pub fn occupies(&self, p: [i32; 3]) -> bool {
+        const E: f32 = 1e-3;
+        let (min, max) = self.hitbox();
+        (0..3).all(|k| (p[k] as f32) < max[k] - E && (p[k] as f32 + 1.0) > min[k] + E)
     }
 }
 
@@ -4763,6 +4774,38 @@ console.log(JSON.stringify({{log,yt:vids[0].k2&&vids[0].k2.gain.v,cdn:vids[1].__
         assert!(!html.contains(".v.cours .x{visibility:hidden}"), "× caché sur celle en cours");
         assert!(html.contains("e.c<=f.length?e.c:-1"), "rang après la dernière refusé");
         assert!(html.contains("'Retirer et arrêter la vidéo'"));
+    }
+
+    /// (v445) « Je ne dois pas pouvoir poser de bloc dans les blocs de place que prend la
+    /// télé » : les cases qu'un écran posé traverse, sur un mur et debout sur un sol ; ni le
+    /// bloc qui le porte, ni les cases qu'il ne fait que toucher.
+    #[test]
+    fn un_ecran_prend_les_cases_qu_il_traverse() {
+        // Écran normal (4 × 2,25) sur la face +x du bloc (0, 64, 0) : la colonne x = 1, de
+        // y = 64 à 66 (son haut est à 66,25), de z = −2 à 2 (−1,5 à 2,5).
+        let mur = Placed::new([0, 64, 0], [1, 0, 0], Vec3::new(5.0, 65.0, 0.5), NORMAL);
+        let pris: Vec<[i32; 3]> = (-3..=3)
+            .flat_map(|x| (62..=68).flat_map(move |y| (-4..=4).map(move |z| [x, y, z])))
+            .filter(|&p| mur.occupies(p))
+            .collect();
+        let voulu: Vec<[i32; 3]> =
+            (64..=66).flat_map(|y| (-2..=2).map(move |z| [1, y, z])).collect();
+        let mut pris_tries = pris.clone();
+        pris_tries.sort_unstable();
+        let mut voulu_tries = voulu.clone();
+        voulu_tries.sort_unstable();
+        assert_eq!(pris_tries, voulu_tries);
+        assert!(!mur.occupies([0, 64, 0]), "le bloc qui le porte");
+        // Debout sur le sol (bloc (0, 63, 0)), tourné vers z : la rangée z = 0, de x = −2 à 2,
+        // de y = 64 à 66.
+        let sol = Placed::new([0, 63, 0], [0, 1, 0], Vec3::new(0.5, 65.0, 6.0), NORMAL);
+        assert_eq!(sol.facing, [0, 0, 1]);
+        for p in [[0, 64, 0], [-2, 64, 0], [2, 66, 0]] {
+            assert!(sol.occupies(p), "{p:?}");
+        }
+        for p in [[0, 63, 0], [0, 64, 1], [0, 64, -1], [0, 67, 0], [3, 64, 0]] {
+            assert!(!sol.occupies(p), "{p:?}");
+        }
     }
 
     /// (v243) Entrée rend le clavier au jeu tout de suite, et le champ perd le focus un

@@ -176,6 +176,11 @@ pub struct Options {
     /// joignent en direct ; les PC de la maison voient leurs adresses IP locales).
     /// `reseau_local=true` ou `false` (Paramètres avancés).
     pub local_network: bool,
+    /// (v445) Casque Bluetooth relié à deux appareils : au lancement du jeu (et quand on le met
+    /// à oui), sa liaison avec le PC est coupée puis refaite, et le casque joue alors le son du
+    /// PC plutôt que celui de l'autre appareil (voir `casque` dans le jeu). Non par défaut.
+    /// `casque_bt_prioritaire=true` (Paramètres → Son).
+    pub bt_first: bool,
     /// (v298) Invitation reçue d'un ami : la ligne de son fichier `invitation.txt` (nœud et
     /// clé de son relais). Ce relais est joint directement, sans la liste du DHT.
     pub invitation: String,
@@ -259,6 +264,7 @@ impl Default for Options {
             garant: true,
             host_direct: None,
             local_network: false,
+            bt_first: false,
             invitation: String::new(),
             share_netlog: None,
             receive_netlogs: false,
@@ -335,6 +341,9 @@ impl Options {
             }
             if let Some(v) = kv.get("reseau_local") {
                 o.local_network = v == "true";
+            }
+            if let Some(v) = kv.get("casque_bt_prioritaire") {
+                o.bt_first = v == "true";
             }
             if let Some(v) = kv.get("invitation") {
                 o.invitation = v.trim().to_string();
@@ -451,7 +460,7 @@ impl Options {
         fs::write(
             path,
             format!(
-                "resource_pack={}\nrender_distance={}\nreflex={}\nsensitivity={}\nreflets_raytracing={}\nrender_scale={}\ncpu_sharing={}\nfullscreen={}\nvolume={}\naudio_out={}\naudio_in={}\nvolume_mic={}\nvolume_tele={}\nvolume_voice={}\nfps_max={}\nrelay={}\nrelay_key={}\npseudo={}\ngarant={}\nsensitivity_fps={}\nfps_color={}\nlanguage={}\nmute_screens_menu={}\ntorches_ponctuelles={}\ncarte_integree={}\ninvisible={}\nvolume_meteo={}\nhote_direct={}\ninvitation={}\njournal_reseau={}\nrecevoir_journaux={}\npasseur={}\nequipe_fps={}\nplace_mondes_mo={}\npartage_cartes_mo={}\npartage_cartes_ko={}\ncouper_arriere_plan={}\npalier={}\ndepot_dehors={}\nreseau_local={}\nrayons_lumiere={}\nsans_dechirure={}\n",
+                "resource_pack={}\nrender_distance={}\nreflex={}\nsensitivity={}\nreflets_raytracing={}\nrender_scale={}\ncpu_sharing={}\nfullscreen={}\nvolume={}\naudio_out={}\naudio_in={}\nvolume_mic={}\nvolume_tele={}\nvolume_voice={}\nfps_max={}\nrelay={}\nrelay_key={}\npseudo={}\ngarant={}\nsensitivity_fps={}\nfps_color={}\nlanguage={}\nmute_screens_menu={}\ntorches_ponctuelles={}\ncarte_integree={}\ninvisible={}\nvolume_meteo={}\nhote_direct={}\ninvitation={}\njournal_reseau={}\nrecevoir_journaux={}\npasseur={}\nequipe_fps={}\nplace_mondes_mo={}\npartage_cartes_mo={}\npartage_cartes_ko={}\ncouper_arriere_plan={}\npalier={}\ndepot_dehors={}\nreseau_local={}\nrayons_lumiere={}\nsans_dechirure={}\ncasque_bt_prioritaire={}\n",
                 self.resource_pack, self.render_distance, self.low_latency, self.sensitivity, self.raytracing, self.render_scale, if self.cpu_uniform { "uniform" } else { "reserved" }, self.fullscreen,
                 self.volume,
                 self.audio_out.replace('\n', " "),
@@ -499,6 +508,7 @@ impl Options {
                 self.local_network,
                 self.light_rays,
                 self.tear_free,
+                self.bt_first,
             ),
         )?;
         Ok(())
@@ -1216,6 +1226,21 @@ mod tests {
         o.raytracing = true;
         o.save(&f).unwrap();
         assert!(Options::load(&f).raytracing);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// (v445) Casque Bluetooth prioritaire : non par défaut ; le réglage se garde.
+    #[test]
+    fn le_casque_bluetooth_n_est_repris_que_si_on_le_demande() {
+        let dir = std::env::temp_dir().join(format!("minelib-casque-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("options.txt");
+        assert!(!Options::load(&dir.join("absent.txt")).bt_first);
+        let mut o = Options::load(&f);
+        o.bt_first = true;
+        o.save(&f).unwrap();
+        assert!(Options::load(&f).bt_first);
+        assert!(fs::read_to_string(&f).unwrap().contains("casque_bt_prioritaire=true\n"));
         let _ = fs::remove_dir_all(&dir);
     }
 

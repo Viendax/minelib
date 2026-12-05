@@ -885,13 +885,26 @@ const EVIDE_VOICE_VOLUME: f32 = 0.8;
 
 /// (v269) Ce qu'il reste du bruit d'un monstre à `d` blocs : la moitié à 10 blocs, un
 /// dixième à 30, presque rien à 50 (sa portée de vue).
+/// (v445) « J'entends le son de L'Évidé trop fort quand il est à mi-distance ou plus »
+/// (Viendax, 5 décembre) : jusqu'à 10 blocs rien ne change (la moitié à 10) ; au-delà, deux
+/// fois moins en plus tous les 10 blocs (`MOB_HALF_EVERY`). À 20 blocs : 10 % au lieu de 20 %
+/// (−20 dB au lieu de −14) ; à 30 : 2,5 % au lieu de 10 % (−32 dB au lieu de −20) ; à 40 :
+/// 0,7 % au lieu de 6 % (−43 dB au lieu de −25) ; plus rien à `MOB_SILENT` (48 blocs, au lieu
+/// de 64). Sa voix et sa morsure (et celles du nôtre), pas les autres bruits.
 pub fn mob_gain(d: f32) -> f32 {
-    // (v355) Rien au-delà de `HEAR_RANGE` (comme les bruits des autres).
-    if d >= HEAR_RANGE {
+    let d = d.max(0.0);
+    if d >= MOB_SILENT {
         return 0.0;
     }
-    1.0 / (1.0 + (d.max(0.0) / 10.0).powi(2))
+    let near = 1.0 / (1.0 + (d / 10.0).powi(2));
+    near * 0.5f32.powf(((d - 10.0) / MOB_HALF_EVERY).max(0.0))
 }
+
+/// (v445) Au-delà de 10 blocs, le bruit d'un monstre baisse de moitié en plus tous les tant
+/// de blocs.
+const MOB_HALF_EVERY: f32 = 10.0;
+/// (v445) Un monstre ne s'entend plus du tout à partir d'ici (blocs).
+const MOB_SILENT: f32 = 48.0;
 
 /// (v247) « Mets un son quand on lâche les objets aussi » : un petit souffle d'objet lancé
 /// (`synth::toss`), tiré à chaque fois.
@@ -1117,6 +1130,11 @@ pub fn set_output(name: &str) {
     if !changed {
         return;
     }
+    send_reopen();
+}
+
+/// Demande au fil du son de rouvrir la sortie (la choisie, sinon celle par défaut).
+fn send_reopen() {
     if let Some(tx) = sender() {
         if let Ok(tx) = tx.lock() {
             let _ = tx.send(Cmd {
@@ -1135,6 +1153,20 @@ pub fn set_output(name: &str) {
         }
     }
 }
+
+/// (v445) Pendant que le jeu reprend un casque Bluetooth (`casque`) : sa liaison est coupée
+/// puis refaite. La surveillance de la sortie ne la rouvre pas ailleurs entre-temps (le son
+/// du jeu sortirait des haut-parleurs pendant la coupure) ; une fois fini (`on` faux), elle
+/// est rouverte, sur le casque revenu.
+pub fn hold_output(on: bool) {
+    HOLD.store(on, std::sync::atomic::Ordering::Relaxed);
+    if !on {
+        send_reopen();
+    }
+}
+
+/// (v445) Voir `hold_output`.
+static HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// (v215) Windows ne baisse plus le son du jeu pendant une communication (voir
 /// `minelib_platform::audio_no_ducking`) : « quand je ne suis pas dans le jeu, le son se
@@ -1251,6 +1283,11 @@ impl Watchdog {
             return None;
         }
         self.next_check = now + Duration::from_secs(1);
+        // (v445) Casque Bluetooth en cours de reprise : on attend qu'il revienne.
+        if HOLD.load(std::sync::atomic::Ordering::Relaxed) {
+            self.stalled_since = None;
+            return None;
+        }
         if self.none {
             return Some("aucune sortie son jusqu'ici, nouvel essai".to_string());
         }
@@ -2554,6 +2591,26 @@ mod tests {
             assert!(muet());
         }
         assert!(!muet());
+    }
+
+    /// (v445) « J'entends le son de L'Évidé trop fort quand il est à mi-distance ou plus » :
+    /// rien ne change jusqu'à 10 blocs ; au-delà, deux fois moins tous les 10 blocs de plus,
+    /// et plus rien à 48 blocs ; toujours de moins en moins fort en s'éloignant.
+    #[test]
+    fn l_evide_s_entend_moins_de_mi_distance_a_loin() {
+        assert_eq!(mob_gain(0.0), 1.0);
+        assert!((mob_gain(5.0) - 0.8).abs() < 1e-6, "de près : comme avant");
+        assert!((mob_gain(10.0) - 0.5).abs() < 1e-6);
+        assert!((mob_gain(20.0) - 0.1).abs() < 1e-4);
+        assert!((mob_gain(30.0) - 0.025).abs() < 1e-4);
+        assert!(mob_gain(40.0) < 0.0075);
+        assert_eq!(mob_gain(48.0), 0.0);
+        let mut avant = f32::MAX;
+        for k in 0..700 {
+            let g = mob_gain(k as f32 * 0.1);
+            assert!(g <= avant, "à {} blocs", k as f32 * 0.1);
+            avant = g;
+        }
     }
 
     /// (v220) Le crépitement de l'éclair tenu : de vrais craquements (ni silence ni

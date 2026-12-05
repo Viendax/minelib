@@ -253,6 +253,48 @@ pub fn spread_deg(
 /// Temps pour glisser une cartouche dans un fusil à pompe (s).
 const SHELL_S: f32 = 0.5;
 
+/// (v445) Entaille du couteau : le mouvement de la vue (la souris) pris en compte, de
+/// `SLASH_BEFORE` s avant le coup à `SLASH_AFTER` s après (l'entaille apparaît alors, avec
+/// les étincelles, au moment du bruit de la lame). En dessous de `SLASH_STILL` (radians sur
+/// tout ce temps), la souris est tenue pour immobile : sens au hasard, comme avant.
+const SLASH_BEFORE: f32 = 0.1;
+const SLASH_AFTER: f32 = 0.1;
+const SLASH_STILL: f32 = 0.0175;
+
+/// (v445) Coup de couteau qui a touché un bloc, dont l'entaille attend la fin du geste.
+#[derive(Clone, Copy)]
+struct PendingSlash {
+    /// Temps avant de la poser (s).
+    left: f32,
+    /// Point touché, normale de la face, œil au moment du coup.
+    at: Vec3,
+    n: Vec3,
+    eye: Vec3,
+    /// Regard `SLASH_BEFORE` s avant le coup.
+    from: Vec3,
+}
+
+/// (v445) Sens de l'entaille sur la face touchée (point `at`, normale `n`) : celui du point
+/// visé quand le regard passe de `from` à `to`, vu depuis `eye` (« je fais une ligne
+/// horizontale avec ma souris et du coup la trace du couteau elle aussi est horizontale »,
+/// Viendax). `None` : souris presque immobile, ou face vue trop en biais.
+fn slash_along(eye: Vec3, at: Vec3, n: Vec3, from: Vec3, to: Vec3) -> Option<Vec3> {
+    if !(from.is_finite() && to.is_finite()) || from.angle_between(to) < SLASH_STILL {
+        return None;
+    }
+    // Où le rayon `d` parti de l'œil coupe le plan de la face (s'il la voit de face).
+    let on_plane = |d: Vec3| {
+        let k = n.dot(d);
+        (k < -0.05).then(|| eye + d * (n.dot(at - eye) / k))
+    };
+    let d = match (on_plane(from), on_plane(to)) {
+        (Some(a), Some(b)) => b - a,
+        _ => to - from,
+    };
+    let t = d - n * n.dot(d);
+    (t.length_squared() > 1e-10).then(|| t.normalize())
+}
+
 pub struct Fps {
     /// Tirs de cette image pour le multijoueur : arme, origine, direction de chaque plomb.
     pub shots: Vec<(u8, Vec3, Vec<Vec3>)>,
@@ -315,6 +357,11 @@ pub struct Fps {
     knife_cd: f32,
     swing: f32,
     heavy: bool,
+    /// (v445) Regards des dernières images (horloge `aim_clock`, direction), pour le sens
+    /// de l'entaille du couteau ; l'entaille qui attend la fin du geste.
+    aim_clock: f32,
+    aim_trail: std::collections::VecDeque<(f32, Vec3)>,
+    pending_slash: Option<PendingSlash>,
     /// Geste du lancer de grenade (1 → 0).
     toss: f32,
     /// (v360) Grenade dégoupillée, tenue : quels boutons l'ont tenue (gauche, droit, les deux
@@ -389,6 +436,9 @@ impl Fps {
             knife_cd: 0.0,
             swing: 0.0,
             heavy: false,
+            aim_clock: 0.0,
+            aim_trail: std::collections::VecDeque::new(),
+            pending_slash: None,
             toss: 0.0,
             nade_hold: None,
             r8: 0.0,
@@ -454,6 +504,7 @@ impl Fps {
         self.sparks.clear();
         self.tracers.clear();
         self.traces.clear();
+        self.pending_slash = None;
     }
 
     /// (v372) Hors d'une partie lancée : les traces des équipements (impacts de balles,
@@ -484,7 +535,7 @@ impl Fps {
                 }
             } else if let Some(h) = raycast(world, origin.into(), dir.into(), 2.0) {
                 let n = Vec3::new(h.normal[0] as f32, h.normal[1] as f32, h.normal[2] as f32);
-                self.traces.slash(origin + dir * h.distance, n);
+                self.traces.slash(origin + dir * h.distance, n, None);
             }
         }
         if self.sparks.len() > 400 {
@@ -1147,6 +1198,7 @@ impl Fps {
         }
         self.flash = (self.flash - dt).max(0.0);
         self.kick = (self.kick - dt * 6.0).max(0.0);
+        self.track_aim(dt, yaw, pitch);
         match c.slot {
             Some(0) => self.select(Sel::Primary),
             Some(1) => self.select(Sel::Secondary),
@@ -1619,7 +1671,55 @@ impl Fps {
         self.blind = (self.blind - dt).max(0.0);
     }
 
+    /// (v445) Retient le regard de chaque image (un peu plus que `SLASH_BEFORE`) et pose
+    /// l'entaille du couteau qui attendait la fin du geste, dans le sens du mouvement de la
+    /// vue (`slash_along`) ; au hasard si la souris n'a presque pas bougé.
+    fn track_aim(&mut self, dt: f32, yaw: f32, pitch: f32) {
+        let look = look_dir(yaw, pitch);
+        if !look.is_finite() {
+            return;
+        }
+        self.aim_clock += dt.clamp(0.0, 0.25);
+        self.aim_trail.push_back((self.aim_clock, look));
+        while self
+            .aim_trail
+            .front()
+            .is_some_and(|&(t, _)| t < self.aim_clock - 2.0 * SLASH_BEFORE)
+        {
+            self.aim_trail.pop_front();
+        }
+        if let Some(mut p) = self.pending_slash.take() {
+            p.left -= dt;
+            if p.left > 0.0 {
+                self.pending_slash = Some(p);
+            } else {
+                self.land_slash(p, look);
+            }
+        }
+    }
+
+    /// (v445) Le regard d'il y a `SLASH_BEFORE` s (le plus ancien retenu, à défaut).
+    fn aim_before(&self) -> Option<Vec3> {
+        let since = self.aim_clock - SLASH_BEFORE;
+        self.aim_trail
+            .iter()
+            .find(|&&(t, _)| t >= since)
+            .or(self.aim_trail.front())
+            .map(|&(_, look)| look)
+    }
+
+    /// (v445) L'entaille, ses étincelles : `to`, le regard à la fin du geste.
+    fn land_slash(&mut self, p: PendingSlash, to: Vec3) {
+        let along = slash_along(p.eye, p.at, p.n, p.from, to);
+        self.traces.slash(p.at, p.n, along);
+        for _ in 0..6 {
+            let v = p.n * 1.5 + Vec3::new(self.random(), self.random(), self.random()) * 2.0;
+            self.sparks.push((p.at + p.n * 0.02, v, 0.0, SPARK));
+        }
+    }
+
     /// Couteau : clic gauche coup rapide, clic droit coup lourd ; marque le bloc touché.
+    /// (v445) L'entaille suit le mouvement de la souris pendant le coup (`track_aim`).
     fn knife(&mut self, dt: f32, c: &Controls, world: &World, eye: Vec3, yaw: f32, pitch: f32) {
         self.knife_cd -= dt;
         self.swing = (self.swing - dt / if self.heavy { 0.6 } else { 0.35 }).max(0.0);
@@ -1643,11 +1743,17 @@ impl Fps {
             Some(h) => {
                 let n = Vec3::new(h.normal[0] as f32, h.normal[1] as f32, h.normal[2] as f32);
                 let p = eye + dir * h.distance;
-                self.traces.slash(p, n);
-                for _ in 0..6 {
-                    let v = n * 1.5 + Vec3::new(self.random(), self.random(), self.random()) * 2.0;
-                    self.sparks.push((p + n * 0.02, v, 0.0, SPARK));
+                // (v445) L'entaille est posée à la fin du geste, dans le sens de la souris.
+                if let Some(old) = self.pending_slash.take() {
+                    self.land_slash(old, dir);
                 }
+                self.pending_slash = Some(PendingSlash {
+                    left: SLASH_AFTER,
+                    at: p,
+                    n,
+                    eye,
+                    from: self.aim_before().unwrap_or(dir),
+                });
                 self.sounds.push((Sfx::KnifeHit, 0.12, 1.0));
             }
             None => self.sounds.push((Sfx::KnifeSwing, 0.0, 1.0)),
@@ -3441,12 +3547,81 @@ mod tests {
             0.0,
             -1.4,
         );
+        // (v445) L'entaille apparaît à la fin du geste (`SLASH_AFTER`).
+        for _ in 0..8 {
+            f.update(1.0 / 60.0, &Controls::default(), &w, eye, 0.0, -1.4);
+        }
         assert_eq!(
             f.traces.count(minelib_render::KIND_SLASH),
             marks + 1,
             "coup de couteau sur le sol"
         );
         assert_eq!(f.traces.count(minelib_render::KIND_HOLE), 0);
+    }
+
+    /// (v445) « Je fais une ligne horizontale avec ma souris et du coup la trace du couteau
+    /// elle aussi est horizontale » (Viendax) : l'entaille suit le mouvement de la vue
+    /// pendant le coup, sur un mur comme sur le sol.
+    #[test]
+    fn the_knife_slash_follows_the_mouse() {
+        let mut w = World::new(0);
+        w.insert_empty(minelib_world::ChunkPos { x: 0, z: 0 });
+        for x in 0..16 {
+            for z in 0..16 {
+                w.set(x, 10, z, BlockId::STONE);
+            }
+            for y in 11..16 {
+                w.set(x, y, 6, BlockId::STONE);
+            }
+        }
+        let eye = Vec3::new(8.5, 12.62, 8.5);
+        // Un coup au milieu d'un mouvement de la vue de `d` (lacet, tangage) autour de
+        // `(0, pitch)`, en 0,4 s : le sens de l'entaille posée.
+        let swipe = |d: (f32, f32), pitch: f32| -> Vec3 {
+            let mut f = Fps::new();
+            f.sel = Sel::Knife;
+            for i in -24..=24 {
+                let k = i as f32 / 24.0;
+                let c = Controls {
+                    trigger_held: i == 0,
+                    trigger_pressed: i == 0,
+                    ..Default::default()
+                };
+                f.deploy = 0.0;
+                f.update(1.0 / 120.0, &c, &w, eye, d.0 * k, pitch + d.1 * k);
+            }
+            let (decals, _, _) = f.traces.list();
+            let slash = decals
+                .iter()
+                .rev()
+                .find(|d| d.kind == minelib_render::KIND_SLASH)
+                .expect("entaille posée");
+            Vec3::from(slash.tangent)
+        };
+        // Sur le mur (face +z, devant soi).
+        let h = swipe((0.2, 0.0), 0.0);
+        assert!(h.x.abs() > 0.97 && h.z.abs() < 1e-3, "horizontale : {h}");
+        let v = swipe((0.0, 0.2), 0.0);
+        assert!(v.y.abs() > 0.97, "verticale : {v}");
+        let diag = swipe((0.15, 0.15), 0.0);
+        assert!((diag.x.abs() - diag.y.abs()).abs() < 0.25, "en biais : {diag}");
+        // Sur le sol, en regardant ses pieds : un geste de côté reste de côté.
+        let floor = swipe((0.2, 0.0), -1.2);
+        assert!(floor.x.abs() > 0.9 && floor.y.abs() < 1e-3, "au sol : {floor}");
+        // Souris immobile : une entaille quand même (sens au hasard).
+        let still = swipe((0.0, 0.0), 0.0);
+        assert!(still.is_finite() && (still.length() - 1.0).abs() < 1e-3);
+        assert_eq!(
+            slash_along(
+                eye,
+                Vec3::new(8.5, 12.62, 7.0),
+                Vec3::Z,
+                look_dir(0.0, 0.0),
+                look_dir(0.005, 0.0)
+            ),
+            None,
+            "un tremblement de la souris ne compte pas"
+        );
     }
 
     #[test]

@@ -3236,11 +3236,14 @@ impl Accounts {
 
     /// Rejoint une partie d'un autre relais (relais fédérés) : le jeu passe sur ce relais
     /// avec le même compte (il y est inscrit avec le coffre gardé sur ce PC s'il n'y est
-    /// pas connu), puis entre dans la partie.
-    pub fn join_elsewhere(&mut self, e: &ServerEntry) {
-        if self.go_elsewhere(e) {
+    /// pas connu), puis entre dans la partie. (v445) Faux : rien n'est fait (`error_text`
+    /// dit pourquoi).
+    pub fn join_elsewhere(&mut self, e: &ServerEntry) -> bool {
+        let go = self.go_elsewhere(e);
+        if go {
             self.join_after_login = Some(e.id);
         }
+        go
     }
 
     /// (v427) Réveille un monde endormi d'un autre relais : le jeu passe sur ce relais avec
@@ -3248,10 +3251,37 @@ impl Accounts {
     /// en garde. Avant, il fallait être déjà connecté à ce relais-là (« Ce monde dort sur un
     /// autre relais : réveille-le depuis ce relais. »), ce qui n'arrive plus quand chaque PC
     /// est son propre relais.
-    pub fn wake_elsewhere(&mut self, e: &ServerEntry) {
-        if self.go_elsewhere(e) {
+    pub fn wake_elsewhere(&mut self, e: &ServerEntry) -> bool {
+        let go = self.go_elsewhere(e);
+        if go {
             self.wake_after_login = Some(e.world.clone());
         }
+        go
+    }
+
+    /// (v445) La dernière erreur à dire au joueur (aussi montrée dans les pages du compte).
+    pub fn error_text(&self) -> Option<String> {
+        self.error.clone()
+    }
+
+    /// (v445) Le joueur renonce au monde qu'il rejoignait (Échap sur l'écran de chargement) :
+    /// plus de réveil redemandé, rien à rejoindre ni à réveiller une fois connecté à un autre
+    /// relais.
+    pub fn cancel_world_join(&mut self) {
+        if let Some(w) = self.stored_wake.take() {
+            log::info!("réveil du monde {} : abandonné par le joueur", w.world);
+        }
+        self.join_after_login = None;
+        self.wake_after_login = None;
+    }
+
+    /// (v445) Le réveil par le dépôt en cours : morceaux de sa copie lus, sur combien (dits
+    /// par le relais, `Event::Fetching`).
+    pub fn fetch_progress(&self) -> Option<(u32, u32)> {
+        self.stored_wake
+            .as_ref()
+            .map(|w| w.seen)
+            .filter(|(_, total)| *total > 0)
     }
 
     /// Passe sur le relais de `e` avec le même compte (voir `join_elsewhere`) : faux si le

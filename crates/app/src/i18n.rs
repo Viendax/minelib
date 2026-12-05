@@ -51,7 +51,7 @@ pub fn translate(text: &str) -> Option<String> {
     Some(format!("{}{sep}{}", ta.unwrap_or(a), tb.unwrap_or(b)))
 }
 
-fn lookup(lang: usize, fr: &str) -> Option<&'static str> {
+pub(crate) fn lookup(lang: usize, fr: &str) -> Option<&'static str> {
     let row = TABLE.iter().find(|r| r[0] == fr)?;
     row.get(lang).copied().filter(|t| !t.is_empty())
 }
@@ -2133,6 +2133,82 @@ const TABLE: &[[&str; 7]] = &[
         "Serverweer",
     ],
     ["en attente", "waiting", "en espera", "ausstehend", "in attesa", "em espera", "wachtend"],
+    // (v445) Les étapes d'avant la partie, pour un monde qu'on rejoint ou réveille
+    // (`Joining`, main.rs) : « Réveil du monde : fait · Téléchargement de la carte : 45 % ».
+    [
+        "Réveil du monde",
+        "Waking the world",
+        "Despertando el mundo",
+        "Welt wird geweckt",
+        "Risveglio del mondo",
+        "A despertar o mundo",
+        "Wereld wordt gewekt",
+    ],
+    [
+        "Réveil depuis sa copie au dépôt",
+        "Waking from its copy in the depot",
+        "Despertando desde su copia en el depósito",
+        "Wecken aus seiner Kopie im Depot",
+        "Risveglio dalla sua copia nel deposito",
+        "A despertar a partir da cópia no depósito",
+        "Wekken vanuit zijn kopie in het depot",
+    ],
+    [
+        "Réveil sur son relais",
+        "Waking on its relay",
+        "Despertando en su relé",
+        "Wecken auf seinem Relais",
+        "Risveglio sul suo relay",
+        "A despertar no seu relé",
+        "Wekken op zijn relay",
+    ],
+    [
+        "Connexion au monde",
+        "Connecting to the world",
+        "Conectando con el mundo",
+        "Verbindung mit der Welt",
+        "Connessione al mondo",
+        "A ligar ao mundo",
+        "Verbinden met de wereld",
+    ],
+    [
+        "Connexion à son relais",
+        "Connecting to its relay",
+        "Conectando con su relé",
+        "Verbindung mit seinem Relais",
+        "Connessione al suo relay",
+        "A ligar ao seu relé",
+        "Verbinden met zijn relay",
+    ],
+    [
+        "Téléchargement de la carte",
+        "Downloading the map",
+        "Descargando el mapa",
+        "Karte wird heruntergeladen",
+        "Download della mappa",
+        "A transferir o mapa",
+        "Kaart downloaden",
+    ],
+    [
+        "Copie lue chez les gardiens du dépôt",
+        "Copy read from the depot keepers",
+        "Copia leída de los guardianes del depósito",
+        "Kopie bei den Depot-Hütern gelesen",
+        "Copia letta dai custodi del deposito",
+        "Cópia lida junto dos guardiões do depósito",
+        "Kopie gelezen bij de depotbewaarders",
+    ],
+    ["en cours…", "in progress…", "en curso…", "läuft…", "in corso…", "em curso…", "bezig…"],
+    ["fait", "done", "hecho", "fertig", "fatto", "feito", "klaar"],
+    [
+        "Échap : annuler",
+        "Esc: cancel",
+        "Esc: cancelar",
+        "Esc: abbrechen",
+        "Esc: annulla",
+        "Esc: cancelar",
+        "Esc: annuleren",
+    ],
     [
         "Lumières indisponibles sur cette carte graphique (voir le journal).",
         "Lights are unavailable on this graphics card (see the log).",

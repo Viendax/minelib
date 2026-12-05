@@ -62,6 +62,11 @@ const EVIDE_BITE: u8 = 2;
 /// les règles que le relais surveille sont celles du jeu.
 const EVIDE_EVERY: f32 = 0.05;
 const _: () = assert!(EVIDE_BITE == minelib_net::evide::BITE_HURTS);
+/// (v445) Dit quand des objets réservés aux OP quittent l'inventaire (`enforce_op_items`).
+const OP_ITEMS_REMOVED: &str =
+    "Objets réservés aux OP retirés de ton inventaire : tu n'es pas OP de ce serveur.";
+/// (v445) Refus d'un objet réservé aux OP (`/give`, `//wand`, clic molette, coffre).
+const OP_ITEM_REFUSED: &str = "Cet objet est réservé aux OP de ce serveur.";
 /// (v272) Une morsure saigne : gouttes du premier jet, puis gouttes par seconde au début,
 /// qui s'espacent (divisées par e toutes les `BLEED_FADE_S` secondes), pendant `BLEED_S`.
 const BLEED_SPURT: usize = 14;
@@ -787,6 +792,8 @@ struct Online {
     relay_seed: Option<u64>,
     /// (v353) Les OP du serveur (le relais ne les redit pas).
     ops: Vec<String>,
+    /// (v445) Le relais les a dits (`Session::ops_known`).
+    ops_known: bool,
 }
 
 pub struct Session {
@@ -1220,6 +1227,9 @@ pub struct Session {
     /// (v353) OP du serveur de construction (son créateur compris, en minuscules), dits par
     /// le relais (`Event::Ops`) : ils se servent de tous les écrans et peuvent les retirer.
     ops: Vec<String>,
+    /// (v445) Le relais a dit les OP (`Event::Ops`) : avant, on ne sait pas encore si l'on
+    /// est OP, et rien n'est retiré de l'inventaire (`op_items_allowed`).
+    ops_known: bool,
     /// (v353) Dernière mise à jour de regarder ensemble : son temps est le temps réel (une
     /// image bloquée, une fenêtre derrière une autre ne le ralentissent plus).
     watch_clock: Option<std::time::Instant>,
@@ -1812,6 +1822,7 @@ impl Session {
             screen_broke: false,
             amis: Vec::new(),
             ops: Vec::new(),
+            ops_known: false,
             watch_clock: None,
             refus_ecran: None,
             screen_note: None,
@@ -2285,6 +2296,7 @@ impl Session {
                 seed_lock: self.seed_lock,
                 relay_seed: self.relay_seed,
                 ops: std::mem::take(&mut self.ops),
+                ops_known: self.ops_known,
             })
         });
         Carry {
@@ -2328,10 +2340,12 @@ impl Session {
             seed_lock,
             relay_seed,
             ops,
+            ops_known,
         } = *o;
         self.seed_lock = seed_lock;
         self.relay_seed = relay_seed;
         self.ops = ops;
+        self.ops_known = ops_known;
         let to = self.world.origin_blocks();
         // L'écart le plus court entre les deux origines, sur la carte bouclée.
         let w = minelib_world::lap::wrap_block;
@@ -2917,6 +2931,8 @@ impl Session {
             self.since_space += dt;
             self.inventory.creative = self.game.mode == GameMode::Creative;
             self.sync_legend();
+            // (v445) Objets réservés aux OP : permis ou retirés, à chaque image.
+            self.enforce_op_items();
             if self.inventory.open && self.inventory.chest.is_some() && !typing {
                 // Coffre ouvert : E (ou Échap) le referme.
                 if self.keys.pressed(input, Action::Inventory) {
@@ -4757,6 +4773,31 @@ impl Session {
             .is_some_and(|b| self.ops.iter().any(|o| o.eq_ignore_ascii_case(b.pseudo())))
     }
 
+    /// (v445) Les objets réservés aux OP (`Item::op_only` : la baguette, les barrières, le
+    /// bloc de commande) sont-ils permis ici ? En solo, oui ; sur un serveur de construction,
+    /// seulement à ses OP. Tant que le relais ne les a pas dits (`ops_known`), on ne sait pas :
+    /// rien n'est retiré.
+    fn op_items_allowed(&self) -> bool {
+        self.build.is_none() || !self.ops_known || self.suis_op()
+    }
+
+    /// (v445) « Les items OP doivent être supprimés de l'inventaire si on est déop, quoi
+    /// qu'il arrive » (Viendax, 5 décembre) : à chaque image, chez qui n'est pas OP, le
+    /// catalogue ne les montre plus et ceux de l'inventaire disparaissent (barre, sac, pile
+    /// tenue), d'où qu'ils viennent. Ce qui est retiré est dit une fois dans le tchat.
+    fn enforce_op_items(&mut self) {
+        let allowed = self.op_items_allowed();
+        self.inventory.op_allowed = allowed;
+        if allowed {
+            return;
+        }
+        let n = self.inventory.purge_op_items();
+        if n > 0 {
+            log::info!("objets réservés aux OP retirés de l'inventaire : {n} (pas OP de ce serveur)");
+            self.chat.say(OP_ITEMS_REMOVED, chat::RED);
+        }
+    }
+
     /// (v353) Ce joueur peut-il se servir de nos écrans et les retirer : un ami, ou un OP ?
     fn ami_ou_op(&self, qui: &str) -> bool {
         let q = qui.to_lowercase();
@@ -4906,6 +4947,18 @@ impl Session {
         }
         self.screens.push(s);
         self.screens_changed(true);
+    }
+
+    /// (v445) « Je ne dois pas pouvoir poser de bloc dans les blocs de place que prend la
+    /// télé » (Viendax, 5 décembre) : un écran posé (le nôtre ou celui d'un autre joueur)
+    /// prend-il de la place dans la case `p` (`Placed::occupies`) ?
+    fn screen_in_cell(&self, p: [i32; 3]) -> bool {
+        self.shown.iter().any(|(s, _)| s.occupies(p))
+    }
+
+    /// (v445) La case `p` ne peut pas recevoir de bloc plein : le joueur y est, ou un écran.
+    fn cell_taken(&self, p: [i32; 3]) -> bool {
+        self.player.overlaps_block(p) || self.screen_in_cell(p)
     }
 
     /// Casse l'écran `i` (un des siens, les premiers de `shown`) : l'objet revient dans
@@ -5074,10 +5127,13 @@ impl Session {
             // Ramasser ce qui est à portée, s'il y a de la place ; (v220) pas avant d'être
             // arrivé.
             let inv = &self.inventory;
+            // (v445) Pas OP : un objet réservé aux OP reste au sol.
+            let op = self.op_items_allowed();
             if self.loading.is_none() {
                 self.items.pick_up(self.player.pos, |p| {
-                    crate::inventory::Item::from_code(p.item)
-                        .is_some_and(|item| inv.has_room(item, p.count as u32))
+                    crate::inventory::Item::from_code(p.item).is_some_and(|item| {
+                        (op || !item.op_only()) && inv.has_room(item, p.count as u32)
+                    })
                 });
             }
         }
@@ -5109,9 +5165,14 @@ impl Session {
                     Some(ChestAction::Take { slot, all }) => {
                         if let Some(p) = chest[slot] {
                             let n = if all { p.count } else { 1 };
+                            // (v445) Pas OP : un objet réservé aux OP reste dans le coffre.
+                            let op = shown(p).is_some_and(|st| st.item.op_only())
+                                && !self.op_items_allowed();
                             let fits = shown(p)
                                 .is_some_and(|st| self.inventory.has_room(st.item, n as u32));
-                            if fits {
+                            if op {
+                                self.chat.say(OP_ITEM_REFUSED, chat::RED);
+                            } else if fits {
                                 self.items.chest_take(pos, slot as u8, n);
                             }
                         }
@@ -6062,7 +6123,7 @@ impl Session {
             if let Some(skin) = self.inventory.selected_item().and_then(Item::head_skin) {
                 let [x, y, z] = hit.adjacent();
                 let free = !self.world.get(x, y, z).is_targetable()
-                    && !self.player.overlaps_block([x, y, z]);
+                    && !self.cell_taken([x, y, z]);
                 let look = self.player.look_dir();
                 let pose = match hit.normal {
                     [1, 0, 0] => Some(crate::heads::Pose::Wall(1)),
@@ -6100,7 +6161,7 @@ impl Session {
                 if let Some(cells) = hinged_placement(&hit, b, self.player.look_dir(), point) {
                     let free = cells.iter().all(|(p, _)| {
                         !self.world.get(p[0], p[1], p[2]).is_targetable()
-                            && !self.player.overlaps_block(*p)
+                            && !self.cell_taken(*p)
                     });
                     if free {
                         for (p, id) in cells {
@@ -6119,7 +6180,7 @@ impl Session {
                 if let Some(id) = stairs_placement(&hit, b, self.player.look_dir(), point) {
                     let [x, y, z] = hit.adjacent();
                     if !self.world.get(x, y, z).is_targetable()
-                        && !self.player.overlaps_block([x, y, z])
+                        && !self.cell_taken([x, y, z])
                     {
                         self.dirty.extend(self.world.set(x, y, z, id));
                         self.use_selected();
@@ -6133,7 +6194,9 @@ impl Session {
             if let Some(Item::Block(b)) = self.inventory.selected_item() {
                 if let Some(r) = layer_placement(&self.world, &hit, b) {
                     if let Some((p, id, layers)) = r {
-                        if !self.player.overlaps_block(p) || !id.is_solid() {
+                        if !self.screen_in_cell(p)
+                            && (!self.player.overlaps_block(p) || !id.is_solid())
+                        {
                             self.dirty.extend(self.world.set(p[0], p[1], p[2], id));
                             if let Some(l) = layers {
                                 self.world.set_carpet_layers(p, &l);
@@ -6158,7 +6221,10 @@ impl Session {
                 let point = self.player.eye() + self.player.look_dir() * hit.distance;
                 if let Some((p, id)) = slab_placement(&self.world, &hit, b, point, sneaking) {
                     let changes = self.world.get(p[0], p[1], p[2]) != id;
-                    if changes && (!self.player.overlaps_block(p) || !id.is_solid()) {
+                    if changes
+                        && !self.screen_in_cell(p)
+                        && (!self.player.overlaps_block(p) || !id.is_solid())
+                    {
                         self.dirty.extend(self.world.set(p[0], p[1], p[2], id));
                         self.use_selected();
                     }
@@ -6181,7 +6247,7 @@ impl Session {
                 // (Debout avec un muret debout en main : la pose ordinaire, plus bas.)
                 let id = wall_placement(b, hit.normal, self.player.look_dir(), sneaking, thin_snow);
                 if let Some(id) = id.filter(|&id| id != b) {
-                    if free && !self.player.overlaps_block([x, y, z]) {
+                    if free && !self.cell_taken([x, y, z]) {
                         self.dirty.extend(self.world.set(x, y, z, id));
                         self.use_selected();
                     }
@@ -6203,7 +6269,7 @@ impl Session {
                         yaw,
                         ..m
                     });
-                    if free && !self.player.overlaps_block([x, y, z]) {
+                    if free && !self.cell_taken([x, y, z]) {
                         self.dirty.extend(self.world.set(x, y, z, id));
                         self.use_selected();
                         // (v401) Une machine neuve a ses réglages par défaut, chez tous : ceux
@@ -6226,7 +6292,7 @@ impl Session {
                     let axis = if hit.normal[0] != 0 { "x" } else { "z" };
                     let reg = minelib_world::registry::registry();
                     if let Some(id) = reg.by_key(&format!("{base}:{axis}")) {
-                        if free && !self.player.overlaps_block([x, y, z]) {
+                        if free && !self.cell_taken([x, y, z]) {
                             self.dirty.extend(self.world.set(x, y, z, id));
                             self.use_selected();
                         }
@@ -6267,7 +6333,7 @@ impl Session {
                     };
                     let reg = minelib_world::registry::registry();
                     if let Some(id) = reg.by_key(&format!("{family}:{side}")) {
-                        if free && !self.player.overlaps_block([x, y, z]) {
+                        if free && !self.cell_taken([x, y, z]) {
                             self.dirty.extend(self.world.set(x, y, z, id));
                             self.use_selected();
                         }
@@ -6277,7 +6343,7 @@ impl Session {
                 }
             }
             match self.inventory.selected_item() {
-                Some(Item::Block(b)) if free && !self.player.overlaps_block([x, y, z]) => {
+                Some(Item::Block(b)) if free && !self.cell_taken([x, y, z]) => {
                     // Lanterne posée sous un bloc visible (clic sur son dessous), ou sans
                     // rien dessous mais avec un bloc au-dessus : suspendue.
                     let b = {
@@ -6301,7 +6367,9 @@ impl Session {
                     self.use_selected();
                 }
                 // Torche : au sol sur le dessus d'un bloc, murale contre un côté, pas au plafond.
-                Some(Item::Torch(chem)) if free && hit.normal[1] >= 0 => {
+                Some(Item::Torch(chem))
+                    if free && hit.normal[1] >= 0 && !self.screen_in_cell([x, y, z]) =>
+                {
                     let block = match hit.normal {
                         [-1, 0, 0] => BlockId::wall_torch(0),
                         [1, 0, 0] => BlockId::wall_torch(1),
@@ -6409,6 +6477,10 @@ impl Session {
                 let Some(at) = crate::bucket::place_aimed(&self.world, eye, dir, REACH) else {
                     return;
                 };
+                // (v445) Ni dans la place d'un écran (`screen_in_cell`).
+                if self.screen_in_cell(at) {
+                    return;
+                }
                 let old = self.world.get(at[0], at[1], at[2]);
                 let changed = self.world.set(at[0], at[1], at[2], f.block(FLUID_SOURCE));
                 if changed.is_empty() {
@@ -6524,6 +6596,11 @@ impl Session {
     }
 
     fn give_picked(&mut self, wanted: Item) {
+        // (v445) Une barrière ou un bloc de commande visés ne se copient pas sans être OP.
+        if wanted.op_only() && !self.op_items_allowed() {
+            self.chat.say(OP_ITEM_REFUSED, chat::RED);
+            return;
+        }
         let creative = self.game.mode == GameMode::Creative;
         give_picked_to(&mut self.inventory, wanted, creative);
     }
@@ -10411,6 +10488,7 @@ impl Session {
                     let mut l: Vec<String> = list.iter().take(256).map(|o| o.to_lowercase()).collect();
                     l.sort_unstable();
                     l.dedup();
+                    self.ops_known = true;
                     if l != self.ops {
                         log::info!("construction : OP du serveur : {}", l.join(", "));
                         self.ops = l;
@@ -11237,6 +11315,11 @@ impl Session {
         let name = parts.next().unwrap_or("").to_lowercase();
         let args: Vec<&str> = parts.collect();
         if name == "wand" {
+            // (v445) Réservée aux OP sur un serveur.
+            if !self.op_items_allowed() {
+                self.chat.say(OP_ITEM_REFUSED, chat::RED);
+                return;
+            }
             // Baguette dans la main (emplacement actuel de la barre). (v247) Jamais par-dessus la
             // Foudre de Zeus : la case suivante.
             let Some(i) = self.inventory.replaceable_slot() else {
@@ -12941,6 +13024,10 @@ impl Session {
                         let n: u32 = next.and_then(|n| n.parse().ok()).unwrap_or(1).clamp(1, 64);
                         self.inventory.add(Item::Mic, n);
                         self.chat.say(format!("{n} micro(s) donné(s)."), chat::YELLOW);
+                    }
+                    // (v445) Barrière, bloc de commande : réservés aux OP.
+                    Some(b) if Item::Block(b).op_only() && !self.op_items_allowed() => {
+                        self.chat.say(OP_ITEM_REFUSED, chat::RED);
                     }
                     Some(b) if b != BlockId::AIR => {
                         self.inventory.add(Item::Block(b), count);
@@ -19126,6 +19213,59 @@ mod pick_tests {
         assert!(hud.contains("self.draw_pub_labels(ui, size, s);"));
         let labels = body(src, "    fn draw_pub_labels(");
         assert!(labels.contains("[1.0, 1.0, 1.0, 1.0]") && labels.contains("[0.0, 0.0, 0.0, 1.0]"), "noir sur blanc");
+    }
+
+    /// (v445) « Je ne dois pas pouvoir poser de bloc dans les blocs de place que prend la
+    /// télé » (Viendax, 5 décembre). Lu dans le code : dans la pose de `handle_blocks`, chaque
+    /// essai « le joueur est-il dans la case ? » regarde aussi les écrans (`cell_taken`, ou
+    /// `screen_in_cell` pour ce qui n'est pas plein), la torche aussi, et le seau plein ne
+    /// verse pas sa source dans la place d'un écran.
+    #[test]
+    fn no_block_goes_where_a_screen_stands() {
+        let src = include_str!("session.rs");
+        let blocks = body(src, "fn handle_blocks(");
+        let pose = &blocks[blocks.find("        if placing {").unwrap()..];
+        // Chaque reste de `overlaps_block` va avec `screen_in_cell` dans la même condition.
+        let mut reste = pose;
+        let mut vus = 0;
+        while let Some(i) = reste.find("self.player.overlaps_block(") {
+            let avant: Vec<&str> = reste[..i].lines().rev().take(3).collect();
+            assert!(avant.iter().any(|l| l.contains("!self.screen_in_cell(p)")), "{avant:?}");
+            vus += 1;
+            reste = &reste[i + 1..];
+        }
+        assert_eq!(vus, 2, "couches et dalles");
+        assert!(pose.matches("self.cell_taken(").count() >= 8);
+        assert!(pose.contains("if free && hit.normal[1] >= 0 && !self.screen_in_cell([x, y, z]) =>"));
+        let seau = body(src, "fn use_bucket(");
+        assert!(seau.contains("if self.screen_in_cell(at) {\n                    return;"));
+        let pris = body(src, "fn screen_in_cell(");
+        assert!(pris.contains("self.shown.iter().any(|(s, _)| s.occupies(p))"), "les siens et ceux des autres");
+    }
+
+    /// (v445) Les objets réservés aux OP (Viendax, 5 décembre). Lu dans le code : la partie
+    /// les tient à chaque image (`enforce_op_items` : permis ou retirés) ; sans le droit, ni
+    /// `//wand`, ni `/give`, ni la copie au clic molette, ni le ramassage, ni un coffre ne les
+    /// donnent ; et tant que le relais n'a pas dit les OP, rien n'est retiré.
+    #[test]
+    fn op_items_never_reach_a_non_op() {
+        let src = include_str!("session.rs");
+        let update = body(src, "    pub fn update(&mut self, input: &Input, dt: f32");
+        assert!(update.contains("self.enforce_op_items();"));
+        let permis = body(src, "fn op_items_allowed(");
+        assert!(permis.contains("self.build.is_none() || !self.ops_known || self.suis_op()"));
+        let tient = body(src, "fn enforce_op_items(");
+        assert!(tient.contains("self.inventory.op_allowed = allowed;"));
+        assert!(tient.contains("self.inventory.purge_op_items()"));
+        let we = body(src, "    fn worldedit(&mut self, line: &str)");
+        let wand = &we[we.find("if name == \"wand\"").unwrap()..];
+        assert!(wand.find("op_items_allowed").unwrap() < wand.find("Item::Wand").unwrap());
+        assert!(body(src, "fn give_picked(").contains("wanted.op_only() && !self.op_items_allowed()"));
+        assert!(src.contains("Some(b) if Item::Block(b).op_only() && !self.op_items_allowed() =>"));
+        assert!(src.contains("(op || !item.op_only()) && inv.has_room(item, p.count as u32)"));
+        assert!(src.contains("let op = shown(p).is_some_and(|st| st.item.op_only())"));
+        let ops: Vec<&str> = src[src.find("Event::Ops(list) => {").unwrap()..].lines().take(6).collect();
+        assert!(ops.iter().any(|l| l.contains("self.ops_known = true;")), "{ops:?}");
     }
 
     /// Avec l'œuf (ou tout autre objet sans action) dans la main et la barre pleine, le bloc

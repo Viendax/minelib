@@ -277,16 +277,21 @@ impl Traces {
         matter
     }
 
-    /// Entaille du couteau en `at`.
-    pub fn slash(&mut self, at: Vec3, n: Vec3) {
+    /// Entaille du couteau en `at`. (v445) `along` : son sens sur la face (celui du
+    /// mouvement de la souris pendant le coup) ; `None` : au hasard.
+    pub fn slash(&mut self, at: Vec3, n: Vec3, along: Option<Vec3>) {
         let (seed, angle) = (self.unit() * 900.0, self.rnd() * std::f32::consts::PI);
         let long = 0.17 * (1.0 + 0.2 * self.rnd());
+        let tan = along
+            .map(|t| t - n * n.dot(t))
+            .filter(|t| t.is_finite() && t.length_squared() > 1e-10)
+            .map_or_else(|| tangent(n, angle), Vec3::normalize);
         self.push(Decal {
             pos: at.to_array(),
             kind: KIND_SLASH,
             normal: n.to_array(),
             seed,
-            tangent: tangent(n, angle).to_array(),
+            tangent: tan.to_array(),
             born: self.clock,
             size: [long, 0.035],
             depth: 0.04,
@@ -875,7 +880,7 @@ mod tests {
         let w = room();
         let mut t = Traces::default();
         t.hole(&w, Vec3::new(5.0, 11.0, 5.0), Vec3::Y);
-        t.slash(Vec3::new(12.0, 13.0, 5.0), Vec3::NEG_X);
+        t.slash(Vec3::new(12.0, 13.0, 5.0), Vec3::NEG_X, None);
         assert_eq!((t.count(KIND_HOLE), t.count(KIND_SLASH)), (1, 1));
         for d in t.list().0 {
             let (n, u) = (Vec3::from(d.normal), Vec3::from(d.tangent));

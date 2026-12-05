@@ -521,8 +521,10 @@ fn grab_cursor(w: &Window) -> bool {
 
 /// (v407) Le logo du jeu sur sa fenêtre : barre de titre, barre des tâches de Windows,
 /// Alt+Tab. C'est l'icône de l'exécutable (ressource 1, `assets/logo/minelib.ico`), prise à
-/// la taille exacte pour l'échelle de l'écran (16, 20, 24, 32… px : pas d'icône floue). Un
-/// exécutable sans icône garde celle de Windows.
+/// la taille exacte pour l'échelle de l'écran (16, 20, 24, 30, 32… px : pas d'icône floue). Un
+/// exécutable sans icône garde celle de Windows. (v445) La barre des tâches de Windows 11
+/// montre ses icônes à 24 px × l'échelle (30 px à 125 %) : l'icône lui est donnée à cette
+/// taille, que le `.ico` a (avant : 32 × l'échelle, réduite par Windows, donc floue).
 #[cfg(windows)]
 fn set_exe_icon(w: &Window) {
     use winit::platform::windows::{IconExtWindows, WindowExtWindows};
@@ -533,7 +535,7 @@ fn set_exe_icon(w: &Window) {
     if let Ok(icon) = winit::window::Icon::from_resource(1, at(16.0)) {
         w.set_window_icon(Some(icon));
     }
-    if let Ok(icon) = winit::window::Icon::from_resource(1, at(32.0)) {
+    if let Ok(icon) = winit::window::Icon::from_resource(1, at(24.0)) {
         w.set_taskbar_icon(Some(icon));
     }
 }

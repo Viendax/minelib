@@ -66,6 +66,32 @@ impl Item {
         }
     }
 
+    /// (v445) Objet réservé aux OP : ceux de l'onglet « Opér. » du catalogue (barrière,
+    /// barrière à fluides, bloc de commande, et la baguette de sélection). « Le wand devrait
+    /// être dans opérateur en créatif et pas utilisable ni récupérable pour un non-OP ; les
+    /// items OP doivent être supprimés de l'inventaire si on est déop, quoi qu'il arrive »
+    /// (Viendax, 5 décembre) : voir `Inventory::op_allowed` et `purge_op_items`.
+    pub fn op_only(self) -> bool {
+        match self {
+            Item::Wand => true,
+            Item::Block(b) => {
+                let key = &b.def().key;
+                matches!(
+                    key.split(':').next().unwrap_or(key),
+                    "barrier" | "fluid_barrier" | "command_block"
+                )
+            }
+            Item::Torch(_)
+            | Item::Screen(_)
+            | Item::Head(_)
+            | Item::Flashlight
+            | Item::Zeus
+            | Item::Egg
+            | Item::Bucket(_)
+            | Item::Mic => false,
+        }
+    }
+
     /// Code de l'objet sur le réseau et dans les sauvegardes (objets au sol, coffres). Une
     /// tête à skin y devient une tête simple (le skin ne voyage pas).
     pub fn code(self) -> u32 {
@@ -230,7 +256,8 @@ impl Item {
                 lines.push(("Clic droit : le poser sur un mur ou un sol".into(), WHITE));
                 lines.push(("Clic droit dessus : le toucher (tactile)".into(), WHITE));
                 lines.push(("Clic gauche dessus : le casser".into(), WHITE));
-                lines.push(("Accroupi + clic droit : poser un bloc devant".into(), GREY));
+                // (v445) Plus de « Accroupi + clic droit : poser un bloc devant » : depuis la
+                // v441, aucun bloc ne se pose à travers un écran, ni dans sa place.
             }
             Item::Head(n) => {
                 let skin = match crate::heads::skin_of(n) {
@@ -397,7 +424,16 @@ pub struct Inventory {
     pub legend_returned: bool,
     /// (v241) Message à dire dans le tchat (un refus), que la partie reprend.
     pub notice: Option<&'static str>,
+    /// (v445) Les objets réservés aux OP (`Item::op_only`) sont-ils permis ici ? Tenu à jour
+    /// par la partie à chaque image : vrai en solo et pour un OP du serveur. Sinon le
+    /// catalogue ne les montre pas et le clic molette ne les copie pas.
+    pub op_allowed: bool,
 }
+
+/// (v445) Ce que dit l'onglet « Opér. » du catalogue à qui n'est pas OP.
+pub const OP_ONLY_TAB: &str = "Réservé aux OP de ce serveur";
+/// (v445) Onglet des objets réservés aux OP (`TABS`).
+pub const OP_TAB: usize = 7;
 
 /// (v241) Refus du catalogue : l'éclair de la carte a déjà été pris.
 pub const LEGEND_GONE: &str =
@@ -659,7 +695,8 @@ pub fn catalogue() -> &'static [(Item, usize)] {
         }
         blocks.sort_by_key(|b| (b.0, b.1));
         let mut items: Vec<(Item, usize)> = blocks.into_iter().map(|(t, _, it)| (it, t)).collect();
-        items.push((Item::Wand, 6));
+        // (v445) La baguette avec les objets réservés aux OP.
+        items.push((Item::Wand, OP_TAB));
         items.push((Item::Flashlight, 6));
         // (v388) Le micro, avec les objets.
         items.push((Item::Mic, 6));
@@ -958,6 +995,7 @@ impl Inventory {
             legend_wanted: false,
             legend_returned: false,
             notice: None,
+            op_allowed: true,
         }
     }
 
@@ -966,6 +1004,23 @@ impl Inventory {
     fn legend_back(&mut self) {
         self.legend_free = true;
         self.legend_returned = true;
+    }
+
+    /// (v445) Retire de l'inventaire (barre, sac, pile tenue au curseur) tous les objets
+    /// réservés aux OP ; rend combien il y en avait. La partie l'appelle à chaque image chez
+    /// qui n'est pas OP : un objet OP n'y reste jamais, d'où qu'il vienne.
+    pub fn purge_op_items(&mut self) -> u32 {
+        let mut n = 0;
+        for slot in self.slots.iter_mut().chain(std::iter::once(&mut self.held)) {
+            if slot.is_some_and(|st| st.item.op_only()) {
+                n += slot.take().map_or(0, |st| st.count);
+            }
+        }
+        // (Une répartition en cours de la pile tenue : oubliée avec elle.)
+        if self.spread.as_ref().is_some_and(|sp| sp.held.item.op_only()) {
+            self.spread = None;
+        }
+        n
     }
 
     /// (v247) Case de la barre qu'un objet donné d'office (clic molette en créatif, `//wand`)
@@ -1078,6 +1133,8 @@ impl Inventory {
             .iter()
             .filter(|(_, t)| tab == 0 || *t == tab)
             .map(|(it, _)| *it)
+            // (v445) Pas OP : ni montrés, ni pris, ni trouvés par la recherche.
+            .filter(|it| self.op_allowed || !it.op_only())
             .filter(|it| {
                 q.is_empty() || fold(&it.name()).contains(&q) || {
                     match it {
@@ -1420,7 +1477,7 @@ impl Inventory {
             .hotbar_at(x, y)
             .or_else(|| c.storage_at(x, y).map(|i| HOTBAR + i));
         if let Some(st) = slot.and_then(|i| self.slots[i]) {
-            if st.item != Item::Zeus {
+            if st.item != Item::Zeus && (self.op_allowed || !st.item.op_only()) {
                 self.held = Some(Stack {
                     item: st.item,
                     count: MAX_STACK,
@@ -1847,12 +1904,13 @@ impl Inventory {
             );
         }
         if list.is_empty() {
+            let op_tab = !self.op_allowed && self.search.trim().is_empty() && self.tab == OP_TAB;
             ui.text(
                 c.grid.0 + 4.0 * s,
                 c.grid.1 + 6.0 * s,
                 s,
                 col([90, 90, 100], 1.0),
-                "Aucun résultat",
+                if op_tab { OP_ONLY_TAB } else { "Aucun résultat" },
             );
         }
         // Barre de défilement.
@@ -2661,5 +2719,57 @@ mod tests {
         assert_eq!(Item::Torch(Some(li)).name(), "Torche au lithium (LiCl)");
         let ind = CHEMICALS.iter().position(|c| c.symbol == "In").unwrap();
         assert_eq!(Item::Torch(Some(ind)).name(), "Torche à l'indium (InCl3)");
+    }
+
+    /// (v445) « Le wand devrait être dans opérateur en créatif et pas utilisable ni
+    /// récupérable pour un non-OP ; les items OP doivent être supprimés de l'inventaire si on
+    /// est déop, quoi qu'il arrive » : les objets OP sont ceux de l'onglet « Opér. », la
+    /// baguette comprise ; sans le droit, le catalogue ne les montre ni ne les trouve, le clic
+    /// molette ne les copie pas, et la purge les retire de partout (barre, sac, pile tenue).
+    #[test]
+    fn op_items_live_in_the_op_tab_and_leave_a_non_op_inventory() {
+        let reg = minelib_world::registry::registry();
+        let key = |k: &str| Item::Block(reg.by_key(k).unwrap());
+        let op = [Item::Wand, key("barrier"), key("fluid_barrier"), key("command_block")];
+        for it in op {
+            assert!(it.op_only(), "{it:?}");
+            assert!(catalogue().iter().any(|(c, t)| *c == it && *t == OP_TAB), "{it:?}");
+        }
+        for it in [Item::Flashlight, Item::Zeus, Item::Egg, Item::Mic, key("stone"), Item::Screen(1)] {
+            assert!(!it.op_only(), "{it:?}");
+        }
+        // Tout objet de l'onglet « Opér. » est réservé aux OP, et seulement eux.
+        for (it, t) in catalogue() {
+            assert_eq!(it.op_only(), *t == OP_TAB, "{it:?}");
+        }
+        let mut inv = Inventory::empty();
+        inv.open = true;
+        inv.creative = true;
+        inv.tab = OP_TAB;
+        assert_eq!(inv.filtered().len(), 4);
+        inv.op_allowed = false;
+        assert!(inv.filtered().is_empty(), "l'onglet « Opér. » est vide");
+        inv.tab = 0;
+        assert!(inv.filtered().iter().all(|it| !it.op_only()));
+        inv.search_input("baguette", false, 0.0);
+        assert!(inv.filtered().is_empty(), "la recherche ne la trouve pas");
+        inv.search.clear();
+        // Clic molette sur une case de la barre : pas de copie d'un objet OP.
+        let size = (1280.0, 720.0);
+        let c = Creative::new(size.0, size.1);
+        let mid = |p: (f32, f32)| (p.0 + c.slot / 2.0, p.1 + c.slot / 2.0);
+        inv.slots[2] = Some(Stack { item: key("command_block"), count: 3 });
+        inv.middle_click(size, mid(c.hotbar_pos(2)));
+        assert!(inv.held.is_none());
+        // La purge : barre, sac et pile tenue ; le reste ne bouge pas.
+        inv.slots[0] = Some(Stack { item: Item::Wand, count: 1 });
+        inv.slots[1] = Some(Stack { item: key("stone"), count: 10 });
+        inv.slots[HOTBAR + 4] = Some(Stack { item: key("barrier"), count: 64 });
+        inv.held = Some(Stack { item: key("fluid_barrier"), count: 2 });
+        assert_eq!(inv.purge_op_items(), 1 + 3 + 64 + 2);
+        assert!(inv.slots[0].is_none() && inv.slots[2].is_none() && inv.slots[HOTBAR + 4].is_none());
+        assert!(inv.held.is_none());
+        assert_eq!(inv.slots[1], Some(Stack { item: key("stone"), count: 10 }));
+        assert_eq!(inv.purge_op_items(), 0);
     }
 }
