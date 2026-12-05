@@ -1002,6 +1002,74 @@ pub struct Displays {
     /// (v398) Les écrans que suivent des machines de soirée (`follow`) : assez d'images par
     /// seconde même hors de la vue du joueur, pour leurs couleurs.
     followed: Vec<u32>,
+    /// (v444) Le volume des flèches de chaque propriétaire de télés (son pseudo en minuscules ;
+    /// soi pour ses propres télés), de 0 à 1 : toutes ses télés l'ont (voir `change_volume`).
+    volumes: std::collections::HashMap<String, f32>,
+    /// (v444) Où ces volumes sont gardés pour ce joueur (`comptes\<pseudo>.teles`), et dans
+    /// combien de temps les y écrire (secondes ; aucun : rien à écrire).
+    volumes_fichier: Option<std::path::PathBuf>,
+    volumes_a_ecrire: Option<f32>,
+    /// (v444) Le joueur de ces volumes (`volumes_de`).
+    volumes_moi: Option<String>,
+}
+
+/// (v444) Volumes gardés par fichier au plus (pseudos de propriétaires).
+const MAX_VOLUMES: usize = 512;
+/// (v444) Après le dernier changement, le temps avant d'écrire les volumes (une touche tenue
+/// en change plusieurs par seconde).
+const VOLUMES_ECRITS_APRES_S: f32 = 0.5;
+
+/// (v444) Le fichier des volumes des télés du joueur `moi` (son pseudo ; « solo » sans compte),
+/// à côté de ses autres fichiers de compte.
+pub fn fichier_des_volumes(moi: &str) -> std::path::PathBuf {
+    let nom: String = moi
+        .trim()
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .take(64)
+        .collect();
+    let nom = if nom.is_empty() { "solo".to_string() } else { nom };
+    minelib_assets::data_dir().join("comptes").join(format!("{nom}.teles"))
+}
+
+/// (v444) Les volumes d'un fichier `pseudo=pour cent` (lignes `#` ignorées, valeurs bornées).
+fn lire_volumes(texte: &str) -> std::collections::HashMap<String, f32> {
+    let mut v = std::collections::HashMap::new();
+    for ligne in texte.lines() {
+        let ligne = ligne.trim();
+        if ligne.starts_with('#') {
+            continue;
+        }
+        let Some((qui, pct)) = ligne.split_once('=') else { continue };
+        let qui = qui.trim().to_lowercase();
+        let Ok(pct) = pct.trim().parse::<f32>() else { continue };
+        if qui.is_empty() || qui.len() > 64 || !pct.is_finite() || v.len() >= MAX_VOLUMES {
+            continue;
+        }
+        v.insert(qui, (pct / 5.0).round().clamp(0.0, 20.0) / 20.0);
+    }
+    v
+}
+
+/// (v444) Le texte du fichier des volumes (trié, pour qu'il ne change pas sans raison).
+fn ecrire_volumes(v: &std::collections::HashMap<String, f32>) -> String {
+    let mut l: Vec<(&String, &f32)> = v.iter().collect();
+    l.sort_by(|a, b| a.0.cmp(b.0));
+    let mut t = String::from(
+        "# Volume des télés de chaque joueur (flèches haut et bas sur une télé), pour ce compte\n",
+    );
+    for (qui, vol) in l.into_iter().take(MAX_VOLUMES) {
+        t.push_str(&format!("{qui}={:.0}\n", vol * 100.0));
+    }
+    t
+}
+
+impl Drop for Displays {
+    /// (v444) Les volumes des télés pas encore écrits le sont (la partie se ferme).
+    fn drop(&mut self) {
+        self.ecrit_volumes();
+    }
 }
 
 /// (v398) La dernière image de la page d'un écran, pour les couleurs des machines
@@ -1037,6 +1105,10 @@ impl Displays {
             regarde_in: 0.0,
             muet: false,
             followed: Vec::new(),
+            volumes: std::collections::HashMap::new(),
+            volumes_fichier: None,
+            volumes_a_ecrire: None,
+            volumes_moi: None,
         }
     }
 
@@ -1802,16 +1874,126 @@ impl Displays {
 
     /// (v353) Le volume de l'écran `id` monté ou baissé de `dv` (pour soi seul) : redonné
     /// tout de suite à sa page, et à chaque page qui s'y ouvrira. Rend le nouveau volume.
+    /// (v444) « Le volume que j'ai changé avec les flèches sur une télé doit être conservé même
+    /// si je déco-reco ; ce changement se fait par télés d'un joueur » (Viendax, 5 décembre) :
+    /// toutes les télés du même propriétaire (`set_owners`) prennent ce volume, gardé pour ce
+    /// joueur (`volumes_de`, écrit peu après).
     pub fn change_volume(&mut self, id: u32, dv: f32) -> f32 {
-        let Some(tab) = self.tabs.get_mut(&id) else {
+        let Some(tab) = self.tabs.get(&id) else {
             return 1.0;
         };
         // Par pas ronds (5 %), entre 0 et 100 %.
-        tab.vol = ((tab.vol + dv) * 20.0).round().clamp(0.0, 20.0) / 20.0;
-        let v = tab.vol;
-        tab.vol_pour.clone_from(&tab.addr);
-        self.eval(id, &volume_js(v));
+        let v = ((tab.vol + dv) * 20.0).round().clamp(0.0, 20.0) / 20.0;
+        let owner = tab.owner.clone();
+        let ids: Vec<u32> = if owner.is_empty() {
+            vec![id]
+        } else {
+            if self.volumes.len() < MAX_VOLUMES || self.volumes.contains_key(&owner) {
+                self.volumes.insert(owner.clone(), v);
+                self.volumes_a_ecrire = Some(VOLUMES_ECRITS_APRES_S);
+            }
+            self.tabs.iter().filter(|(_, t)| t.owner == owner).map(|(i, _)| *i).collect()
+        };
+        for i in ids {
+            self.donne_volume(i, v);
+        }
         v
+    }
+
+    /// (v444) Le volume `v` donné à l'écran `id` et à sa page (tout de suite si elle est
+    /// ouverte ; sinon à son ouverture, voir les états des pages dans `update`).
+    fn donne_volume(&mut self, id: u32, v: f32) {
+        let Some(tab) = self.tabs.get_mut(&id) else { return };
+        tab.vol = v;
+        if tab.opened {
+            tab.vol_pour.clone_from(&tab.addr);
+            self.eval(id, &volume_js(v));
+        } else {
+            tab.vol_pour.clear();
+        }
+    }
+
+    /// (v444) Le propriétaire de chaque écran (`id`, son pseudo, soi pour les siens) : le
+    /// volume gardé pour ses télés leur est donné (voir `change_volume`).
+    pub fn set_owners(&mut self, owners: &[(u32, String)]) {
+        for (id, owner) in owners {
+            let owner = owner.trim().to_lowercase();
+            let Some(tab) = self.tabs.get_mut(id) else { continue };
+            if tab.owner == owner {
+                continue;
+            }
+            tab.owner.clone_from(&owner);
+            if let Some(v) = self.volumes.get(&owner).copied() {
+                if (v - tab.vol).abs() > 1e-4 {
+                    self.donne_volume(*id, v);
+                }
+            }
+        }
+    }
+
+    /// (v444) Les volumes des télés gardés pour le joueur `moi` (`fichier_des_volumes`), lus
+    /// quand il change (au début de la partie, ou un autre compte). Appelé à chaque image : rien
+    /// à faire tant que c'est le même joueur.
+    pub fn volumes_de(&mut self, moi: &str) {
+        if self.volumes_moi.as_deref() == Some(moi) {
+            return;
+        }
+        self.volumes_moi = Some(moi.to_string());
+        let fichier = fichier_des_volumes(moi);
+        if self.volumes_fichier.as_ref() != Some(&fichier) {
+            self.charge_volumes(fichier);
+        }
+    }
+
+    /// (v444) Lit les volumes de `fichier` (rien : aucun de gardé), après avoir écrit ceux du
+    /// fichier d'avant s'il en restait à écrire, et les donne aux écrans dont on connaît le
+    /// propriétaire.
+    fn charge_volumes(&mut self, fichier: std::path::PathBuf) {
+        self.ecrit_volumes();
+        self.volumes = std::fs::read_to_string(&fichier).map(|t| lire_volumes(&t)).unwrap_or_default();
+        if !self.volumes.is_empty() {
+            log::info!(
+                "écrans vidéo : volume des télés de {} joueur(s) repris ({})",
+                self.volumes.len(),
+                fichier.display()
+            );
+        }
+        self.volumes_fichier = Some(fichier);
+        let a_donner: Vec<(u32, f32)> = self
+            .tabs
+            .iter()
+            .filter_map(|(id, t)| self.volumes.get(&t.owner).map(|v| (*id, *v)))
+            .filter(|(id, v)| self.tabs.get(id).is_some_and(|t| (t.vol - v).abs() > 1e-4))
+            .collect();
+        for (id, v) in a_donner {
+            self.donne_volume(id, v);
+        }
+    }
+
+    /// (v444) Les volumes des télés changés sont gardés peu après (`VOLUMES_ECRITS_APRES_S`).
+    fn avance_volumes(&mut self, dt: f32) {
+        if let Some(t) = self.volumes_a_ecrire.as_mut() {
+            *t -= dt;
+            if *t <= 0.0 {
+                self.ecrit_volumes();
+            }
+        }
+    }
+
+    /// (v444) Écrit les volumes s'il en reste à écrire (un fichier à côté, puis renommé).
+    fn ecrit_volumes(&mut self) {
+        if self.volumes_a_ecrire.take().is_none() {
+            return;
+        }
+        let Some(fichier) = self.volumes_fichier.clone() else { return };
+        if let Some(dir) = fichier.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let tmp = fichier.with_extension("teles.tmp");
+        let r = std::fs::write(&tmp, ecrire_volumes(&self.volumes)).and_then(|()| std::fs::rename(&tmp, &fichier));
+        if let Err(e) = r {
+            log::warn!("écrans vidéo : volumes des télés non gardés ({}) : {e}", fichier.display());
+        }
     }
 
     /// (v388) Le son de l'écran `id` selon la distance de celui qui écoute (0 à 1 :
@@ -1893,6 +2075,7 @@ impl Displays {
     /// le navigateur après `IDLE_STOP_S` sans écran, le relance s'il s'est arrêté.
     pub fn update(&mut self, dt: f32) {
         self.retry_in = (self.retry_in - dt).max(0.0);
+        self.avance_volumes(dt);
         // (v398) L'essai réel du plein écran, à la demande.
         self.essai_dans -= dt;
         if self.essai_dans <= 0.0 {
@@ -2694,6 +2877,9 @@ struct Tab {
     /// l'adresse à laquelle il l'a été.
     vol: f32,
     vol_pour: String,
+    /// (v444) Le propriétaire de l'écran (son pseudo en minuscules, soi pour les siens ; vide :
+    /// pas encore su) : ses télés ont le même volume (`Displays::change_volume`).
+    owner: String,
     /// (v388) Le son de l'écran selon la distance (0 à 1, `pa::tv_gain` : à 48 blocs, deux
     /// fois plus loin par un haut-parleur voisin). (v389) La distance donnée en dernier à sa
     /// page (`reach_js`), pour quelle adresse, et le temps avant de pouvoir la redonner
@@ -2821,6 +3007,7 @@ impl Tab {
             addr: url.to_string(),
             vol: 1.0,
             vol_pour: String::new(),
+            owner: String::new(),
             reach: 1.0,
             reach_sent: 1.0,
             reach_pour: String::new(),
@@ -3336,6 +3523,14 @@ impl Browser {
             // (v213) Le volume des écrans dès le lancement, sans un éclat de son avant.
             .arg("--volume")
             .arg(volume_pct(volume).to_string())
+            // (v444) La carte où le jeu dessine : la capture des pages et Edge vont sur une
+            // autre (« la playlist de la télé peut avoir des ralentissements sur mon PC fixe »).
+            .args(
+                crate::gpu_report::render_gpu()
+                    .map(|c| ["--carte-du-jeu".to_string(), c])
+                    .into_iter()
+                    .flatten(),
+            )
             .current_dir(exe.parent().ok_or(Launch::Absent)?)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -4430,6 +4625,67 @@ console.log(JSON.stringify({{log,yt:vids[0].k2&&vids[0].k2.gain.v,cdn:vids[1].__
         d.set_volume(0.8);
         d.couper_son(false);
         assert!(!d.muet && (d.volume - 0.8).abs() < 1e-6);
+    }
+
+    /// (v444) « Le volume que j'ai changé avec les flèches sur une télé doit être conservé même si
+    /// je déco-reco ; ce changement se fait par télés d'un joueur : si je change le son de la télé
+    /// d'Omar, toutes ses télés sont à x % ; si je change celle d'Ali, toutes ses télés sont à x %,
+    /// et c'est conservé pour moi » (Viendax, 5 décembre).
+    #[test]
+    fn le_volume_des_fleches_est_celui_des_teles_du_proprietaire_et_reste() {
+        let dir = std::env::temp_dir().join(format!("minelib-teles-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let fichier = dir.join("fox.teles");
+        let _ = std::fs::remove_file(&fichier);
+        let ouvert = |url: &str| {
+            let mut t = Tab::new(url);
+            t.addr = url.to_string();
+            t.opened = true;
+            t
+        };
+        let url = crate::watch::watch_url("dQw4w9WgXcQ", 0.0);
+        let mut d = Displays::new();
+        d.charge_volumes(fichier.clone());
+        for id in 1..=4 {
+            d.tabs.insert(id, ouvert(&url));
+        }
+        d.set_owners(&[(1, "Omar".into()), (2, "omar".into()), (3, "Ali".into()), (4, "fox".into())]);
+        assert_eq!(d.change_volume(1, -0.25), 0.75);
+        let vol = |d: &Displays, id: u32| d.tabs[&id].vol;
+        assert_eq!((vol(&d, 1), vol(&d, 2), vol(&d, 3), vol(&d, 4)), (0.75, 0.75, 1.0, 1.0), "toutes les télés d'Omar");
+        assert_eq!(d.change_volume(3, -0.5), 0.5);
+        assert_eq!((vol(&d, 1), vol(&d, 2), vol(&d, 3), vol(&d, 4)), (0.75, 0.75, 0.5, 1.0), "celles d'Ali à part");
+        // Gardé : écrit peu après le dernier changement, pas à chaque pas.
+        d.avance_volumes(0.1);
+        assert!(!fichier.exists(), "pas encore");
+        d.avance_volumes(VOLUMES_ECRITS_APRES_S);
+        let texte = std::fs::read_to_string(&fichier).unwrap();
+        assert!(texte.contains("omar=75\n") && texte.contains("ali=50\n") && !texte.contains("fox="), "{texte}");
+        // Déconnexion, reconnexion : une autre partie relit le fichier ; une télé d'Omar qui
+        // s'ouvre ensuite a son volume.
+        drop(d);
+        let mut d = Displays::new();
+        d.charge_volumes(fichier.clone());
+        d.tabs.insert(7, Tab::new(HOME_URL));
+        d.tabs.insert(8, ouvert(&url));
+        d.set_owners(&[(7, "OMAR".into()), (8, "ali".into())]);
+        assert_eq!((vol(&d, 7), vol(&d, 8)), (0.75, 0.5));
+        assert!(d.tabs[&7].vol_pour.is_empty(), "donné à sa page quand elle s'ouvrira");
+        // Une télé dont on ne connaît pas encore le propriétaire : pour elle seule, rien de gardé.
+        d.tabs.insert(9, ouvert(&url));
+        assert_eq!(d.change_volume(9, -0.1), 0.9);
+        assert_eq!((vol(&d, 7), vol(&d, 8), vol(&d, 9)), (0.75, 0.5, 0.9));
+        assert!(d.volumes_a_ecrire.is_none());
+        drop(d);
+        let _ = std::fs::remove_dir_all(&dir);
+        // Le fichier est lu sans confiance : lignes inconnues ignorées, valeurs bornées.
+        let v = lire_volumes("# titre\nomar=40\nx=abc\nsans egal\ny=150\nz=-5\n=30\nAli = 33\n");
+        assert_eq!(v.len(), 4, "{v:?}");
+        assert_eq!((v["omar"], v["y"], v["z"], v["ali"]), (0.4, 1.0, 0.0, 0.35));
+        // Un fichier par compte, à côté de ses autres fichiers ; rien hors du dossier.
+        assert!(fichier_des_volumes("Fox").ends_with(std::path::Path::new("comptes").join("fox.teles")));
+        assert!(fichier_des_volumes("").ends_with("solo.teles"));
+        assert!(fichier_des_volumes("../x").ends_with(std::path::Path::new("comptes").join("___x.teles")));
     }
 
     /// (v289) Le volet est créé la première fois qu'on le fait venir, et reçoit ce qu'il

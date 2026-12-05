@@ -45,6 +45,9 @@ pub struct Options {
     /// (v370) Aucune page de connexion à un compte (Google) : le contenu tout public et 12 ans
     /// (`--sans-compte`, voir `parental` du jeu).
     pub sans_compte: bool,
+    /// (v444) Le nom de la carte graphique où le jeu dessine (`--carte-du-jeu`) : la capture
+    /// des pages et Edge vont sur une autre, s'il y en a une (`win::carte_de_la_capture`).
+    pub carte_du_jeu: Option<String>,
 }
 
 impl Options {
@@ -61,6 +64,7 @@ impl Options {
             volume: 50,
             site: false,
             sans_compte: false,
+            carte_du_jeu: None,
         };
         let mut args = args.peekable();
         while let Some(a) = args.next() {
@@ -76,6 +80,10 @@ impl Options {
                 "--site-complet" => o.site = true,
                 "--sans-compte" => o.sans_compte = true,
                 "--volume" => o.volume = value().parse().unwrap_or(o.volume).clamp(0, 100),
+                "--carte-du-jeu" => {
+                    let c: String = value().chars().filter(|c| !c.is_control()).take(128).collect();
+                    o.carte_du_jeu = Some(c).filter(|c| !c.trim().is_empty());
+                }
                 "--restreint" => {
                     o.restreint = Restreint::from_name(&value()).unwrap_or(o.restreint)
                 }
@@ -83,6 +91,89 @@ impl Options {
             }
         }
         o
+    }
+}
+
+/// (v444) Le même nom de carte, à la casse et aux espaces près (le jeu le tient de wgpu, qui
+/// le prend aussi à DirectX ; l'un peut contenir l'autre, comme pour `gpu_report`).
+pub fn meme_carte(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim().to_lowercase(), b.trim().to_lowercase());
+    !a.is_empty() && !b.is_empty() && (a == b || a.contains(&b) || b.contains(&a))
+}
+
+/// (v444) L'option de Chromium qui met son processus graphique sur la carte `luid` (LUID de
+/// DirectX : 32 bits hauts signés, puis 32 bits bas, en décimal : `ui/gl/gl_display.cc`).
+pub fn option_carte(luid: i64) -> String {
+    format!("--use-adapter-luid={},{}", (luid >> 32) as i32, luid as u32)
+}
+
+/// (v444) La souris d'un onglet, par le protocole des outils de développement
+/// (`Input.dispatchMouseEvent`) et non plus par `SendMouseInput` : « la touche Maj me bloque pour
+/// mettre pause sur une vidéo YouTube, ou le défilement dans la playlist » (Viendax, 5 décembre ;
+/// chez lui, Maj est « courir »). Les évènements de `SendMouseInput` prennent les touches Maj,
+/// Ctrl et Alt à l'état du clavier de Windows (Chromium : `GetModifiersFromKeyState`), tenues pour
+/// le jeu : Maj + clic n'était pas un clic pour la page, Maj + molette la faisait défiler de côté,
+/// Ctrl + molette l'aurait agrandie. Ici, aucune touche n'est jamais tenue (`modifiers` 0). Mêmes
+/// points (pixels de la page : `SetRasterizationScale(1.0)`), même bouton gauche tenu pour un
+/// glisser, les clics rapprochés comptés comme Windows (double clic : 500 ms et 4 pixels), une
+/// encoche de molette de 100 pixels comme Chromium sous Windows.
+#[derive(Debug, Default)]
+pub struct Souris {
+    /// Le bouton gauche est tenu (un glisser : les déplacements le disent).
+    gauche: bool,
+    /// Le dernier appui : quand, où, et le combientième clic rapproché.
+    appui: Option<(Instant, i32, i32, u32)>,
+}
+
+/// (v444) Deux appuis à moins de tant et de tant de pixels : un double clic (comme Windows).
+const DOUBLE_CLIC: Duration = Duration::from_millis(500);
+const DOUBLE_CLIC_PX: i32 = 4;
+
+impl Souris {
+    /// Un déplacement vers (`x`, `y`).
+    pub fn bouge(&self, x: i32, y: i32) -> String {
+        let (bouton, boutons) = if self.gauche { ("left", 1) } else { ("none", 0) };
+        format!(
+            r#"{{"type":"mouseMoved","x":{x},"y":{y},"modifiers":0,"button":"{bouton}","buttons":{boutons},"pointerType":"mouse"}}"#
+        )
+    }
+
+    /// L'appui du bouton gauche en (`x`, `y`) à `maintenant`.
+    pub fn appuie(&mut self, x: i32, y: i32, maintenant: Instant) -> String {
+        let n = match self.appui {
+            Some((t, px, py, n))
+                if maintenant.duration_since(t) <= DOUBLE_CLIC
+                    && (x - px).abs() <= DOUBLE_CLIC_PX
+                    && (y - py).abs() <= DOUBLE_CLIC_PX =>
+            {
+                (n % 3) + 1
+            }
+            _ => 1,
+        };
+        self.appui = Some((maintenant, x, y, n));
+        self.gauche = true;
+        format!(
+            r#"{{"type":"mousePressed","x":{x},"y":{y},"modifiers":0,"button":"left","buttons":1,"clickCount":{n},"pointerType":"mouse"}}"#
+        )
+    }
+
+    /// Le relâchement du bouton gauche en (`x`, `y`).
+    pub fn relache(&mut self, x: i32, y: i32) -> String {
+        self.gauche = false;
+        let n = self.appui.map_or(1, |a| a.3);
+        format!(
+            r#"{{"type":"mouseReleased","x":{x},"y":{y},"modifiers":0,"button":"left","buttons":0,"clickCount":{n},"pointerType":"mouse"}}"#
+        )
+    }
+
+    /// La molette en (`x`, `y`) : `dy` en unités de Windows (120 par encoche, positif vers le
+    /// haut de la page, comme pour `SendMouseInput`).
+    pub fn molette(&self, x: i32, y: i32, dy: i32) -> String {
+        let px = -(f64::from(dy) * 100.0 / 120.0);
+        let boutons = i32::from(self.gauche);
+        format!(
+            r#"{{"type":"mouseWheel","x":{x},"y":{y},"modifiers":0,"buttons":{boutons},"deltaX":0,"deltaY":{px},"pointerType":"mouse"}}"#
+        )
     }
 }
 
@@ -535,5 +626,70 @@ mod tests {
         assert!(o.scroll && o.site);
         assert_eq!(o.volume, 30);
         assert_eq!(o.cache, Some(PathBuf::from("C:/x")));
+        assert_eq!(o.carte_du_jeu, None, "sans la carte du jeu (un jeu d'avant) : la règle de la v437");
+    }
+
+    /// (v444) Le jeu dit au navigateur sur quelle carte il dessine (son nom) : la capture et Edge
+    /// vont sur une autre (`win::carte_de_la_capture`).
+    #[test]
+    fn lit_la_carte_du_jeu() {
+        let o = Options::parse(
+            ["--carte-du-jeu", "NVIDIA GeForce RTX 2060", "--volume", "30"]
+                .iter()
+                .map(|s| s.to_string()),
+        );
+        assert_eq!(o.carte_du_jeu.as_deref(), Some("NVIDIA GeForce RTX 2060"));
+        assert_eq!(o.volume, 30);
+        let vide = Options::parse(["--carte-du-jeu", "  "].iter().map(|s| s.to_string()));
+        assert_eq!(vide.carte_du_jeu, None);
+    }
+
+    /// (v444) La carte du jeu reconnue par son nom (wgpu et DirectX le donnent pareil, à la casse
+    /// et aux espaces près) ; une autre carte, non. Et l'option de Chromium pour la carte d'Edge :
+    /// les 32 bits hauts du LUID signés, les bas sans signe, en décimal (`ui/gl/gl_display.cc`).
+    #[test]
+    fn reconnait_la_carte_du_jeu_et_donne_celle_d_edge() {
+        assert!(meme_carte("NVIDIA GeForce RTX 2060", "nvidia geforce rtx 2060 "));
+        assert!(meme_carte("NVIDIA GeForce RTX 4050 Laptop GPU", "NVIDIA GeForce RTX 4050 Laptop GPU"));
+        assert!(!meme_carte("Intel(R) HD Graphics 630", "NVIDIA GeForce RTX 2060"));
+        assert!(!meme_carte("", "NVIDIA GeForce RTX 2060"));
+        assert!(!meme_carte("Intel(R) HD Graphics 630", ""));
+        assert_eq!(option_carte(0xd1f3), "--use-adapter-luid=0,53747");
+        assert_eq!(option_carte((1i64 << 32) | 0x8000_0001), "--use-adapter-luid=1,2147483649");
+        assert_eq!(option_carte(-1i64 << 32 | 5), "--use-adapter-luid=-1,5");
+    }
+
+    /// (v444) « La touche Maj me bloque pour mettre pause sur une vidéo YouTube, ou le défilement
+    /// dans la playlist » : la souris des pages ne tient jamais aucune touche (`modifiers` 0), le
+    /// bouton gauche tenu se voit dans les déplacements (glisser), les clics rapprochés se
+    /// comptent (double clic), et une encoche de molette vers le haut fait remonter la page de
+    /// 100 pixels (vers le bas : descendre).
+    #[test]
+    fn la_souris_des_pages_ne_tient_aucune_touche() {
+        let json = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+        let mut s = Souris::default();
+        let t0 = Instant::now();
+        let m = json(&s.bouge(10, 20));
+        assert_eq!((m["type"].as_str(), m["x"].as_i64(), m["y"].as_i64()), (Some("mouseMoved"), Some(10), Some(20)));
+        assert_eq!((m["buttons"].as_i64(), m["button"].as_str()), (Some(0), Some("none")));
+        let a = json(&s.appuie(10, 20, t0));
+        assert_eq!((a["type"].as_str(), a["button"].as_str(), a["clickCount"].as_i64()), (Some("mousePressed"), Some("left"), Some(1)));
+        let g = json(&s.bouge(30, 20));
+        assert_eq!((g["buttons"].as_i64(), g["button"].as_str()), (Some(1), Some("left")), "un glisser");
+        let r = json(&s.relache(30, 20));
+        assert_eq!((r["type"].as_str(), r["buttons"].as_i64(), r["clickCount"].as_i64()), (Some("mouseReleased"), Some(0), Some(1)));
+        // Un second appui tout près du premier (comme Windows : du point de l'appui), peu après :
+        // un double clic ; loin ou tard : un simple.
+        assert_eq!(json(&s.appuie(12, 21, t0 + Duration::from_millis(300)))["clickCount"].as_i64(), Some(2));
+        assert_eq!(json(&s.relache(12, 21))["clickCount"].as_i64(), Some(2));
+        assert_eq!(json(&s.appuie(12, 21, t0 + Duration::from_millis(1500)))["clickCount"].as_i64(), Some(1));
+        assert_eq!(json(&s.appuie(40, 21, t0 + Duration::from_millis(1700)))["clickCount"].as_i64(), Some(1));
+        let _ = s.relache(40, 21);
+        let haut = json(&s.molette(5, 6, 120));
+        assert_eq!((haut["type"].as_str(), haut["deltaY"].as_f64(), haut["deltaX"].as_f64()), (Some("mouseWheel"), Some(-100.0), Some(0.0)));
+        assert_eq!(json(&s.molette(5, 6, -240))["deltaY"].as_f64(), Some(200.0));
+        for e in [s.bouge(1, 1), s.appuie(1, 1, t0), s.relache(1, 1), s.molette(1, 1, 120)] {
+            assert_eq!(json(&e)["modifiers"].as_i64(), Some(0), "jamais Maj, Ctrl ni Alt : {e}");
+        }
     }
 }

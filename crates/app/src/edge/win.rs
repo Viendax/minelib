@@ -6,9 +6,10 @@
 //! mémoire pour le jeu). Si aucune image n'arrive ainsi, l'onglet passe à la diffusion
 //! d'images du protocole des outils de développement (`Page.startScreencast`, JPEG).
 //!
-//! La souris passe par `SendMouseInput`, le clavier par le protocole des outils de
-//! développement (`Input.insertText`, `Input.dispatchKeyEvent`) : rien n'a besoin du focus de
-//! Windows, que le jeu garde. Le filtre est celui de l'ancien navigateur (`filtre.rs`) ; le
+//! La souris (v444 : sauf le double clic du plein écran, `Cmd::Double`) et le clavier passent
+//! par le protocole des outils de développement (`Input.dispatchMouseEvent`, `Input.insertText`,
+//! `Input.dispatchKeyEvent`) : rien n'a besoin du focus de Windows, que le jeu garde, et aucune
+//! touche tenue pour le jeu n'arrive à la page (`proto::Souris`). Le filtre est celui de l'ancien navigateur (`filtre.rs`) ; le
 //! DNS familial de Cloudflare, qu'Edge ne laisse pas régler, est interrogé ici pour chaque
 //! nouvel hôte (sauf les grands sites sûrs), et un hôte qu'il refuse n'est pas chargé.
 
@@ -242,6 +243,8 @@ struct Gpu {
     winrt: IDirect3DDevice,
     /// (v430) La carte graphique de ce périphérique (son nom, son LUID).
     carte: (String, i64),
+    /// (v444) La carte logicielle de Windows (WARP) : Edge n'y est jamais envoyé.
+    logiciel: bool,
 }
 
 /// (v430) Le nom et le LUID d'une carte graphique.
@@ -314,7 +317,38 @@ fn carte_du_bureau() -> Option<IDXGIAdapter1> {
 /// 74, 44 à 53 chutes en 10 s, et le bureau de Windows (dwm) à 15 % de la RTX (il y recopiait
 /// chaque image de la page d'une carte à l'autre) ; sur l'Intel, 183 à 198 FPS, 1 % bas 111 à
 /// 117, 0 ou 1 chute, dwm à 0 % de la RTX. Mêmes images de la page.
-fn carte_de_la_capture(gpu: Gpu) -> Gpu {
+///
+/// (v444) « La playlist de la télé peut avoir des ralentissements sur mon PC fixe » (Viendax,
+/// 5 décembre) : sur le PC fixe (RTX 2060 et ses deux écrans, Intel HD 630 sans écran), la règle
+/// mettait la capture sur l'Intel alors qu'Edge y dessinait ses pages sur la RTX : le miroir du
+/// mauvais cas du portable (journal du 1er décembre : `dwm.exe` à 2-11 % de l'Intel, et de 2 h 35
+/// à 4 h 30, 464 blocages de ~410 ms du jeu dans l'attente de sa fenêtre, l'écran à ~11,5 images/s
+/// au lieu de ~21). Maintenant, la carte du jeu connue (`jeu`, son nom, donné par le jeu) : la
+/// capture sur une autre carte matérielle s'il y en a une, sinon sur la sienne ; et Edge dessine
+/// ses pages sur la carte de la capture (`--use-adapter-luid`, voir `arguments`) : plus rien à
+/// recopier d'une carte à l'autre, sur aucun PC. La carte du jeu inconnue (un jeu d'avant) : la
+/// règle de la v437.
+fn carte_de_la_capture(gpu: Gpu, jeu: Option<&str>) -> Gpu {
+    if let Some(jeu) = jeu.map(str::trim).filter(|j| !j.is_empty()) {
+        if !gpu.logiciel && !proto::meme_carte(&gpu.carte.0, jeu) {
+            eprintln!("{} capture des écrans : sur « {} » (le jeu est sur « {jeu} »)", heure(), gpu.carte.0);
+            return gpu;
+        }
+        let Some(autre) = carte_hors_du_jeu(jeu) else {
+            eprintln!("{} capture des écrans : sur « {} », la carte du jeu (pas d'autre carte)", heure(), gpu.carte.0);
+            return gpu;
+        };
+        return match Gpu::sur(Some(&autre)) {
+            Ok(a) => {
+                eprintln!("{} capture des écrans : sur « {} » (le jeu est sur « {jeu} »)", heure(), a.carte.0);
+                a
+            }
+            Err(e) => {
+                eprintln!("{} capture des écrans : l'autre carte est impossible ({e}), elle reste sur « {} »", heure(), gpu.carte.0);
+                gpu
+            }
+        };
+    }
     let Some(bureau) = carte_du_bureau() else {
         return gpu;
     };
@@ -391,11 +425,41 @@ impl Gpu {
         }
         let dxgi: IDXGIDevice = device.cast()?;
         // SAFETY : appel documenté.
-        let carte = unsafe { dxgi.GetAdapter() }.map(|a| carte_de(&a)).unwrap_or(("?".into(), 0));
+        let adapter = unsafe { dxgi.GetAdapter() }.ok();
+        let carte = adapter.as_ref().map(carte_de).unwrap_or(("?".into(), 0));
+        // (v444) WARP (pas de carte, ou celle de Windows) : `DXGI_ADAPTER_FLAG_SOFTWARE`.
+        let logiciel = adapter
+            .and_then(|a| a.cast::<IDXGIAdapter1>().ok())
+            // SAFETY : appel documenté.
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .is_none_or(|d| d.Flags & 2 != 0);
         // SAFETY : conversion documentée vers le périphérique WinRT de la capture.
         let winrt: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast()?;
-        Ok(Self { device, ctx, winrt, carte })
+        Ok(Self { device, ctx, winrt, carte, logiciel })
     }
+}
+
+/// (v444) Une carte graphique matérielle qui n'est pas celle du jeu (`jeu`, son nom).
+fn carte_hors_du_jeu(jeu: &str) -> Option<IDXGIAdapter1> {
+    // SAFETY : énumération documentée.
+    unsafe {
+        let f: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        for i in 0.. {
+            let Ok(a) = f.EnumAdapters1(i) else {
+                break;
+            };
+            let Ok(d) = a.GetDesc1() else {
+                continue;
+            };
+            let n = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+            let nom = String::from_utf16_lossy(&d.Description[..n]);
+            // Pas la carte logicielle de Windows (`DXGI_ADAPTER_FLAG_SOFTWARE`).
+            if d.Flags & 2 == 0 && !proto::meme_carte(&nom, jeu) {
+                return Some(a);
+            }
+        }
+    }
+    None
 }
 
 /// La capture des images d'un onglet.
@@ -531,6 +595,8 @@ struct Onglet {
     /// (v430) Dernier relevé de la capture (au journal toutes les 10 s) : quand, images reçues
     /// et copiées jusque-là.
     releve: (Instant, u64, u64),
+    /// (v444) Sa souris, par le protocole des outils de développement (`proto::Souris`).
+    souris: proto::Souris,
 }
 
 /// Un onglet en cours de création.
@@ -685,6 +751,8 @@ impl Navigateur {
             js.push("window.__mlb_cote=1;".into());
         }
         js.push(scripts::PAGE_JS.into());
+        // (v444) Un Short se met en pause à sa fin (plus de boucle).
+        js.push(scripts::FIN_SHORT_JS.into());
         if self.opts.scroll {
             js.push(scripts::SCROLL_JS.into());
         }
@@ -736,6 +804,7 @@ impl Navigateur {
                 secours: false,
                 bilan: false,
                 releve: (Instant::now(), 0, 0),
+                souris: proto::Souris::default(),
             },
         );
         if secours {
@@ -1117,7 +1186,6 @@ impl Navigateur {
                 return;
             }
         }
-        let point = |x: i32, y: i32| POINT { x, y };
         // SAFETY : appels WebView2 documentés.
         unsafe {
             match cmd {
@@ -1145,44 +1213,29 @@ impl Navigateur {
                         }
                     }
                 }
+                // (v444) La souris par le protocole des outils de développement, sans aucune
+                // touche tenue : Maj, Ctrl ou Alt tenus dans le jeu (pour courir…) n'arrivent plus
+                // à la page (voir `proto::Souris`).
                 Cmd::Move(id, x, y) => {
                     if let Some(o) = self.onglets.get(&id) {
-                        let _ = o.controleur.SendMouseInput(
-                            COREWEBVIEW2_MOUSE_EVENT_KIND_MOVE,
-                            COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS_NONE,
-                            0,
-                            point(x, y),
-                        );
+                        cdp(&o.vue, "Input.dispatchMouseEvent", &o.souris.bouge(x, y));
                     }
                 }
                 Cmd::Down(id, x, y) => {
-                    if let Some(o) = self.onglets.get(&id) {
-                        let _ = o.controleur.SendMouseInput(
-                            COREWEBVIEW2_MOUSE_EVENT_KIND_LEFT_BUTTON_DOWN,
-                            COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS_LEFT_BUTTON,
-                            0,
-                            point(x, y),
-                        );
+                    if let Some(o) = self.onglets.get_mut(&id) {
+                        let json = o.souris.appuie(x, y, Instant::now());
+                        cdp(&o.vue, "Input.dispatchMouseEvent", &json);
                     }
                 }
                 Cmd::Up(id, x, y) => {
-                    if let Some(o) = self.onglets.get(&id) {
-                        let _ = o.controleur.SendMouseInput(
-                            COREWEBVIEW2_MOUSE_EVENT_KIND_LEFT_BUTTON_UP,
-                            COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS_NONE,
-                            0,
-                            point(x, y),
-                        );
+                    if let Some(o) = self.onglets.get_mut(&id) {
+                        let json = o.souris.relache(x, y);
+                        cdp(&o.vue, "Input.dispatchMouseEvent", &json);
                     }
                 }
                 Cmd::Wheel(id, x, y, dy) => {
                     if let Some(o) = self.onglets.get(&id) {
-                        let _ = o.controleur.SendMouseInput(
-                            COREWEBVIEW2_MOUSE_EVENT_KIND_WHEEL,
-                            COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS_NONE,
-                            dy as u32,
-                            point(x, y),
-                        );
+                        cdp(&o.vue, "Input.dispatchMouseEvent", &o.souris.molette(x, y, dy));
                     }
                 }
                 Cmd::Text(id, texte) => {
@@ -1642,7 +1695,10 @@ fn fenetre() -> windows::core::Result<HWND> {
 /// rien de ralenti pour une fenêtre cachée, SafeSearch par le nom de Google. (v370) Avec un mode
 /// restreint de YouTube (tout public et 12 ans), les noms que Google donne pour lui menés à
 /// `restrict.youtube.com` (ou sa version modérée), comme le ferait le DNS d'une école.
-fn arguments(restreint: filtre::Restreint) -> String {
+/// (v444) `carte` : le LUID de la carte où Edge dessine ses pages (celle de la capture, voir
+/// `carte_de_la_capture`), par l'option de Chromium `--use-adapter-luid=<haut>,<bas>` (son
+/// processus graphique prend cette carte au lieu de celle que Windows lui donne).
+fn arguments(restreint: filtre::Restreint, carte: Option<i64>) -> String {
     let mut regles = String::from("MAP www.google.com forcesafesearch.google.com");
     if let Some(vers) = restreint.hote_dns() {
         for hote in filtre::HOTES_YOUTUBE {
@@ -1680,6 +1736,9 @@ fn arguments(restreint: filtre::Restreint) -> String {
     );
     if !avec.is_empty() {
         a.push_str(&format!(" --enable-features={avec}"));
+    }
+    if let Some(luid) = carte {
+        a.push_str(&format!(" {}", proto::option_carte(luid)));
     }
     // (v248) Diagnostic à la demande : `logs\journal-reseau.demande`.
     let logs = minelib_assets::data_dir().join("logs");
@@ -1756,10 +1815,21 @@ pub fn main(opts: Options) -> i32 {
             None
         }
     };
-    let gpu = gpu.map(carte_de_la_capture);
+    let gpu = gpu.map(|g| carte_de_la_capture(g, opts.carte_du_jeu.as_deref()));
     if !GraphicsCaptureSession::IsSupported().unwrap_or(false) {
         eprintln!("navigateur Edge : capture de Windows indisponible, diffusion JPEG");
     }
+    // (v444) Edge dessine ses pages sur la carte de la capture (jamais sur celle de Windows,
+    // WARP) : rien à recopier d'une carte à l'autre.
+    let carte_edge = gpu.as_ref().filter(|g| !g.logiciel && g.carte.1 != 0).map(|g| {
+        eprintln!(
+            "{} navigateur Edge : ses pages dessinées sur « {} », comme la capture ({})",
+            heure(),
+            g.carte.0,
+            proto::option_carte(g.carte.1)
+        );
+        g.carte.1
+    });
     // L'environnement d'Edge : sa session (cookies, compte) dans `--cache`.
     let session = opts
         .cache
@@ -1769,7 +1839,7 @@ pub fn main(opts: Options) -> i32 {
     let options = CoreWebView2EnvironmentOptions::default();
     // SAFETY : réglages de l'objet d'options, avant la création.
     unsafe {
-        options.set_additional_browser_arguments(arguments(opts.restreint));
+        options.set_additional_browser_arguments(arguments(opts.restreint, carte_edge));
         options.set_language("fr".to_string());
         options.set_are_browser_extensions_enabled(false);
     }

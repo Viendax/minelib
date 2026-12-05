@@ -11,6 +11,9 @@ use minelib_render::wgpu;
 /// le choix de la carte dans les paramètres graphiques.
 static DISPLAY: std::sync::Mutex<Option<DisplayLink>> = std::sync::Mutex::new(None);
 static CARDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// (v444) Le nom de la carte qui dessine le jeu (`render_gpu`), dit au navigateur des écrans
+/// (`screen::Browser::start`) : sa capture et Edge vont sur une autre carte.
+static RENDER_GPU: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// (v228) Voir `DISPLAY` : les cartes vues par Windows, celle qui dessine le jeu.
 pub fn note(cards: &[minelib_platform::GpuAdapter], render_gpu: &str) {
@@ -18,6 +21,14 @@ pub fn note(cards: &[minelib_platform::GpuAdapter], render_gpu: &str) {
     if let Ok(mut d) = DISPLAY.lock() {
         *d = link_in(cards, render_gpu);
     }
+    if let Ok(mut g) = RENDER_GPU.lock() {
+        *g = Some(render_gpu.trim().to_string()).filter(|n| !n.is_empty());
+    }
+}
+
+/// (v444) Voir `RENDER_GPU` (`None` : rendu pas encore prêt).
+pub fn render_gpu() -> Option<String> {
+    RENDER_GPU.lock().ok()?.clone()
 }
 
 /// (v228) Le jeu s'affiche maintenant sur un écran branché sur la carte qui dessine.

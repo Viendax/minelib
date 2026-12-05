@@ -1281,6 +1281,33 @@ impl Party {
             })
     }
 
+    /// (v444) « En haut à droite, texte noir sur fond blanc, pendant une pub : “pub, temps
+    /// maximum x secondes”, pour tout le monde » (Viendax, 5 décembre). Les écrans dont la vidéo
+    /// partagée est retenue par une pub, avec le temps qu'elle peut encore la retenir au plus
+    /// (secondes, de `PUB_MAX_S` à 0) : la nôtre quand d'autres regardent l'écran avec nous
+    /// (seuls, elle ne retient personne), et celles des autres que notre page attend. Le plus
+    /// long reste quand il y en a plusieurs (on reprend quand plus aucune ne retient). Rien de
+    /// plus ne part sur le réseau : ce sont les pubs déjà dites (`Msg::Pub`).
+    pub fn pubs_qui_retiennent(&self) -> Vec<(u32, f32)> {
+        let mut out = Vec::new();
+        for (id, t) in &self.tracks {
+            let mut reste = (t.pub_retient && !t.seul).then_some(PUB_MAX_S - t.ma_pub_s);
+            if let Some((v, qui)) = self.attentes.get(id).filter(|_| avec_pubs(&t.video)) {
+                if *v == t.video.id {
+                    for p in qui.values().filter(|p| p.duree < PUB_MAX_S) {
+                        let r = PUB_MAX_S - p.duree;
+                        reste = Some(reste.map_or(r, |x| x.max(r)));
+                    }
+                }
+            }
+            if let Some(r) = reste.filter(|r| *r > 0.0) {
+                out.push((*id, r.min(PUB_MAX_S)));
+            }
+        }
+        out.sort_by_key(|x| x.0);
+        out
+    }
+
     /// (v253) La même vidéo, au même point, avec une autre file : rien à faire à la page
     /// que de lui redonner sa file.
     fn put(&mut self, id: u32, video: Video) {
@@ -3398,6 +3425,46 @@ mod tests {
             (PUB_MAX_S - 1.5..PUB_MAX_S + 2.0).contains(&attendu),
             "Alice a attendu {attendu} s"
         );
+    }
+
+    /// (v444) « Pendant une pub, “pub, temps maximum x secondes”, pour tout le monde » : chez
+    /// Alice (qui attend) comme chez Bob (qui a la pub), l'écran est retenu, et le temps qui
+    /// reste descend de `PUB_MAX_S` ; plus rien après `PUB_MAX_S` (la vidéo reprend sans elle),
+    /// ni après la fin d'une pub courte. Seul devant l'écran, sa pub ne retient personne.
+    #[test]
+    fn une_pub_dit_a_tous_le_temps_qu_elle_peut_encore_retenir() {
+        let (mut ps, id) = deux_devant(0.0);
+        run(&mut ps, 3.0);
+        assert!(ps[0].party.pubs_qui_retiennent().is_empty() && ps[1].party.pubs_qui_retiennent().is_empty());
+        ps[1].page(id).ad = 45.0;
+        run(&mut ps, 3.0);
+        let reste = |p: &Party| p.pubs_qui_retiennent().into_iter().find(|x| x.0 == id).map(|x| x.1);
+        let (a, b) = (reste(&ps[0].party), reste(&ps[1].party));
+        let (a, b) = (a.expect("Alice ne le voit pas"), b.expect("Bob ne le voit pas"));
+        assert!((PUB_MAX_S - 4.0..PUB_MAX_S - 1.0).contains(&a), "Alice : {a}");
+        assert!((PUB_MAX_S - 4.0..PUB_MAX_S - 1.0).contains(&b), "Bob : {b}");
+        run(&mut ps, 10.0);
+        let a2 = reste(&ps[0].party).unwrap();
+        assert!((a - a2 - 10.0).abs() < 1.5, "il descend : {a} puis {a2}");
+        run(&mut ps, PUB_MAX_S);
+        assert_eq!((reste(&ps[0].party), reste(&ps[1].party)), (None, None), "au-delà de {PUB_MAX_S} s");
+        // Une pub courte : plus rien dès qu'elle finit.
+        run(&mut ps, 30.0);
+        ps[1].page(id).ad = 5.0;
+        run(&mut ps, 2.0);
+        assert!(reste(&ps[0].party).is_some() && reste(&ps[1].party).is_some());
+        run(&mut ps, 8.0);
+        assert_eq!((reste(&ps[0].party), reste(&ps[1].party)), (None, None), "pub courte finie");
+        // Seul devant l'écran : sa pub ne retient personne, rien à dire.
+        let (mut ps, id) = deux_devant(0.0);
+        run(&mut ps, 2.0);
+        ps[1].page(id).ad = 30.0;
+        run(&mut ps, 1.0);
+        assert!(ps[1].party.tracks[&id].pub_retient && reste(&ps[1].party).is_some());
+        for t in ps[1].party.tracks.values_mut() {
+            t.seul = true;
+        }
+        assert_eq!(reste(&ps[1].party), None, "seul : sa pub ne retient personne");
     }
 
     /// (v353) Le journal du 27/11, 06:35 : la vidéo partagée allait au-delà de la fin (471 s

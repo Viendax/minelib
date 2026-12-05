@@ -2937,6 +2937,15 @@ impl Session {
             } else if !typing && !editing && self.game.mode != GameMode::Fps {
                 self.handle_keys(input);
                 self.handle_hotbar(input);
+            } else if screen_keys && !chat_typing && !editing && self.game.mode != GameMode::Fps {
+                // (v444) « Je dois pouvoir faire F5 en regardant l'écran » (Viendax, 5 décembre) :
+                // le clavier va au champ de texte de sa page, mais la vue (F5) reste au jeu tant
+                // que sa touche n'écrit rien (une touche F, un bouton de la souris).
+                if self.keys.pressed(input, Action::Perspective)
+                    && self.keys.get(Action::Perspective).is_some_and(writes_nothing)
+                {
+                    self.perspective = (self.perspective + 1) % 3;
+                }
             }
             drop(dz_2887);
             // Éditeur de lumières ouvert : les écrans ne se touchent pas.
@@ -4204,13 +4213,14 @@ impl Session {
     /// Écrans vidéo : chargement (première image), une page par écran et point visé par le
     /// réticule. On n'agit sur un écran qu'en le visant, sa hitbox à portée de main
     /// (`REACH`). Sur un écran, « utiliser » le touche (tactile), « casser » le casse
-    /// (l'objet revient, hors créatif) et « copier le bloc » met l'objet en main. (v441)
-    /// Accroupi aussi, « utiliser » touche sa page (« shift ne doit pas me gêner quand je
-    /// clique sur une vidéo pour la mettre en pause », Viendax, 30 novembre) : la touche pour
-    /// s'accroupir ne fait rien à un écran, et aucun bloc ne se pose à travers lui (voir
-    /// `handle_blocks`). En mode FPS, la touche « utiliser » le touche ; on ne le casse pas.
-    /// Un clic dans un champ de texte de la page y envoie le clavier tant que le réticule
-    /// reste sur l'écran.
+    /// (l'objet revient, hors créatif) et « copier le bloc » met l'objet en main. (v444)
+    /// « Seule la touche sneak peut bloquer les actions sur l'écran » (Viendax, 5 décembre) :
+    /// accroupi, « utiliser » ne touche pas sa page (comme jusqu'à la v440 ; la v441 avait fait
+    /// l'inverse), et aucun bloc ne se pose à travers lui pour autant (voir `handle_blocks`).
+    /// Aucune autre touche ne bloque rien : Maj (« courir », chez lui) ne gênait que parce que
+    /// la page la voyait tenue (voir `edge::proto::Souris`). En mode FPS, la touche « utiliser »
+    /// le touche ; on ne le casse pas. Un clic dans un champ de texte de la page y envoie le
+    /// clavier tant que le réticule reste sur l'écran.
     ///
     /// En construction en ligne, les écrans des joueurs proches sont montrés aussi, et les
     /// vidéos YouTube partagées (voir `crate::watch`) ; seul leur propriétaire les casse.
@@ -4262,6 +4272,17 @@ impl Session {
         // Une page par écran : onglets ouverts et fermés avec les écrans.
         let ids: Vec<u32> = self.shown.iter().map(|s| s.0.id()).collect();
         self.displays.sync(&ids);
+        // (v444) Le propriétaire de chaque écran (soi pour les siens) : le volume des flèches est
+        // celui de toutes ses télés, gardé pour ce joueur (`Displays::change_volume`).
+        let moi = self.pseudo.trim().to_lowercase();
+        let moi = if moi.is_empty() { "solo".to_string() } else { moi };
+        self.displays.volumes_de(&moi);
+        let owners: Vec<(u32, String)> = self
+            .shown
+            .iter()
+            .map(|(s, owner)| (s.id(), owner.as_deref().map_or_else(|| moi.clone(), str::to_lowercase)))
+            .collect();
+        self.displays.set_owners(&owners);
         let fps = self.game.mode == GameMode::Fps;
         let use_key = if fps { Action::FpsUse } else { Action::Use };
         // Écran regardé (même de loin : il a le plus d'images par seconde) ; on n'agit
@@ -4330,7 +4351,12 @@ impl Session {
                     None => self.break_screen(i),
                 }
                 self.screen_broke = true;
-            } else if near && !peut && self.keys.pressed(input, use_key) && uv[0] >= 0.0 {
+            } else if near
+                && !peut
+                && self.keys.pressed(input, use_key)
+                && uv[0] >= 0.0
+                && (fps || !self.keys.held(input, Action::Sneak))
+            {
                 if let Some(owner) = owner {
                     self.refus_ecran(&owner, "s'en servir");
                 }
@@ -4344,7 +4370,10 @@ impl Session {
                 self.give_picked(Item::Screen(size));
             } else if self.keys.pressed(input, use_key)
                 && uv[0] >= 0.0
-                // (v441) Accroupi aussi (Maj tenue) : le clic va à la page.
+                // (v444) Accroupi, l'écran ne réagit pas : seule la touche pour s'accroupir
+                // bloque son clic (« seule la touche sneak peut bloquer les actions sur
+                // l'écran »).
+                && (fps || !self.keys.held(input, Action::Sneak))
                 // En mode FPS, « utiliser » est une lettre : elle va dans le champ de texte.
                 && !(fps && editing)
             {
@@ -4825,7 +4854,9 @@ impl Session {
         ] {
             if libre(k) && crate::screen::key_repeat(&mut self.screen_repeat, input, k, dt) {
                 let v = self.displays.change_volume(id, dv);
-                self.screen_note = Some((format!("Volume de l'écran : {:.0} %", v * 100.0), 1.5));
+                // (v444) Le volume de toutes les télés de son propriétaire, gardé.
+                let owner = self.shown.iter().find(|s| s.0.id() == id).and_then(|s| s.1.clone());
+                self.screen_note = Some((volume_note(owner.as_deref(), v), 1.5));
             }
         }
         if [KeyCode::Enter, KeyCode::NumpadEnter]
@@ -14383,6 +14414,58 @@ impl Session {
         }
     }
 
+    /// (v444) « En haut à droite, texte noir sur fond blanc, pendant une pub : “pub, temps
+    /// maximum x secondes”, pour tout le monde » (Viendax, 5 décembre) : au-dessus du coin haut
+    /// droit de chaque télé dont la vidéo partagée attend une pub (`Party::pubs_qui_retiennent` :
+    /// la sienne quand d'autres regardent, celle d'un autre), le temps qu'elle peut encore la
+    /// retenir au plus (`watch::PUB_MAX_S`, 22 s). Dessiné par le jeu, juste au-dessus de l'image
+    /// de la télé : rien ne cache la pub ni le lecteur de YouTube. Vue de face, à portée
+    /// (`PUB_LABEL_RANGE`) et pas derrière un mur.
+    fn draw_pub_labels(&self, ui: &mut Ui, size: (f32, f32), s: f32) {
+        let pubs = self.party.pubs_qui_retiennent();
+        if pubs.is_empty() {
+            return;
+        }
+        let (vp, cam) = self.label_camera(size);
+        for (id, reste) in pubs {
+            let Some((placed, _)) = self.shown.iter().find(|(p, _)| p.id() == id) else {
+                continue;
+            };
+            let a = placed.anchor();
+            let (c, r, u) = (Vec3::from(a.center), Vec3::from(a.right), Vec3::from(a.up));
+            let coin = c + r * (a.size[0] * 0.5) + u * (a.size[1] * 0.5);
+            let to = c - cam;
+            let dist = to.length();
+            // De face seulement (son image regarde `right × up`), à portée.
+            if dist > PUB_LABEL_RANGE || (cam - c).dot(r.cross(u)) <= 0.0 {
+                continue;
+            }
+            // Pas à travers un mur (le verre, si : on voit la télé).
+            let vue = crate::fps::raycast_view(&self.world, cam.into(), (to / dist.max(1e-3)).into(), dist)
+                .is_none_or(|h| h.distance >= dist - 0.6);
+            let p = vp * coin.extend(1.0);
+            if !vue || p.w <= 0.0 {
+                continue;
+            }
+            let (x, y) = ((p.x / p.w * 0.5 + 0.5) * size.0, (0.5 - p.y / p.w * 0.5) * size.1);
+            // Sa taille suit celle de la télé à l'image (près de la moitié de sa largeur), entre
+            // celle de la police (8 pixels de haut) et celle de l'interface.
+            let gauche = vp * (coin - r * a.size[0]).extend(1.0);
+            let largeur = if gauche.w > 0.0 { (x - (gauche.x / gauche.w * 0.5 + 0.5) * size.0).abs() } else { 0.0 };
+            let t = pub_label(reste);
+            let ts = (largeur * 0.45 / Ui::text_width(&t, 1.0).max(1.0)).clamp(1.0, s.max(1.0));
+            let tw = Ui::text_width(&t, ts);
+            let (pad, h) = (3.0 * ts, 8.0 * ts);
+            // Son coin bas droit sur le coin haut droit de la télé, un rien au-dessus.
+            let (x0, y0) = (x - tw - 2.0 * pad, y - h - 2.0 * pad - 2.0 * ts);
+            if x0 > size.0 || x0 + tw + 2.0 * pad < 0.0 || y0 > size.1 || y0 + h + 2.0 * pad < 0.0 {
+                continue;
+            }
+            ui.rect(x0, y0, tw + 2.0 * pad, h + 2.0 * pad, [1.0, 1.0, 1.0, 1.0]);
+            ui.text(x0 + pad, y0 + pad, ts, [0.0, 0.0, 0.0, 1.0], t);
+        }
+    }
+
     /// Tableau des scores façon CS : une partie par équipe, argent des coéquipiers,
     /// éliminations, passes, morts, étoiles d'homme du match, % de tirs à la tête, dégâts
     /// moyens par manche, score ; manches gagnées en haut. En fin de partie : victoire ou
@@ -14543,6 +14626,7 @@ impl Session {
         }
         self.draw_net(ui, size, input, s);
         self.draw_build_names(ui, size, s);
+        self.draw_pub_labels(ui, size, s);
         self.draw_element_names(ui, size, s);
         self.draw_voice(ui, size, input, s);
         if self.hurt > 0.0 {
@@ -17305,6 +17389,45 @@ pub fn stride_rate(speed: f32) -> f32 {
 /// (v303) En vol, le temps (s) de se mettre accroupi quand on descend, et d'en revenir.
 const FLY_CROUCH_S: f32 = 0.15;
 
+/// (v444) Jusqu'où l'étiquette d'une pub se voit au-dessus d'une télé (blocs).
+const PUB_LABEL_RANGE: f32 = 48.0;
+
+/// (v444) L'étiquette d'une pub sur une télé (`reste` : le temps qu'elle peut encore retenir la
+/// vidéo au plus, en secondes, arrondi au-dessus).
+fn pub_label(reste: f32) -> String {
+    let n = reste.max(0.0).ceil() as u32;
+    format!("Pub : temps maximum {n} seconde{}", if n > 1 { "s" } else { "" })
+}
+
+/// (v444) Le mot du volume des flèches sur une télé : celui de toutes les télés de son
+/// propriétaire (`owner`, aucun : les siennes).
+fn volume_note(owner: Option<&str>, v: f32) -> String {
+    let pct = (v * 100.0).round();
+    match owner {
+        None => format!("Volume de tes télés : {pct:.0} %"),
+        Some(o) => {
+            let voyelle = o.chars().next().is_some_and(|c| "aeiouyhAEIOUYHàâéèêëîïôöûüÀÂÉÈÊËÎÏÔÖÛÜ".contains(c));
+            let de = if voyelle { "d'" } else { "de " };
+            format!("Volume des télés {de}{o} : {pct:.0} %")
+        }
+    }
+}
+
+/// (v444) Une touche qui n'écrit rien dans un champ de texte (une touche F, un bouton de la
+/// souris) : elle reste au jeu quand le clavier va à la page d'un écran (F5, la vue).
+fn writes_nothing(b: crate::keys::Bind) -> bool {
+    use minelib_platform::KeyCode as K;
+    match b {
+        crate::keys::Bind::Mouse(_) => true,
+        crate::keys::Bind::Key(k) => matches!(
+            k,
+            K::F1 | K::F2 | K::F3 | K::F4 | K::F5 | K::F6 | K::F7 | K::F8 | K::F9 | K::F10
+                | K::F11 | K::F12 | K::F13 | K::F14 | K::F15 | K::F16 | K::F17 | K::F18
+                | K::F19 | K::F20 | K::F21 | K::F22 | K::F23 | K::F24
+        ),
+    }
+}
+
 /// (v393) L'accroupi de notre modèle en vol (`fly_crouch`) après `dt` : il va vers 1 en
 /// `FLY_CROUCH_S` tant qu'*Accroupi* est tenue en vol, vers 0 sinon.
 ///
@@ -18937,25 +19060,72 @@ mod pick_tests {
         assert!(pick[..pick.find('{').unwrap()].contains("has_pick_action"));
     }
 
-    /// (v441) « Shift ne doit pas me gêner quand je clique sur une vidéo pour la mettre en
-    /// pause » (Viendax, 30 novembre, 20 h 01) ; « on doit pas pouvoir placer de bloc à travers
-    /// l'écran tout court » ; « c'est le bouton configuré pour s'accroupir qui ne doit pas réagir
-    /// avec la télé » (21 h 01-21 h 02). Accroupi, « utiliser » sur la page d'un écran ne la
-    /// touchait pas : le bloc tenu passait à travers lui. Maintenant, lu dans le code : rien
-    /// dans `update_screens` ne regarde « s'accroupir », et dans `handle_blocks`, un écran visé à
-    /// portée arrête tout ce qui pose un bloc, accroupi ou non (seule la Foudre de Zeus passe).
+    /// (v444) « Seule la touche sneak peut bloquer les actions sur l'écran. Là, la touche shift me
+    /// bloque pour mettre pause sur une vidéo YouTube, ou le défilement dans la playlist »
+    /// (Viendax, 5 décembre ; chez lui, s'accroupir est X et courir Maj). La v441 avait compris
+    /// l'inverse (« c'est le bouton configuré pour s'accroupir qui ne doit pas réagir avec la
+    /// télé », 30 novembre : accroupi, la télé ne réagit pas). Lu dans le code : dans
+    /// `update_screens`, le clic sur la page (et le refus sur l'écran d'un autre) attend que
+    /// « s'accroupir » ne soit pas tenu, hors du mode FPS, et rien d'autre (ni « courir », ni Maj) ;
+    /// dans `handle_blocks`, un écran visé à portée arrête toujours tout ce qui pose un bloc,
+    /// accroupi ou non (seule la Foudre de Zeus passe) : accroupi, rien du tout. La souris des
+    /// pages ne tient jamais Maj (`edge::proto::Souris`).
     #[test]
-    fn the_sneak_key_does_nothing_to_a_screen() {
+    fn only_the_sneak_key_blocks_a_screen() {
         let src = include_str!("session.rs");
         let screens = body(src, "fn update_screens(");
-        assert!(!screens.contains("Action::Sneak"), "accroupi, le clic ne va pas à la page");
-        assert!(screens.contains("self.displays.press(ids[i], uv);"));
+        let press = &screens[..screens.find("self.displays.press(ids[i], uv);").unwrap()];
+        let press = &press[press.rfind("} else if self.keys.pressed(input, use_key)").unwrap()..];
+        assert!(press.contains("(fps || !self.keys.held(input, Action::Sneak))"), "{press}");
+        let refus = &screens[..screens.find("self.refus_ecran(&owner, \"s'en servir\");").unwrap()];
+        let refus = &refus[refus.rfind("} else if near").unwrap()..];
+        assert!(refus.contains("(fps || !self.keys.held(input, Action::Sneak))"), "{refus}");
+        for autre in ["Action::Sprint", "KeyCode::ShiftLeft", "KeyCode::ShiftRight", "ControlLeft", "AltLeft"] {
+            assert!(!screens.contains(autre), "{autre} ne bloque rien sur un écran");
+        }
         let blocks = body(src, "fn handle_blocks(");
         assert!(!blocks.contains("place_through"));
         let garde = &blocks[blocks.find("if screen_aimed {").unwrap()..];
         let garde = &garde[..garde.find("\n        }\n").unwrap()];
         assert!(!garde.contains("Sneak"), "{garde}");
         assert!(garde.contains("if !zeus_blow {\n                return;"), "{garde}");
+    }
+
+    /// (v444) « Je dois pouvoir faire F5 en regardant l'écran » (Viendax, 5 décembre) : quand le
+    /// clavier va au champ de texte d'une page (`typing_on_screen`), `handle_keys` n'est pas
+    /// appelé ; la vue change quand même si sa touche n'écrit rien (F5 par défaut). Une lettre
+    /// donnée à la vue va, elle, au champ de texte.
+    #[test]
+    fn f5_works_while_the_keyboard_is_on_a_page() {
+        use crate::keys::Bind;
+        use minelib_platform::KeyCode as K;
+        assert!(writes_nothing(Bind::Key(K::F5)) && writes_nothing(Bind::Key(K::F12)));
+        assert!(writes_nothing(Bind::Mouse(Mouse::Middle)));
+        assert!(!writes_nothing(Bind::Key(K::KeyV)) && !writes_nothing(Bind::Key(K::Digit5)));
+        let src = include_str!("session.rs");
+        let update = body(src, "    pub fn update(&mut self, input: &Input, dt: f32");
+        let branche = &update[update.find("} else if screen_keys && !chat_typing").unwrap()..];
+        let branche = &branche[..branche.find("drop(dz_2887);").unwrap()];
+        assert!(branche.contains("Action::Perspective") && branche.contains("writes_nothing"), "{branche}");
+        assert!(branche.contains("self.perspective = (self.perspective + 1) % 3;"), "{branche}");
+    }
+
+    /// (v444) Les mots des télés : la pub (« temps maximum x secondes », arrondi au-dessus, au
+    /// singulier pour une) et le volume des flèches, celui de toutes les télés du propriétaire.
+    /// L'étiquette de la pub est dessinée avec le HUD, noir sur blanc.
+    #[test]
+    fn the_tv_words() {
+        assert_eq!(pub_label(22.0), "Pub : temps maximum 22 secondes");
+        assert_eq!(pub_label(17.2), "Pub : temps maximum 18 secondes");
+        assert_eq!(pub_label(0.4), "Pub : temps maximum 1 seconde");
+        assert_eq!(volume_note(None, 0.75), "Volume de tes télés : 75 %");
+        assert_eq!(volume_note(Some("Omar"), 0.4), "Volume des télés d'Omar : 40 %");
+        assert_eq!(volume_note(Some("Bob"), 0.05), "Volume des télés de Bob : 5 %");
+        let src = include_str!("session.rs");
+        let hud = body(src, "    pub fn draw_hud(");
+        assert!(hud.contains("self.draw_pub_labels(ui, size, s);"));
+        let labels = body(src, "    fn draw_pub_labels(");
+        assert!(labels.contains("[1.0, 1.0, 1.0, 1.0]") && labels.contains("[0.0, 0.0, 0.0, 1.0]"), "noir sur blanc");
     }
 
     /// Avec l'œuf (ou tout autre objet sans action) dans la main et la barre pleine, le bloc

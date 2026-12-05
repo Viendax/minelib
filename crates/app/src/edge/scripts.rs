@@ -119,7 +119,8 @@ let i='';try{if(mp&&mp.getVideoData)i=mp.getVideoData().video_id||'';}catch(e){}
 let du=-1;try{du=mp&&mp.getDuration?+mp.getDuration():(v?+v.duration:-1);}catch(e){}
 let vr=null;if(v&&innerWidth>0&&innerHeight>0){const b=v.getBoundingClientRect(),q=(x,n)=>Math.round(Math.min(1,Math.max(0,x/n))*1000)/1000;
 vr=[q(b.left,innerWidth),q(b.top,innerHeight),q(b.right,innerWidth),q(b.bottom,innerHeight)];}
-let o={u:location.href,t:v?Math.round(v.currentTime*1000)/1000:-1,p:v?v.paused:true,a:!!document.querySelector('.ad-showing')||pubShort(),w:attend(),i:i,e:!!(v&&v.ended)||Date.now()-fin<1600,d:du>0&&isFinite(du)?Math.round(du*1000)/1000:-1,fs:!!document.fullscreenElement,fy:!!(mp&&mp.classList&&mp.classList.contains('ytp-fullscreen')),vr:vr};
+const FS=window.__mlb_fin_short;
+let o={u:location.href,t:v?Math.round(v.currentTime*1000)/1000:-1,p:v?v.paused:true,a:!!document.querySelector('.ad-showing')||pubShort(),w:attend(),i:i,e:!!(v&&v.ended)||Date.now()-fin<1600||!!(FS&&FS.u===location.href&&Date.now()-FS.t<1600),d:du>0&&isFinite(du)?Math.round(du*1000)/1000:-1,fs:!!document.fullscreenElement,fy:!!(mp&&mp.classList&&mp.classList.contains('ytp-fullscreen')),vr:vr};
 if(!v&&dmS&&Date.now()-dmQ<2000){o.t=Math.round((dmS.videoTime||0)*1000)/1000;o.p=!(dmS.playerIsPlaying||dmS.playerIsBuffering);
 o.a=!!dmS.adIsPlaying;o.e=dmFin||!!dmS.playerIsReplayScreen;o.i=dmS.videoId&&/^[A-Za-z0-9]{5,12}$/.test(dmS.videoId)?'dm:'+dmS.videoId:'';
 o.d=dmS.videoDuration>0?Math.round(dmS.videoDuration*1000)/1000:-1;o.t=Math.round((o.t+(o.p?0:(Date.now()-dmQ)/1000))*1000)/1000;}
@@ -139,6 +140,35 @@ if(AC.state==='suspended')AC.resume();
 AN.getByteFrequencyData(AB);const hz=AC.sampleRate/AN.fftSize;
 const moy=(a,b)=>{const i0=Math.max(1,Math.round(a/hz)),i1=Math.min(AB.length-1,Math.round(b/hz));let x=0;for(let i=i0;i<=i1;i++)x+=AB[i];return Math.round(x/Math.max(1,i1-i0+1));};
 AS=1;dit('__minelib_son__'+moy(40,150)+','+moy(300,2000)+','+moy(4000,12000));}catch(e){tait();}},40);})();"#;
+
+/// (v444) « Sur la télé, un Short est censé se mettre en pause quand il est fini, même quand il
+/// n'y a plus de vidéo dans la playlist après » (Viendax, 5 décembre). YouTube fait tourner un
+/// Short en boucle ; la page disait seulement qu'il était fini quand il repartait du début
+/// (`PAGE_JS`, v296), et la playlist passait à la suivante s'il y en avait une : sans suivante,
+/// il tournait sans fin. Ici, sur un Short de YouTube (le cadre principal seulement), la vidéo se
+/// met en pause juste avant sa fin (à 0,3 s, au temps de la vidéo : un minuteur pris quand il
+/// reste moins de 2 s, et chaque `timeupdate`) ; si la fin a quand même été manquée (la vidéo
+/// repart du début), en pause là. Elle le dit (`window.__mlb_fin_short`, l'adresse et l'heure) :
+/// `PAGE_JS` dit « finie » 1,6 s, et la playlist passe à la suivante s'il y en a une, comme
+/// avant. Relancée par le joueur (un clic, Entrée), elle repart du début au lieu de sa fin.
+/// Rien sur une autre page ni dans un cadre.
+pub const FIN_SHORT_JS: &str = r#"(()=>{if(window.top!==window||window.__mlb_fin_short_pose)return;window.__mlb_fin_short_pose=1;
+if(!/(^|\.)youtube\.com$/.test(location.hostname))return;
+const SH=()=>location.pathname.startsWith('/shorts/');let finie=null;
+const fin=v=>{v.pause();finie=v;window.__mlb_fin_short={u:location.href,t:Date.now()};};
+const plan=v=>{clearTimeout(v.__mlbT);v.__mlbT=0;
+if(!SH()||v.paused||!(v.duration>3)||!isFinite(v.duration))return;
+const reste=(v.duration-v.currentTime)/(v.playbackRate||1);
+if(reste<=0.3){fin(v);return;}
+if(reste<2)v.__mlbT=setTimeout(()=>plan(v),Math.max(20,(reste-0.25)*1000));};
+const suit=v=>{if(!v||v.__mlbFin)return;v.__mlbFin=1;let der=-1;
+v.addEventListener('timeupdate',()=>{const c=v.currentTime;
+if(SH()&&!v.paused&&v.duration>3&&der>v.duration-1.5&&c<1.5)fin(v);
+der=c;plan(v);});
+['seeked','ratechange','durationchange'].forEach(n=>v.addEventListener(n,()=>plan(v)));
+v.addEventListener('play',()=>{if(finie===v){finie=null;if(SH()&&v.duration>3&&v.currentTime>=v.duration-1)v.currentTime=0;}plan(v);});};
+setInterval(()=>{if(!SH())return;const mp=document.getElementById('shorts-player');
+suit((mp&&mp.querySelector&&mp.querySelector('video'))||document.querySelector('#shorts-player video'));},250);})();"#;
 
 /// Dit si la page peut défiler sous la souris (la molette ne va à l'écran que si elle y
 /// sert).
@@ -243,3 +273,79 @@ pub fn est(url: &str, base: &str) -> bool {
 
 /// La page du lecteur des écrans, servie par le navigateur à `filtre::LECTEUR`.
 pub const LECTEUR_HTML: &str = include_str!("../../../browser/src/lecteur.html");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Lance `page` (du JavaScript) dans Node, s'il est là ; rend ce qu'il écrit.
+    fn node(page: &str, nom: &str) -> Option<String> {
+        let out = std::process::Command::new("node").arg("--version").output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let dir = std::env::temp_dir().join(format!("mlb_{nom}_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("page.js");
+        std::fs::write(&file, page).unwrap();
+        let out = std::process::Command::new("node").arg(&file).output().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    /// (v444) « Un Short est censé se mettre en pause quand il est fini, même quand il n'y a plus
+    /// de vidéo dans la playlist après » : dans une fausse page de Short (Node, s'il est là), la
+    /// vidéo de 10 s se met en pause juste avant sa fin (pas de boucle), et le dit (pour
+    /// `PAGE_JS`) ; relancée, elle repart du début. Une fin manquée (la vidéo repart du début) :
+    /// en pause là. Sur une autre page que les Shorts, rien.
+    #[test]
+    fn un_short_se_met_en_pause_a_sa_fin() {
+        let page = format!(
+            r#"
+const L=[];let now=1000;let timeouts=[];let n=0;const intervals=[];
+global.window=global;window.top=window;
+global.location={{hostname:'www.youtube.com',pathname:'/shorts/abcdefghijk',href:'https://www.youtube.com/shorts/abcdefghijk'}};
+Date.now=()=>now;
+global.setInterval=(f)=>{{intervals.push(f);}};
+global.setTimeout=(f,ms)=>{{const id=++n;timeouts.push({{id,f,at:now+ms}});return id;}};
+global.clearTimeout=(id)=>{{timeouts=timeouts.filter(t=>t.id!==id);}};
+function Video(d){{this.duration=d;this.currentTime=0;this.paused=false;this.playbackRate=1;this.h={{}};}}
+Video.prototype.addEventListener=function(k,f){{(this.h[k]=this.h[k]||[]).push(f);}};
+Video.prototype.fire=function(k){{(this.h[k]||[]).forEach(f=>f());}};
+Video.prototype.pause=function(){{this.paused=true;L.push('pause '+this.currentTime.toFixed(2));}};
+let cur=new Video(10);
+global.document={{getElementById:()=>({{querySelector:()=>cur}}),querySelector:()=>cur}};
+{script}
+const joue=(v,de,a,pas)=>{{for(let t=de;t<=a+1e-9&&!v.paused;t+=0.05){{now+=50;v.currentTime=Math.min(t,v.duration);
+const due=timeouts.filter(x=>x.at<=now);timeouts=timeouts.filter(x=>x.at>now);due.forEach(x=>x.f());
+if(Math.round((t-de)*100)%Math.round(pas*100)===0)v.fire('timeupdate');}}}};
+intervals.forEach(f=>f());
+joue(cur,0,10,0.25);
+const fin=cur.currentTime,dit=window.__mlb_fin_short;
+cur.paused=false;cur.fire('play');const rejoue=cur.currentTime;
+// Une fin manquée : la vidéo repart du début.
+const w=new Video(8);cur=w;intervals.forEach(f=>f());
+w.currentTime=7.9;w.fire('timeupdate');w.currentTime=0.2;w.fire('timeupdate');
+const manquee=w.paused;
+// Ailleurs que sur un Short : rien.
+const x=new Video(10);cur=x;intervals.forEach(f=>f());location.pathname='/watch';
+joue(x,0,10,0.25);
+console.log(JSON.stringify({{L,fin,dit:!!dit&&dit.u===location.href.replace('/watch','/shorts/abcdefghijk'),rejoue,manquee,ailleurs:x.paused,timers:intervals.length}}));
+"#,
+            script = FIN_SHORT_JS,
+        );
+        let Some(sortie) = node(&page, "fin_short") else {
+            eprintln!("Node absent : essai sauté");
+            return;
+        };
+        let v: serde_json::Value = serde_json::from_str(&sortie).unwrap();
+        let fin = v["fin"].as_f64().unwrap();
+        assert!((9.6..10.0).contains(&fin), "en pause juste avant la fin : {v}");
+        assert!(v["dit"].as_bool().unwrap(), "la page le sait : {v}");
+        assert_eq!(v["rejoue"].as_f64(), Some(0.0), "relancée, du début : {v}");
+        assert!(v["manquee"].as_bool().unwrap(), "fin manquée : en pause au début : {v}");
+        assert!(!v["ailleurs"].as_bool().unwrap(), "pas sur une vidéo ordinaire : {v}");
+        assert_eq!(v["timers"].as_u64(), Some(1), "une seule boucle par page");
+    }
+}
