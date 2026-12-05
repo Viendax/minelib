@@ -176,7 +176,8 @@ mod tests {
             name_of(q, &req(Request::SkinGet { pseudo: "x".into() })),
             "SkinGet"
         );
-        assert_eq!(q.last(), Some(&"VisitFailed"), "(v446) la dernière demande");
+        assert_eq!(q.last(), Some(&"DirectLink"), "(v449) la dernière demande");
+        assert_eq!(name_of(q, &req(Request::VisitFailed { relay: [0; 32] })), "VisitFailed");
         assert_eq!(name_of(q, &req(Request::WaitingRoom { room: 1, map_sig: [0; 32] })), "WaitingRoom");
         assert_eq!(name_of(q, &req(Request::Avoids { list: Vec::new() })), "Avoids");
         assert_eq!(name_of(q, &req(Request::StoredServers)), "StoredServers");
@@ -273,7 +274,8 @@ mod tests {
             ),
             "Skin"
         );
-        assert_eq!(s.last(), Some(&"WaitingRoom"), "(v446) la dernière réponse");
+        assert_eq!(s.last(), Some(&"DirectLink"), "(v449) la dernière réponse");
+        assert_eq!(name_of(s, &resp(Response::WaitingRoom { state: None })), "WaitingRoom");
         assert_eq!(name_of(s, &resp(Response::Avoids { list: Vec::new() })), "Avoids");
         assert_eq!(name_of(s, &resp(Response::StoredServers { list: Vec::new() })), "StoredServers");
         assert_eq!(

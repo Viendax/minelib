@@ -1692,6 +1692,10 @@ pub struct Host {
     /// voie rapide.
     fast_sent: std::sync::Mutex<HashMap<u64, SentLog>>,
     low_rate: HashMap<u64, u8>,
+    /// (v449) Les joueurs joints par une liaison directe ami par ami avec ce PC (pseudos en
+    /// minuscules, `set_direct_guests`) : en partie classée, ils ne sont pas servis plus
+    /// vite que le mieux servi des autres (`fair_every`).
+    direct: Vec<String>,
 }
 
 pub struct Guest {
@@ -2143,6 +2147,7 @@ impl NetGame {
             relay_base: Default::default(),
             fast_sent: Default::default(),
             low_rate: HashMap::new(),
+            direct: Vec::new(),
         };
         h.events(ev, &mut out);
         h.out = out;
@@ -2770,6 +2775,14 @@ impl NetGame {
 
     /// Voie rapide (`minelib_net::fast`) : le bout que le relais vient de donner à ce jeu
     /// pour cette partie (rien : voie fermée, tout repasse par le relais).
+    /// (v449) Les joueurs joints par une liaison directe ami par ami avec ce PC (pseudos en
+    /// minuscules), redits par le jeu : voir `Host::fair_every`.
+    pub fn set_direct_guests(&mut self, pseudos: Vec<String>) {
+        if let NetGame::Host(h) = self {
+            h.direct = pseudos;
+        }
+    }
+
     pub fn set_fast(&mut self, end: Option<minelib_net::fast::Endpoint>) {
         match self {
             NetGame::Host(h) => {
@@ -3422,6 +3435,7 @@ impl NetGame {
             relay_base: Default::default(),
             fast_sent: Default::default(),
             low_rate: HashMap::new(),
+            direct: Vec::new(),
         }));
         if let NetGame::Host(h) = self {
             h.playing = h.m.players.contains_key(&0);
@@ -5065,6 +5079,37 @@ impl Host {
         }
     }
 
+    /// (v449) Équité d'une partie classée (à 10) servie par ce PC : un joueur joint par une
+    /// liaison directe ami par ami n'est pas servi plus vite que le mieux servi des joueurs
+    /// qui n'en ont pas. `every` : sa cadence sans cette règle (une mise à jour tous les
+    /// `every` pas). Sans autre joueur que des amis en liaison directe, ou hors partie
+    /// classée : rien ne change.
+    fn fair_every(&self, id: u64, every: u8) -> u8 {
+        if self.direct.is_empty()
+            || u16::from(self.m.map.players()) != minelib_net::proto::FPS_PLAYERS
+        {
+            return every;
+        }
+        let direct = |p: u64| self.direct.contains(&self.pseudo_of(p).to_ascii_lowercase());
+        if !direct(id) {
+            return every;
+        }
+        let best_other = self
+            .peers
+            .iter()
+            .filter(|(p, r)| r.ready && !direct(**p))
+            .map(|(p, _)| {
+                let turn = self.fast.as_ref().is_some_and(|f| f.on_turn(*p));
+                self.low_rate
+                    .get(p)
+                    .copied()
+                    .unwrap_or(1)
+                    .max(if turn { TURN_EVERY } else { 1 })
+            })
+            .min();
+        best_other.map_or(every, |o| every.max(o))
+    }
+
     fn snapshots(&self, local: &Player, world: &World, full: bool) {
         let me = self
             .playing
@@ -5096,6 +5141,8 @@ impl Host {
                     .copied()
                     .unwrap_or(1)
                     .max(if turn { TURN_EVERY } else { 1 });
+            // (v449) Équité : pas d'avantage pour un ami en liaison directe.
+            let every = self.fair_every(id, every);
             let snap_due = full && self.tick.is_multiple_of(SNAPSHOT_EVERY * u32::from(every));
             let mp = self.m.players.get(&id);
             let eye = r.player.eye();
@@ -8905,5 +8952,50 @@ mod tests {
             kills >= 1
         });
         assert!(kills >= 1, "les bots se sont trouvés ({kills} éliminations)");
+    }
+
+    /// (v449) Équité : en partie classée (à 10) servie par ce PC, un ami joint par une
+    /// liaison directe n'est pas servi plus vite que le mieux servi des autres joueurs ; les
+    /// autres ne changent pas ; hors partie classée, ou entre amis en liaison directe
+    /// seulement, rien ne change.
+    #[test]
+    fn a_direct_friend_is_not_served_faster_than_the_best_of_the_others_in_a_ranked_game() {
+        let rate = |every: u8| game::encode(&ToHost::Rate { every });
+        let start = |map: FpsMap| {
+            let (htx, hrx) = std::sync::mpsc::channel();
+            let mut h = NetGame::host(htx, "Hote".into(), map, [0; 32], Vec3::ZERO);
+            h.peer_joined(9, "Ami".into());
+            h.peer_joined(10, "Autre".into());
+            for p in [9u64, 10] {
+                host(&mut h).peers.get_mut(&p).unwrap().ready = true;
+            }
+            (h, hrx)
+        };
+        let (mut h, _rx) = start(FpsMap::default());
+        let mut world = World::new(0);
+        // Sans liaison directe : chacun sa cadence.
+        h.receive(Some(10), &rate(2), &mut world);
+        assert_eq!(host(&mut h).fair_every(9, 1), 1);
+        // L'ami est en liaison directe, l'autre à 128 : l'ami aussi.
+        h.set_direct_guests(vec!["ami".into()]);
+        assert_eq!(host(&mut h).fair_every(9, 1), 2);
+        assert_eq!(host(&mut h).fair_every(10, 2), 2, "les autres ne changent pas");
+        // L'autre repasse à 256 : l'ami aussi.
+        h.receive(Some(10), &rate(1), &mut world);
+        assert_eq!(host(&mut h).fair_every(9, 1), 1);
+        // L'ami demande moins de lui-même : gardé.
+        h.receive(Some(10), &rate(2), &mut world);
+        assert_eq!(host(&mut h).fair_every(9, 4), 4);
+        // Que des amis en liaison directe : rien ne change.
+        h.set_direct_guests(vec!["ami".into(), "autre".into()]);
+        assert_eq!(host(&mut h).fair_every(9, 1), 1);
+        // Partie entre amis (carte à 4, pas classée) : rien ne change.
+        let (mut h, _rx) = start(FpsMap {
+            max_players: 4,
+            ..Default::default()
+        });
+        h.receive(Some(10), &rate(2), &mut world);
+        h.set_direct_guests(vec!["ami".into()]);
+        assert_eq!(host(&mut h).fair_every(9, 1), 1);
     }
 }

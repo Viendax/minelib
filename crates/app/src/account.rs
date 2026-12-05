@@ -33,6 +33,87 @@ struct Moving {
     ready: Option<std::time::Instant>,
     relay: [u8; 32],
     slot: std::sync::Arc<std::sync::Mutex<Option<(minelib_p2p::Node, String)>>>,
+    /// (v449) La route est une liaison directe avec cet ami (le propriétaire du relais), pas
+    /// des passeurs.
+    direct: Option<String>,
+}
+
+/// (v449) Liaison directe ami par ami : un nœud à part (`minelib_p2p::Node::start_friends`)
+/// en train d'être créé sur un fil (il attend le réseau), avec ceux qu'il accepte.
+type FriendsSlot =
+    std::sync::Arc<std::sync::Mutex<Option<anyhow::Result<(minelib_p2p::Node, minelib_p2p::Friends)>>>>;
+
+/// (v449) Essai de liaison directe avec le propriétaire du relais où l'on est : le nœud à
+/// part de cet essai se crée ; puis il est dit au relais, dont on attend le nœud de l'ami.
+enum DirectTry {
+    Making(FriendsSlot, std::time::Instant),
+    Asked(minelib_p2p::Node, std::time::Instant),
+}
+
+/// (v449) Une entrée dans un monde attend la liaison directe au plus ce temps (elle sert
+/// d'abord à recevoir le monde) ; sans elle, l'entrée se fait par le lien d'avant.
+const DIRECT_HOLD: Duration = Duration::from_secs(6);
+
+/// (v449) Passé ce temps de plus, l'essai en cours est abandonné : l'entrée ne l'attend plus.
+const DIRECT_HOLD_STOP: Duration = Duration::from_secs(4);
+
+/// (v449) Le temps laissé à iroh pour percer jusqu'au nœud à part de l'ami.
+const DIRECT_PUNCH: Duration = Duration::from_secs(4);
+
+/// (v449) Réseau d'essai des nœuds à part (sans lui, aucun n'est créé dans les essais).
+#[cfg(test)]
+static TEST_NET: std::sync::Mutex<Option<minelib_p2p::LocalNet>> = std::sync::Mutex::new(None);
+
+fn friends_node(f: &minelib_p2p::Friends) -> anyhow::Result<minelib_p2p::Node> {
+    #[cfg(test)]
+    {
+        match TEST_NET.lock().unwrap().as_ref() {
+            Some(net) => minelib_p2p::Node::start_local_friends(net, f),
+            None => Err(anyhow::anyhow!("pas de réseau d'essai")),
+        }
+    }
+    #[cfg(not(test))]
+    minelib_p2p::Node::start_friends(f)
+}
+
+/// (v449) Crée un nœud à part sur un fil : le résultat est déposé dans ce qui est rendu.
+fn make_friends_node() -> FriendsSlot {
+    let slot: FriendsSlot = std::sync::Arc::default();
+    let put = slot.clone();
+    let made = std::thread::Builder::new()
+        .name("liaison directe".into())
+        .spawn(move || {
+            let f = minelib_p2p::Friends::new();
+            let r = friends_node(&f).map(|n| (n, f));
+            *put.lock().unwrap() = Some(r);
+        });
+    if let Err(e) = made {
+        *slot.lock().unwrap() = Some(Err(anyhow::anyhow!("{e}")));
+    }
+    slot
+}
+
+/// (v449) Les « oui » de liaison directe gardés dans ce fichier : par ligne, un pseudo (en
+/// minuscules) et la clé du relais concerné (en hexadécimal). Ni clé secrète ni adresse.
+fn read_liens(path: &std::path::Path) -> Vec<(String, [u8; 32])> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            let p = it.next()?.to_ascii_lowercase();
+            let k = it.next()?;
+            if k.len() != 64 || !k.is_ascii() {
+                return None;
+            }
+            let mut key = [0u8; 32];
+            for (i, b) in key.iter_mut().enumerate() {
+                *b = u8::from_str_radix(&k[i * 2..i * 2 + 2], 16).ok()?;
+            }
+            Some((p, key))
+        })
+        .take(400)
+        .collect()
 }
 
 /// (v320) Essais ratés de lien par des passeurs : nouvel essai au bout de 1, 2, 4… minutes,
@@ -1491,6 +1572,34 @@ pub struct Accounts {
     idle: bool,
     link_moved: bool,
     room_at: Option<std::time::Instant>,
+    /// (v449) Liaison directe ami par ami (`tend_direct`). `direct_yes` : les oui de ce
+    /// compte (pseudo, clé du relais concerné), gardés dans `comptes/<pseudo>.liens`.
+    /// Propriétaire (on joue sur le relais de ce PC) : le nœud à part de ce jeu avec ceux
+    /// qu'il accepte, en train d'être créé, à refaire avec une autre identité dès que plus
+    /// personne ne s'en sert (un ami a été coupé), et ce qui a été dit au relais. Invité
+    /// (sur le relais d'un ami) : son propriétaire et s'il l'accepte avec nous, l'essai en
+    /// cours, le lien en service est direct, l'entrée dans un monde qui l'attend, prochain
+    /// essai et essais ratés. `direct_ask` : la question est à poser pour cet ami.
+    direct_yes: Vec<(String, [u8; 32])>,
+    friends_node: Option<(minelib_p2p::Node, minelib_p2p::Friends)>,
+    friends_making: Option<FriendsSlot>,
+    friends_stale: bool,
+    friends_next: Option<std::time::Instant>,
+    direct_told: Option<(String, Vec<String>, Option<[u8; 32]>)>,
+    direct_owner: Option<(String, bool)>,
+    direct_try: Option<DirectTry>,
+    direct_on: bool,
+    direct_entered: bool,
+    direct_hold: Option<std::time::Instant>,
+    direct_next: Option<std::time::Instant>,
+    direct_fails: u8,
+    direct_ask: Option<String>,
+    /// Nos demandes au relais dont la réponse n'est pas encore lue (ce qu'il dit d'autre,
+    /// il le dit de lui-même : l'ami vient de changer d'avis).
+    direct_waiting: u8,
+    /// Le lien direct vient de tomber et le jeu rentre par le lien d'avant : ce que la
+    /// connexion perdue dit encore (déconnecté, erreur) n'est pas à montrer.
+    direct_back: u8,
 }
 
 /// (v146) Retour au relais du monde après la veille : nouvel essai au bout de… ; au-delà de
@@ -1620,6 +1729,22 @@ impl Accounts {
             moving: None,
             move_next: None,
             move_fails: 0,
+            direct_yes: Vec::new(),
+            friends_node: None,
+            friends_making: None,
+            friends_stale: false,
+            friends_next: None,
+            direct_told: None,
+            direct_owner: None,
+            direct_try: None,
+            direct_on: false,
+            direct_entered: false,
+            direct_hold: None,
+            direct_next: None,
+            direct_fails: 0,
+            direct_ask: None,
+            direct_waiting: 0,
+            direct_back: 0,
             link_auto: false,
             idle: false,
             link_moved: false,
@@ -2050,6 +2175,8 @@ impl Accounts {
         }
         // (v320) Lien par des passeurs : la seconde connexion entre ; entrée, elle remplace la
         // première, et ce qu'elle a dit est lu comme ce que dit la connexion.
+        // (v449) Liaison directe ami par ami : le nœud à part, les essais.
+        self.tend_direct(now);
         if events.is_empty() {
             if let Some(replay) = self.tend_move(now) {
                 events = replay;
@@ -2134,6 +2261,12 @@ impl Accounts {
                 Event::SearchElsewhere { .. } => self.game_events.push(e),
                 // (v446) Tous les joueurs que ce compte a signalés, ceux que le relais
                 // connaissait compris : gardés sur ce PC.
+                // (v449) Liaison directe ami par ami : ce que dit le relais où l'on est.
+                Event::DirectLink {
+                    owner,
+                    wanted,
+                    node,
+                } => self.direct_heard(owner, wanted, node),
                 Event::Avoids(list) => {
                     let avant = self.avoids.len();
                     for p in list {
@@ -2226,6 +2359,9 @@ impl Accounts {
                     // PC, sont dits à ce relais (un signalement fait ailleurs lui est inconnu) ;
                     // il répond avec ceux qu'il connaissait.
                     self.avoids = read_avoids(&self.avoids_path(&pseudo));
+                    // (v449) Liaison directe ami par ami : les oui de ce compte, gardés sur
+                    // ce PC.
+                    self.direct_yes = read_liens(&self.liens_path(&pseudo));
                     let signales = self.avoids.clone();
                     self.client().send(Cmd::Avoids(signales));
                     // (v446) Revenu d'une partie d'un autre relais qui ne nous a pas pris : ce
@@ -2262,14 +2398,34 @@ impl Accounts {
                         fingerprint,
                         totp,
                     });
-                    if let (Some(room), Some(c)) = (self.join_after_login.take(), &self.client) {
-                        c.send(Cmd::Join(room));
+                    // (v449) Liaison directe ami par ami. Sur le relais d'un autre : on lui
+                    // demande qui est son propriétaire et s'il l'accepte avec nous. Si on a
+                    // dit oui pour ce relais, l'entrée dans un monde attend un peu le lien
+                    // direct (il sert d'abord à recevoir le monde) ; sinon elle part tout de
+                    // suite, comme avant.
+                    self.direct_owner = None;
+                    self.direct_try = None;
+                    self.direct_back = 0;
+                    self.direct_on = std::mem::take(&mut self.direct_entered);
+                    let ailleurs = !self.on_own_relay()
+                        && self.relay_level >= proto::DIRECT_FRIENDS_LEVEL;
+                    self.direct_waiting = 0;
+                    if ailleurs {
+                        self.direct_say(String::new(), None);
                     }
-                    // (v427) Un monde endormi de ce relais, choisi depuis un autre : réveillé
-                    // ici, depuis la copie que ce relais en garde (comme `wake_world`).
-                    if let (Some(world), Some(c)) = (self.wake_after_login.take(), &self.client) {
-                        log::info!("réveil du monde {world} depuis la copie de son relais");
-                        c.send(Cmd::WakeKept(world));
+                    let attend = ailleurs
+                        && !self.direct_on
+                        && (self.join_after_login.is_some() || self.wake_after_login.is_some())
+                        && self.direct_yes_here();
+                    if attend {
+                        log::info!(
+                            "liaison directe : l'entrée attend le lien direct avec l'ami ({} s au \
+                             plus)",
+                            DIRECT_HOLD.as_secs()
+                        );
+                        self.direct_hold = Some(std::time::Instant::now() + DIRECT_HOLD);
+                    } else {
+                        self.after_login_joins();
                     }
                     // (v231) Invisible pour ses amis : le relais l'apprend à chaque connexion.
                     // Liste d'amis demandée tout de suite : les demandes d'ami reçues hors
@@ -2434,6 +2590,12 @@ impl Accounts {
                     self.busy = None;
                     self.passkeys = list;
                 }
+                // (v449) Le lien direct vient de tomber et le compte rentre déjà par le lien
+                // d'avant (`direct_reenter`) : ce que la connexion perdue dit encore n'est
+                // pas montré au joueur.
+                Event::LoggedOut | Event::Error(_) if self.direct_back > 0 => {
+                    self.direct_back -= 1;
+                }
                 Event::LoggedOut => {
                     self.busy = None;
                     self.account = None;
@@ -2464,6 +2626,10 @@ impl Accounts {
                         t.1 = now + Duration::from_millis(guard::PROBE_MS);
                     }
                 }
+                // (v449) Le lien direct avec un ami est tombé, ou l'ami l'a coupé : le jeu rentre
+                // de nouveau par le lien d'avant, sans rien demander (ce que la connexion dit
+                // ensuite de sa perte n'est pas montré au joueur).
+                Event::Lost if self.direct_on && self.direct_reenter() => {}
                 Event::Lost => {}
                 // Monde en pause, ou qui repart (le jeu garde les modifications du joueur
                 // en attendant).
@@ -2838,7 +3004,15 @@ impl Accounts {
     fn tend_move(&mut self, now: std::time::Instant) -> Option<Vec<Event>> {
         if let Some(m) = &mut self.moving {
             // (Le joueur ouvre une partie, ou fait autre chose : on laisse tomber.)
-            let mut failed: Option<String> = (!self.idle).then(|| "partie en cours".into());
+            // (v449) Une liaison directe qu'une entrée dans un monde attend : le jeu n'est
+            // plus au menu, mais rien n'a encore commencé.
+            let held = m.direct.is_some() && self.direct_hold.is_some();
+            let mut failed: Option<String> =
+                (!self.idle && !held).then(|| "partie en cours".into());
+            // (Un lobby rejoint entre-temps : changer de connexion l'en sortirait.)
+            if m.direct.is_some() && self.party.0 != 0 {
+                failed = Some("lobby rejoint entre-temps".into());
+            }
             while failed.is_none() {
                 let Some(e) = m.client.poll() else { break };
                 match &e {
@@ -2860,7 +3034,12 @@ impl Accounts {
                 failed = Some("une demande en cours sur la première connexion".into());
             }
             if let Some(why) = failed {
+                let direct = m.direct.is_some();
                 self.moving = None;
+                if direct {
+                    self.direct_failed(&why);
+                    return None;
+                }
                 self.move_fails = self.move_fails.saturating_add(1);
                 let wait = move_wait(self.move_fails);
                 self.move_next = Some(now + wait);
@@ -2877,13 +3056,29 @@ impl Accounts {
             let m = self.moving.take()?;
             if let Some((node, addr)) = m.slot.lock().unwrap().take() {
                 self.link_node = Some(node);
-                self.passeur_link = Some((addr, m.relay));
+                if m.direct.is_none() {
+                    self.passeur_link = Some((addr, m.relay));
+                }
             }
             self.client = Some(m.client);
             self.link_moved = true;
-            self.move_fails = 0;
-            self.move_next = None;
-            log::info!("lien vers le relais : il passe maintenant par des passeurs");
+            match &m.direct {
+                Some(owner) => {
+                    self.direct_entered = true;
+                    self.direct_fails = 0;
+                    self.direct_next = None;
+                    log::info!(
+                        "lien vers le relais : il passe maintenant par la liaison directe avec \
+                         « {owner} » ({:.1} s après le début de l'essai)",
+                        m.since.elapsed().as_secs_f32()
+                    );
+                }
+                None => {
+                    self.move_fails = 0;
+                    self.move_next = None;
+                    log::info!("lien vers le relais : il passe maintenant par des passeurs");
+                }
+            }
             return Some(m.said);
         }
         let (node, key) = self.move_wanted(now)?;
@@ -2930,6 +3125,7 @@ impl Accounts {
             ready: None,
             relay: node,
             slot,
+            direct: None,
         });
         None
     }
@@ -2937,6 +3133,10 @@ impl Accounts {
     /// (v320) Faut-il essayer de passer par des passeurs, et vers quel relais (nœud, clé) ?
     fn move_wanted(&self, now: std::time::Instant) -> Option<([u8; 32], [u8; 32])> {
         if !self.idle || !self.link_auto || self.busy.is_some() || self.client.is_none() {
+            return None;
+        }
+        // (v449) Une liaison directe avec un ami est en service ou en cours d'essai.
+        if self.direct_on || self.direct_try.is_some() {
             return None;
         }
         let a = self.account.as_ref()?;
@@ -3532,6 +3732,505 @@ impl Accounts {
     }
 
     /// (v446) Le fichier des joueurs que ce compte a signalés.
+    /// (v449) Liaison directe ami par ami : les entrées qui suivent la connexion à un relais
+    /// (rejoindre une partie, réveiller un monde gardé).
+    fn after_login_joins(&mut self) {
+        if let Some(t) = self.direct_hold.take() {
+            let left = t.saturating_duration_since(std::time::Instant::now());
+            log::info!(
+                "liaison directe : l'entrée part {:.1} s après la connexion, {}",
+                DIRECT_HOLD.saturating_sub(left).as_secs_f32()
+                    + std::time::Instant::now()
+                        .saturating_duration_since(t)
+                        .as_secs_f32(),
+                if self.direct_on {
+                    "par le lien direct"
+                } else {
+                    "par le lien d'avant"
+                }
+            );
+        }
+        if let (Some(room), Some(c)) = (self.join_after_login.take(), &self.client) {
+            c.send(Cmd::Join(room));
+        }
+        // (v427) Un monde endormi de ce relais, choisi depuis un autre : réveillé
+        // ici, depuis la copie que ce relais en garde (comme `wake_world`).
+        if let (Some(world), Some(c)) = (self.wake_after_login.take(), &self.client) {
+            log::info!("réveil du monde {world} depuis la copie de son relais");
+            c.send(Cmd::WakeKept(world));
+        }
+    }
+
+    /// (v449) L'entrée qui attendait la liaison directe part par le lien en service.
+    fn direct_release(&mut self) {
+        if self.direct_hold.is_some() {
+            self.after_login_joins();
+        }
+    }
+
+    /// (v449) La clé du relais où l'on est.
+    fn here_key(&self) -> Option<[u8; 32]> {
+        self.relay_at.as_ref().map(|r| r.1).or(self.relay_key)
+    }
+
+    /// (v449) A-t-on dit oui pour cet ami sur le relais où l'on est ?
+    fn direct_mine_for(&self, friend: &str) -> bool {
+        self.here_key().is_some_and(|k| {
+            self.direct_yes
+                .iter()
+                .any(|(p, key)| *key == k && p.eq_ignore_ascii_case(friend))
+        })
+    }
+
+    /// (v449) A-t-on dit oui pour quelqu'un sur le relais où l'on est ?
+    fn direct_yes_here(&self) -> bool {
+        self.here_key()
+            .is_some_and(|k| self.direct_yes.iter().any(|(_, key)| *key == k))
+    }
+
+    fn liens_path(&self, pseudo: &str) -> PathBuf {
+        self.relay_dir
+            .with_file_name("comptes")
+            .join(format!("{}.liens", pseudo.to_lowercase()))
+    }
+
+    fn save_liens(&self) {
+        let pseudo = self.pseudo();
+        if pseudo.is_empty() {
+            return;
+        }
+        let path = self.liens_path(&pseudo);
+        if let Some(d) = path.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let text: Vec<String> = self
+            .direct_yes
+            .iter()
+            .map(|(p, k)| {
+                let hex: String = k.iter().map(|b| format!("{b:02x}")).collect();
+                format!("{p} {hex}")
+            })
+            .collect();
+        let _ = std::fs::write(path, text.join("\n"));
+    }
+
+    /// (v449) Liaison directe ami par ami : peut-elle se régler avec cet ami, ici ? Rend
+    /// alors notre choix. Sur le relais de ce PC (on en est le propriétaire) : avec tout ami.
+    /// Sur le relais d'un autre : seulement avec son propriétaire, s'il sait le faire.
+    pub fn direct_choice(&self, friend: &str) -> Option<bool> {
+        if !self.logged_in() || self.visiting.is_some() || friend.is_empty() {
+            return None;
+        }
+        let ici = self.on_own_relay()
+            || self
+                .direct_owner
+                .as_ref()
+                .is_some_and(|(o, _)| o.eq_ignore_ascii_case(friend));
+        ici.then(|| self.direct_mine_for(friend))
+    }
+
+    /// (v449) Sur le relais d'un ami : lui, l'a-t-il acceptée avec nous ?
+    pub fn direct_friend_wants(&self, friend: &str) -> bool {
+        self.direct_owner
+            .as_ref()
+            .is_some_and(|(o, w)| *w && o.eq_ignore_ascii_case(friend))
+    }
+
+    /// (v449) Le lien direct avec cet ami est-il ouvert en ce moment ?
+    pub fn direct_linked(&self, friend: &str) -> bool {
+        if self.on_own_relay() {
+            let low = friend.to_ascii_lowercase();
+            self.embedded
+                .as_ref()
+                .is_some_and(|h| h.direct_guests().contains(&low))
+        } else {
+            self.direct_on && self.direct_friend_wants(friend)
+        }
+    }
+
+    /// (v449) Les amis dont le lien direct avec ce PC est ouvert (en minuscules) : pour la
+    /// règle d'équité d'une partie servie par ce PC.
+    pub fn direct_guests(&self) -> Vec<String> {
+        match &self.embedded {
+            Some(h) if self.on_own_relay() => h.direct_guests(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// (v449) Le joueur accepte (ou coupe) la liaison directe avec cet ami, pour le relais où
+    /// l'on est. Gardé sur ce PC. Coupée : chez soi, le nœud à part changera d'identité dès
+    /// que plus personne ne s'en sert ; chez l'ami, notre nœud lui est retiré.
+    pub fn set_direct_choice(&mut self, friend: &str, on: bool) {
+        let (Some(k), false) = (self.here_key(), friend.is_empty()) else {
+            return;
+        };
+        let low = friend.to_ascii_lowercase();
+        let had = self.direct_mine_for(&low);
+        self.direct_yes.retain(|(p, key)| !(*key == k && *p == low));
+        if on {
+            self.direct_yes.push((low, k));
+        }
+        if had == on {
+            return;
+        }
+        self.save_liens();
+        log::info!(
+            "liaison directe avec « {friend} » : {}",
+            if on { "acceptée" } else { "coupée" }
+        );
+        if self.on_own_relay() {
+            self.friends_stale |= !on;
+        } else if on {
+            self.direct_next = None;
+            self.direct_fails = 0;
+        } else {
+            self.direct_try = None;
+            if let Some((owner, _)) = self.direct_owner.clone() {
+                self.direct_say(owner, None);
+            }
+        }
+    }
+
+    /// (v449) Dit au relais où l'on est ce qu'on accepte (`Cmd::DirectLink`) ; sa réponse
+    /// sera lue comme telle.
+    fn direct_say(&mut self, owner: String, node: Option<[u8; 32]>) {
+        if self.relay_level < proto::DIRECT_FRIENDS_LEVEL || !self.logged_in() {
+            return;
+        }
+        if let Some(c) = &self.client {
+            c.send(Cmd::DirectLink { owner, node });
+            self.direct_waiting = self.direct_waiting.saturating_add(1);
+        }
+    }
+
+    /// (v449) Une amitié vient de se faire avec ce joueur : si la liaison directe peut se
+    /// régler avec lui ici et qu'elle n'est pas acceptée, la question est à poser.
+    pub fn note_friend_accepted(&mut self, friend: &str) {
+        if self.direct_choice(friend) == Some(false) {
+            self.direct_ask = Some(friend.to_string());
+        }
+    }
+
+    /// (v449) L'ami pour qui la question de la liaison directe est à poser (une fois).
+    pub fn take_direct_ask(&mut self) -> Option<String> {
+        self.direct_ask.take()
+    }
+
+    /// (v449) Ce que dit le relais où l'on est de la liaison directe avec son propriétaire.
+    fn direct_heard(&mut self, owner: String, wanted: bool, node: Option<[u8; 32]>) {
+        if self.on_own_relay() || self.visiting.is_some() {
+            return;
+        }
+        // Une réponse à notre demande, ou le relais qui parle de lui-même : l'ami vient de
+        // changer d'avis.
+        let answer = self.direct_waiting > 0;
+        self.direct_waiting = self.direct_waiting.saturating_sub(1);
+        let mine = self.direct_mine_for(&owner);
+        self.direct_owner = (!owner.is_empty()).then(|| (owner.clone(), wanted));
+        // L'ami vient de l'accepter avec nous, et nous pas encore : la question se pose.
+        if !answer && wanted && !mine && !owner.is_empty() {
+            self.direct_ask = Some(owner.clone());
+        }
+        match (node, self.direct_try.take()) {
+            (Some(x), Some(DirectTry::Asked(n, _))) if mine && wanted => {
+                self.start_direct_move(n, x, owner)
+            }
+            (_, Some(t @ DirectTry::Making(..))) if mine && wanted => self.direct_try = Some(t),
+            (_, Some(DirectTry::Asked(..))) => self.direct_failed("le relais ne l'ouvre pas"),
+            _ => {
+                if !(mine && wanted) {
+                    self.direct_release();
+                }
+            }
+        }
+    }
+
+    /// (v449) Le lien direct en service vient de tomber (l'ami l'a coupé, ou son jeu s'est
+    /// fermé) : le compte rentre de nouveau, par le lien d'avant (la connexion le rouvre
+    /// d'elle-même : voir `start_direct_move`), avec le mot de passe de la session. Faux :
+    /// pas de quoi rentrer sans rien demander (la perte est alors dite comme d'habitude).
+    fn direct_reenter(&mut self) -> bool {
+        self.direct_on = false;
+        self.direct_fails = self.direct_fails.saturating_add(1);
+        self.direct_next = Some(std::time::Instant::now() + move_wait(self.direct_fails));
+        let (Some(a), Some((pseudo, password))) = (
+            &self.account,
+            self.login_secret.clone().or_else(|| self.remembered()),
+        ) else {
+            return false;
+        };
+        let device = self.device(&pseudo);
+        if !pseudo.eq_ignore_ascii_case(&a.pseudo)
+            || (a.totp && device.is_none())
+            || self.client.is_none()
+        {
+            return false;
+        }
+        let backup = std::fs::read(self.backup_path(&pseudo)).ok();
+        log::info!(
+            "liaison directe : le lien direct est fermé (coupé par l'ami, ou tombé) — retour au \
+             lien d'avant"
+        );
+        // (Ce que le relais tenait pour cette connexion est perdu avec elle.)
+        self.party = (0, Vec::new());
+        self.invites.clear();
+        self.direct_back = 2;
+        self.link_moved = true;
+        self.client().send(Cmd::Login {
+            pseudo,
+            password,
+            totp: None,
+            backup,
+            device,
+        });
+        true
+    }
+
+    /// (v449) L'essai de liaison directe n'a pas abouti : le lien d'avant reste, l'entrée qui
+    /// attendait part, et un nouvel essai a lieu plus tard (1, 2, 4… minutes).
+    fn direct_failed(&mut self, why: &str) {
+        self.direct_try = None;
+        self.direct_fails = self.direct_fails.saturating_add(1);
+        let wait = move_wait(self.direct_fails);
+        self.direct_next = Some(std::time::Instant::now() + wait);
+        log::info!(
+            "liaison directe : pas ouverte ({why}) — le lien d'avant reste ; nouvel essai dans \
+             {} min",
+            wait.as_secs() / 60
+        );
+        self.direct_release();
+    }
+
+    /// (v449) Faut-il essayer la liaison directe avec le propriétaire du relais où l'on est ?
+    /// Les deux ont dit oui, et c'est un moment où changer de connexion ne coupe rien : au
+    /// menu, ou juste avant une entrée qui l'attend.
+    fn direct_due(&self, now: std::time::Instant) -> bool {
+        if self.direct_on
+            || self.moving.is_some()
+            || self.busy.is_some()
+            || self.client.is_none()
+            || !self.logged_in()
+            || self.on_own_relay()
+            || self.visiting.is_some()
+            || self.relay_level < proto::DIRECT_FRIENDS_LEVEL
+        {
+            return false;
+        }
+        let pending = self.direct_hold.is_some()
+            && (self.join_after_login.is_some() || self.wake_after_login.is_some());
+        if !(self.idle || pending)
+            || self.dozing.is_some()
+            || self.waking.is_some()
+            || self.taking_over.is_some()
+            || self.probe.is_some()
+            || self.standby.is_some()
+            || self.party.0 != 0
+            || self.direct_next.is_some_and(|t| now < t)
+        {
+            return false;
+        }
+        if !pending
+            && (self.world_at.is_some()
+                || self.room_at.is_some_and(|t| t.elapsed() < Duration::from_secs(20)))
+        {
+            return false;
+        }
+        let Some((owner, true)) = &self.direct_owner else {
+            return false;
+        };
+        if !self.direct_mine_for(owner) {
+            return false;
+        }
+        // Entrer de nouveau sans rien demander au joueur, comme pour les passeurs.
+        let (Some(a), Some((pseudo, _))) = (
+            &self.account,
+            self.login_secret.clone().or_else(|| self.remembered()),
+        ) else {
+            return false;
+        };
+        pseudo.eq_ignore_ascii_case(&a.pseudo) && !(a.totp && self.device(&pseudo).is_none())
+    }
+
+    /// (v449) Liaison directe ami par ami, à chaque passage.
+    ///
+    /// Propriétaire (on joue sur le relais de ce PC) : tant qu'on a dit oui à un ami, le nœud
+    /// à part de ce jeu existe et sert le relais ; le relais sait pour qui on a dit oui. Un
+    /// ami coupé : le relais ferme son lien, et le nœud prend une autre identité dès que
+    /// plus personne ne s'en sert.
+    ///
+    /// Invité (sur le relais d'un ami, les deux ayant dit oui) : un nœud à part est créé
+    /// pour l'essai, dit au relais, qui répond avec celui de l'ami ; une seconde connexion
+    /// entre par le lien direct et remplace la première (`tend_move`).
+    fn tend_direct(&mut self, now: std::time::Instant) {
+        self.tend_direct_owner(now);
+        if let Some(t) = self.direct_hold.filter(|t| now >= *t) {
+            let trying = self.direct_try.is_some()
+                || self.moving.as_ref().is_some_and(|m| m.direct.is_some());
+            if !trying {
+                self.direct_release();
+            } else if now >= t + DIRECT_HOLD_STOP {
+                // Trop long : l'essai en cours est abandonné, l'entrée part.
+                if self.moving.as_ref().is_some_and(|m| m.direct.is_some()) {
+                    self.moving = None;
+                }
+                self.direct_failed("trop long pour l'entrée qui attend");
+            }
+        }
+        match self.direct_try.take() {
+            Some(DirectTry::Making(slot, since)) => {
+                let got = slot.lock().unwrap().take();
+                match got {
+                    None if since.elapsed() > Duration::from_secs(10) => {
+                        self.direct_failed("nœud à part pas prêt à temps")
+                    }
+                    None => self.direct_try = Some(DirectTry::Making(slot, since)),
+                    Some(Err(e)) => self.direct_failed(&format!("{e:#}")),
+                    Some(Ok((node, _))) => match (&self.direct_owner, &self.client) {
+                        (Some((owner, true)), Some(_)) => {
+                            self.direct_say(owner.clone(), Some(node.id()));
+                            self.direct_try = Some(DirectTry::Asked(node, now));
+                        }
+                        _ => self.direct_failed("l'ami ne l'accepte plus"),
+                    },
+                }
+            }
+            Some(DirectTry::Asked(node, since)) => {
+                if since.elapsed() > Duration::from_secs(6) {
+                    self.direct_failed("le relais ne répond pas");
+                } else {
+                    self.direct_try = Some(DirectTry::Asked(node, since));
+                }
+            }
+            None => {
+                if self.direct_due(now) {
+                    log::info!("liaison directe : les deux ont dit oui, création du nœud à part");
+                    self.direct_try = Some(DirectTry::Making(make_friends_node(), now));
+                }
+            }
+        }
+    }
+
+    fn tend_direct_owner(&mut self, now: std::time::Instant) {
+        let Some((mine, addr)) = self.embedded.as_ref().map(|h| (h.public, h.addr)) else {
+            return;
+        };
+        let owner = if self.on_own_relay() && self.logged_in() && self.visiting.is_none() {
+            self.pseudo()
+        } else {
+            String::new()
+        };
+        let mut yes: Vec<String> = if owner.is_empty() {
+            Vec::new()
+        } else {
+            self.direct_yes
+                .iter()
+                .filter(|(_, k)| *k == mine)
+                .map(|(p, _)| p.clone())
+                .collect()
+        };
+        yes.sort();
+        yes.dedup();
+        if let Some(got) = self
+            .friends_making
+            .as_ref()
+            .and_then(|s| s.lock().unwrap().take())
+        {
+            self.friends_making = None;
+            match got {
+                Ok((node, friends)) => {
+                    node.serve(addr);
+                    self.friends_node = Some((node, friends));
+                    self.friends_stale = false;
+                    log::info!(
+                        "liaison directe : nœud à part prêt (identité tirée au hasard, gardée \
+                         nulle part ; il n'accepte que les amis qui ont dit oui)"
+                    );
+                }
+                Err(e) => {
+                    self.friends_next = Some(now + Duration::from_secs(60));
+                    log::warn!("liaison directe : nœud à part pas créé ({e:#})");
+                }
+            }
+        }
+        if yes.is_empty() {
+            if self.friends_node.take().is_some() {
+                log::info!("liaison directe : plus aucun ami accepté, le nœud à part est fermé");
+            }
+        } else if self.friends_node.is_none() {
+            if self.friends_making.is_none() && !self.friends_next.is_some_and(|t| now < t) {
+                self.friends_making = Some(make_friends_node());
+            }
+        } else if self.friends_stale
+            && self.friends_node.as_ref().is_some_and(|(_, f)| f.live() == 0)
+        {
+            // Un ami a été coupé : il connaissait l'identité du nœud. Plus personne ne s'en
+            // sert : il est refait avec une autre.
+            self.friends_node = None;
+            log::info!("liaison directe : le nœud à part change d'identité (un ami a été coupé)");
+        }
+        let node = self.friends_node.as_ref().map(|(n, f)| (n.id(), f.clone()));
+        let told = (owner, yes, node.as_ref().map(|n| n.0));
+        if self.direct_told.as_ref() != Some(&told) {
+            if let Some(h) = &self.embedded {
+                h.set_direct(&told.0, &told.1, node);
+            }
+            self.direct_told = Some(told);
+        }
+    }
+
+    /// (v449) Le relais a donné le nœud à part de l'ami : une seconde connexion du compte
+    /// entre par le lien direct (ouvert depuis notre nœud à part), comme par des passeurs
+    /// (`tend_move`). Pas de chemin direct (box qui ne laisse pas passer) : rien d'ouvert.
+    fn start_direct_move(&mut self, node: minelib_p2p::Node, friend: [u8; 32], owner: String) {
+        let (Some((back, key)), Some((pseudo, password))) = (
+            self.relay_at.clone(),
+            self.login_secret.clone().or_else(|| self.remembered()),
+        ) else {
+            self.direct_failed("relais ou session inconnus");
+            return;
+        };
+        let backup = std::fs::read(self.backup_path(&pseudo)).ok();
+        let device = self.device(&pseudo);
+        let slot: std::sync::Arc<std::sync::Mutex<Option<(minelib_p2p::Node, String)>>> =
+            std::sync::Arc::default();
+        let put = slot.clone();
+        let mut node = Some(node);
+        // 0 : à ouvrir ; 1 : ouvert (une reconnexion plus tard, lien direct tombé ou coupé
+        // par l'ami, repasse par le lien d'avant) ; 2 : raté (la première connexion reste).
+        let mut state = 0u8;
+        let client = Client::spawn_by_passeurs(Box::new(move || match state {
+            0 => {
+                state = 2;
+                let n = node
+                    .take()
+                    .ok_or_else(|| anyhow::anyhow!("nœud à part déjà pris"))?;
+                let addr = n.tunnel_direct(friend, DIRECT_PUNCH)?.to_string();
+                *put.lock().unwrap() = Some((n, addr.clone()));
+                state = 1;
+                Ok((addr, Some(key)))
+            }
+            1 => Ok((back.clone(), Some(key))),
+            _ => Err(anyhow::anyhow!("pas de liaison directe")),
+        }));
+        client.send(Cmd::Login {
+            pseudo,
+            password,
+            totp: None,
+            backup,
+            device,
+        });
+        log::info!("liaison directe : essai avec « {owner} »");
+        self.moving = Some(Moving {
+            client,
+            said: Vec::new(),
+            since: std::time::Instant::now(),
+            ready: None,
+            relay: friend,
+            slot,
+            direct: Some(owner),
+        });
+    }
+
     fn avoids_path(&self, pseudo: &str) -> PathBuf {
         self.relay_dir
             .with_file_name("comptes")
@@ -4612,6 +5311,180 @@ mod relay_tests {
         assert!(acc.moving.is_none() && !acc.take_link_moved());
         *CHOSEN.lock().unwrap() = None;
         drop(pas);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// (v449) Liaison directe ami par ami. Un joueur connecté au relais d'un ami (comme du
+    /// dehors : par un tunnel), les deux ayant dit oui et étant amis dans les deux sens : au
+    /// menu, son jeu crée un nœud à part, le dit au relais, reçoit celui de l'ami, et une
+    /// seconde connexion du compte entre par le lien direct et remplace la première. Tant
+    /// qu'un seul a dit oui, rien ne bouge. L'ami coupe : le lien direct est fermé, et le jeu
+    /// repasse par le lien d'avant sans rien demander.
+    #[test]
+    fn two_friends_who_both_said_yes_get_a_direct_link_and_cutting_closes_it() {
+        let _lock = chosen_lock();
+        let root = std::env::temp_dir().join(format!("minelib-lien-ami-{}", rand::random::<u32>()));
+        let h = minelib_relay::start(minelib_relay::Config {
+            dir: root.join("relais"),
+            bind: "127.0.0.1:0".into(),
+            pow_bits: 4,
+            name: "essai".into(),
+        })
+        .unwrap();
+        // (Les jeux des essais n'ont pas de version.)
+        h.direct_friends_since(0);
+        // Le nœud à part de l'hôte, sur un réseau d'essai (cette machine seulement).
+        let net = minelib_p2p::LocalNet::new();
+        *TEST_NET.lock().unwrap() = Some(net.clone());
+        let attendus = minelib_p2p::Friends::new();
+        let hote_node = minelib_p2p::Node::start_local_friends(&net, &attendus).unwrap();
+        hote_node.serve(h.addr);
+        // L'invité joint le relais comme du dehors : par un tunnel, qui dit une adresse qui
+        // n'est pas celle de ce PC.
+        let dehors = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let par_tunnel = dehors.local_addr().unwrap().to_string();
+        let relais = h.addr;
+        std::thread::spawn(move || {
+            use std::io::Write;
+            for c in dehors.incoming().flatten() {
+                let Ok(mut r) = TcpStream::connect(relais) else {
+                    continue;
+                };
+                if r.write_all(&minelib_p2p::preamble("203.0.113.9")).is_err() {
+                    continue;
+                }
+                let (mut c2, mut r2) = (c.try_clone().unwrap(), r.try_clone().unwrap());
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut c2, &mut r2);
+                    let _ = r2.shutdown(std::net::Shutdown::Both);
+                });
+                let mut c = c;
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut r, &mut c);
+                    let _ = c.shutdown(std::net::Shutdown::Both);
+                });
+            }
+        });
+        let wait = |c: &Client, pred: &dyn Fn(&Event) -> bool| {
+            let t = std::time::Instant::now();
+            loop {
+                if let Some(e) = c.poll() {
+                    if pred(&e) {
+                        return;
+                    }
+                }
+                assert!(t.elapsed() < Duration::from_secs(30), "délai dépassé");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        // L'hôte : le compte qui joue sur le PC du relais.
+        let hote = Client::spawn(h.addr.to_string(), Some(h.public));
+        hote.send(Cmd::Register {
+            pseudo: "HoteLien".into(),
+            password: "motdepasse".into(),
+        });
+        wait(&hote, &|e| matches!(e, Event::LoggedIn { .. }));
+        let mut acc = Accounts::new(
+            par_tunnel.clone(),
+            &crypto::hex(&h.public),
+            root.join("joueur").join("relais"),
+            String::new(),
+        );
+        acc.sent = Some(("AmiLien".into(), "motdepasse".into()));
+        acc.send(Cmd::Register {
+            pseudo: "AmiLien".into(),
+            password: "motdepasse".into(),
+        });
+        let until = |acc: &mut Accounts, quoi: &str, f: &dyn Fn(&mut Accounts) -> bool| {
+            let t = std::time::Instant::now();
+            while !f(acc) {
+                acc.poll();
+                assert!(t.elapsed() < Duration::from_secs(40), "{quoi} : délai dépassé");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        until(&mut acc, "connexion", &|a| a.logged_in() && a.relay_level > 0);
+        acc.set_idle(true);
+        // Amis dans les deux sens.
+        hote.send(Cmd::Friend {
+            pseudo: "AmiLien".into(),
+            add: true,
+        });
+        wait(&hote, &|e| matches!(e, Event::Friends(_)));
+        acc.client().send(Cmd::Friend {
+            pseudo: "HoteLien".into(),
+            add: true,
+        });
+        // L'invité dit oui ; l'hôte pas encore : rien ne bouge.
+        until(&mut acc, "le relais dit son propriétaire", &|a| a.relay_at.is_some());
+        acc.set_direct_choice("HoteLien", true);
+        assert_eq!(
+            read_liens(&acc.liens_path("AmiLien")),
+            vec![("hotelien".to_string(), h.public)]
+        );
+        h.set_direct("HoteLien", &[], Some((hote_node.id(), attendus.clone())));
+        for _ in 0..200 {
+            acc.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(acc.moving.is_none() && acc.direct_try.is_none() && !acc.direct_on);
+        // (Tant que l'hôte n'a pas dit oui, le relais ne dit même pas chez qui on est.)
+        assert_eq!(acc.direct_choice("HoteLien"), None);
+        assert!(!acc.direct_friend_wants("HoteLien") && acc.take_direct_ask().is_none());
+        assert_eq!(attendus.live(), 0);
+        // L'hôte dit oui aussi : le lien direct s'ouvre, la seconde connexion remplace la
+        // première.
+        h.set_direct(
+            "HoteLien",
+            &["amilien".to_string()],
+            Some((hote_node.id(), attendus.clone())),
+        );
+        let t = std::time::Instant::now();
+        until(&mut acc, "le lien direct", &|a| a.take_link_moved());
+        println!("LIAISON DIRECTE : lien passé en direct en {:?}", t.elapsed());
+        until(&mut acc, "l'entrée par le lien direct", &|a| a.direct_on && a.logged_in());
+        assert_ne!(acc.relay_at.as_ref().map(|(a, _)| a.clone()), Some(par_tunnel.clone()));
+        assert_eq!(h.direct_guests(), vec!["amilien".to_string()]);
+        until(&mut acc, "le relais redit son propriétaire", &|a| a.direct_linked("HoteLien"));
+        assert_eq!(attendus.live(), 1);
+        // Toujours connecté : une demande, sa réponse.
+        acc.client().send(Cmd::Leaderboard { friends: false });
+        until(&mut acc, "une réponse", &|a| a.leaderboard.is_some());
+        // Et pas de nouvel essai.
+        for _ in 0..100 {
+            acc.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(acc.moving.is_none() && acc.direct_try.is_none() && !acc.take_link_moved());
+        // L'hôte coupe : le lien direct est fermé, le jeu repasse par le lien d'avant.
+        h.set_direct("HoteLien", &[], Some((hote_node.id(), attendus.clone())));
+        assert_eq!(attendus.live(), 0);
+        until(&mut acc, "le retour au lien d'avant", &|a| !a.direct_on && a.logged_in());
+        assert!(h.direct_guests().is_empty());
+        for _ in 0..100 {
+            acc.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!acc.direct_friend_wants("HoteLien") && acc.direct_try.is_none());
+        // L'invité coupe de son côté : son oui n'est plus gardé. L'hôte le repropose alors
+        // (il dit oui de nouveau) : la question se pose à l'invité, et rien ne s'ouvre.
+        acc.set_direct_choice("HoteLien", false);
+        assert!(read_liens(&acc.liens_path("AmiLien")).is_empty());
+        h.set_direct(
+            "HoteLien",
+            &["amilien".to_string()],
+            Some((hote_node.id(), attendus.clone())),
+        );
+        until(&mut acc, "la question", &|a| a.direct_friend_wants("HoteLien"));
+        assert_eq!(acc.take_direct_ask().as_deref(), Some("HoteLien"));
+        assert_eq!(acc.direct_choice("HoteLien"), Some(false));
+        for _ in 0..100 {
+            acc.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(acc.moving.is_none() && acc.direct_try.is_none() && attendus.live() == 0);
+        *TEST_NET.lock().unwrap() = None;
+        drop(hote);
         let _ = std::fs::remove_dir_all(root);
     }
 

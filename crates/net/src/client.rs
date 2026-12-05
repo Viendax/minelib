@@ -407,6 +407,14 @@ pub enum Cmd {
     /// nous envoyer, ne nous a pas pris : il ne nous le propose plus pendant un moment. Rien
     /// avec un relais d'avant la file commune.
     VisitFailed([u8; 32]),
+    /// (v449) Liaison directe ami par ami (`Request::DirectLink`) : dit au relais si l'on
+    /// accepte la liaison avec son propriétaire `owner` (`node` : notre nœud à part pour cet
+    /// essai), ou demande où on en est (`node` vide). Réponse : `Event::DirectLink`. Rien
+    /// avec un relais d'avant.
+    DirectLink {
+        owner: String,
+        node: Option<[u8; 32]>,
+    },
     /// (Propriétaire) Un acte du propriétaire du jeu, signé par sa clé `key`
     /// (`proto::OWNER_KEYS`) et envoyé par une connexion à part, où aucun compte ne se
     /// connecte : le relais ne sait pas quel compte l'envoie. Réponse : l'événement de ce
@@ -729,6 +737,13 @@ pub enum Event {
     },
     /// (v446) Réponse à `Cmd::Avoids` : tous les joueurs que ce compte a signalés.
     Avoids(Vec<String>),
+    /// (v449) Liaison directe ami par ami (`Response::DirectLink`) : le propriétaire du
+    /// relais, s'il l'accepte avec nous, et son nœud à part quand les deux ont dit oui.
+    DirectLink {
+        owner: String,
+        wanted: bool,
+        node: Option<[u8; 32]>,
+    },
     Maps(Vec<crate::proto::MapEntry>),
     /// Transfert de carte : (signature, fraction faite, envoi ou réception).
     MapProgress([u8; 32], f32, bool),
@@ -2131,6 +2146,15 @@ impl Worker {
                 joined,
             },
             Response::FriendAdded { from, mutual } => Event::FriendAdded { from, mutual },
+            Response::DirectLink {
+                owner,
+                wanted,
+                node,
+            } => Event::DirectLink {
+                owner,
+                wanted,
+                node,
+            },
             Response::SkinChanged { pseudo } => Event::SkinChanged(pseudo),
             Response::Party { id, members } => Event::Party { id, members },
             Response::PartyGo { room, map, map_sig } => Event::PartyGo { room, map, map_sig },
@@ -3794,6 +3818,26 @@ impl Worker {
                 }
                 match self.request(&Request::VisitFailed { relay })? {
                     Response::Done => Ok(()),
+                    r => self.unexpected(r),
+                }
+            }
+            Cmd::DirectLink { owner, node } => {
+                if self.relay_level < proto::DIRECT_FRIENDS_LEVEL || !self.logged {
+                    return Ok(());
+                }
+                match self.request(&Request::DirectLink { owner, node })? {
+                    Response::DirectLink {
+                        owner,
+                        wanted,
+                        node,
+                    } => {
+                        self.emit(Event::DirectLink {
+                            owner,
+                            wanted,
+                            node,
+                        });
+                        Ok(())
+                    }
                     r => self.unexpected(r),
                 }
             }

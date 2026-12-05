@@ -117,10 +117,11 @@ pub const PROTOCOL: u32 = 75;
 /// liste d'invités des autres relais à qui y est invité (`GUEST_LISTS_LEVEL`) ; (v442) 442, il
 /// dit à chacun l'état de ses mondes et montre les mondes publics des relais éteints lus au
 /// dépôt (`WORLD_LISTS_LEVEL`) ; (v446) 446, il tient la file commune des parties FPS
-/// (`COMMON_QUEUE_LEVEL`). Un relais qui
+/// (`COMMON_QUEUE_LEVEL`) ; (v449) 449, il ouvre une liaison directe entre son propriétaire
+/// et un ami quand les deux l'ont acceptée (`DIRECT_FRIENDS_LEVEL`). Un relais qui
 /// ne dit rien est d'avant. (Un seuil, pas un numéro de version : les versions 371 à 377 sont
 /// parues sans ce niveau, et leurs relais disent 352.)
-pub const RELAY_LEVEL: u32 = 446;
+pub const RELAY_LEVEL: u32 = 449;
 /// Relais qui tient un dépôt (`minelib_net::depot`) : il garde les objets scellés des comptes
 /// (dernier skin, sauvegarde de secours, droit de certifier) et va les poser pour eux chez
 /// des gardiens du dehors. Il lit aussi les actes du propriétaire (`Request::Owner`) et les
@@ -155,6 +156,12 @@ pub const WORLD_LISTS_LEVEL: u32 = 442;
 /// moins (le relais ne pousse `SearchElsewhere` qu'à ceux-là).
 pub const COMMON_QUEUE_LEVEL: u32 = 446;
 pub const COMMON_QUEUE_SINCE: u32 = 446;
+/// (v449) Relais qui sait ouvrir une liaison directe ami par ami : entre le compte qui joue
+/// sur son PC (son propriétaire) et un ami connecté, quand les deux l'ont acceptée
+/// (`Request::DirectLink`). Au protocole 75 : seulement avec un relais de ce niveau.
+pub const DIRECT_FRIENDS_LEVEL: u32 = 449;
+/// (v449) Le relais ne pousse `Response::DirectLink` qu'à un jeu de cette version au moins.
+pub const DIRECT_FRIENDS_SINCE: u32 = 449;
 /// (v446) Au plus tant de joueurs signalés dans `Request::Avoids` et `Request::VisitorProve`.
 pub const AVOIDS_MAX: usize = 200;
 
@@ -1419,6 +1426,19 @@ pub enum Request {
     /// Connecté seulement (pas en visiteur), à un relais de niveau `COMMON_QUEUE_LEVEL`.
     VisitFailed {
         relay: [u8; 32],
+    },
+    /// (v449) Liaison directe ami par ami. Un joueur connecté à ce relais (pas en visiteur,
+    /// pas depuis ce PC) dit s'il accepte une liaison directe avec `owner`, le compte qui
+    /// joue sur le PC du relais : `node` est l'identifiant du nœud à part de son jeu pour
+    /// cet essai (`minelib_p2p::Node::start_friends`), ou rien (il ne l'accepte plus : son
+    /// nœud est oublié). Sans nom de propriétaire, il demande seulement où on en est, et rien
+    /// ne change. Réponse : `DirectLink`. Le relais ne donne le nœud
+    /// à part de son propriétaire que si celui-ci a dit oui pour ce joueur, qu'ils sont amis
+    /// dans les deux sens, et que `owner` est bien son propriétaire. À un relais de niveau
+    /// `DIRECT_FRIENDS_LEVEL`.
+    DirectLink {
+        owner: String,
+        node: Option<[u8; 32]>,
     },
 }
 
@@ -2693,6 +2713,17 @@ pub enum Response {
     /// des joueurs, sinon rien.
     WaitingRoom {
         state: Option<Waiting>,
+    },
+    /// (v449) Réponse à `Request::DirectLink`, ou poussée à un ami connecté quand le
+    /// propriétaire change d'avis. `wanted` : le compte qui joue sur le PC de ce relais
+    /// accepte la liaison directe avec ce joueur, son ami dans les deux sens. `owner` : ce
+    /// compte, dit seulement dans ce cas (vide sinon : les autres joueurs n'ont pas à savoir
+    /// chez qui ils sont). `node` : l'identifiant de son nœud à part, seulement quand les
+    /// deux ont dit oui.
+    DirectLink {
+        owner: String,
+        wanted: bool,
+        node: Option<[u8; 32]>,
     },
 }
 

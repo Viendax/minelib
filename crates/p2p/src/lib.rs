@@ -411,15 +411,14 @@ fn remote_key(conn: &iroh::endpoint::Connection, first: Option<std::net::IpAddr>
     });
     match direct.or(first) {
         Some(ip) => ip.to_canonical().to_string(),
-        None => {
-            let id = conn.remote_id();
-            let hex: String = id.as_bytes()[..8]
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
-            format!("iroh:{hex}")
-        }
+        None => iroh_name(conn.remote_id().as_bytes()),
     }
+}
+
+/// Le nom d'un nœud pour le relais, quand il n'a pas à connaître son adresse IP.
+fn iroh_name(node: &[u8; 32]) -> String {
+    let hex: String = node[..8].iter().map(|b| format!("{b:02x}")).collect();
+    format!("iroh:{hex}")
 }
 
 /// Les relais de région, de province et de secours hébergés par ce jeu sont-ils joignables
@@ -446,8 +445,12 @@ pub fn set_hosts_direct(choice: Option<bool>) {
 /// serveurs relais d'iroh. (v308) Toujours deux, en chaîne ; son propre jeu ne porte plus
 /// jamais ses tunnels (il verrait l'adresse de ses joueurs). La v297 le mettait en direct
 /// de lui-même quand sa box était ouverte.
+///
+/// (v449) Plus jamais : l'option « Liens directs » est retirée. La liaison directe se règle
+/// ami par ami, par un nœud à part (`Node::start_friends`) ; les nœuds du jeu et des relais
+/// qu'il héberge restent anonymes quoi que dise `hote_direct`.
 pub fn host_direct(_open_box: bool) -> bool {
-    HOSTS_DIRECT.load(std::sync::atomic::Ordering::Relaxed) == 1
+    false
 }
 
 /// (v320) Une adresse joignable de partout : ni réseau local, ni boucle locale, ni la plage
@@ -563,6 +566,89 @@ pub fn node_direct(remote: [u8; 32]) -> Option<bool> {
 }
 
 /// Nœud iroh de ce jeu (un par processus).
+/// (v449) Liaison directe ami par ami : ce que le nœud à part d'un joueur accepte
+/// (`Node::start_friends`). Ce nœud a un transport IP : qui s'y connecte voit l'adresse du
+/// joueur, et montre la sienne. Il ne prend donc que les identifiants que des amis
+/// consentis viennent de donner (`allow`) ; tout autre est refermé avant le premier octet
+/// pour le relais. Son propre identifiant est un secret partagé avec ces seuls amis : il
+/// est tiré au hasard à chaque nœud et n'est gardé nulle part.
+#[derive(Clone, Default)]
+pub struct Friends(Arc<Mutex<FriendsIn>>);
+
+#[derive(Default)]
+struct FriendsIn {
+    /// Identifiant attendu → le nœud à dire au relais pour lui (`allow_as`).
+    allowed: std::collections::HashMap<[u8; 32], [u8; 32]>,
+    conns: Vec<([u8; 32], iroh::endpoint::Connection)>,
+}
+
+impl Friends {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Cet identifiant est attendu : un ami consenti vient de le donner.
+    pub fn allow(&self, id: [u8; 32]) {
+        self.allow_as(id, id);
+    }
+
+    /// De même ; le relais servi verra ses connexions comme venant du nœud `node` : le nœud
+    /// du jeu de cet ami, celui de son lien d'avant (mêmes limites, mêmes cartes servies :
+    /// pour le relais, c'est le même joueur).
+    pub fn allow_as(&self, id: [u8; 32], node: [u8; 32]) {
+        self.0.lock().unwrap().allowed.insert(id, node);
+    }
+
+    /// Il ne l'est plus : ses connexions sont fermées.
+    pub fn forget(&self, id: [u8; 32]) {
+        let mut f = self.0.lock().unwrap();
+        f.allowed.remove(&id);
+        f.conns.retain(|(n, c)| {
+            if *n == id {
+                c.close(0u32.into(), b"liaison directe coupee");
+            }
+            *n != id && c.close_reason().is_none()
+        });
+    }
+
+    /// Plus personne n'est attendu, et toutes les connexions sont fermées.
+    pub fn clear(&self) {
+        let mut f = self.0.lock().unwrap();
+        f.allowed.clear();
+        for (_, c) in f.conns.drain(..) {
+            c.close(0u32.into(), b"liaison directe coupee");
+        }
+    }
+
+    pub fn allowed(&self, id: [u8; 32]) -> bool {
+        self.0.lock().unwrap().allowed.contains_key(&id)
+    }
+
+    /// Connexions directes ouvertes en ce moment.
+    pub fn live(&self) -> usize {
+        let mut f = self.0.lock().unwrap();
+        f.conns.retain(|(_, c)| c.close_reason().is_none());
+        f.conns.len()
+    }
+
+    /// Les identifiants dont une connexion directe est ouverte en ce moment.
+    pub fn linked(&self) -> Vec<[u8; 32]> {
+        let mut f = self.0.lock().unwrap();
+        f.conns.retain(|(_, c)| c.close_reason().is_none());
+        f.conns.iter().map(|(n, _)| *n).collect()
+    }
+
+    /// Une connexion arrive : gardée si son bout est attendu. Rend le nœud à dire au relais.
+    fn admit(&self, conn: &iroh::endpoint::Connection) -> Option<[u8; 32]> {
+        let id = *conn.remote_id().as_bytes();
+        let mut f = self.0.lock().unwrap();
+        let node = *f.allowed.get(&id)?;
+        f.conns.retain(|(_, c)| c.close_reason().is_none());
+        f.conns.push((id, conn.clone()));
+        Some(node)
+    }
+}
+
 /// (v352) Réseau d'essai : les nœuds `Node::start_local` qui s'y trouvent entre eux.
 #[doc(hidden)]
 #[derive(Clone, Debug, Default)]
@@ -592,15 +678,26 @@ async fn accept_all(
     ep: iroh::Endpoint,
     local: Arc<Mutex<Option<SocketAddr>>>,
     maps: Arc<OnceLock<Arc<cartes::Cartes>>>,
+    friends: Option<Friends>,
 ) {
     while let Some(incoming) = ep.accept().await {
-        let (local, maps) = (local.clone(), maps.clone());
+        let (local, maps, friends) = (local.clone(), maps.clone(), friends.clone());
         tokio::spawn(async move {
             let first = match incoming.remote_addr() {
                 iroh::endpoint::IncomingAddr::Ip(a) => Some(a.ip()),
                 _ => None,
             };
             let Ok(conn) = incoming.await else { return };
+            // (v449) Le nœud à part d'une liaison directe : seulement les amis attendus, et
+            // seulement le relais (pas les cartes).
+            let mut told = None;
+            if let Some(f) = &friends {
+                told = (conn.alpn() == ALPN).then(|| f.admit(&conn)).flatten();
+                if told.is_none() {
+                    conn.close(0u32.into(), b"pas attendu");
+                    return;
+                }
+            }
             if conn.alpn() == cartes::ALPN {
                 match maps.get().cloned() {
                     Some(c) => c.accept(conn).await,
@@ -614,8 +711,13 @@ async fn accept_all(
                 return;
             };
             while let Ok((send, recv)) = conn.accept_bi().await {
-                let who = remote_key(&conn, first);
-                let node = *conn.remote_id().as_bytes();
+                // (v449) Par une liaison directe, le relais ne reçoit pas l'adresse IP de l'ami
+                // (elle n'a pas à servir de clé ni à paraître dans un journal) : son nœud,
+                // comme par les serveurs d'iroh — celui de son lien d'avant.
+                let (who, node) = match told {
+                    Some(n) => (iroh_name(&n), n),
+                    None => (remote_key(&conn, first), *conn.remote_id().as_bytes()),
+                };
                 let conn = conn.clone();
                 tokio::spawn(async move {
                     match tokio::net::TcpStream::connect(local).await {
@@ -763,17 +865,36 @@ impl Node {
         Self::build(Some(secret), !host_direct(false))
     }
 
+    /// (v449) Le nœud à part d'une liaison directe ami par ami. C'est le seul nœud du jeu
+    /// qui a un transport IP : il n'existe que si le joueur a dit oui à un ami. Identité
+    /// tirée au hasard (jamais gardée) ; il ne reçoit que les amis attendus (`friends`), et
+    /// c'est aussi de lui que part le lien direct vers le nœud à part d'un ami
+    /// (`tunnel_direct`).
+    pub fn start_friends(friends: &Friends) -> Result<Self> {
+        Self::build_with(None, false, false, Some(friends))
+    }
+
     /// (v301) Nœud sans serveur d'iroh ni adresse directe : il n'est joignable, et ne
     /// joint les autres, que par des passeurs (essais sans réseau).
     #[doc(hidden)]
     pub fn start_offline() -> Result<Self> {
-        Self::build_with(None, true, true)
+        Self::build_with(None, true, true, None)
     }
 
     /// (v352) Nœud d'essai sur cette machine seulement (127.0.0.1, sans serveur d'iroh) :
     /// les nœuds d'un même `LocalNet` se trouvent entre eux.
     #[doc(hidden)]
     pub fn start_local(net: &LocalNet) -> Result<Self> {
+        Self::start_local_with(net, None)
+    }
+
+    /// (v449) De même, en nœud à part d'une liaison directe (`start_friends`).
+    #[doc(hidden)]
+    pub fn start_local_friends(net: &LocalNet, friends: &Friends) -> Result<Self> {
+        Self::start_local_with(net, Some(friends))
+    }
+
+    fn start_local_with(net: &LocalNet, friends: Option<&Friends>) -> Result<Self> {
         let lookup = net.0.clone();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -807,6 +928,7 @@ impl Node {
             ep.clone(),
             Arc::clone(&local),
             Arc::clone(&maps),
+            friends.cloned(),
         ));
         Ok(Self {
             rt,
@@ -818,10 +940,15 @@ impl Node {
     }
 
     fn build(secret: Option<[u8; 32]>, private: bool) -> Result<Self> {
-        Self::build_with(secret, private, false)
+        Self::build_with(secret, private, false, None)
     }
 
-    fn build_with(secret: Option<[u8; 32]>, private: bool, offline: bool) -> Result<Self> {
+    fn build_with(
+        secret: Option<[u8; 32]>,
+        private: bool,
+        offline: bool,
+        friends: Option<&Friends>,
+    ) -> Result<Self> {
         // (v327) Nos serveurs relais, s'ils répondent : à la place de ceux de l'équipe d'iroh.
         let ours = if offline { Vec::new() } else { own_relays_up() };
         if !offline {
@@ -866,6 +993,7 @@ impl Node {
             ep.clone(),
             Arc::clone(&local),
             Arc::clone(&maps),
+            friends.cloned(),
         ));
         Ok(Self {
             rt,
@@ -1029,6 +1157,59 @@ impl Node {
         remember_link(local, &conn, &self.passeurs);
         self.rt
             .spawn(passeur::keep(self.passeurs.clone(), remote, route, conn.clone()));
+        self.rt.spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let Ok((send, recv)) = conn.open_bi().await else {
+                    break;
+                };
+                tokio::spawn(pipe(tcp, send, recv, conn.clone()));
+            }
+        });
+        Ok(local)
+    }
+
+    /// (v449) Liaison directe ami par ami : tunnel vers le nœud à part `remote` d'un ami, qui
+    /// ne s'ouvre que si le chemin choisi est direct (ni serveur relais d'iroh, ni
+    /// passeur) dans le temps `wait`. Rien d'ouvert sinon : le lien d'avant reste.
+    pub fn tunnel_direct(&self, remote: [u8; 32], wait: Duration) -> Result<SocketAddr> {
+        let id = iroh::EndpointId::from_bytes(&remote).map_err(|e| anyhow!("{e}"))?;
+        let ep = self.ep.clone();
+        let (conn, listener) = self.rt.block_on(async move {
+            let start = std::time::Instant::now();
+            let conn = match tokio::time::timeout(wait, ep.connect(id, ALPN)).await {
+                Ok(Ok(c)) => c,
+                Ok(Err(e)) => return Err(anyhow!("liaison directe : {e}")),
+                Err(_) => return Err(anyhow!("liaison directe : délai dépassé")),
+            };
+            // Le chemin en service doit être direct : iroh entre par son serveur relais,
+            // puis perce. On lui laisse le temps qui reste.
+            loop {
+                let direct = conn
+                    .paths()
+                    .iter()
+                    .find(|p| p.is_selected())
+                    .is_some_and(|p| p.is_ip());
+                // (Un nœud qui ne nous attend pas referme juste après l'entrée : on lui laisse
+                // le temps de le dire avant de tenir le lien pour bon.)
+                if conn.close_reason().is_some() {
+                    return Err(anyhow!("liaison directe : refusée"));
+                }
+                if direct && start.elapsed() > Duration::from_millis(300) {
+                    break;
+                }
+                if start.elapsed() > wait {
+                    conn.close(0u32.into(), b"pas en direct");
+                    return Err(anyhow!("liaison directe : pas de chemin direct"));
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            anyhow::Ok((conn, listener))
+        })?;
+        remember_tunnel(remote, &conn);
+        log::info!("tunnel : liaison directe ouverte avec un ami");
+        let local = listener.local_addr()?;
+        remember_link(local, &conn, &self.passeurs);
         self.rt.spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
                 let Ok((send, recv)) = conn.open_bi().await else {
@@ -1216,14 +1397,16 @@ mod tests {
         assert_eq!(got, vec![up]);
     }
 
-    /// (v297, v301) Un hôte n'est joint en direct que si le joueur l'a demandé : jamais de
-    /// lui-même, même quand sa box est ouverte (il porte alors ses tunnels comme passeur).
+    /// (v297, v301) Un hôte n'est jamais joint en direct de lui-même, même quand sa box est
+    /// ouverte (il porte alors ses tunnels comme passeur). (v449) Ni sur demande : l'option
+    /// « Liens directs » est retirée, la liaison directe se règle ami par ami.
     #[test]
-    fn a_host_is_direct_only_when_asked() {
+    fn a_host_is_never_direct_whatever_the_old_option_says() {
         set_hosts_direct(None);
         assert!(!host_direct(false) && !host_direct(true));
+        // (v449) Même demandé : l'option est retirée, la liaison directe est ami par ami.
         set_hosts_direct(Some(true));
-        assert!(host_direct(false) && host_direct(true));
+        assert!(!host_direct(false) && !host_direct(true));
         set_hosts_direct(Some(false));
         assert!(!host_direct(false) && !host_direct(true));
         set_hosts_direct(None);
@@ -2151,5 +2334,133 @@ mod tests {
             !who.is_empty() && who != "127.0.0.1",
             "vraie adresse : {who}"
         );
+    }
+
+    /// (v449) Liaison directe ami par ami : le nœud à part ne prend que les identifiants
+    /// attendus, le relais n'y reçoit pas l'adresse IP de l'ami (son identifiant, comme par
+    /// les serveurs d'iroh), et couper referme le lien.
+    #[test]
+    fn the_friends_node_takes_only_expected_friends_and_hides_their_address() {
+        use std::io::{Read, Write};
+        let net = LocalNet::new();
+        let friends = Friends::new();
+        let host = Node::start_local_friends(&net, &friends).expect("nœud à part");
+        // Le relais du PC : il note ce que dit le préambule de chaque connexion.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        host.serve(l.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                let mut head = [0u8; 5];
+                if c.read_exact(&mut head).is_err() {
+                    continue;
+                }
+                let mut who = vec![0u8; head[4] as usize];
+                if c.read_exact(&mut who).is_ok() {
+                    let _ = tx.send(String::from_utf8_lossy(&who).into_owned());
+                }
+                let mut rest = [0u8; 16];
+                while matches!(c.read(&mut rest), Ok(n) if n > 0) {}
+            }
+        });
+        let guest = Node::start_local(&net).expect("nœud de l'ami");
+        // Pas attendu : refusé, et rien n'arrive au relais.
+        assert!(guest.tunnel_direct(host.id(), Duration::from_secs(3)).is_err());
+        assert_eq!(friends.live(), 0);
+        assert!(rx.try_recv().is_err(), "rien ne doit arriver au relais");
+        // Attendu : le lien s'ouvre, en direct.
+        // (Le relais le verra comme le nœud de son jeu, celui de son lien d'avant.)
+        let jeu = [0x5a; 32];
+        friends.allow_as(guest.id(), jeu);
+        let addr = guest
+            .tunnel_direct(host.id(), Duration::from_secs(5))
+            .expect("lien direct");
+        let mut tcp = std::net::TcpStream::connect(addr).unwrap();
+        tcp.write_all(b"x").unwrap();
+        let who = rx.recv_timeout(Duration::from_secs(5)).expect("préambule");
+        let (name, node) = split_node(&who);
+        assert_eq!(name, "iroh:5a5a5a5a5a5a5a5a", "pas d'adresse IP pour le relais");
+        assert_eq!(node, Some(jeu));
+        assert_eq!(friends.live(), 1);
+        assert_eq!(friends.linked(), vec![guest.id()]);
+        assert_eq!(node_direct(host.id()), Some(true));
+        // Coupé : la connexion est fermée, et il n'est plus attendu.
+        friends.forget(guest.id());
+        assert_eq!(friends.live(), 0);
+        assert!(!friends.allowed(guest.id()));
+        assert!(guest.tunnel_direct(host.id(), Duration::from_secs(3)).is_err());
+    }
+
+    /// (v449) Vrai réseau (serveurs d'iroh) : deux nœuds à part se relient en direct ; un
+    /// nœud pas attendu est refusé ; le relais reçoit l'identifiant de l'ami, pas son adresse ;
+    /// couper referme le lien. À lancer à la main (`--ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn real_network_two_friends_nodes_link_directly() {
+        use std::io::{Read, Write};
+        let friends = Friends::new();
+        let host = Node::start_friends(&friends).expect("nœud à part de l'hôte");
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        host.serve(l.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                let mut head = [0u8; 5];
+                if c.read_exact(&mut head).is_err() {
+                    continue;
+                }
+                let mut who = vec![0u8; head[4] as usize];
+                if c.read_exact(&mut who).is_ok() {
+                    let _ = tx.send(String::from_utf8_lossy(&who).into_owned());
+                }
+                let mut rest = [0u8; 16];
+                while matches!(c.read(&mut rest), Ok(n) if n > 0) {}
+            }
+        });
+        let guest = Node::start_friends(&Friends::new()).expect("nœud à part de l'ami");
+        // Le temps que l'hôte soit connu des serveurs d'iroh.
+        std::thread::sleep(Duration::from_secs(3));
+        let t = std::time::Instant::now();
+        let no = guest.tunnel_direct(host.id(), Duration::from_secs(10));
+        println!(
+            "VRAI RÉSEAU : nœud pas attendu → {} (en {:?})",
+            no.as_ref().err().map_or("ENTRÉ".to_string(), |e| e.to_string()),
+            t.elapsed()
+        );
+        assert!(no.is_err());
+        assert!(rx.try_recv().is_err());
+        friends.allow(guest.id());
+        let t = std::time::Instant::now();
+        let mut addr = None;
+        for essai in 1..=3 {
+            match guest.tunnel_direct(host.id(), Duration::from_secs(10)) {
+                Ok(a) => {
+                    addr = Some(a);
+                    break;
+                }
+                Err(e) => println!("VRAI RÉSEAU : essai {essai} : {e}"),
+            }
+        }
+        let addr = addr.expect("lien direct");
+        println!("VRAI RÉSEAU : lien direct ouvert en {:?}", t.elapsed());
+        let mut tcp = std::net::TcpStream::connect(addr).unwrap();
+        tcp.write_all(b"x").unwrap();
+        let who = rx.recv_timeout(Duration::from_secs(10)).expect("préambule");
+        let (name, node) = split_node(&who);
+        println!("VRAI RÉSEAU : le relais reçoit « {name} » pour l'ami (pas d'adresse IP)");
+        assert!(name.starts_with("iroh:"));
+        assert_eq!(node, Some(guest.id()));
+        assert_eq!(friends.live(), 1);
+        assert_eq!(node_direct(host.id()), Some(true));
+        friends.forget(guest.id());
+        assert_eq!(friends.live(), 0);
+        let t = std::time::Instant::now();
+        let again = guest.tunnel_direct(host.id(), Duration::from_secs(10));
+        println!(
+            "VRAI RÉSEAU : après la coupure → {} (en {:?})",
+            again.as_ref().err().map_or("ENTRÉ".to_string(), |e| e.to_string()),
+            t.elapsed()
+        );
+        assert!(again.is_err());
     }
 }

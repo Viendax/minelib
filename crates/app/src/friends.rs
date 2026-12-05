@@ -59,6 +59,9 @@ pub struct FriendsView<'a> {
     /// (v271) Pseudo proposé par le relais pour un ami inconnu (« lside » pour « 1side ») :
     /// un bouton l'ajoute.
     pub suggest: Option<&'a str>,
+    /// (v449) Liaison directe ami par ami : les amis avec qui elle peut se régler ici
+    /// (pseudo, notre choix, lien direct ouvert en ce moment).
+    pub direct: &'a [(String, bool, bool)],
 }
 
 /// Ce que le joueur a demandé.
@@ -80,6 +83,9 @@ pub enum FriendsAction {
     Answer(usize, u8),
     /// Refuser la demande d'ami de ce joueur (l'accepter : `Add`).
     Decline(String),
+    /// (v449) Liaison directe avec cet ami : l'activer (la question est posée d'abord) ou la
+    /// couper.
+    Direct(String, bool),
 }
 
 /// Où est un ami, en mots.
@@ -404,15 +410,39 @@ pub fn panel(
     if let Some((who, mx, my)) = st.menu.clone() {
         let i = v.friends.iter().position(|f| f.0 == who);
         let (join, invite) = i.map_or((None, false), |i| actions(v, i));
-        let (mw, mh) = (100.0 * s, 79.0 * s);
+        // (v449) Liaison directe : une ligne de plus quand elle peut se régler avec lui ici.
+        let direct = v
+            .direct
+            .iter()
+            .find(|d| d.0.eq_ignore_ascii_case(&who))
+            .map(|d| (d.1, d.2));
+        let (mw, mh, bw) = match direct {
+            Some(_) => (124.0 * s, 102.0 * s, 120.0),
+            None => (100.0 * s, 79.0 * s, 96.0),
+        };
         let mx = mx.min(c.w - mw - 2.0 * s);
         let my = my.min(c.h - mh - 2.0 * s);
         c.ui.rect(mx, my, mw, mh, [0.05, 0.05, 0.07, 0.97]);
-        c.ui.text(mx + 4.0 * s, my + 2.0 * s, ds, GREY, fit(&who, mw - 8.0 * s, ds));
-        let j = c.button("Rejoindre", mx + mw / 2.0, my + 10.0 * s, 96.0, join.is_some());
-        let inv = c.button("Inviter", mx + mw / 2.0, my + 33.0 * s, 96.0, invite);
-        let rm = c.button("Retirer de mes amis", mx + mw / 2.0, my + 56.0 * s, 96.0, true);
-        if j {
+        let titre = match direct {
+            Some((_, true)) => format!("{who} (lien direct ouvert)"),
+            _ => who.clone(),
+        };
+        c.ui.text(mx + 4.0 * s, my + 2.0 * s, ds, GREY, fit(&titre, mw - 8.0 * s, ds));
+        let j = c.button("Rejoindre", mx + mw / 2.0, my + 10.0 * s, bw, join.is_some());
+        let inv = c.button("Inviter", mx + mw / 2.0, my + 33.0 * s, bw, invite);
+        let rm = c.button("Retirer de mes amis", mx + mw / 2.0, my + 56.0 * s, bw, true);
+        let dl = direct.is_some_and(|(mine, _)| {
+            let label = if mine {
+                "Liaison directe : couper"
+            } else {
+                "Liaison directe : activer"
+            };
+            c.button(label, mx + mw / 2.0, my + 79.0 * s, bw, true)
+        });
+        if dl {
+            out = FriendsAction::Direct(who, !direct.is_some_and(|d| d.0));
+            st.menu = None;
+        } else if j {
             out = join.map_or(FriendsAction::None, FriendsAction::Join);
             st.menu = None;
         } else if inv {
@@ -540,6 +570,7 @@ mod tests {
             in_world,
             note: None,
             suggest: None,
+            direct: &[],
         };
         // Au menu : on rejoint Bob, on n'invite personne.
         assert_eq!(actions(&view(None), 0), (Some(7), false));

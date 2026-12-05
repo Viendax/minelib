@@ -359,7 +359,11 @@ pub(crate) async fn serve(stream: TcpStream, state: Arc<Mutex<State>>, peer: Str
     st.maps.forget(id);
     // (Passeur de la voie rapide : les parties qu'il portait en reçoivent un autre.)
     crate::passeurs::gone(&mut st, id);
-    st.conns.remove(&id);
+    // (v449) Liaison directe ami par ami : avec sa dernière connexion, la sienne s'en va.
+    let left = st.conns.remove(&id).and_then(|c| c.pseudo);
+    if let Some(p) = left {
+        crate::direct_gone(&mut st, &p);
+    }
     result
 }
 

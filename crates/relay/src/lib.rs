@@ -9,6 +9,7 @@
 mod accounts;
 mod annuaire;
 mod attente;
+mod liens;
 mod bags;
 mod certifs;
 mod confiance;
@@ -175,6 +176,37 @@ impl Handle {
     /// Sans cela, il n'envoie personne (il pose ses avis et reçoit les visiteurs).
     pub fn set_waiting(&self, f: WaitingFn) {
         self.state.lock().unwrap().sonde = Some(f);
+    }
+
+    /// (v449) Liaison directe ami par ami : le jeu dit quel compte joue sur ce PC (`owner`,
+    /// vide : personne), pour quels amis il accepte une liaison directe (`yes`), et le nœud
+    /// à part de son jeu avec ceux qu'il accepte (`node` ; rien : pas de nœud à part). Les
+    /// amis connectés pour qui quelque chose change sont prévenus (`Response::DirectLink`),
+    /// et ceux qui n'y ont plus droit perdent leur lien direct.
+    pub fn set_direct(
+        &self,
+        owner: &str,
+        yes: &[String],
+        node: Option<([u8; 32], minelib_p2p::Friends)>,
+    ) {
+        let mut st = self.state.lock().unwrap();
+        let st = &mut *st;
+        for p in st.liens.set(owner, yes, node) {
+            direct_tell(st, &p);
+        }
+    }
+
+    /// (Essais) La version du jeu à partir de laquelle ce relais pousse ce qui change d'une
+    /// liaison directe, à la place de `proto::DIRECT_FRIENDS_SINCE`.
+    #[doc(hidden)]
+    pub fn direct_friends_since(&self, version: u32) {
+        self.state.lock().unwrap().liens.depuis = Some(version);
+    }
+
+    /// (v449) Les amis du propriétaire dont la liaison directe est ouverte en ce moment (en
+    /// minuscules).
+    pub fn direct_guests(&self) -> Vec<String> {
+        self.state.lock().unwrap().liens.linked()
     }
 
     /// (Essais) La version du jeu à partir de laquelle une partie FPS entre dans la file
@@ -2000,6 +2032,9 @@ struct State {
     /// (v446) La file commune des parties FPS : les avis d'attente posés au dépôt et ceux des
     /// autres relais (`attente`).
     attente: attente::Attente,
+    /// (v449) Liaison directe ami par ami : les oui du propriétaire et les nœuds à part donnés
+    /// par ses amis (`liens`).
+    liens: liens::Liens,
     /// (v352) Les cartes servies par le nœud du relais (`Handle::share_maps`).
     cartes: Option<Arc<minelib_p2p::cartes::Cartes>>,
     servers: servers::Store,
@@ -2179,6 +2214,7 @@ pub fn start(cfg: Config) -> Result<Handle> {
         certifs: certifs::Certifs::open(cfg_dir.join("certifs.bin")),
         annuaires: annuaire::Annuaires::open(cfg_dir.join("annuaires.bin")),
         attente: attente::Attente::default(),
+        liens: liens::Liens::default(),
         cartes: None,
         // (Regardée une première fois une minute après le démarrage.)
         place_checked: Instant::now()
@@ -9420,6 +9456,69 @@ fn party_leave(st: &mut State, id: u64) {
 }
 
 /// Connexion d'un joueur en ligne, par son pseudo.
+/// (v449) Liaison directe ami par ami : est-elle ouverte à ce joueur ? Le propriétaire du
+/// relais a dit oui pour lui, et ils sont amis dans les deux sens.
+fn direct_ok(st: &State, pseudo: &str) -> bool {
+    let owner = st.liens.owner();
+    !owner.is_empty()
+        && st.liens.wants(pseudo)
+        && st.stats.befriends(owner, pseudo)
+        && st.stats.befriends(pseudo, owner)
+}
+
+/// (v449) Dit à ce joueur, s'il est connecté, où en est la liaison directe avec le
+/// propriétaire (sans le nœud à part : il le reçoit en répondant qu'il l'accepte).
+fn direct_tell(st: &State, pseudo: &str) {
+    let Some(c) = conn_of(st, pseudo).and_then(|t| st.conns.get(&t)) else {
+        return;
+    };
+    // (Un jeu d'avant ne connaît pas ce message.)
+    if c.local || c.visitor || c.version < st.liens.since() {
+        return;
+    }
+    let wanted = direct_ok(st, pseudo);
+    transport::push(
+        &c.tx,
+        &Response::DirectLink {
+            owner: if wanted {
+                st.liens.owner().to_string()
+            } else {
+                String::new()
+            },
+            wanted,
+            node: None,
+        },
+    );
+}
+
+/// (v449) Après un changement d'amis : ceux qui n'ont plus droit à la liaison directe la
+/// perdent (leur nœud n'est plus accepté, leur lien direct est fermé) et l'apprennent.
+fn direct_refresh(st: &mut State) {
+    let cut: Vec<String> = st
+        .liens
+        .given()
+        .into_iter()
+        .filter(|p| !direct_ok(st, p))
+        .collect();
+    for p in cut {
+        st.liens.gone(&p);
+        direct_tell(st, &p);
+    }
+}
+
+/// (v449) Une connexion s'en va : si c'était la dernière de ce joueur, sa liaison directe
+/// aussi.
+pub(crate) fn direct_gone(st: &mut State, pseudo: &str) {
+    let still = st.conns.values().any(|c| {
+        c.pseudo
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case(pseudo))
+    });
+    if !still {
+        st.liens.gone(pseudo);
+    }
+}
+
 fn conn_of(st: &State, pseudo: &str) -> Option<u64> {
     st.conns
         .iter()
@@ -10142,6 +10241,33 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
             st.attente.rate(pseudo, relay, unix_now());
             Response::Done
         }
+        // (v449) Liaison directe ami par ami : cet ami dit s'il l'accepte avec le propriétaire
+        // du relais. Jamais pour une connexion de ce PC (le propriétaire lui-même).
+        Request::DirectLink { owner, node } => {
+            let mine = st.liens.owner().to_string();
+            let here = st.conns.get(&id).is_some_and(|c| c.local);
+            let wanted = !here && direct_ok(st, pseudo);
+            let ok = wanted && mine.eq_ignore_ascii_case(&owner);
+            // (Sans nom de propriétaire : il demande seulement où on en est, rien ne change.)
+            let node = if owner.is_empty() {
+                None
+            } else {
+                // (Par le lien direct, le relais le verra comme le nœud de son jeu : celui
+                // de la connexion par laquelle il le demande.)
+                let game = st.conns.get(&id).and_then(|c| c.tunnel_node);
+                st.liens.give(pseudo, node, ok, game)
+            };
+            if node.is_some() {
+                log::info!("liaison directe : « {pseudo} » l'accepte aussi, il reçoit le nœud à part");
+            }
+            // (Qui joue sur le PC du relais n'est dit qu'à un ami pour qui il a dit oui : les
+            // autres joueurs n'ont pas à savoir chez qui ils sont.)
+            Response::DirectLink {
+                owner: if wanted { mine } else { String::new() },
+                wanted,
+                node,
+            }
+        }
         // (v442) L'état de ses propres mondes : fermé ou public, gardé au dépôt ou non.
         Request::WorldStates => Response::WorldStates {
             list: world_states(st, pseudo),
@@ -10785,6 +10911,10 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
                     me.friends.push(name.clone());
                 }
                 st.stats.save(pseudo);
+                // (v449) Un ami retiré : plus de liaison directe avec lui.
+                if !added {
+                    direct_refresh(st);
+                }
                 // (v231) Il l'apprend s'il est en ligne (et pas invisible) : une demande, ou
                 // « vous êtes amis » s'il nous avait ajouté.
                 let target = conn_of(st, &name)
@@ -10817,6 +10947,8 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
                 let s = st.stats.get_mut(&who);
                 s.friends.retain(|f| !f.eq_ignore_ascii_case(pseudo));
                 st.stats.save(&who);
+                // (v449) Plus amis : plus de liaison directe.
+                direct_refresh(st);
             }
             friends_response(st, pseudo)
         }
@@ -12457,6 +12589,7 @@ fn handle_locked(
             | Request::StoredServers
             | Request::Avoids { .. }
             | Request::VisitFailed { .. }
+            | Request::DirectLink { .. }
             | Request::Maps
             | Request::MapPut { .. }
             | Request::MapGet { .. }
@@ -24467,5 +24600,132 @@ mod tests {
         ha.stop();
         hb.stop();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// (v449) Liaison directe ami par ami : le nœud à part du propriétaire du relais n'est
+    /// donné qu'à un ami pour qui il a dit oui, ami dans les deux sens, et qui dit oui lui
+    /// aussi ; jamais à un autre, jamais à une connexion de ce PC. Retirer l'ami, ou le oui,
+    /// la coupe ; le départ de l'ami aussi.
+    #[test]
+    fn a_direct_link_opens_only_between_the_owner_and_a_friend_who_both_said_yes() {
+        let dir = std::env::temp_dir().join(format!("minelib-liens-{}", rand::random::<u32>()));
+        ONE_FPS_PER_MACHINE.store(false, std::sync::atomic::Ordering::Relaxed);
+        let h = start(Config {
+            dir: dir.clone(),
+            bind: "127.0.0.1:0".into(),
+            pow_bits: 4,
+            name: "essai".into(),
+        })
+        .unwrap();
+        // (Les jeux des essais n'ont pas de version.)
+        h.direct_friends_since(0);
+        let (alice, _) = inscrit(&h, "Alice");
+        let (bob, _) = inscrit(&h, "Bob");
+        let (eve, _) = inscrit(&h, "Eve");
+        // Alice joue sur ce PC ; Bob et Eve viennent d'ailleurs (par un tunnel).
+        let ailleurs = |h: &Handle, qui: &str| {
+            let mut st = h.state.lock().unwrap();
+            for c in st.conns.values_mut() {
+                if c.pseudo.as_deref() == Some(qui) {
+                    c.local = false;
+                }
+            }
+        };
+        ailleurs(&h, "Bob");
+        ailleurs(&h, "Eve");
+        let demande = |c: &Client, owner: &str, node: Option<[u8; 32]>| {
+            c.send(Cmd::DirectLink {
+                owner: owner.into(),
+                node,
+            });
+            match wait(c, |e| matches!(e, Event::DirectLink { .. })) {
+                Event::DirectLink {
+                    owner,
+                    wanted,
+                    node,
+                } => (owner, wanted, node),
+                _ => unreachable!(),
+            }
+        };
+        let ami = |c: &Client, qui: &str, add: bool| {
+            c.send(Cmd::Friend {
+                pseudo: qui.into(),
+                add,
+            });
+            wait(c, |e| matches!(e, Event::Friends(_)));
+        };
+        let (mine, nb, ne) = ([7u8; 32], [8u8; 32], [9u8; 32]);
+        let attendus = minelib_p2p::Friends::new();
+        // Personne ne joue encore sur ce PC : rien.
+        assert_eq!(demande(&bob, "Alice", Some(nb)), (String::new(), false, None));
+        // Alice dit oui pour Bob, mais ils ne sont pas encore amis.
+        h.set_direct("Alice", &["Bob".to_string()], Some((mine, attendus.clone())));
+        assert_eq!(demande(&bob, "Alice", Some(nb)), (String::new(), false, None));
+        // Amis dans un seul sens : toujours rien (pas même qui joue sur ce PC).
+        ami(&alice, "Bob", true);
+        assert_eq!(demande(&bob, "Alice", Some(nb)), (String::new(), false, None));
+        assert!(!attendus.allowed(nb));
+        // Amis dans les deux sens. Bob demande où on en est, sans dire oui : Alice le veut,
+        // mais il ne reçoit pas le nœud.
+        ami(&bob, "Alice", true);
+        assert_eq!(demande(&bob, "", None), ("Alice".to_string(), true, None));
+        // Il dit oui, mais pour un autre propriétaire que celui du relais : rien.
+        assert_eq!(demande(&bob, "Mallory", Some(nb)), ("Alice".to_string(), true, None));
+        assert!(!attendus.allowed(nb));
+        // Il dit oui : il reçoit le nœud à part d'Alice, et le sien est attendu.
+        assert_eq!(demande(&bob, "alice", Some(nb)), ("Alice".to_string(), true, Some(mine)));
+        assert!(attendus.allowed(nb));
+        // Demander où on en est ne retire rien ; dire non retire son nœud.
+        assert_eq!(demande(&bob, "", None), ("Alice".to_string(), true, None));
+        assert!(attendus.allowed(nb));
+        assert_eq!(demande(&bob, "Alice", None), ("Alice".to_string(), true, None));
+        assert!(!attendus.allowed(nb));
+        assert_eq!(demande(&bob, "Alice", Some(nb)), ("Alice".to_string(), true, Some(mine)));
+        // Eve, amie des deux côtés avec Alice mais sans le oui d'Alice : rien.
+        ami(&alice, "Eve", true);
+        ami(&eve, "Alice", true);
+        assert_eq!(demande(&eve, "Alice", Some(ne)), (String::new(), false, None));
+        assert!(!attendus.allowed(ne));
+        // Alice elle-même (connexion de ce PC) ne reçoit jamais de nœud.
+        assert_eq!(demande(&alice, "Alice", Some([5u8; 32])), (String::new(), false, None));
+        // Alice retire Bob de ses amis : son nœud n'est plus attendu, et il l'apprend.
+        ami(&alice, "Bob", false);
+        assert!(!attendus.allowed(nb));
+        match wait(&bob, |e| matches!(e, Event::DirectLink { .. })) {
+            Event::DirectLink {
+                owner,
+                wanted,
+                node,
+            } => assert!(owner.is_empty() && !wanted && node.is_none()),
+            _ => unreachable!(),
+        }
+        assert_eq!(demande(&bob, "Alice", Some(nb)), (String::new(), false, None));
+        // De nouveau amis, de nouveau oui ; puis Alice retire son oui dans son jeu.
+        ami(&alice, "Bob", true);
+        assert_eq!(demande(&bob, "Alice", Some(nb)), ("Alice".to_string(), true, Some(mine)));
+        h.set_direct("Alice", &[], Some((mine, attendus.clone())));
+        assert!(!attendus.allowed(nb));
+        match wait(&bob, |e| matches!(e, Event::DirectLink { .. })) {
+            Event::DirectLink { wanted, node, .. } => assert!(!wanted && node.is_none()),
+            _ => unreachable!(),
+        }
+        // Oui de nouveau : Bob est prévenu, redit oui ; puis il s'en va.
+        h.set_direct("Alice", &["bob".to_string()], Some((mine, attendus.clone())));
+        match wait(&bob, |e| matches!(e, Event::DirectLink { .. })) {
+            Event::DirectLink { wanted, node, .. } => assert!(wanted && node.is_none()),
+            _ => unreachable!(),
+        }
+        assert_eq!(demande(&bob, "Alice", Some(nb)), ("Alice".to_string(), true, Some(mine)));
+        assert!(attendus.allowed(nb));
+        assert!(h.direct_guests().is_empty(), "aucun lien direct n'est ouvert dans cet essai");
+        drop(bob);
+        until("le nœud de Bob n'est plus attendu", 10, &|| !attendus.allowed(nb));
+        // Un visiteur ne peut pas le demander.
+        assert!(!attente::visitor_may(&Request::DirectLink {
+            owner: "Alice".into(),
+            node: None
+        }));
+        drop((alice, eve));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -481,8 +481,9 @@ struct Game {
     wake_confirm: Option<(String, f32)>,
     /// (v326) Nouveau monde à la limite : la confirmation demandée.
     limit_ask: Option<LimitAsk>,
-    /// (v329) Liens directs demandés : la confirmation est à l'écran.
-    direct_confirm: bool,
+    /// (v449) Liaison directe ami par ami : la question est à l'écran pour cet ami (à la
+    /// place de la confirmation des liens directs de la v329).
+    direct_ask: Option<String>,
     /// (v427) Mode local demandé (PC de la maison en direct) : la confirmation est à l'écran.
     lan_confirm: bool,
     /// (v427) Liste des serveurs : dernière demande (relue toute seule, voir
@@ -763,7 +764,8 @@ impl Game {
             // (v382) Un compte Windows standard : 18 ans demande un administrateur.
             if verrous.standard { " ; compte Windows standard" } else { "" }
         );
-        minelib_p2p::set_hosts_direct(options.host_direct);
+        // (v449) L'option « Liens directs » (`hote_direct`) ne fait plus rien : le nœud du jeu
+        // est toujours anonyme, la liaison directe se règle ami par ami.
         // (v427) Entre les PC de la maison : par le réseau (par défaut) ou en local.
         minelib_net::lan::set_enabled(options.local_network);
         // (v329) Les nœuds du jeu prennent une adresse chez un serveur TURN
@@ -853,7 +855,7 @@ impl Game {
             world_terrain: None,
             wake_confirm: None,
             limit_ask: None,
-            direct_confirm: false,
+            direct_ask: None,
             lan_confirm: false,
             servers_asked: -100.0,
             servers_rev_seen: 0,
@@ -1325,6 +1327,16 @@ impl Game {
         rect: (f32, f32, f32, f32),
         time: f32,
     ) -> friends::FriendsAction {
+        // (v449) Liaison directe : les amis avec qui elle peut se régler ici.
+        let direct: Vec<(String, bool, bool)> = accounts
+            .friends
+            .iter()
+            .filter_map(|(n, _)| {
+                accounts
+                    .direct_choice(n)
+                    .map(|mine| (n.clone(), mine, mine && accounts.direct_linked(n)))
+            })
+            .collect();
         let view = friends::FriendsView {
             logged_in: accounts.logged_in(),
             friends: &accounts.friends,
@@ -1336,6 +1348,7 @@ impl Game {
             in_world,
             note: note.map(|n| n.0),
             suggest: note.and_then(|n| n.1),
+            direct: &direct,
         };
         let (x, y, w, h) = rect;
         friends::panel(c, input, st, &view, x, y, w, h, time)
@@ -1371,6 +1384,16 @@ impl Game {
                 self.goto_account(account::Page::Welcome);
             }
             friends::FriendsAction::Add(p) => {
+                // (v449) Accepter une demande : l'amitié est faite, la question de la liaison
+                // directe se pose (si elle peut se régler avec lui ici).
+                if self
+                    .accounts
+                    .friend_requests
+                    .iter()
+                    .any(|r| r.eq_ignore_ascii_case(&p))
+                {
+                    self.accounts.note_friend_accepted(&p);
+                }
                 // Accepter une demande, c'est l'ajouter aussi.
                 self.accounts
                     .friend_requests
@@ -1387,7 +1410,15 @@ impl Game {
                 self.accounts.room(Cmd::FriendDecline(p));
             }
             friends::FriendsAction::Remove(p) => {
+                // (v449) Retirer un ami coupe sa liaison directe.
+                self.accounts.set_direct_choice(&p, false);
                 self.accounts.room(Cmd::Friend { pseudo: p, add: false });
+            }
+            // (v449) Liaison directe : l'activer passe par la question ; la couper, non.
+            friends::FriendsAction::Direct(p, true) => self.direct_ask = Some(p),
+            friends::FriendsAction::Direct(p, false) => {
+                self.accounts.set_direct_choice(&p, false);
+                self.friends_note = Some((format!("Liaison directe avec {p} coupée."), self.time));
             }
             friends::FriendsAction::Invite(p) => self.accounts.room(Cmd::Invite(p)),
             friends::FriendsAction::Invisible(on) => {
@@ -1585,6 +1616,14 @@ impl Game {
     // ------------------------------------------------------------ écrans
 
     fn title_screen(&mut self, input: &Input, size: (u32, u32)) {
+        // (v449) Liaison directe ami par ami : la question, quand elle est à poser.
+        if self.direct_ask.is_none() {
+            self.direct_ask = self.accounts.take_direct_ask();
+        }
+        if self.direct_ask.is_some() {
+            self.direct_ask_screen(input, size, false);
+            return;
+        }
         self.friends_refresh();
         let (in_world, note) = self.friends_context();
         let time = self.time;
@@ -2274,7 +2313,12 @@ impl Game {
                     self.notify(t);
                 }
                 // (v231) Demande d'ami acceptée.
-                Event::FriendAdded { from, .. } => {
+                Event::FriendAdded { from, mutual } => {
+                    // (v449) L'amitié est faite : la question de la liaison directe se
+                    // pose au prochain menu (si elle peut se régler avec lui ici).
+                    if *mutual {
+                        self.accounts.note_friend_accepted(from);
+                    }
                     let t = format!("{from} t'a ajouté aussi : vous êtes amis.");
                     if let Some(s) = &mut self.session {
                         s.chat.say(t.clone(), chat::YELLOW);
@@ -4179,6 +4223,11 @@ impl Game {
         if relayed {
             self.accounts.relayed_beat();
         }
+        // (v449) Équité : la partie servie par ce PC sait quels joueurs lui sont joints par
+        // une liaison directe ami par ami.
+        if let Some(n) = self.session.as_mut().and_then(|s| s.net.as_mut()) {
+            n.set_direct_guests(self.accounts.direct_guests());
+        }
         // (v320) Au menu, sans partie : le lien avec le relais peut changer de connexion
         // (par des passeurs). Changé, ce qu'on avait dit à l'ancienne est redit.
         self.accounts.set_idle(
@@ -4720,6 +4769,14 @@ impl Game {
     }
 
     fn pause_menu(&mut self, input: &Input, size: (u32, u32)) {
+        // (v449) Liaison directe ami par ami : la question, quand elle est à poser.
+        if self.direct_ask.is_none() {
+            self.direct_ask = self.accounts.take_direct_ask();
+        }
+        if self.direct_ask.is_some() {
+            self.direct_ask_screen(input, size, true);
+            return;
+        }
         self.friends_refresh();
         let (in_world, note) = self.friends_context();
         let time = self.time;
@@ -4968,7 +5025,6 @@ impl Game {
         }
         if advanced {
             self.screen = Screen::Advanced;
-            self.direct_confirm = false;
             self.lan_confirm = false;
             // (v370) Verrouillés de nouveau à chaque visite, le verrou relu.
             self.parental = ParentalUi {
@@ -5165,10 +5221,6 @@ impl Game {
             self.parental_screen(input, size, over_game);
             return;
         }
-        if self.direct_confirm {
-            self.direct_confirm_screen(input, size, over_game);
-            return;
-        }
         if self.lan_confirm {
             self.lan_confirm_screen(input, size, over_game);
             return;
@@ -5258,22 +5310,13 @@ impl Game {
             y += 7.0 * ds;
         }
         y += gap;
-        // (v327) Liens directs (`hote_direct`), avec ce qu'ils montrent.
-        let direct = self.options.host_direct == Some(true);
-        let label = if direct {
-            "Liens directs avec les autres joueurs : oui"
-        } else {
-            "Liens directs avec les autres joueurs : non"
-        };
-        let flip_direct = c.button(label, cx, y, 300.0, true);
-        y += 23.0 * s;
+        // (v449) Plus d'option « Liens directs » pour tout le monde : la liaison directe se
+        // règle ami par ami.
         for line in [
-            "Oui : ton jeu se relie en direct aux joueurs qui l'ont mis à oui eux aussi. Vous voyez alors",
-            "vos adresses IP ; si ton PC sert une région ou un relais, ils savent que c'est toi.",
-            "Pas besoin pour le 256 tick : ce sont les joueurs qui relaient qui le donnent. Pour tous les",
-            "autres, rien ne change. Pris en compte au prochain lancement du jeu.",
+            "Liaison directe : elle se règle ami par ami (clic droit sur un ami, « Liaison directe »).",
+            "Ton jeu ne montre ton adresse IP qu'aux amis pour qui tu l'as activée, et qui l'ont activée aussi.",
         ] {
-            c.text_center(line, y, ds, if direct { WHITE } else { GREY });
+            c.text_center(line, y, ds, GREY);
             y += 7.0 * ds;
         }
         y += gap;
@@ -5300,15 +5343,6 @@ impl Game {
             self.parental.mot = None;
             return;
         }
-        // (v329) Les mettre à oui se confirme (ce que ça montre, redit) ; les ôter, non.
-        if flip_direct && !direct {
-            self.direct_confirm = true;
-            return;
-        }
-        if flip_direct {
-            self.options.host_direct = Some(false);
-            minelib_p2p::set_hosts_direct(Some(false));
-        }
         // (v427) Passer en local se confirme (ce que ça montre) ; revenir au réseau, non.
         if flip_lan && !lan {
             self.lan_confirm = true;
@@ -5334,7 +5368,6 @@ impl Game {
         if flip_share
             || flip_recv
             || flip_pass
-            || flip_direct
             || flip_lan
             || done
             || input.pressed(KeyCode::Escape)
@@ -5839,9 +5872,12 @@ impl Game {
         }
     }
 
-    /// (v329) Confirmation des liens directs : ce qu'ils montrent, puis « Activer » ou
-    /// « Annuler » (Échap aussi). Rien ne change sans « Activer ».
-    fn direct_confirm_screen(&mut self, input: &Input, size: (u32, u32), over_game: bool) {
+    /// (v449) Liaison directe ami par ami : la question, pour l'ami `direct_ask`. Ce qu'elle
+    /// montre, puis « Autoriser » ou « Non » (Échap aussi). Rien ne change sans « Autoriser ».
+    fn direct_ask_screen(&mut self, input: &Input, size: (u32, u32), over_game: bool) {
+        let Some(ami) = self.direct_ask.clone() else {
+            return;
+        };
         let mut c = Ctx::new(&mut self.ui, input, size);
         if over_game {
             c.dim(0.8);
@@ -5851,31 +5887,35 @@ impl Game {
         let s = c.s;
         let ds = (s / 2.0).floor().max(1.0);
         let cx = c.w / 2.0;
-        c.text_center("Activer les liens directs ?", c.h * 0.22, s * 2.0, WHITE);
+        let titre = format!("Autoriser la liaison directe avec {ami} ?");
+        c.text_center(&titre, c.h * 0.22, s * 2.0, WHITE);
         let mut y = c.h * 0.34;
         for line in [
-            "Ton jeu se reliera en direct aux joueurs qui les ont activés eux aussi.",
-            "Eux verront ton adresse IP, et toi la leur : elle dit à peu près où tu habites (ville,",
-            "fournisseur d'accès), et permet de viser ta connexion (par exemple pour la saturer).",
-            "Quand ton PC sert une région, une province ou un relais, ceux qui y jouent en direct",
-            "sauront que c'est toi. Pour tous les autres joueurs, rien ne change.",
-            "Pris en compte au prochain lancement du jeu ; tu peux les retirer ici à tout moment.",
+            "Vos deux jeux se parleront sans intermédiaire : 256 mises à jour par seconde au lieu",
+            "de 128 quand vous jouez ensemble, et un monde reçu plus vite.",
+            "En échange, chacun de vous peut connaître l'adresse IP de l'autre : elle dit à peu près",
+            "où tu habites (ville, fournisseur d'accès), et permet de viser ta connexion.",
+            "Le lien ne s'ouvre que si vous l'autorisez tous les deux. Personne d'autre ne voit rien.",
+            "Tu peux couper ça quand tu veux : clic droit sur cet ami.",
         ] {
             c.text_center(line, y, ds, GREY);
             y += 7.0 * ds;
         }
         y += 20.0 * s;
-        let yes = c.button("Activer les liens directs", cx, y, 240.0, true);
-        let no = c.button("Annuler", cx, y + 24.0 * s, 240.0, true);
+        let yes = c.button("Autoriser", cx, y, 240.0, true);
+        let no = c.button("Non", cx, y + 24.0 * s, 240.0, true);
         if yes {
-            self.options.host_direct = Some(true);
-            minelib_p2p::set_hosts_direct(Some(true));
-            if let Err(e) = self.options.save(&self.paths.options) {
-                log::error!("options : {e:#}");
-            }
-            self.direct_confirm = false;
+            self.accounts.set_direct_choice(&ami, true);
+            self.friends_note = Some((
+                format!(
+                    "Liaison directe autorisée avec {ami}. Elle s'ouvre au menu (hors lobby et \
+                     hors partie), s'il l'autorise aussi."
+                ),
+                self.time,
+            ));
+            self.direct_ask = None;
         } else if no || input.pressed(KeyCode::Escape) {
-            self.direct_confirm = false;
+            self.direct_ask = None;
         }
     }
 
