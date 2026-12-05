@@ -2172,6 +2172,48 @@ impl Game {
                         self.accounts.room(Cmd::DownloadMap(*map_sig));
                     }
                 }
+                // (v446) File commune : une partie plus ancienne attend des joueurs sur la même
+                // carte, chez un autre relais. On quitte la nôtre (elle attendait aussi) et on
+                // y entre en visiteur ; si elle ne nous prend pas, la recherche reprend ici
+                // (`take_search_again`).
+                Event::SearchElsewhere {
+                    relay_key,
+                    relay_node,
+                    relay_name,
+                    room,
+                    map,
+                    map_sig,
+                } => {
+                    // (Notre partie attend encore : à l'échauffement. Commencée entre-temps,
+                    // on y reste.)
+                    let waiting = self.searching.is_some()
+                        || self.session.as_ref().is_some_and(|s| {
+                            s.ranked_match()
+                                && s.net.as_ref().is_some_and(|n| {
+                                    n.phase() == minelib_net::game::phase::WARMUP
+                                })
+                        });
+                    let dir = self.local_map(map_sig);
+                    if waiting && dir.is_some() && !self.accounts.visiting() {
+                        if self.session.is_some() {
+                            self.leave_world();
+                        }
+                        self.garant = None;
+                        self.searching = Some((*map_sig, map.clone(), dir));
+                        self.screen = Screen::FpsHome;
+                        if self
+                            .accounts
+                            .visit(*relay_key, *relay_node, relay_name, *room, *map_sig)
+                        {
+                            self.fps_status = Some(format!(
+                                "Des joueurs attendent sur le relais « {relay_name} » : on les \
+                                 rejoint…"
+                            ));
+                        } else {
+                            self.search_again();
+                        }
+                    }
+                }
                 Event::Skin { pseudo, png } => {
                     self.skin_flight
                         .retain(|(p, _)| !p.eq_ignore_ascii_case(pseudo));
@@ -2897,6 +2939,22 @@ impl Game {
         }
     }
 
+    /// (v446) Relance la recherche d'une partie sur la carte qu'on cherchait (file commune :
+    /// après une partie d'un autre relais qui ne nous a pas pris).
+    fn search_again(&mut self) {
+        use minelib_net::client::Cmd;
+        let Some((sig, name, Some(dir))) = self.searching.clone() else {
+            return;
+        };
+        let players = fpsmap::load(&dir).players();
+        self.fps_status = Some("Recherche d'une partie…".into());
+        self.accounts.room(Cmd::Search {
+            map_sig: sig,
+            map: name,
+            players,
+        });
+    }
+
     fn announce_garant(&mut self, on: bool) {
         if self.garant_announced != Some(on) && self.accounts.logged_in() {
             self.garant_announced = Some(on);
@@ -3390,6 +3448,11 @@ impl Game {
     /// « Ouvrir » vérifié puis gardé, ceux des autres joueurs demandés au relais.
     fn skin_upkeep(&mut self) {
         use minelib_net::client::Cmd;
+        // (v446) File commune : entré en visiteur dans la partie d'un autre relais, qui ne
+        // connaît pas notre skin : il lui est envoyé aussi.
+        if self.accounts.take_visit_skin() {
+            self.skin_sent = false;
+        }
         if !self.accounts.logged_in() {
             self.skin_sent = false;
         } else if !self.skin_sent {
@@ -4137,6 +4200,15 @@ impl Game {
         }
         if self.accounts.take_link_moved() {
             self.garant_announced = None;
+        }
+        // (v446) File commune : la partie d'un autre relais ne nous a pas pris, et on est
+        // revenu sur le relais du compte : la recherche y reprend. Recherche annulée avant
+        // d'y être entré : on n'y va plus.
+        if self.accounts.take_search_again() {
+            self.search_again();
+        }
+        if self.accounts.visiting() && self.searching.is_none() && self.session.is_none() {
+            self.accounts.end_visit();
         }
         let mut changed = false;
         if let Some(k) = self.accounts.new_relay_key.take() {

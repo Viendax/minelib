@@ -144,6 +144,9 @@ fn main() -> Result<()> {
                 h.set_peer_servers(minelib_relay::federated_servers(node, h.public));
                 // (v434) Les mondes à liste d'invités des autres relais, pour qui y est invité.
                 h.set_peer_guests(minelib_relay::federated_guests(h.public));
+                // (v446) File commune des parties FPS : de quoi demander à un autre relais si
+                // sa partie attend toujours, avant d'y envoyer un joueur d'ici.
+                h.set_waiting(minelib_relay::federated_waiting(node));
                 let local = std::net::SocketAddr::from(([127, 0, 0, 1], h.addr.port()));
                 node.serve(local);
                 // (v320) Ses joueurs y viennent ensuite par des passeurs.

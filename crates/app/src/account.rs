@@ -912,6 +912,10 @@ fn become_relay(
         h.set_peer_servers(minelib_relay::federated_servers_with(node, public, extra));
         // (v434) Et les mondes à liste d'invités des autres relais, pour qui y est invité.
         h.set_peer_guests(minelib_relay::federated_guests(public));
+        // (v446) File commune des parties FPS : avant d'envoyer son joueur dans la partie en
+        // attente d'un autre relais, ce relais lui demande, par un tunnel, si elle attend
+        // toujours.
+        h.set_waiting(minelib_relay::federated_waiting(node));
         let ad = minelib_p2p::Ad {
             node: node.id(),
             noise: public,
@@ -923,6 +927,52 @@ fn become_relay(
         minelib_p2p::publish(ad);
     });
     Ok((mine.to_string(), Some(public)))
+}
+
+/// (v446) Visite en cours sur le relais d'une partie de la file commune (`Accounts::visit`).
+struct Visit {
+    relay_key: [u8; 32],
+    relay_name: String,
+    /// Entré dans la partie (sinon : en train d'y entrer).
+    joined: bool,
+    /// Le skin du joueur est à donner au relais visité (une fois, dès qu'il est entré) :
+    /// `take_visit_skin`.
+    skin_due: bool,
+}
+
+/// (v446) Ce qu'un visiteur dit au relais de sa partie : de quoi la jouer, et rien d'autre
+/// (le relais refuse le reste : `Request::VisitorLogin`).
+fn visitor_cmd(cmd: &Cmd) -> bool {
+    matches!(
+        cmd,
+        Cmd::Leave
+            | Cmd::RoomStarted(_)
+            | Cmd::RoomPaused(_)
+            | Cmd::Report(_)
+            | Cmd::Unreport(_)
+            | Cmd::MapReport
+            | Cmd::Vote { .. }
+            | Cmd::MatchResult(_)
+            | Cmd::FastWant(_)
+            | Cmd::SkinGet(_)
+            | Cmd::SkinPut(_)
+            | Cmd::DownloadMap(_)
+            | Cmd::Patience(_)
+    )
+}
+
+/// (v446) Les joueurs signalés gardés dans ce fichier (un pseudo par ligne, en minuscules).
+fn read_avoids(path: &std::path::Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(|l| l.trim().to_ascii_lowercase())
+        .filter(|l| !l.is_empty())
+        .collect();
+    v.dedup();
+    let trop = v.len().saturating_sub(minelib_net::proto::AVOIDS_MAX);
+    v.drain(..trop);
+    v
 }
 
 /// Compte connecté.
@@ -1356,6 +1406,21 @@ pub struct Accounts {
     certifs_synced: bool,
     /// (v442) Ce compte a reçu le droit de certifier les cartes (`Event::CertifRight`).
     certif_right: bool,
+    /// (v446) File commune des parties FPS : le relais où ce jeu est entré en visiteur (une
+    /// partie y attendait des joueurs), s'il y est ; entré dans la partie ou pas encore.
+    visiting: Option<Visit>,
+    /// (v446) À faire au prochain tour : revenir au relais de ce compte (la visite est finie).
+    visit_over: bool,
+    /// (v446) La visite a raté (partie pleine, relais éteint, pas pour nous) : la recherche
+    /// reprend sur le relais du compte dès qu'on y est reconnecté (`take_search_again`).
+    search_again: bool,
+    /// (v446) Le relais de la visite qui vient de rater, à dire au relais du compte dès qu'on
+    /// y est reconnecté (`Cmd::VisitFailed`).
+    visit_failed: Option<[u8; 32]>,
+    /// (v446) Les joueurs que ce compte a signalés (en minuscules), gardés sur ce PC
+    /// (`comptes/<pseudo>.signales`) : un signalement fait sur un autre relais n'est connu
+    /// que de ce relais-là, c'est le jeu qui le porte de l'un à l'autre (`Cmd::Avoids`).
+    avoids: Vec<String>,
     /// (v427) La liste telle que le relais l'a donnée (`servers` y ajoute celles du réseau
     /// local et celles des relais injoignables), les mondes des autres relais déjà vus
     /// (`FarRelay`, gardés sur ce PC, lus au premier besoin), et les relais injoignables de
@@ -1516,6 +1581,11 @@ impl Accounts {
             stored_found: Vec::new(),
             certifs_synced: false,
             certif_right: false,
+            visiting: None,
+            visit_over: false,
+            search_again: false,
+            visit_failed: None,
+            avoids: Vec::new(),
             guest_keys: HashSet::new(),
             servers_base: Vec::new(),
             far: None,
@@ -2009,7 +2079,75 @@ impl Accounts {
         // relais d'origine.
         let mut go_home = false;
         for e in events {
+            // (v446) File commune : la partie visitée nous a pris.
+            if let (Event::Joined { room, .. }, Some(v)) = (&e, &mut self.visiting) {
+                if !v.joined {
+                    v.joined = true;
+                    log::info!(
+                        "file commune : entré dans la partie {room} du relais « {} »",
+                        v.relay_name
+                    );
+                }
+            }
             match e {
+                // (v446) File commune : entré en visiteur sur le relais d'une partie en
+                // attente. Ce relais ne tient pas le compte : rien n'y est retenu ni demandé.
+                Event::LoggedIn {
+                    pseudo,
+                    fingerprint,
+                    totp,
+                } if self.visiting.is_some() => {
+                    self.busy = None;
+                    self.account = Some(Account {
+                        pseudo,
+                        fingerprint,
+                        totp,
+                    });
+                }
+                // (v446) La partie ne nous a pas pris, ou son relais ne répond pas : retour au
+                // relais du compte, où la recherche reprend (`take_search_again`).
+                Event::Error(m) | Event::Offline(m)
+                    if self.visiting.as_ref().is_some_and(|v| !v.joined) =>
+                {
+                    let relais = self.visiting.as_ref().map_or_else(String::new, |v| v.relay_name.clone());
+                    log::info!(
+                        "file commune : pas entré dans la partie du relais « {relais} » ({m}) ; retour à notre relais, la recherche y reprend"
+                    );
+                    // (À dire à notre relais dès qu'on y est revenu : il ne nous proposera
+                    // plus ce relais-là pendant un moment.)
+                    self.visit_failed = self.visiting.as_ref().map(|v| v.relay_key);
+                    self.visit_over = true;
+                    self.search_again = true;
+                }
+                // (v446) La connexion au relais visité est tombée : retour au relais du compte.
+                Event::Lost | Event::LoggedOut if self.visiting.is_some() => {
+                    let entre = self.visiting.as_ref().is_some_and(|v| v.joined);
+                    log::info!("file commune : connexion au relais visité perdue ; retour à notre relais");
+                    self.visit_over = true;
+                    self.search_again = !entre;
+                    if entre {
+                        self.game_events.push(Event::RoomClosed);
+                    }
+                }
+                // (v446) Une partie plus ancienne attend sur un autre relais : au jeu de quitter
+                // la sienne et d'y aller (`visit`).
+                Event::SearchElsewhere { .. } => self.game_events.push(e),
+                // (v446) Tous les joueurs que ce compte a signalés, ceux que le relais
+                // connaissait compris : gardés sur ce PC.
+                Event::Avoids(list) => {
+                    let avant = self.avoids.len();
+                    for p in list {
+                        let low = p.to_ascii_lowercase();
+                        if !low.is_empty() && !self.avoids.contains(&low) {
+                            self.avoids.push(low);
+                        }
+                    }
+                    let trop = self.avoids.len().saturating_sub(minelib_net::proto::AVOIDS_MAX);
+                    self.avoids.drain(..trop);
+                    if self.avoids.len() != avant {
+                        self.save_avoids();
+                    }
+                }
                 // (v146) Veille : la connexion au relais du monde est fermée, la partie
                 // continue par les provinces.
                 Event::Dozed { room } => {
@@ -2084,6 +2222,17 @@ impl Accounts {
                     // (Dépôt) Ce compte a-t-il reçu le droit de certifier les cartes
                     // (`/fps certifplayer`) ? La réponse règle ce que montre l'aide de /fps.
                     self.client().send(Cmd::CertifRight);
+                    // (v446) File commune : les joueurs que ce compte a signalés, gardés sur ce
+                    // PC, sont dits à ce relais (un signalement fait ailleurs lui est inconnu) ;
+                    // il répond avec ceux qu'il connaissait.
+                    self.avoids = read_avoids(&self.avoids_path(&pseudo));
+                    let signales = self.avoids.clone();
+                    self.client().send(Cmd::Avoids(signales));
+                    // (v446) Revenu d'une partie d'un autre relais qui ne nous a pas pris : ce
+                    // relais l'apprend avant que la recherche reprenne.
+                    if let Some(relais) = self.visit_failed.take() {
+                        self.client().send(Cmd::VisitFailed(relais));
+                    }
                     // (v442) Un autre compte, ou un autre relais : rien de ce qu'on savait de
                     // ses mondes ne vaut plus.
                     self.world_states.clear();
@@ -2589,6 +2738,15 @@ impl Accounts {
                 | Event::FromHost(_)) => self.game_events.push(e),
             }
         }
+        // (v446) La visite est finie (partie quittée, refusée, relais perdu) : retour au
+        // relais du compte.
+        if std::mem::take(&mut self.visit_over) && self.visiting.take().is_some() {
+            self.relay_at = None;
+            // (Ce que le jeu a dit une fois pour toutes à l'ancienne connexion, garant
+            // disponible ou non, est à redire à celle du relais du compte.)
+            self.link_moved = true;
+            go_home = true;
+        }
         if go_home {
             self.client = None;
             self.account = None;
@@ -2626,6 +2784,21 @@ impl Accounts {
                 }
                 self.wake();
             }
+            return;
+        }
+        // (v446) File commune : les joueurs signalés sont gardés sur ce PC (ils suivent le
+        // compte d'un relais à l'autre) ; et quitter la partie d'un relais visité, c'est
+        // revenir au sien.
+        match &cmd {
+            Cmd::Report(p) => self.note_avoid(&p.clone(), true),
+            Cmd::Unreport(p) => self.note_avoid(&p.clone(), false),
+            Cmd::Leave if self.visiting.is_some() => self.visit_over = true,
+            _ => {}
+        }
+        // (v446) En visiteur, seul ce qui sert à jouer la partie part au relais visité : le
+        // reste (amis, classement, lobby, mondes, garant) est pour le relais du compte, et
+        // attendra qu'on y soit revenu.
+        if self.visiting.is_some() && !visitor_cmd(&cmd) {
             return;
         }
         if self.logged_in() {
@@ -3163,6 +3336,12 @@ impl Accounts {
     /// De quoi ouvrir une deuxième connexion du compte, de garant : relais joint,
     /// identifiants de la session, appareil de confiance (pas de 2FA à redemander).
     pub fn garant_login(&self) -> Option<crate::garant_worker::Login> {
+        // (v446) En visiteur sur le relais d'une partie de la file commune : pas de deuxième
+        // connexion. Elle entrerait avec le mot de passe de la session, que ce relais-là
+        // (choisi par la file, pas par le joueur) ne doit jamais recevoir.
+        if self.visiting.is_some() {
+            return None;
+        }
         let votes = Some(self.relay_dir.with_file_name("votes_temoin.txt"));
         // Monde repris : chez le relais qui le sert, par le certificat de la clé du compte.
         if let Some(at) = self.world_at.clone() {
@@ -3232,6 +3411,161 @@ impl Accounts {
         self.account
             .as_ref()
             .map_or(String::new(), |a| a.pseudo.clone())
+    }
+
+    /// (v446) File commune : une partie FPS attend des joueurs sur un autre relais (son avis au
+    /// dépôt, envoyé par notre relais : `Event::SearchElsewhere`). Le jeu y entre en
+    /// **visiteur**, par la clé du compte : ni mot de passe, ni preuve de mot de passe, ni
+    /// coffre ne partent vers ce relais (à la différence de `join_elsewhere`, où le joueur a
+    /// choisi le relais lui-même). Faux si ce n'est pas possible (pas connecté).
+    pub fn visit(&mut self, relay_key: [u8; 32], relay_node: [u8; 32], relay_name: &str, room: u64, map_sig: [u8; 32]) -> bool {
+        if relay_node == [0; 32] {
+            return false;
+        }
+        // Toujours par un tunnel vers son nœud (aucune adresse IP d'un côté ni de l'autre),
+        // même s'il est sur le réseau de la maison ; sa clé est celle que l'avis a dite, et le
+        // canal chiffré la vérifie.
+        let dir = self.relay_dir.clone();
+        self.visit_by(
+            Box::new(move || {
+                let n = p2p_node(&dir).ok_or_else(|| anyhow::anyhow!("relais injoignable"))?;
+                Ok((n.tunnel(relay_node)?.to_string(), Some(relay_key)))
+            }),
+            relay_key,
+            relay_name,
+            room,
+            map_sig,
+        )
+    }
+
+    /// (v446) `visit`, le relais étant joint par `resolve` (essais : en direct).
+    fn visit_by(
+        &mut self,
+        resolve: minelib_net::client::Resolver,
+        relay_key: [u8; 32],
+        relay_name: &str,
+        room: u64,
+        map_sig: [u8; 32],
+    ) -> bool {
+        let (Some(key), true) = (self.identity.clone(), self.logged_in()) else {
+            return false;
+        };
+        if self.visiting.is_some() {
+            return false;
+        }
+        let pseudo = self.pseudo();
+        log::info!(
+            "file commune : la partie {room} attend des joueurs sur le relais « {relay_name} » : on y entre en visiteur (par le réseau, sans mot de passe ni coffre)"
+        );
+        // (Une seconde connexion au relais du compte était peut-être en train de s'ouvrir par
+        // des passeurs : elle n'a plus lieu d'être, et ne doit pas remplacer celle-ci.)
+        self.moving = None;
+        self.link_auto = false;
+        self.client = Some(Client::spawn_resolved(resolve));
+        // (La clé du relais d'origine reste celle des options, comme pour `go_elsewhere`.)
+        self.lan_before = self.lan_relay;
+        self.lan_relay = true;
+        self.link = None;
+        self.relay_at = None;
+        self.servers.clear();
+        self.servers_base.clear();
+        self.far_off.clear();
+        self.servers_rev += 1;
+        self.party = (0, Vec::new());
+        self.join_after_login = None;
+        self.wake_after_login = None;
+        self.visiting = Some(Visit {
+            relay_key,
+            relay_name: relay_name.to_string(),
+            joined: false,
+            skin_due: true,
+        });
+        self.visit_over = false;
+        self.search_again = false;
+        if let Some(c) = &self.client {
+            c.send(Cmd::Visit {
+                pseudo,
+                key,
+                room,
+                map_sig,
+                avoid: self.avoids.clone(),
+            });
+        }
+        true
+    }
+
+    /// (v446) Ce jeu est-il en visiteur sur le relais d'une partie de la file commune ?
+    pub fn visiting(&self) -> bool {
+        self.visiting.is_some()
+    }
+
+    /// (v446) Vrai une fois, dès que le jeu est entré dans la partie d'un relais visité : son
+    /// skin est à y envoyer (ce relais ne le connaît pas ; il le garde en mémoire le temps de
+    /// la visite, pour ceux qui jouent avec lui).
+    pub fn take_visit_skin(&mut self) -> bool {
+        match &mut self.visiting {
+            Some(v) if v.joined && v.skin_due => {
+                v.skin_due = false;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// (v446) Le joueur ne veut plus de cette partie (recherche annulée avant d'y entrer) :
+    /// retour au relais du compte, sans relancer la recherche.
+    pub fn end_visit(&mut self) {
+        if self.visiting.is_some() {
+            self.visit_over = true;
+            self.search_again = false;
+        }
+    }
+
+    /// (v446) Vrai une fois : la visite a raté et le jeu est revenu sur le relais du compte ;
+    /// la recherche d'une partie est à relancer ici.
+    pub fn take_search_again(&mut self) -> bool {
+        if self.search_again && self.visiting.is_none() && self.logged_in() {
+            self.search_again = false;
+            return true;
+        }
+        false
+    }
+
+    /// (v446) Le fichier des joueurs que ce compte a signalés.
+    fn avoids_path(&self, pseudo: &str) -> PathBuf {
+        self.relay_dir
+            .with_file_name("comptes")
+            .join(format!("{}.signales", pseudo.to_lowercase()))
+    }
+
+    /// (v446) Ajoute ou retire un joueur signalé, et garde la liste sur ce PC.
+    fn note_avoid(&mut self, who: &str, on: bool) {
+        let low = who.to_ascii_lowercase();
+        let had = self.avoids.contains(&low);
+        if on == had || low.is_empty() {
+            return;
+        }
+        if on {
+            self.avoids.push(low);
+            if self.avoids.len() > minelib_net::proto::AVOIDS_MAX {
+                self.avoids.remove(0);
+            }
+        } else {
+            self.avoids.retain(|p| *p != low);
+        }
+        self.save_avoids();
+    }
+
+    fn save_avoids(&self) {
+        let pseudo = self.pseudo();
+        if pseudo.is_empty() {
+            return;
+        }
+        let path = self.avoids_path(&pseudo);
+        if let Some(d) = path.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let _ = std::fs::write(path, self.avoids.join("\n"));
     }
 
     /// Rejoint une partie d'un autre relais (relais fédérés) : le jeu passe sur ce relais
@@ -4877,6 +5211,147 @@ mod login_file_tests {
         assert!(acc.sent.is_none());
         drop(acc);
         drop(h);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// (v446) File commune : le jeu entre en visiteur dans la partie d'un autre relais par la
+    /// clé du compte, y joue, puis revient au relais du compte. Tant qu'il y est : pas de
+    /// seconde connexion (elle porterait le mot de passe de la session), et rien de ce qui
+    /// est pour le relais du compte (amis, classement, garant) ne part vers le relais visité.
+    /// Une partie qui ne le prend pas : retour chez soi, la recherche est à relancer. Ce
+    /// relais-là n'a reçu ni mot de passe ni coffre : le compte n'y existe pas.
+    #[test]
+    fn a_visit_plays_elsewhere_by_the_account_key_and_comes_back_home() {
+        let _seul = DOSSIER.lock().unwrap_or_else(|e| e.into_inner());
+        minelib_relay::ONE_FPS_PER_MACHINE.store(false, std::sync::atomic::Ordering::Relaxed);
+        let (root, home, mut acc) = auto_setup("visite", "Zoe", true);
+        fn tick(acc: &mut Accounts, what: &str, f: &dyn Fn(&Accounts) -> bool) {
+            let t = std::time::Instant::now();
+            loop {
+                acc.poll();
+                if f(acc) {
+                    return;
+                }
+                assert!(t.elapsed() < Duration::from_secs(30), "{what} : délai dépassé");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        acc.read_auto_with(|dir| AutoLogin::read(&dir));
+        tick(&mut acc, "connecté chez soi", &|a| a.logged_in() && a.identity.is_some() && a.relay_at.is_some());
+        assert!(acc.garant_login().is_some(), "chez soi, la seconde connexion est permise");
+        // Un autre relais, où un joueur attend une partie.
+        let autre = minelib_relay::start(minelib_relay::Config {
+            dir: root.join("autre"),
+            bind: "127.0.0.1:0".into(),
+            pow_bits: 4,
+            name: "Autre".into(),
+        })
+        .unwrap();
+        let attend = |c: &Client, what: &str, f: &dyn Fn(&Event) -> bool| -> Event {
+            let t = std::time::Instant::now();
+            loop {
+                match c.poll() {
+                    Some(e) if f(&e) => return e,
+                    Some(Event::Error(m) | Event::Offline(m)) => panic!("{what} : {m}"),
+                    _ => {}
+                }
+                assert!(t.elapsed() < Duration::from_secs(30), "{what} : délai dépassé");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let hote = Client::spawn(autre.addr.to_string(), Some(autre.public));
+        hote.send(Cmd::Register {
+            pseudo: "Hote".into(),
+            password: "motdepasse".into(),
+        });
+        attend(&hote, "inscription de l'hôte", &|e| matches!(e, Event::LoggedIn { .. }));
+        let sig = [5u8; 32];
+        hote.send(Cmd::Search {
+            map_sig: sig,
+            map: "Entrepôt".into(),
+            players: 10,
+        });
+        let Event::Hosted(room) = attend(&hote, "partie de l'hôte", &|e| matches!(e, Event::Hosted(_))) else {
+            unreachable!()
+        };
+        let (addr, key) = (autre.addr.to_string(), autre.public);
+        let chez = move || -> minelib_net::client::Resolver {
+            let addr = addr.clone();
+            Box::new(move || Ok((addr.clone(), Some(key))))
+        };
+        // 0. Un relais injoignable : retour chez soi, la recherche est à relancer.
+        assert!(acc.visit_by(
+            Box::new(|| Err(anyhow::anyhow!("relais injoignable"))),
+            [9; 32],
+            "Éteint",
+            1,
+            sig
+        ));
+        assert!(acc.visiting());
+        tick(&mut acc, "revenu chez soi, le relais ne répondait pas", &|a| !a.visiting() && a.logged_in() && a.search_again);
+        assert!(acc.take_search_again());
+        // 1. Une partie qui n'attend pas : refusé, retour chez soi, la recherche est à relancer
+        // (une fois).
+        assert!(acc.visit_by(chez(), autre.public, "Autre", room + 1000, sig));
+        assert!(acc.visiting() && acc.garant_login().is_none());
+        tick(&mut acc, "revenu chez soi après le refus", &|a| !a.visiting() && a.logged_in() && a.search_again);
+        assert!(acc.take_search_again() && !acc.take_search_again());
+        assert!(acc.visit_failed.is_none(), "dit à notre relais dès le retour");
+        assert!(!acc.game_events.iter().any(|e| matches!(e, Event::Joined { .. })));
+        // 2. La partie qui attend : il y entre.
+        assert!(acc.visit_by(chez(), autre.public, "Autre", room, sig));
+        tick(&mut acc, "entré dans la partie", &|a| a.game_events.iter().any(|e| matches!(e, Event::Joined { .. })));
+        assert!(acc.visiting() && acc.logged_in());
+        assert!(acc.garant_login().is_none(), "pas de seconde connexion chez un relais visité");
+        match attend(&hote, "l'hôte le voit arriver", &|e| matches!(e, Event::PeerJoined { .. })) {
+            Event::PeerJoined { pseudo, .. } => assert_eq!(pseudo, "Zoe"),
+            _ => unreachable!(),
+        }
+        // Ce qui est pour le relais du compte ne part pas (le relais visité le refuserait : une
+        // erreur reviendrait). Un signalement, lui, part, et il est gardé sur ce PC.
+        acc.game_events.clear();
+        acc.room(Cmd::Friend {
+            pseudo: "Hote".into(),
+            add: true,
+        });
+        acc.room(Cmd::Leaderboard { friends: false });
+        acc.room(Cmd::Maps);
+        acc.room(Cmd::Report("Hote".into()));
+        assert_eq!(acc.avoids, vec!["hote".to_string()]);
+        for _ in 0..100 {
+            acc.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!acc.game_events.iter().any(|e| matches!(e, Event::Error(_))), "{:?}", acc.error);
+        assert!(acc.error.is_none());
+        // 3. Il quitte la partie : retour au relais du compte, sans recherche à relancer.
+        acc.room(Cmd::Leave);
+        tick(&mut acc, "revenu chez soi", &|a| !a.visiting() && a.logged_in() && a.relay_at.is_some());
+        assert!(!acc.search_again && acc.garant_login().is_some());
+        attend(&hote, "l'hôte le voit partir", &|e| matches!(e, Event::PeerLeft(_)));
+        // Son signalement est resté sur ce PC, et son relais l'a appris.
+        assert_eq!(read_avoids(&acc.avoids_path("Zoe")), vec!["hote".to_string()]);
+        // L'autre relais n'a jamais eu ce compte : s'y connecter avec le mot de passe échoue.
+        let la_bas = Client::spawn(autre.addr.to_string(), Some(autre.public));
+        la_bas.send(Cmd::Login {
+            pseudo: "Zoe".into(),
+            password: "motdepasse".into(),
+            totp: None,
+            backup: None,
+            device: None,
+        });
+        let t = std::time::Instant::now();
+        loop {
+            match la_bas.poll() {
+                Some(Event::Error(_)) => break,
+                Some(Event::LoggedIn { .. }) => panic!("le relais visité a gardé un compte"),
+                _ => {}
+            }
+            assert!(t.elapsed() < Duration::from_secs(30));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop((acc, hote, la_bas));
+        drop((home, autre));
         let _ = std::fs::remove_dir_all(root);
     }
 }

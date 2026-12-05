@@ -387,6 +387,26 @@ pub enum Cmd {
     /// ce PC, par un compte qui a le droit de certifier. Réponse : `Event::CertifsPosted` si la
     /// liste a changé, sinon rien.
     CertifSync,
+    /// (v446) File commune : entre en visiteur dans la partie FPS `room` qui attend des joueurs
+    /// sur ce relais (un autre que le sien), par la clé du compte : ni mot de passe, ni coffre
+    /// ne partent. `avoid` : les joueurs que ce compte a signalés (le relais n'en reçoit que
+    /// des empreintes courtes, `proto::avoid_mark`). Réponse : `Identity`, `LoggedIn` puis
+    /// `Joined`, ou `Error` (la partie ne le prend pas, relais injoignable).
+    Visit {
+        pseudo: String,
+        key: ed25519_dalek::SigningKey,
+        room: u64,
+        map_sig: [u8; 32],
+        avoid: Vec<String>,
+    },
+    /// (v446) Les joueurs que ce compte a signalés, tels que le jeu les garde : le relais les
+    /// ajoute aux siens pour la recherche d'une partie. Réponse : `Event::Avoids`, la liste
+    /// complète. Rien avec un relais d'avant la file commune.
+    Avoids(Vec<String>),
+    /// (v446) Dit au relais du compte que la partie du relais de cette clé, où il venait de
+    /// nous envoyer, ne nous a pas pris : il ne nous le propose plus pendant un moment. Rien
+    /// avec un relais d'avant la file commune.
+    VisitFailed([u8; 32]),
     /// (Propriétaire) Un acte du propriétaire du jeu, signé par sa clé `key`
     /// (`proto::OWNER_KEYS`) et envoyé par une connexion à part, où aucun compte ne se
     /// connecte : le relais ne sait pas quel compte l'envoie. Réponse : l'événement de ce
@@ -696,6 +716,19 @@ pub enum Event {
         map: String,
         map_sig: [u8; 32],
     },
+    /// (v446) File commune : une partie plus ancienne attend des joueurs sur la même carte,
+    /// sur un autre relais. À quitter la sienne et y entrer en visiteur (`Cmd::Visit`, par
+    /// une connexion à ce relais-là).
+    SearchElsewhere {
+        relay_key: [u8; 32],
+        relay_node: [u8; 32],
+        relay_name: String,
+        room: u64,
+        map: String,
+        map_sig: [u8; 32],
+    },
+    /// (v446) Réponse à `Cmd::Avoids` : tous les joueurs que ce compte a signalés.
+    Avoids(Vec<String>),
     Maps(Vec<crate::proto::MapEntry>),
     /// Transfert de carte : (signature, fraction faite, envoi ou réception).
     MapProgress([u8; 32], f32, bool),
@@ -1154,6 +1187,37 @@ pub fn whois(addr: &str, key: [u8; 32], pseudo: &str) -> Result<Option<[u8; 32]>
     match chan.recv::<Response>()? {
         Response::Whois { pubkey } => Ok(pubkey),
         r => Err(anyhow!("réponse inattendue : {r:?}")),
+    }
+}
+
+/// (v446) Demande au relais `addr` (clé `key`) si sa partie FPS `room` attend toujours des
+/// joueurs sur la carte `map_sig` (`Request::WaitingRoom`) : son état, ou rien.
+pub fn waiting_room(addr: &str, key: [u8; 32], room: u64, map_sig: [u8; 32]) -> Result<Option<proto::Waiting>> {
+    const WAIT: Duration = Duration::from_secs(5);
+    let (mut chan, got) = Channel::connect(addr, Duration::from_secs(4))?;
+    if got != key {
+        return Err(anyhow!("clé du relais inattendue"));
+    }
+    chan.send(&Request::Hello {
+        protocol: proto::PROTOCOL,
+        client: format!("relais minelib {}", env!("CARGO_PKG_VERSION")),
+    })?;
+    match chan.recv_timeout::<Response>(WAIT)? {
+        Some(Response::Hello { .. }) => {}
+        Some(r) => return Err(anyhow!("réponse inattendue : {r:?}")),
+        None => return Err(anyhow!("pas de réponse du relais")),
+    }
+    chan.send(&Request::WaitingRoom { room, map_sig })?;
+    // (Le relais dit aussi son niveau après le bonjour : pas ce qu'on attend.)
+    let end = std::time::Instant::now() + WAIT;
+    loop {
+        let left = end.saturating_duration_since(std::time::Instant::now());
+        match chan.recv_timeout::<Response>(left)? {
+            Some(Response::WaitingRoom { state }) => return Ok(state),
+            Some(Response::Error { code, message }) => return Err(anyhow!(error_text(code, &message))),
+            Some(_) => {}
+            None => return Err(anyhow!("pas de réponse du relais")),
+        }
     }
 }
 
@@ -2070,6 +2134,21 @@ impl Worker {
             Response::SkinChanged { pseudo } => Event::SkinChanged(pseudo),
             Response::Party { id, members } => Event::Party { id, members },
             Response::PartyGo { room, map, map_sig } => Event::PartyGo { room, map, map_sig },
+            Response::SearchElsewhere {
+                relay_key,
+                relay_node,
+                relay_name,
+                room,
+                map,
+                map_sig,
+            } => Event::SearchElsewhere {
+                relay_key,
+                relay_node,
+                relay_name,
+                room,
+                map,
+                map_sig,
+            },
             Response::PeerLeft { peer } => Event::PeerLeft(peer),
             Response::RoomClosed => Event::RoomClosed,
             Response::Promoted { members, old_host } => Event::Promoted { members, old_host },
@@ -3617,6 +3696,106 @@ impl Worker {
                 }
                 self.emit(Event::CertifRight(ok));
                 Ok(())
+            }
+            Cmd::Visit {
+                pseudo,
+                key,
+                room,
+                map_sig,
+                avoid,
+            } => {
+                use ed25519_dalek::Signer;
+                self.chan = None;
+                self.connect()?;
+                let relay = self.relay_pub;
+                let pubkey = key.verifying_key().to_bytes();
+                let pow = crypto::pow_solve(&pseudo, &pubkey, self.pow_bits);
+                let challenge = match self.request(&Request::VisitorLogin {
+                    pseudo: pseudo.clone(),
+                    key: pubkey,
+                    hw: crate::hw::fingerprints_for(&relay),
+                    pow,
+                    room,
+                    map_sig,
+                })? {
+                    Response::TakeoverChallenge { challenge, .. } => challenge,
+                    r => return self.unexpected(r),
+                };
+                // La signature ne vaut que pour ce relais (sa clé, vérifiée par le canal
+                // chiffré), ce pseudo, cette partie et ce défi.
+                let signature = key
+                    .sign(&proto::visitor_proof(&relay, &pseudo, room, &challenge))
+                    .to_bytes()
+                    .to_vec();
+                // Les joueurs signalés : jamais en clair, une empreinte courte chacun, qui
+                // ne vaut que pour cette entrée.
+                let mut marks: Vec<u32> = avoid
+                    .iter()
+                    .rev()
+                    .take(proto::AVOIDS_MAX)
+                    .map(|p| proto::avoid_mark(&challenge, p))
+                    .collect();
+                marks.sort_unstable();
+                marks.dedup();
+                match self.request(&Request::VisitorProve {
+                    signature,
+                    avoid: marks,
+                })? {
+                    Response::Joined {
+                        room,
+                        host,
+                        map,
+                        map_sig,
+                        world,
+                        terrain,
+                    } => {
+                        // (Pas `logged` : aucun compte n'est connecté ici, rien de ce qu'un
+                        // compte annonce à son relais ne part vers celui-ci.)
+                        self.pseudo = pseudo.clone();
+                        self.emit(Event::Identity(key));
+                        if let Some(c) = &self.chan {
+                            self.emit(Event::Link(c.pusher()));
+                        }
+                        self.emit(Event::LoggedIn {
+                            pseudo,
+                            fingerprint: String::new(),
+                            totp: false,
+                        });
+                        self.emit_world(world);
+                        self.emit(Event::WorldTerrain(terrain));
+                        self.emit(Event::Joined {
+                            room,
+                            host,
+                            map,
+                            map_sig,
+                        });
+                        Ok(())
+                    }
+                    r => self.unexpected(r),
+                }
+            }
+            Cmd::Avoids(list) => {
+                if self.relay_level < proto::COMMON_QUEUE_LEVEL || !self.logged {
+                    return Ok(());
+                }
+                match self.request(&Request::Avoids {
+                    list: list.into_iter().take(proto::AVOIDS_MAX).collect(),
+                })? {
+                    Response::Avoids { list } => {
+                        self.emit(Event::Avoids(list));
+                        Ok(())
+                    }
+                    r => self.unexpected(r),
+                }
+            }
+            Cmd::VisitFailed(relay) => {
+                if self.relay_level < proto::COMMON_QUEUE_LEVEL || !self.logged {
+                    return Ok(());
+                }
+                match self.request(&Request::VisitFailed { relay })? {
+                    Response::Done => Ok(()),
+                    r => self.unexpected(r),
+                }
             }
             Cmd::CertifSync => {
                 match self.certifs_sync(None, true) {

@@ -65,6 +65,16 @@ pub const CARTE: u8 = 11;
 /// relais : ils restent dans la liste des autres joueurs quand il est éteint, même si leurs
 /// PC n'ont jamais été allumés en même temps. Lisible par qui connaît la clé du relais.
 pub const ANNUAIRE: u8 = 12;
+/// (v446) Une partie FPS qui attend des joueurs sur un relais (« la file commune ») : la carte,
+/// combien attendent, depuis quand, et le relais où la rejoindre. Signé par ce relais, à une
+/// adresse tirée de la signature de la carte : tout relais dont un joueur cherche une partie
+/// sur cette carte le lit, sans connaître les autres relais. Lisible par qui connaît la
+/// signature de la carte. Il vit peu (`ATTENTE_VIE_S`) et il est refait tant que la partie
+/// attend. Rien sur les joueurs : ni pseudo, ni adresse.
+pub const ATTENTE: u8 = 13;
+/// (v446) Durée de vie d'un avis d'attente (secondes), et tous les combien il est refait.
+pub const ATTENTE_VIE_S: u64 = 300;
+pub const ATTENTE_REFAIRE_S: u64 = 120;
 
 /// Ce genre touche une personne : il doit pouvoir s'effacer.
 pub fn personnel(genre: u8) -> bool {
@@ -248,6 +258,71 @@ pub fn certifs_lues<'a>(
 ) -> Option<ListeSignee> {
     let evs: Vec<nostr::Event> = evenements.filter_map(|e| serde_json::from_str(e).ok()).collect();
     liste_signee(CERTIFS, qui, now, evs.iter())
+}
+
+/// (v446) Avis d'attente d'une partie FPS (`ATTENTE`) : ce que le relais `home` (sa clé de
+/// canal ; `node`, son nœud, pour le joindre par un tunnel) dit de sa partie `room` qui attend
+/// des joueurs sur une carte. `created` : l'heure d'ouverture de la partie (secondes), qui
+/// décide laquelle garde sa place quand deux relais attendent sur la même carte (la plus
+/// ancienne). `waiting` à zéro : la partie n'attend plus (commencée, fermée). `locked` : un
+/// lobby y joue ensemble, elle ne se déplace pas.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Avis {
+    pub home: [u8; 32],
+    pub node: [u8; 32],
+    pub name: String,
+    pub room: u64,
+    pub map: String,
+    pub players: u8,
+    pub waiting: u8,
+    pub version: u32,
+    pub created: u64,
+    pub locked: bool,
+}
+
+impl Avis {
+    /// Laquelle de deux parties en attente garde sa place : celle où un lobby joue ensemble,
+    /// puis la plus ancienne, puis la plus petite clé de relais, puis le plus petit numéro.
+    /// L'ordre ne dépend que de ce que les avis disent : deux relais qui lisent les mêmes avis
+    /// décident pareil, et il ne change pas pendant que des joueurs se déplacent.
+    pub fn rang(&self) -> (bool, u64, [u8; 32], u64) {
+        (!self.locked, self.created, self.home, self.room)
+    }
+}
+
+/// (v446) Adresse des avis d'attente d'une carte.
+pub fn avis_adresse(map_sig: &[u8; 32]) -> [u8; 32] {
+    adresse(ATTENTE, map_sig)
+}
+
+/// (v446) L'avis signé par le relais (`signer`, sa clé de signature ; `seed`, son secret, pour
+/// sa clé Nostr), prêt à poser : l'événement.
+pub fn avis_evenement(signer: &SigningKey, seed: &[u8; 32], map_sig: &[u8; 32], a: &Avis, now: u64) -> Option<nostr::Event> {
+    let expire = now + ATTENTE_VIE_S;
+    let scelle = sceller(&cle(ATTENTE, map_sig), signer, ATTENTE, now, expire, postcard::to_allocvec(a).ok()?)?;
+    Some(evenement(&cle_nostr(ATTENTE, seed), &avis_adresse(map_sig), &scelle, now, expire))
+}
+
+/// (v446) L'avis d'attente que porte cet événement pour cette carte, s'il en porte un qui
+/// tient debout et qui n'est pas périmé à `now` : l'avis, la clé de signature qui l'a signé,
+/// et sa série (l'heure où il a été écrit).
+pub fn avis_lu(map_sig: &[u8; 32], ev: &nostr::Event, now: u64) -> Option<(Avis, [u8; 32], u64)> {
+    let c = colis(ev)?;
+    if c.adresse != avis_adresse(map_sig) || c.expire <= now || c.expire > now + 2 * ATTENTE_VIE_S {
+        return None;
+    }
+    let f = ouvrir(&cle(ATTENTE, map_sig), &c.scelle).ok()?;
+    if f.genre != ATTENTE || f.serie != c.serie || f.expire != c.expire || f.serie > now + 120 {
+        return None;
+    }
+    let mut a: Avis = postcard::from_bytes(&f.corps).ok()?;
+    // Une heure d'ouverture dans le futur, ou plus de joueurs que de places : pas un avis.
+    if a.created > now + 120 || a.waiting > a.players || u16::from(a.players) > crate::proto::FPS_MAX_PLAYERS {
+        return None;
+    }
+    a.name.truncate(a.name.char_indices().nth(48).map_or(a.name.len(), |(i, _)| i));
+    a.map.truncate(a.map.char_indices().nth(48).map_or(a.map.len(), |(i, _)| i));
+    Some((a, f.auteur, f.serie))
 }
 
 // ───────────────────────────── Mesurer : tenue d'un gardien ─────────────────────────────
@@ -544,6 +619,47 @@ pub fn choisir<'a>(points: &[&'a Point], k: usize) -> Vec<&'a Point> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (v446) Un avis d'attente se lit par qui connaît la signature de la carte, signé par le
+    /// relais qui le pose ; pas sous une autre carte, pas périmé, pas avec une heure d'ouverture
+    /// dans le futur. Et l'ordre des parties ne dépend que de ce que disent les avis.
+    #[test]
+    fn a_waiting_notice_opens_for_its_map_and_orders_the_rooms() {
+        let relais = SigningKey::from_bytes(&[7; 32]);
+        let (carte, autre) = ([3u8; 32], [4u8; 32]);
+        let now = 1_800_000_000;
+        let a = Avis {
+            home: [1; 32],
+            node: [2; 32],
+            name: "Relais d'un joueur".into(),
+            room: 12,
+            map: "Entrepôt".into(),
+            players: 10,
+            waiting: 1,
+            version: 443,
+            created: now - 40,
+            locked: false,
+        };
+        let ev = avis_evenement(&relais, &[7; 32], &carte, &a, now).unwrap();
+        let (lu, par, serie) = avis_lu(&carte, &ev, now + 5).unwrap();
+        assert_eq!((lu.clone(), par, serie), (a.clone(), relais.verifying_key().to_bytes(), now));
+        // Celui qui garde ne voit ni la carte, ni le relais, ni le nom.
+        let json = serde_json::to_string(&ev).unwrap();
+        assert!(!json.contains("Entrep") && !json.contains(&crypto::hex(&carte)) && !json.contains(&crypto::hex(&a.home)));
+        // Sous une autre carte, périmé, ou écrit dans le futur : rien.
+        assert!(avis_lu(&autre, &ev, now + 5).is_none());
+        assert!(avis_lu(&carte, &ev, now + ATTENTE_VIE_S).is_none());
+        assert!(avis_lu(&carte, &ev, now - 600).is_none());
+        let futur = Avis { created: now + 3600, ..a.clone() };
+        assert!(avis_lu(&carte, &avis_evenement(&relais, &[7; 32], &carte, &futur, now).unwrap(), now).is_none());
+        let trop = Avis { waiting: 11, ..a.clone() };
+        assert!(avis_lu(&carte, &avis_evenement(&relais, &[7; 32], &carte, &trop, now).unwrap(), now).is_none());
+        // L'ordre : un lobby d'abord, puis la plus ancienne, puis la plus petite clé de relais.
+        let jeune = Avis { home: [0; 32], created: now - 10, ..a.clone() };
+        let lobby = Avis { locked: true, created: now, ..a.clone() };
+        let jumelle = Avis { home: [0; 32], ..a.clone() };
+        assert!(a.rang() < jeune.rang() && lobby.rang() < a.rang() && jumelle.rang() < a.rang());
+    }
 
     fn compte(n: u8) -> SigningKey {
         SigningKey::from_bytes(&[n; 32])

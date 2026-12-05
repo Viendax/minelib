@@ -116,10 +116,11 @@ pub const PROTOCOL: u32 = 75;
 /// chez les gardiens du dépôt (`WORLDS_STORED_LEVEL`) ; (v434) 434, il montre les mondes à
 /// liste d'invités des autres relais à qui y est invité (`GUEST_LISTS_LEVEL`) ; (v442) 442, il
 /// dit à chacun l'état de ses mondes et montre les mondes publics des relais éteints lus au
-/// dépôt (`WORLD_LISTS_LEVEL`). Un relais qui
+/// dépôt (`WORLD_LISTS_LEVEL`) ; (v446) 446, il tient la file commune des parties FPS
+/// (`COMMON_QUEUE_LEVEL`). Un relais qui
 /// ne dit rien est d'avant. (Un seuil, pas un numéro de version : les versions 371 à 377 sont
 /// parues sans ce niveau, et leurs relais disent 352.)
-pub const RELAY_LEVEL: u32 = 442;
+pub const RELAY_LEVEL: u32 = 446;
 /// Relais qui tient un dépôt (`minelib_net::depot`) : il garde les objets scellés des comptes
 /// (dernier skin, sauvegarde de secours, droit de certifier) et va les poser pour eux chez
 /// des gardiens du dehors. Il lit aussi les actes du propriétaire (`Request::Owner`) et les
@@ -143,6 +144,48 @@ pub const GUEST_LISTS_LEVEL: u32 = 434;
 /// (`Request::StoredServers`, `depot::ANNUAIRE`), au protocole 75 : seulement avec un relais de
 /// ce niveau. Il lit aussi les certifications signées des cartes FPS (`depot::CERTIFS`).
 pub const WORLD_LISTS_LEVEL: u32 = 442;
+/// (v446) Relais qui tient la file commune des parties FPS : il pose au dépôt un avis de ses
+/// parties en attente (`depot::ATTENTE`), lit ceux des autres relais, envoie ses joueurs seuls
+/// vers la partie en attente la plus ancienne (`Response::SearchElsewhere`) et reçoit ceux des
+/// autres comme visiteurs (`Request::VisitorLogin`, `Request::VisitorProve`), après avoir
+/// demandé à leur relais si la partie attend toujours (`Request::WaitingRoom`) ; il prend
+/// aussi la liste des joueurs qu'un compte a signalés (`Request::Avoids`) et ce que son jeu
+/// lui dit d'une partie qui ne l'a pas pris (`Request::VisitFailed`). Au protocole 75 :
+/// seulement avec un relais de ce niveau, et un jeu de la version `COMMON_QUEUE_SINCE` au
+/// moins (le relais ne pousse `SearchElsewhere` qu'à ceux-là).
+pub const COMMON_QUEUE_LEVEL: u32 = 446;
+pub const COMMON_QUEUE_SINCE: u32 = 446;
+/// (v446) Au plus tant de joueurs signalés dans `Request::Avoids` et `Request::VisitorProve`.
+pub const AVOIDS_MAX: usize = 200;
+
+/// (v446) Empreinte courte d'un joueur signalé, telle qu'un visiteur la donne au relais de sa
+/// partie (`Request::VisitorProve::avoid`) : tirée du défi de cette entrée et du pseudo (en
+/// minuscules). Le relais ne reçoit pas la liste en clair : il peut seulement demander « ce
+/// pseudo-ci en fait-il partie ? » pour les joueurs de la partie, ce qu'il lui faut pour
+/// appliquer la règle. Quatre octets : une empreinte ne dit pas le pseudo (des milliers de
+/// pseudos possibles la partagent), et elle ne vaut que pour cette entrée (un autre défi en
+/// donne une autre).
+pub fn avoid_mark(challenge: &[u8; 32], pseudo: &str) -> u32 {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update(b"minelib/evite/v1\0");
+    h.update(challenge);
+    h.update(pseudo.to_ascii_lowercase().as_bytes());
+    let d = h.finalize();
+    u32::from_le_bytes([d[0], d[1], d[2], d[3]])
+}
+
+/// (v446) Réponse d'un relais à `Request::WaitingRoom` : sa partie FPS attend des joueurs.
+/// `players` : sa taille ; `waiting` : combien y sont (places gardées comprises) ; `created` :
+/// l'heure de son ouverture ; `locked` : un lobby y joue ensemble.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Waiting {
+    pub players: u8,
+    pub waiting: u8,
+    pub version: u32,
+    pub created: u64,
+    pub locked: bool,
+}
 /// (v442) État d'un monde dans `Response::WorldStates` : fermé (liste d'invités : seuls son
 /// créateur, ses OP et ses invités le voient et y entrent) ; une copie en est gardée chez les
 /// gardiens du dépôt ; trop gros pour y être gardé.
@@ -1328,6 +1371,70 @@ pub enum Request {
     /// dans la liste que chacun pose au dépôt (`depot::ANNUAIRE`, signée par lui). Réponse :
     /// `StoredServers`. Connecté seulement, à un relais de niveau `WORLD_LISTS_LEVEL`.
     StoredServers,
+    /// (v446) File commune : entrée d'un visiteur dans la partie FPS `room` qui attend des
+    /// joueurs sur ce relais (un avis `depot::ATTENTE` l'y envoie). Ni mot de passe, ni preuve
+    /// de mot de passe, ni coffre : le compte se prouve par sa clé (`key`), et le relais n'en
+    /// garde rien. `pow` : la preuve de travail du pseudo et de la clé, comme à l'inscription
+    /// (`Hello::pow_bits`) ; `hw` : les empreintes de la machine, comme à la connexion.
+    /// Réponse : `TakeoverChallenge`, puis `VisitorProve`. Avant toute connexion, à un relais
+    /// de niveau `COMMON_QUEUE_LEVEL`.
+    VisitorLogin {
+        pseudo: String,
+        key: [u8; 32],
+        hw: Vec<[u8; 32]>,
+        pow: u64,
+        room: u64,
+        map_sig: [u8; 32],
+    },
+    /// (v446) Suite de `VisitorLogin` : la signature de `visitor_proof` par la clé du compte.
+    /// `avoid` : les joueurs que ce compte a signalés (`AVOIDS_MAX` au plus), pour ne pas
+    /// retomber dessus, chacun par son empreinte courte (`avoid_mark`, tirée du défi) : jamais
+    /// la liste en clair. Le visiteur entre dans la partie si elle l'accepte (les règles de la
+    /// recherche d'une partie : personne qu'il a signalé ou qui l'a signalé, confiance proche,
+    /// place libre) : `Response::Joined`. Sinon un refus, et il n'est pas connecté. Un
+    /// visiteur ne peut que jouer cette partie.
+    VisitorProve {
+        signature: Vec<u8>,
+        avoid: Vec<u32>,
+    },
+    /// (v446) Les joueurs que ce compte a signalés, tels que son jeu les garde (un signalement
+    /// fait sur un autre relais n'est connu que de ce relais-là) : ce relais les ajoute aux
+    /// siens, pour la recherche d'une partie seulement (rien ne change à leur réputation).
+    /// Réponse : `Avoids`, la liste complète. Connecté seulement (pas en visiteur), à un
+    /// relais de niveau `COMMON_QUEUE_LEVEL` : le relais de son compte.
+    Avoids {
+        list: Vec<String>,
+    },
+    /// (v446) Entre relais : la partie FPS `room` attend-elle toujours des joueurs sur cette
+    /// carte ? Un relais le demande avant d'y envoyer ses joueurs (l'avis lu au dépôt peut
+    /// être périmé, ou faux : n'importe qui peut en écrire un). Réponse : `WaitingRoom`. Avant
+    /// toute connexion, à un relais de niveau `COMMON_QUEUE_LEVEL`.
+    WaitingRoom {
+        room: u64,
+        map_sig: [u8; 32],
+    },
+    /// (v446) File commune : le jeu dit au relais de son compte que la partie du relais
+    /// `relay`, où ce relais venait de l'envoyer, ne l'a pas pris (refusé, ou relais
+    /// injoignable). Ce relais-là ne lui est plus proposé pendant un moment. Réponse : `Done`.
+    /// Connecté seulement (pas en visiteur), à un relais de niveau `COMMON_QUEUE_LEVEL`.
+    VisitFailed {
+        relay: [u8; 32],
+    },
+}
+
+/// (v446) Ce que signe la clé d'un compte pour entrer en visiteur dans une partie en attente
+/// (`Request::VisitorProve`) : le relais à qui il parle (sa clé de canal, celle que le canal
+/// chiffré a vérifiée), son pseudo (en minuscules), la partie et le défi du relais. Une
+/// signature faite pour un relais ne vaut pour aucun autre : un relais ne peut pas la rejouer
+/// ailleurs.
+pub fn visitor_proof(relay: &[u8; 32], pseudo: &str, room: u64, challenge: &[u8; 32]) -> Vec<u8> {
+    let mut m = b"minelib/visiteur/v1\0".to_vec();
+    m.extend_from_slice(relay);
+    m.extend_from_slice(pseudo.to_ascii_lowercase().as_bytes());
+    m.push(0);
+    m.extend_from_slice(&room.to_le_bytes());
+    m.extend_from_slice(challenge);
+    m
 }
 
 /// (v434) Ce que signe la clé d'un compte pour voir les mondes à liste d'invités des autres
@@ -2564,6 +2671,28 @@ pub enum Response {
     /// son nœud, pour le joindre quand il reviendra).
     StoredServers {
         list: Vec<ServerEntry>,
+    },
+    /// (v446) Poussé à un joueur seul qui attend une partie FPS ici : une partie plus ancienne
+    /// attend des joueurs sur la même carte, sur un autre relais (son avis `depot::ATTENTE`).
+    /// Le jeu quitte la sienne et y entre en visiteur (`Request::VisitorLogin`) ; refusé, il
+    /// revient chercher ici. Seulement aux jeux de la version `COMMON_QUEUE_SINCE` au moins.
+    SearchElsewhere {
+        relay_key: [u8; 32],
+        relay_node: [u8; 32],
+        relay_name: String,
+        room: u64,
+        map: String,
+        map_sig: [u8; 32],
+    },
+    /// (v446) Réponse à `Request::Avoids` : tous les joueurs que ce compte a signalés, ceux que
+    /// ce relais connaissait compris.
+    Avoids {
+        list: Vec<String>,
+    },
+    /// (v446) Réponse à `Request::WaitingRoom` : l'état de la partie si elle attend toujours
+    /// des joueurs, sinon rien.
+    WaitingRoom {
+        state: Option<Waiting>,
     },
 }
 

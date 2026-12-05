@@ -8,6 +8,7 @@
 
 mod accounts;
 mod annuaire;
+mod attente;
 mod bags;
 mod certifs;
 mod confiance;
@@ -102,6 +103,13 @@ pub type WhoisFn = Arc<dyn Fn(&str) -> Vec<[u8; 32]> + Send + Sync>;
 /// chacune avec de quoi joindre son relais (`ServerEntry::relay_*`).
 pub type ServersFn = Arc<dyn Fn(u8) -> Vec<proto::ServerEntry> + Send + Sync>;
 
+/// (v446) File commune : demande à un autre relais (son nœud, sa clé de canal) si sa partie
+/// FPS (numéro, carte) attend toujours des joueurs. `None` : pas de réponse ; `Some(None)` :
+/// elle n'attend plus ; sinon ce qu'il en dit. Peut prendre quelques secondes : appelée hors
+/// verrou (`federated_waiting`).
+pub type WaitingFn =
+    Arc<dyn Fn([u8; 32], [u8; 32], u64, [u8; 32]) -> Option<Option<proto::Waiting>> + Send + Sync>;
+
 /// (v434) Parties ou mondes à liste d'invités des autres relais où ce joueur peut entrer (genre,
 /// pseudo, heure et signature de sa preuve, `proto::invite_proof`) : sans attendre, ce qu'ils
 /// ont répondu au dernier tour (la demande part au suivant).
@@ -160,6 +168,20 @@ impl Handle {
     /// d'invités des autres relais où ils peuvent entrer, donnés par `f` (`federated_guests`).
     pub fn set_peer_guests(&self, f: GuestFn) {
         self.state.lock().unwrap().peer_guests = Some(f);
+    }
+
+    /// (v446) File commune : avant d'envoyer ses joueurs dans la partie en attente d'un autre
+    /// relais, ce relais lui demande par `f` si elle attend toujours (`federated_waiting`).
+    /// Sans cela, il n'envoie personne (il pose ses avis et reçoit les visiteurs).
+    pub fn set_waiting(&self, f: WaitingFn) {
+        self.state.lock().unwrap().sonde = Some(f);
+    }
+
+    /// (Essais) La version du jeu à partir de laquelle une partie FPS entre dans la file
+    /// commune, à la place de `proto::COMMON_QUEUE_SINCE`.
+    #[doc(hidden)]
+    pub fn common_queue_since(&self, version: u32) {
+        self.state.lock().unwrap().attente.depuis = Some(version);
     }
 
     /// Change `SHARD_SHARE` (essais à petite échelle).
@@ -941,6 +963,38 @@ pub fn federated_whois_with(
     })
 }
 
+/// (v446) File commune : de quoi demander à un autre relais, par un tunnel iroh (aucune adresse
+/// IP d'un côté ni de l'autre), si sa partie FPS attend toujours des joueurs
+/// (`Request::WaitingRoom`). Le tunnel vers un relais est gardé pour les demandes suivantes
+/// (quelques-uns au plus) ; un relais qui ne répond pas perd le sien.
+pub fn federated_waiting(node: &'static minelib_p2p::Node) -> WaitingFn {
+    /// (Nœud du relais, adresse locale de son tunnel.)
+    type Tunnels = Vec<([u8; 32], std::net::SocketAddr)>;
+    let tunnels: Arc<Mutex<Tunnels>> = Arc::default();
+    Arc::new(move |remote: [u8; 32], noise: [u8; 32], room: u64, map_sig: [u8; 32]| {
+        let connu = tunnels.lock().unwrap().iter().find(|(n, _)| *n == remote).map(|(_, a)| *a);
+        let addr = match connu {
+            Some(a) => a,
+            None => {
+                let a = node.tunnel(remote).ok()?;
+                let mut t = tunnels.lock().unwrap();
+                if t.len() >= 8 {
+                    t.remove(0);
+                }
+                t.push((remote, a));
+                a
+            }
+        };
+        match minelib_net::client::waiting_room(&addr.to_string(), noise, room, map_sig) {
+            Ok(etat) => Some(etat),
+            Err(_) => {
+                tunnels.lock().unwrap().retain(|(n, _)| *n != remote);
+                None
+            }
+        }
+    })
+}
+
 /// Parties des autres relais du DHT (par tunnel iroh), sauf ce relais (`me`). Un fil de
 /// fond relit leurs listes tant que des joueurs les demandent ; la fonction rendue répond
 /// tout de suite avec la dernière liste connue.
@@ -1452,6 +1506,17 @@ struct Conn {
     /// Clé du compte connue par son certificat (joueur entré par un relais de secours,
     /// inconnu du registre d'ici).
     account: Option<[u8; 32]>,
+    /// (v446) Visiteur de la file commune (`Request::VisitorLogin`) : entré par la clé de son
+    /// compte dans une partie FPS en attente, sans compte ici. Il ne peut que jouer cette
+    /// partie (`attente::visitor_may`).
+    visitor: bool,
+    /// (v446) Les joueurs qu'un visiteur a signalés, par leurs empreintes courtes (triées) et
+    /// le défi dont elles sont tirées (`proto::avoid_mark`) : ce relais n'en a pas la liste en
+    /// clair, il peut seulement demander si un pseudo de la partie en fait partie.
+    avoid_marks: Option<([u8; 32], Vec<u32>)>,
+    /// (v446) Le skin d'un visiteur, donné à son entrée : gardé en mémoire le temps de sa
+    /// visite, jamais écrit (ce relais ne garde rien de lui).
+    skin: Option<Vec<u8>>,
 }
 
 impl Conn {
@@ -1504,6 +1569,9 @@ impl Conn {
             hw: Vec::new(),
             local: false,
             account: None,
+            visitor: false,
+            avoid_marks: None,
+            skin: None,
         }
     }
 }
@@ -1920,6 +1988,8 @@ struct State {
     /// clés de compte apprises pour vérifier une preuve d'invité (pseudo → quand, clé), et ce
     /// qu'il reste de demandes aux autres relais pour cette minute (minute, nombre).
     peer_guests: Option<GuestFn>,
+    /// (v446) File commune : de quoi demander à un autre relais si sa partie attend toujours.
+    sonde: Option<WaitingFn>,
     invite_keys: HashMap<String, (Instant, Option<[u8; 32]>)>,
     invite_budget: (u64, u32),
     /// (v442) Les cartes FPS certifiées par les comptes qui en ont le droit, lues dans leurs
@@ -1927,6 +1997,9 @@ struct State {
     /// (`annuaire`).
     certifs: certifs::Certifs,
     annuaires: annuaire::Annuaires,
+    /// (v446) La file commune des parties FPS : les avis d'attente posés au dépôt et ceux des
+    /// autres relais (`attente`).
+    attente: attente::Attente,
     /// (v352) Les cartes servies par le nœud du relais (`Handle::share_maps`).
     cartes: Option<Arc<minelib_p2p::cartes::Cartes>>,
     servers: servers::Store,
@@ -2100,10 +2173,12 @@ pub fn start(cfg: Config) -> Result<Handle> {
         me: std::sync::Weak::new(),
         dehors_ici: None,
         peer_guests: None,
+        sonde: None,
         invite_keys: HashMap::new(),
         invite_budget: (0, 0),
         certifs: certifs::Certifs::open(cfg_dir.join("certifs.bin")),
         annuaires: annuaire::Annuaires::open(cfg_dir.join("annuaires.bin")),
+        attente: attente::Attente::default(),
         cartes: None,
         // (Regardée une première fois une minute après le démarrage.)
         place_checked: Instant::now()
@@ -2197,6 +2272,13 @@ pub fn start(cfg: Config) -> Result<Handle> {
     let _ = std::thread::Builder::new()
         .name("relais : cartes certifiées".into())
         .spawn(move || certifs::fil(state_for_certifs, killed_certifs));
+    // (v446) La file commune des parties FPS : les avis d'attente posés et lus au dépôt, sur un
+    // fil à part, jamais verrou tenu.
+    let state_for_attente = Arc::downgrade(&state);
+    let killed_attente = killed.clone();
+    let _ = std::thread::Builder::new()
+        .name("relais : file commune".into())
+        .spawn(move || attente::fil(state_for_attente, killed_attente));
     let killed_accept = killed.clone();
     let killed_guards = killed.clone();
     let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2469,6 +2551,15 @@ enum Session {
         pseudo: String,
         key: [u8; 32],
         challenge: [u8; 32],
+    },
+    /// (v446) File commune : un visiteur a dit quelle partie en attente il rejoint, la
+    /// signature du défi par la clé de son compte est attendue (`Request::VisitorProve`).
+    Visiting {
+        pseudo: String,
+        key: [u8; 32],
+        challenge: [u8; 32],
+        room: u64,
+        map_sig: [u8; 32],
     },
 }
 
@@ -7890,7 +7981,27 @@ fn join_room(st: &mut State, id: u64, pseudo: &str, room: u64) -> Response {
 /// (ou qui nous a signalés), avec une réputation proche : plus on est signalé (par partie
 /// jouée), plus on est mis avec des joueurs dans le même cas. Parmi celles-là, la plus
 /// proche en réputation, puis la plus remplie.
-fn find_room(st: &State, group: &[String], map_sig: [u8; 32], version: u32) -> Option<u64> {
+/// Ce qu'un joueur ou un lobby qui cherche une partie pèse pour le choix : ses statistiques,
+/// son plus bas facteur de confiance, son Elo moyen, et s'il est « neuf » (la plupart de ses
+/// joueurs le sont).
+struct Seeker {
+    mine: Vec<stats::Stats>,
+    trust: i32,
+    elo: f64,
+    new: bool,
+    /// (v446) Un visiteur : les joueurs qu'il a signalés ailleurs, par leurs empreintes
+    /// courtes (`Conn::avoid_marks`).
+    marks: Option<([u8; 32], Vec<u32>)>,
+}
+
+/// (v446) Ce pseudo est-il parmi les joueurs signalés que disent ces empreintes ?
+fn marked(marks: &Option<([u8; 32], Vec<u32>)>, pseudo: &str) -> bool {
+    marks
+        .as_ref()
+        .is_some_and(|(defi, m)| m.binary_search(&proto::avoid_mark(defi, pseudo)).is_ok())
+}
+
+fn seeker(st: &State, group: &[String]) -> Seeker {
     let size = group.len().max(1);
     let stats_of = |p: &str| {
         st.stats
@@ -7901,71 +8012,136 @@ fn find_room(st: &State, group: &[String], map_sig: [u8; 32], version: u32) -> O
     let mine: Vec<stats::Stats> = group.iter().map(|p| stats_of(p)).collect();
     // Un lobby compte comme son plus bas facteur de confiance, son Elo moyen, et il est
     // « neuf » si la plupart de ses joueurs le sont.
-    let my_trust = group
+    let trust = group
         .iter()
         .map(|p| trust_of(st, p))
         .min()
         .unwrap_or(stats::TRUST_START);
-    let my_elo = mine.iter().map(|s| s.elo).sum::<f64>() / size as f64;
-    let my_new = mine.iter().filter(|s| s.is_new()).count() * 2 >= size;
-    // Clé de choix : d'abord l'écart d'Elo avec l'équipe déjà formée (par tranches de 100,
-    // pour laisser jouer les critères suivants), puis neufs avec neufs, puis la confiance,
-    // puis la partie la plus remplie.
+    let elo = mine.iter().map(|s| s.elo).sum::<f64>() / size as f64;
+    let new = mine.iter().filter(|s| s.is_new()).count() * 2 >= size;
+    Seeker {
+        mine,
+        trust,
+        elo,
+        new,
+        marks: None,
+    }
+}
+
+/// La partie `r` peut-elle prendre ce groupe (même carte, même version, pas commencée, de la
+/// place, personne qu'il a signalé ou qui l'a signalé, confiance proche) ? Si oui, sa clé de
+/// choix (la plus petite gagne) : d'abord l'écart d'Elo avec l'équipe déjà formée (par
+/// tranches de 100, pour laisser jouer les critères suivants), puis neufs avec neufs, puis la
+/// confiance, puis la partie la plus remplie.
+fn room_key(
+    st: &State,
+    r: &Room,
+    group: &[String],
+    who: &Seeker,
+    map_sig: [u8; 32],
+    version: u32,
+) -> Option<(i64, u8, i32, usize)> {
+    let size = group.len().max(1);
+    if r.kind != 0 || r.started || r.map_sig != map_sig || r.version != version {
+        return None;
+    }
+    let n = r.player_count() + r.reserved_count();
+    if n + size > r.max_players as usize {
+        return None;
+    }
+    // Le lobby doit tenir dans une équipe (les autres se répartissent à parts égales).
+    let team_max = (r.max_players as usize / 2).max(1);
+    if size > 1 && size > team_max.saturating_sub(n / 2) {
+        return None;
+    }
+    let names: Vec<&str> = r
+        .everyone()
+        .filter_map(|m| st.conns.get(&m).and_then(|c| c.pseudo.as_deref()))
+        .collect();
+    let blocked = names.iter().any(|p| {
+        who.mine.iter().any(|me| me.avoids(p))
+            || st
+                .stats
+                .get(p)
+                .is_some_and(|s| group.iter().any(|g| s.avoids(g)))
+            // (v446) Un visiteur qui cherche : ceux qu'il a signalés ailleurs.
+            || marked(&who.marks, p)
+    })
+        // (v446) Un visiteur déjà dans la partie : ceux qu'il a signalés ailleurs.
+        || r.everyone().any(|m| {
+            st.conns
+                .get(&m)
+                .is_some_and(|c| c.avoid_marks.is_some() && group.iter().any(|g| marked(&c.avoid_marks, g)))
+        });
+    if blocked {
+        return None;
+    }
+    // Confiance moyenne de la partie, et part de comptes neufs.
+    let trust = names.iter().map(|p| trust_of(st, p)).sum::<i32>() / names.len().max(1) as i32;
+    let news = names
+        .iter()
+        .filter(|p| st.stats.get(p).is_none_or(|s| s.is_new()))
+        .count();
+    let mostly_new = news * 2 >= names.len().max(1);
+    if (trust - who.trust).abs() > trust_tolerance(who.trust, trust) {
+        return None;
+    }
+    // Elo moyen de ceux qui attendent déjà (l'équipe formée en secret).
+    let elo = names
+        .iter()
+        .map(|p| st.stats.get(p).map_or(stats::START_ELO, |s| s.elo))
+        .sum::<f64>()
+        / names.len().max(1) as f64;
+    Some((
+        ((elo - who.elo).abs() / 100.0) as i64,
+        u8::from(mostly_new != who.new),
+        (trust - who.trust).abs(),
+        usize::MAX - n,
+    ))
+}
+
+fn find_room(st: &State, group: &[String], map_sig: [u8; 32], version: u32) -> Option<u64> {
+    let who = seeker(st, group);
     let mut best: Option<((i64, u8, i32, usize), u64)> = None;
     for (&rid, r) in &st.rooms {
-        if r.kind != 0 || r.started || r.map_sig != map_sig || r.version != version {
+        let Some(key) = room_key(st, r, group, &who, map_sig, version) else {
             continue;
-        }
-        let n = r.player_count() + r.reserved_count();
-        if n + size > r.max_players as usize {
-            continue;
-        }
-        // Le lobby doit tenir dans une équipe (les autres se répartissent à parts égales).
-        let team_max = (r.max_players as usize / 2).max(1);
-        if size > 1 && size > team_max.saturating_sub(n / 2) {
-            continue;
-        }
-        let names: Vec<&str> = r
-            .everyone()
-            .filter_map(|m| st.conns.get(&m).and_then(|c| c.pseudo.as_deref()))
-            .collect();
-        let blocked = names.iter().any(|p| {
-            mine.iter().any(|me| me.avoids(p))
-                || st
-                    .stats
-                    .get(p)
-                    .is_some_and(|s| group.iter().any(|g| s.avoids(g)))
-        });
-        if blocked {
-            continue;
-        }
-        // Confiance moyenne de la partie, et part de comptes neufs.
-        let trust = names.iter().map(|p| trust_of(st, p)).sum::<i32>() / names.len().max(1) as i32;
-        let news = names
-            .iter()
-            .filter(|p| st.stats.get(p).is_none_or(|s| s.is_new()))
-            .count();
-        let mostly_new = news * 2 >= names.len().max(1);
-        if (trust - my_trust).abs() > trust_tolerance(my_trust, trust) {
-            continue;
-        }
-        // Elo moyen de ceux qui attendent déjà (l'équipe formée en secret).
-        let elo = names
-            .iter()
-            .map(|p| st.stats.get(p).map_or(stats::START_ELO, |s| s.elo))
-            .sum::<f64>()
-            / names.len().max(1) as f64;
-        let key = (
-            ((elo - my_elo).abs() / 100.0) as i64,
-            u8::from(mostly_new != my_new),
-            (trust - my_trust).abs(),
-            usize::MAX - n,
-        );
+        };
         if best.as_ref().is_none_or(|(k, _)| key < *k) {
             best = Some((key, rid));
         }
     }
     best.map(|b| b.1)
+}
+
+/// (v446) Ajoute aux signalements de `pseudo` ceux que son jeu garde (`Request::Avoids`, ou
+/// l'entrée d'un visiteur) : un signalement fait sur un autre relais n'est connu que de ce
+/// relais-là. Pour la recherche d'une partie seulement : rien ne change à la réputation de
+/// personne, et rien n'est écrit chez les joueurs nommés. Rend tous ceux qu'il a signalés (les
+/// derniers, `AVOIDS_MAX` au plus).
+fn merge_avoids(st: &mut State, pseudo: &str, list: &[String]) -> Vec<String> {
+    let me = pseudo.to_ascii_lowercase();
+    let mut plus: Vec<String> = list
+        .iter()
+        .take(proto::AVOIDS_MAX)
+        .map(|p| p.to_ascii_lowercase())
+        .filter(|p| proto::valid_pseudo(p) && *p != me)
+        .collect();
+    plus.sort();
+    plus.dedup();
+    let connus = st.stats.get(pseudo).map(|s| s.reported.clone()).unwrap_or_default();
+    plus.retain(|p| !connus.contains(p));
+    if !plus.is_empty() {
+        let mine = st.stats.get_mut(pseudo);
+        mine.reported.extend(plus);
+        if mine.reported.len() > 1000 {
+            let trop = mine.reported.len() - 1000;
+            mine.reported.drain(..trop);
+        }
+        st.stats.save(pseudo);
+    }
+    let tous = st.stats.get(pseudo).map(|s| s.reported.clone()).unwrap_or_default();
+    tous[tous.len().saturating_sub(proto::AVOIDS_MAX)..].to_vec()
 }
 
 /// (Dépôt) Le relais va-t-il poser et chercher chez les gardiens du dehors ? Réglé par celui
@@ -9040,6 +9216,9 @@ fn wake_kept(st: &mut State, id: u64, pseudo: &str, key: &str) -> Response {
 /// (v347) Skins qu'une connexion peut demander par seconde (v348 : le jeu en demande 16 au
 /// plus, 16 d'un coup) ; au-delà : « plus tard » (`proto::SKIN_LATER`).
 const SKIN_RATE: u32 = 64;
+/// (v446) Le skin d'un visiteur qui vient d'entrer est attendu au plus… (son jeu l'envoie dès
+/// qu'il est dans la partie ; d'ici là, « plus tard » à ceux qui le demandent).
+const VISITOR_SKIN_WAIT: Duration = Duration::from_secs(8);
 /// Temps de jeu compté pour une seule partie FPS, au plus (trois heures : une partie restée
 /// ouverte une nuit ne fait pas un joueur de confiance).
 const MATCH_COUNTED_S: f64 = 3.0 * 3600.0;
@@ -9098,14 +9277,32 @@ fn skin_get(st: &mut State, id: u64, who: String) -> Response {
         }
         None => false,
     };
-    let mut png = std::fs::read(skin_path(&st.cfg.dir, &who))
-        .ok()
-        .filter(|p| valid_skin(p))
-        .unwrap_or_default();
+    // (v446) Un visiteur de la file commune : le skin qu'il a donné en entrant (en mémoire).
+    // Pas encore donné, dans les premières secondes de sa visite : « plus tard », le jeu
+    // redemande ; jamais donné : pas de skin (le modèle par défaut).
+    let visiteur = st
+        .conns
+        .values()
+        .find(|c| c.visitor && c.pseudo.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&who)))
+        .map(|c| (c.skin.clone(), c.joined.elapsed() < VISITOR_SKIN_WAIT));
+    if let Some((None, true)) = visiteur {
+        return Response::Skin {
+            pseudo: who,
+            png: proto::SKIN_LATER.to_vec(),
+        };
+    }
+    let est_visiteur = visiteur.is_some();
+    let mut png = match visiteur {
+        Some((skin, _)) => skin.unwrap_or_default(),
+        None => std::fs::read(skin_path(&st.cfg.dir, &who))
+            .ok()
+            .filter(|p| valid_skin(p))
+            .unwrap_or_default(),
+    };
     // (Dépôt) Pas de skin ici pour ce compte : celui qu'il a rangé au dépôt (sur ce relais ou,
     // par les gardiens du dehors, sur un autre). S'il faut aller le chercher, il arrivera plus
     // tard : ceux qui voient ce joueur seront prévenus (`depot_skin_found`).
-    if png.is_empty() {
+    if png.is_empty() && !est_visiteur {
         if let Some((_, cle)) = st.registry.lookup(&who).cloned() {
             use minelib_net::depot as d;
             match st.depot.lire(d::SKIN, &cle, unix_now()).filter(|c| valid_skin(c)) {
@@ -9669,6 +9866,9 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
             map,
             players,
         } => {
+            // (v446) File commune : il cherche ici (les avis des autres relais sont relus sans
+            // attendre).
+            st.attente.cherche(pseudo, unix_now());
             // En lobby : l'hôte du lobby lance pour tout le monde.
             let party = party_of(st, id);
             if party.len() > 1 && party[0] != id {
@@ -9757,6 +9957,8 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
                     if let Some(r) = st.rooms.get_mut(&rid) {
                         r.garant_hosted = true;
                     }
+                    // (v446) Elle attend des joueurs : son avis part au dépôt (file commune).
+                    st.attente.ouverte(rid, unix_now());
                     if let Some(c) = st.conns.get(&g) {
                         transport::push(
                             &c.tx,
@@ -9783,6 +9985,8 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
                         players,
                         None,
                     );
+                    // (v446) Elle attend des joueurs : son avis part au dépôt (file commune).
+                    st.attente.ouverte(rid, unix_now());
                     Response::Hosted {
                         room: rid,
                         world: String::new(),
@@ -9821,6 +10025,21 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
             pseudo: who,
         } => handle_party(st, id, pseudo, action, &who),
         Request::SkinPut { png } => {
+            // (v446) Un visiteur de la file commune : son skin est gardé en mémoire le temps
+            // de sa visite, pour ceux qui jouent avec lui. Rien n'est écrit, rien ne part au
+            // dépôt (c'est le relais de son compte qui tient son skin).
+            if st.conns.get(&id).is_some_and(|c| c.visitor) {
+                if !png.is_empty() && !valid_skin(&png) {
+                    return Some(err(
+                        ErrorCode::Refused,
+                        "Skin refusé : PNG de 64 × 64 (ou 64 × 32), 24 Ko au plus.",
+                    ));
+                }
+                if let Some(c) = st.conns.get_mut(&id) {
+                    c.skin = Some(png);
+                }
+                return Some(Response::Done);
+            }
             let path = skin_path(&st.cfg.dir, pseudo);
             if png.is_empty() {
                 let _ = std::fs::remove_file(&path);
@@ -9912,6 +10131,16 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
             list.retain(|e| e.elsewhere() && e.relay_key != st.id.noise_public);
             list.truncate(100);
             Response::GuestServers { list }
+        }
+        // (v446) Les joueurs que ce compte a signalés, tels que son jeu les garde : ajoutés à
+        // ceux d'ici, pour la recherche d'une partie.
+        Request::Avoids { list } => Response::Avoids {
+            list: merge_avoids(st, pseudo, &list),
+        },
+        // (v446) La partie d'un autre relais, où on venait de l'envoyer, ne l'a pas pris.
+        Request::VisitFailed { relay } => {
+            st.attente.rate(pseudo, relay, unix_now());
+            Response::Done
         }
         // (v442) L'état de ses propres mondes : fermé ou public, gardé au dépôt ou non.
         Request::WorldStates => Response::WorldStates {
@@ -10731,6 +10960,14 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
                         certified: st.maps.is_certified(&r.map_sig),
                     }),
                 }
+            }
+            // (v446) File commune : ceux qui attendent sur cette carte chez les autres relais
+            // comptent aussi (leurs avis au dépôt, relus tant qu'un joueur regarde les cartes).
+            let now = unix_now();
+            let cartes: Vec<[u8; 32]> = list.iter().map(|e| e.sig).collect();
+            st.attente.regarde(&cartes, now);
+            for e in &mut list {
+                e.waiting += st.attente.ailleurs(&e.sig, now);
             }
             // (v340) Les cartes certifiées d'abord (et celles où l'on attend une partie,
             // pour ne jamais les couper de la liste), puis les plus jouées.
@@ -12173,6 +12410,15 @@ fn handle_locked(
     id: u64,
 ) -> Option<Response> {
     st.prepared = prepared;
+    // (v446) Un visiteur de la file commune ne peut que jouer sa partie.
+    if st.conns.get(&id).is_some_and(|c| c.visitor) && !attente::visitor_may(&req) {
+        return (!req.is_oneway()).then(|| {
+            err(
+                ErrorCode::Refused,
+                "Tu es ici en visiteur, pour ta partie seulement : cette demande est pour les comptes de ce relais.",
+            )
+        });
+    }
     // (v301) Un hôte annonce le nœud de son relais : les tunnels vers lui peuvent passer
     // par des passeurs.
     if matches!(&*session, Session::LoggedIn { .. }) {
@@ -12209,6 +12455,8 @@ fn handle_locked(
             | Request::GuestServers { .. }
             | Request::WorldStates
             | Request::StoredServers
+            | Request::Avoids { .. }
+            | Request::VisitFailed { .. }
             | Request::Maps
             | Request::MapPut { .. }
             | Request::MapGet { .. }
@@ -12393,6 +12641,11 @@ fn handle_account(
         },
         // (v434) Répondue hors verrou avant d'arriver ici (`peer_guests_answer`).
         Request::PeerGuestServers { .. } => Response::GuestServers { list: Vec::new() },
+        // (v446) Entre relais : cette partie FPS attend-elle toujours des joueurs ? Ce que son
+        // avis au dépôt dit déjà, mais de la bouche de ce relais, et à l'instant.
+        Request::WaitingRoom { room, map_sig } => Response::WaitingRoom {
+            state: attente::etat(st, room, &map_sig, unix_now()),
+        },
         Request::Register {
             pseudo,
             pubkey,
@@ -12720,6 +12973,152 @@ fn handle_account(
                 pseudo,
                 totp: false,
             }
+        }
+        // (v446) File commune : un visiteur entre dans une partie FPS qui attend des joueurs
+        // ici, par la clé de son compte. Ni mot de passe, ni preuve de mot de passe, ni
+        // coffre : ce relais ne garde rien de lui. Son pseudo est demandé aux autres relais
+        // comme à une inscription, sans le faire attendre (`attente::verifie_pseudo`) : porté
+        // ailleurs avec une autre clé, il sort de la partie et n'est plus reçu.
+        Request::VisitorLogin {
+            pseudo,
+            key,
+            hw,
+            pow,
+            room,
+            map_sig,
+        } => {
+            if !matches!(&*session, Session::Anonymous) {
+                return err(ErrorCode::Refused, "Déjà connecté.");
+            }
+            if !proto::valid_pseudo(&pseudo) {
+                return err(ErrorCode::BadPseudo, "");
+            }
+            let keys = login_keys(&pseudo, peer);
+            if let Some(wait) = keys.iter().filter_map(|k| st.limits.wait(k)).max() {
+                return err(
+                    ErrorCode::TooManyAttempts,
+                    format!("Réessaie dans {wait} s."),
+                );
+            }
+            // Au prix d'une inscription : un visiteur ne coûte pas moins cher qu'un compte.
+            let bits = st.cfg.pow_bits + st.conns.get(&id).map_or(0, |c| c.pow_extra);
+            if !crypto::pow_ok(&pseudo, &key, pow, bits) {
+                return err(ErrorCode::BadProofOfWork, "");
+            }
+            // Un pseudo que ce relais connaît, ou qu'un autre relais a dit porter une autre
+            // clé : seulement avec la clé de ce compte-là.
+            if st.registry.lookup(&pseudo).is_some_and(|r| r.1 != key) || st.attente.pris(&pseudo, &key, unix_now()) {
+                for k in &keys {
+                    st.limits.failed(k);
+                }
+                return err(ErrorCode::PseudoTaken, "");
+            }
+            if st.registry.is_banned(&key) {
+                return err(ErrorCode::Banned, "(à vie)");
+            }
+            if let Some(until) = st.hardware.banned_until(&hw) {
+                let days = until.saturating_sub(hardware::now()).div_ceil(86_400);
+                return err(
+                    ErrorCode::Banned,
+                    format!("Cette machine est bannie encore {days} jour(s)."),
+                );
+            }
+            let waits = st
+                .rooms
+                .get(&room)
+                .is_some_and(|r| r.kind == 0 && !r.started && r.map_sig == map_sig);
+            if !waits {
+                return err(
+                    ErrorCode::Refused,
+                    "Cette partie n'attend plus de joueurs.",
+                );
+            }
+            if let Some(c) = st.conns.get_mut(&id) {
+                c.hw = hw;
+            }
+            let mut challenge = [0u8; 32];
+            rand::rngs::OsRng.fill_bytes(&mut challenge);
+            *session = Session::Visiting {
+                pseudo,
+                key,
+                challenge,
+                room,
+                map_sig,
+            };
+            Response::TakeoverChallenge {
+                challenge,
+                proof: None,
+            }
+        }
+        // (v446) Le visiteur prouve qu'il a la clé de ce compte, pour ce relais et cette partie
+        // (`proto::visitor_proof` : une signature faite pour un autre relais ne vaut rien ici),
+        // puis la partie le prend ou non, avec les règles de la recherche.
+        Request::VisitorProve { signature, avoid } => {
+            let Session::Visiting {
+                pseudo,
+                key,
+                challenge,
+                room,
+                map_sig,
+            } = std::mem::replace(session, Session::Anonymous)
+            else {
+                return err(ErrorCode::NotLoggedIn, "");
+            };
+            let msg = proto::visitor_proof(&st.id.noise_public, &pseudo, room, &challenge);
+            if !invite_signed(&key, &msg, &signature) {
+                for k in login_keys(&pseudo, peer) {
+                    st.limits.failed(&k);
+                }
+                return err(
+                    ErrorCode::Refused,
+                    "La preuve de la clé de ce compte ne vaut pas pour ce relais.",
+                );
+            }
+            if conn_of(st, &pseudo).is_some() {
+                return err(
+                    ErrorCode::Refused,
+                    "Ce compte est déjà connecté à ce relais.",
+                );
+            }
+            // Ses signalements le suivent, sans que ce relais en ait la liste : des empreintes
+            // courtes tirées du défi. Il ne retombe pas sur un joueur qu'il a signalé ailleurs,
+            // ni ce joueur sur lui tant qu'il est là.
+            let mut marks: Vec<u32> = avoid.into_iter().take(proto::AVOIDS_MAX).collect();
+            marks.sort_unstable();
+            marks.dedup();
+            let marks = Some((challenge, marks));
+            let version = st.conns.get(&id).map_or(0, |c| c.version);
+            let group = [pseudo.clone()];
+            let mut who = seeker(st, &group);
+            who.marks = marks.clone();
+            let fits = st
+                .rooms
+                .get(&room)
+                .is_some_and(|r| room_key(st, r, &group, &who, map_sig, version).is_some());
+            if !fits {
+                return err(
+                    ErrorCode::Refused,
+                    "Cette partie ne peut pas te prendre (pleine, commencée, ou pas pour toi).",
+                );
+            }
+            if let Some(c) = st.conns.get_mut(&id) {
+                c.pseudo = Some(pseudo.clone());
+                c.account = Some(key);
+                c.visitor = true;
+                c.avoid_marks = marks;
+            }
+            let r = join_room(st, id, &pseudo, room);
+            if matches!(r, Response::Joined { .. }) {
+                log::info!("file commune : « {pseudo} » entre en visiteur dans la partie {room}");
+                attente::verifie_pseudo(st, id, &pseudo, key);
+                *session = Session::LoggedIn { pseudo };
+            } else if let Some(c) = st.conns.get_mut(&id) {
+                c.pseudo = None;
+                c.account = None;
+                c.visitor = false;
+                c.avoid_marks = None;
+            }
+            r
         }
         // Relais de secours, après la chute du relais du monde : un joueur de ce monde
         // entre avec le certificat de la clé de son compte.
@@ -23105,11 +23504,18 @@ mod tests {
             [sig1, sig2, sig3].iter().all(|s| st.certifs.posees.contains_key(s))
         });
         assert!(au_depot(certifs::adresse_tete(&certifs::sujet(&sig1))));
-        // Les gardiens ne voient ni le nom des cartes ni les pseudos (tout est scellé).
+        // Les gardiens ne voient ni le nom des cartes ni les pseudos (tout est scellé). (Le
+        // contenu scellé voyage en base 64 : trois lettres comme « Fox » s'y trouvent par
+        // hasard une fois sur vingt. On les cherche donc dans les octets qu'il code, et dans
+        // le reste de l'événement, qui n'est fait que de chiffres et d'hexadécimal.)
         for g in &gardiens {
             for ev in g.etat.lock().unwrap().gardes.values() {
-                let texte = serde_json::to_string(ev).unwrap();
-                assert!(!texte.contains("Dust") && !texte.contains("Nuke") && !texte.contains("Fox"));
+                let autour = format!("{} {} {:?}", ev.id, ev.pubkey, ev.tags);
+                let dedans = d::colis(ev).map(|c| c.scelle).unwrap_or_else(|| ev.content.clone().into_bytes());
+                for mot in ["Dust", "Nuke", "Fox"] {
+                    assert!(!autour.contains(mot), "« {mot} » en clair chez un gardien");
+                    assert!(!dedans.windows(mot.len()).any(|w| w == mot.as_bytes()), "« {mot} » en clair chez un gardien");
+                }
             }
         }
         // Le PC de Fox s'éteint.
@@ -23409,6 +23815,655 @@ mod tests {
         until("A apprend que B n'a plus de monde public", 90, &|| stored(&fox).is_empty());
         assert_eq!(states(&foxy), vec![(key.clone(), proto::WORLD_CLOSED)]);
         drop((fox, foxy));
+        ha.stop();
+        hb.stop();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// (v446) De quoi faire deux relais d'essai de la file commune : chacun avec de faux
+    /// gardiens, un nœud (inventé : les essais se joignent en direct) et de quoi demander à
+    /// l'autre si sa partie attend (par son adresse, à la place du tunnel).
+    struct File {
+        root: std::path::PathBuf,
+        gardiens: Vec<ws::faux::Faux>,
+        points: Vec<minelib_net::depot::Point>,
+        ou: Arc<Mutex<Relais>>,
+    }
+
+    /// nœud → (adresse, clé) des relais lancés.
+    type Relais = HashMap<[u8; 32], (String, [u8; 32])>;
+
+    impl File {
+        fn new(nom: &str) -> File {
+            // Tous les joueurs simulés sont sur cette machine.
+            ONE_FPS_PER_MACHINE.store(false, std::sync::atomic::Ordering::Relaxed);
+            let (gardiens, points) = faux_gardiens(8);
+            File {
+                root: std::env::temp_dir().join(format!("minelib-{nom}-{}", rand::random::<u32>())),
+                gardiens,
+                points,
+                ou: Arc::default(),
+            }
+        }
+
+        fn relay(&self, name: &str, node: u8) -> Handle {
+            let h = start(Config {
+                dir: self.root.join(name),
+                bind: "127.0.0.1:0".into(),
+                pow_bits: 4,
+                name: name.into(),
+            })
+            .unwrap();
+            h.depot_points(self.points.clone());
+            h.depot_outside_here(true);
+            h.common_queue_since(0);
+            h.set_own_node([node; 32]);
+            self.ou.lock().unwrap().insert([node; 32], (h.addr.to_string(), h.public));
+            let ou = self.ou.clone();
+            h.set_waiting(Arc::new(move |node, noise, room, sig| {
+                let (addr, _) = ou.lock().unwrap().get(&node).cloned()?;
+                minelib_net::client::waiting_room(&addr, noise, room, sig).ok()
+            }));
+            h
+        }
+
+        /// L'avis du relais `h` pour cette carte, tel qu'un gardien le garde.
+        fn avis(&self, h: &Handle, sig: &[u8; 32]) -> Option<minelib_net::depot::Avis> {
+            let now = unix_now();
+            self.gardiens
+                .iter()
+                .flat_map(|g| g.etat.lock().unwrap().gardes.values().cloned().collect::<Vec<_>>())
+                .filter_map(|ev| minelib_net::depot::avis_lu(sig, &ev, now))
+                .filter(|(a, _, _)| a.home == h.public)
+                .max_by_key(|(_, _, serie)| *serie)
+                .map(|(a, _, _)| a)
+        }
+    }
+
+    fn until(what: &str, secs: u64, f: &dyn Fn() -> bool) {
+        let t = Instant::now();
+        while !f() {
+            assert!(t.elapsed() < Duration::from_secs(secs), "{what} : délai dépassé");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Inscrit un compte sur ce relais : sa connexion et la clé de son compte.
+    fn inscrit(h: &Handle, pseudo: &str) -> (Client, SigningKey) {
+        let c = Client::spawn(h.addr.to_string(), Some(h.public));
+        c.send(Cmd::Register {
+            pseudo: pseudo.into(),
+            password: "motdepasse".into(),
+        });
+        let mut key = None;
+        let t = Instant::now();
+        loop {
+            match c.poll() {
+                Some(Event::Identity(k)) => key = Some(k),
+                Some(Event::LoggedIn { .. }) => break,
+                Some(Event::Error(m)) => panic!("erreur : {m}"),
+                _ => std::thread::sleep(Duration::from_millis(5)),
+            }
+            assert!(t.elapsed() < Duration::from_secs(30), "délai dépassé");
+        }
+        (c, key.expect("la clé du compte"))
+    }
+
+    /// Cherche une partie sur cette carte : le numéro de la partie ouverte ici.
+    fn cherche(c: &Client, sig: [u8; 32]) -> u64 {
+        c.send(Cmd::Search {
+            map_sig: sig,
+            map: "Entrepôt".into(),
+            players: 10,
+        });
+        match wait(c, |e| matches!(e, Event::Hosted(_))) {
+            Event::Hosted(room) => room,
+            _ => unreachable!(),
+        }
+    }
+
+    /// (v446) De bout en bout, avec de faux gardiens : deux joueurs sur deux relais qui ne se
+    /// connaissent pas cherchent une partie sur la même carte. Le second est envoyé chez le
+    /// premier (la partie la plus ancienne garde sa place), une fois que le relais du premier
+    /// a confirmé ; il y entre en visiteur par la clé de son compte, sans compte là-bas, et
+    /// n'y peut que jouer. Son relais retire son avis. Le premier, lui, n'est envoyé nulle part.
+    #[test]
+    fn two_players_on_two_relays_meet_in_the_oldest_waiting_room() {
+        let f = File::new("file");
+        let (ha, hb) = (f.relay("A", 0xA1), f.relay("B", 0xB2));
+        let sig = [7u8; 32];
+        // Alice cherche sur A : personne, sa partie attend, son avis part au dépôt.
+        let (alice, _) = inscrit(&ha, "Alice");
+        let room_a = cherche(&alice, sig);
+        until("l'avis de A est au dépôt", 30, &|| f.avis(&ha, &sig).is_some_and(|a| a.waiting == 1));
+        let a = f.avis(&ha, &sig).unwrap();
+        assert_eq!((a.room, a.players, a.node, a.locked), (room_a, 10, [0xA1; 32], false));
+        // (Une seconde d'écart : l'heure d'ouverture, en secondes, décide.)
+        std::thread::sleep(Duration::from_millis(1100));
+        // Bob cherche sur B : sa partie s'ouvre aussi, puis B lit l'avis de A, lui demande si
+        // sa partie attend toujours, et envoie Bob là-bas.
+        let (bob, bob_key) = inscrit(&hb, "Bob");
+        let room_b = cherche(&bob, sig);
+        let (relay_key, relay_node, room) = match wait(&bob, |e| matches!(e, Event::SearchElsewhere { .. })) {
+            Event::SearchElsewhere {
+                relay_key,
+                relay_node,
+                relay_name,
+                room,
+                map,
+                map_sig,
+            } => {
+                assert_eq!((relay_name.as_str(), map.as_str(), map_sig), ("A", "Entrepôt", sig));
+                (relay_key, relay_node, room)
+            }
+            _ => unreachable!(),
+        };
+        assert_eq!((relay_key, relay_node, room), (ha.public, [0xA1; 32], room_a));
+        assert_ne!(room_b, 0);
+        // Le jeu de Bob quitte sa partie et entre chez A en visiteur.
+        bob.send(Cmd::Leave);
+        wait(&bob, |e| matches!(e, Event::Left));
+        let chez_a = Client::spawn(ha.addr.to_string(), Some(ha.public));
+        chez_a.send(Cmd::Visit {
+            pseudo: "Bob".into(),
+            key: bob_key.clone(),
+            room,
+            map_sig: sig,
+            avoid: Vec::new(),
+        });
+        match wait(&chez_a, |e| matches!(e, Event::Joined { .. })) {
+            Event::Joined { room, map_sig, .. } => assert_eq!((room, map_sig), (room_a, sig)),
+            _ => unreachable!(),
+        }
+        match wait(&alice, |e| matches!(e, Event::PeerJoined { .. })) {
+            Event::PeerJoined { pseudo, .. } => assert_eq!(pseudo, "Bob"),
+            _ => unreachable!(),
+        }
+        // A n'a rien gardé de Bob : ni compte, ni coffre. Et l'avis de A dit deux joueurs.
+        {
+            let st = ha.state.lock().unwrap();
+            assert!(st.registry.lookup("Bob").is_none(), "pas de compte pour un visiteur");
+            assert!(st.conns.values().any(|c| c.visitor && c.pseudo.as_deref() == Some("Bob")));
+        }
+        until("l'avis de A dit deux joueurs", 30, &|| f.avis(&ha, &sig).is_some_and(|a| a.waiting == 2));
+        // Son skin : pas encore donné, « plus tard » ; donné, Alice le voit. Il n'est gardé
+        // qu'en mémoire : rien n'est écrit chez A.
+        let skin_de = |c: &Client, qui: &str| -> Vec<u8> {
+            c.send(Cmd::SkinGet(qui.into()));
+            match wait(c, |e| matches!(e, Event::Skin { .. })) {
+                Event::Skin { png, .. } => png,
+                _ => unreachable!(),
+            }
+        };
+        assert_eq!(skin_de(&alice, "Bob"), proto::SKIN_LATER.to_vec());
+        let mut skin = proto::SKIN_COMPACT.to_vec();
+        skin.extend([0u8, 7, 7, 7]);
+        chez_a.send(Cmd::SkinPut(skin.clone()));
+        until("Alice voit le skin de Bob", 30, &|| skin_de(&alice, "Bob") == skin);
+        assert!(!skin_path(&f.root.join("A"), "Bob").exists(), "le skin d'un visiteur a été écrit");
+        // B a retiré le sien (sa partie s'est fermée).
+        until("l'avis de B est retiré", 30, &|| f.avis(&hb, &sig).is_some_and(|a| a.waiting == 0));
+        until("B n'a plus d'avis posé", 30, &|| hb.state.lock().unwrap().attente.poses.is_empty());
+        // Un visiteur ne peut que jouer : ni amis, ni autre partie, ni liste de ses signalés.
+        chez_a.send(Cmd::Friend {
+            pseudo: "Alice".into(),
+            add: true,
+        });
+        assert!(wait_error(&chez_a).contains("visiteur"));
+        chez_a.send(Cmd::Search {
+            map_sig: [8; 32],
+            map: "Autre".into(),
+            players: 10,
+        });
+        assert!(wait_error(&chez_a).contains("visiteur"));
+        // Alice, la plus ancienne, n'a été envoyée nulle part.
+        assert!(alice.poll().is_none_or(|e| !matches!(e, Event::SearchElsewhere { .. })));
+        assert!(ha.state.lock().unwrap().attente.envoyes.is_empty());
+        // Bob s'en va : A le voit partir, et son avis redit un joueur.
+        chez_a.send(Cmd::Leave);
+        wait(&chez_a, |e| matches!(e, Event::Left));
+        wait(&alice, |e| matches!(e, Event::PeerLeft(_)));
+        until("l'avis de A redit un joueur", 30, &|| f.avis(&ha, &sig).is_some_and(|a| a.waiting == 1));
+        drop((alice, bob, chez_a));
+        ha.stop();
+        hb.stop();
+        let _ = std::fs::remove_dir_all(&f.root);
+    }
+
+    /// (Essais de la file commune) Pose chez tous les faux gardiens un avis signé par `seed` :
+    /// ce que n'importe qui peut faire au vrai, sans être le relais qu'il nomme.
+    fn pose_avis(f: &File, sig: &[u8; 32], a: &minelib_net::depot::Avis, seed: [u8; 32]) {
+        let ev = minelib_net::depot::avis_evenement(&SigningKey::from_bytes(&seed), &seed, sig, a, unix_now()).unwrap();
+        let d = minelib_net::nostr::tag(&ev, "d").unwrap().to_string();
+        for g in &f.gardiens {
+            g.etat.lock().unwrap().gardes.insert((ev.pubkey.clone(), d.clone()), ev.clone());
+        }
+    }
+
+    /// (Essais de la file commune) Une entrée de visiteur écrite à la main : `pour`, la clé de
+    /// relais pour laquelle la preuve est signée ; `travail`, faux pour une preuve de travail
+    /// bâclée ; `evite`, les pseudos signalés (leurs empreintes partent). La connexion et la
+    /// dernière réponse du relais.
+    #[allow(clippy::too_many_arguments)]
+    fn visite(
+        h: &Handle,
+        pseudo: &str,
+        key: &SigningKey,
+        room: u64,
+        sig: [u8; 32],
+        evite: &[&str],
+        pour: [u8; 32],
+        travail: bool,
+    ) -> (minelib_net::transport::Channel, Response) {
+        use ed25519_dalek::Signer;
+        let (mut c, _) = minelib_net::transport::Channel::connect(&h.addr.to_string(), Duration::from_secs(5)).unwrap();
+        c.send(&Request::Hello {
+            protocol: proto::PROTOCOL,
+            client: "essai".into(),
+        })
+        .unwrap();
+        let bits = match c.recv::<Response>().unwrap() {
+            Response::Hello { pow_bits, .. } => pow_bits,
+            r => panic!("{r:?}"),
+        };
+        let pubkey = key.verifying_key().to_bytes();
+        let pow = if travail {
+            crypto::pow_solve(pseudo, &pubkey, bits)
+        } else {
+            (0..).find(|n| !crypto::pow_ok(pseudo, &pubkey, *n, bits)).unwrap()
+        };
+        c.send(&Request::VisitorLogin {
+            pseudo: pseudo.into(),
+            key: pubkey,
+            hw: Vec::new(),
+            pow,
+            room,
+            map_sig: sig,
+        })
+        .unwrap();
+        let challenge = match c.recv::<Response>().unwrap() {
+            Response::TakeoverChallenge { challenge, .. } => challenge,
+            r => return (c, r),
+        };
+        let signature = key.sign(&proto::visitor_proof(&pour, pseudo, room, &challenge)).to_bytes().to_vec();
+        c.send(&Request::VisitorProve {
+            signature,
+            avoid: evite.iter().map(|p| proto::avoid_mark(&challenge, p)).collect(),
+        })
+        .unwrap();
+        let r = c.recv::<Response>().unwrap();
+        (c, r)
+    }
+
+    fn refus(r: &Response) -> (ErrorCode, String) {
+        match r {
+            Response::Error { code, message } => (*code, message.clone()),
+            r => panic!("pas un refus : {r:?}"),
+        }
+    }
+
+    /// (v446) Personne ne bouge sur la foi d'un avis seul, et l'entrée d'un visiteur ne passe
+    /// que par la clé de son compte, pour ce relais-là :
+    ///
+    /// - un avis au nom d'un relais qui n'existe pas, ou d'un vrai relais pour une partie qui
+    ///   n'existe pas (n'importe qui peut en écrire) : le relais demandé ne répond pas, ou
+    ///   dément ; le joueur garde sa place, et ce faux relais n'est plus demandé ;
+    /// - une preuve signée pour un autre relais, par une autre clé que celle du compte, une
+    ///   preuve de travail bâclée, un pseudo que ce relais connaît avec une autre clé, une
+    ///   partie qui n'attend pas, une autre carte : refusés ; un pseudo qu'un autre relais
+    ///   connaît avec une autre clé : sorti dès que ce relais l'apprend, puis refusé ;
+    /// - celui qu'un visiteur a signalé ailleurs (ses empreintes) n'est pas mis avec lui, ni
+    ///   lui avec ce joueur ; refusé, il n'est plus envoyé vers ce relais pendant un moment.
+    #[test]
+    fn a_notice_alone_moves_nobody_and_a_visitor_enters_only_by_his_account_key() {
+        use minelib_net::depot as d;
+        let f = File::new("file-faux");
+        let hb = f.relay("B", 0xB2);
+        let sig = [9u8; 32];
+        let (bob, _) = inscrit(&hb, "Bob");
+        let room_b = cherche(&bob, sig);
+        until("l'avis de B est au dépôt", 30, &|| f.avis(&hb, &sig).is_some_and(|a| a.waiting == 1));
+        let avis = |home: [u8; 32], node: [u8; 32], room: u64| d::Avis {
+            home,
+            node,
+            name: "Fantôme".into(),
+            room,
+            map: "Entrepôt".into(),
+            players: 10,
+            waiting: 3,
+            version: 0,
+            // Plus ancien que tout : il garderait sa place.
+            created: 1,
+            locked: false,
+        };
+        // 1. Un relais qui n'existe pas : pas de réponse, il n'est plus demandé.
+        pose_avis(&f, &sig, &avis([0x66; 32], [0x67; 32], 5), [0x61; 32]);
+        until("B a demandé au relais fantôme, qui ne répond pas", 30, &|| {
+            hb.state.lock().unwrap().attente.sourds.contains_key(&([0x66; 32], [0x67; 32]))
+        });
+        // 2. Un vrai relais (A), mais une partie qui n'y existe pas : A dément.
+        let ha = f.relay("A", 0xA1);
+        pose_avis(&f, &sig, &avis(ha.public, [0xA1; 32], 9999), [0x62; 32]);
+        until("A a démenti l'avis écrit à son nom", 30, &|| {
+            hb.state.lock().unwrap().attente.dementis.contains_key(&(ha.public, 9999))
+        });
+        // Bob n'a pas bougé : rien ne lui a été dit, sa partie attend toujours.
+        while let Some(e) = bob.poll() {
+            assert!(!matches!(e, Event::SearchElsewhere { .. }), "envoyé sur la foi d'un faux avis");
+        }
+        assert!(hb.state.lock().unwrap().attente.envoyes.is_empty());
+        assert_eq!(f.avis(&hb, &sig).map(|a| (a.room, a.waiting)), Some((room_b, 1)));
+        // 3. Alice cherche sur A après Bob : c'est elle qui est envoyée chez lui, B ayant
+        // confirmé (et le faux avis au nom de A n'a pas fait taire le vrai A).
+        let (alice, alice_key) = inscrit(&ha, "Alice");
+        cherche(&alice, sig);
+        match wait(&alice, |e| matches!(e, Event::SearchElsewhere { .. })) {
+            Event::SearchElsewhere { relay_key, room, .. } => assert_eq!((relay_key, room), (hb.public, room_b)),
+            _ => unreachable!(),
+        }
+        alice.send(Cmd::Leave);
+        wait(&alice, |e| matches!(e, Event::Left));
+        // 4. Les entrées refusées chez B.
+        let autre = SigningKey::from_bytes(&[5; 32]);
+        // La preuve signée pour un autre relais (A) : ne vaut rien chez B.
+        let (_c, r) = visite(&hb, "Alice", &alice_key, room_b, sig, &[], ha.public, true);
+        assert!(refus(&r).1.contains("ne vaut pas pour ce relais"), "{r:?}");
+        // Une preuve de travail bâclée.
+        let (_c, r) = visite(&hb, "Alice", &alice_key, room_b, sig, &[], hb.public, false);
+        assert_eq!(refus(&r).0, ErrorCode::BadProofOfWork);
+        // Le pseudo d'un compte de B, avec une autre clé.
+        let (_c, r) = visite(&hb, "Bob", &autre, room_b, sig, &[], hb.public, true);
+        assert_eq!(refus(&r).0, ErrorCode::PseudoTaken);
+        // Un pseudo qu'un autre relais connaît avec une autre clé : les relais se le demandent
+        // sans faire attendre le visiteur. Il entre, puis il sort (sa connexion est fermée),
+        // et il n'est plus reçu.
+        let vraie = alice_key.verifying_key().to_bytes();
+        hb.set_whois(Arc::new(move |p: &str| if p.eq_ignore_ascii_case("alice") { vec![vraie] } else { Vec::new() }));
+        let (mut faux, r) = visite(&hb, "Alice", &autre, room_b, sig, &[], hb.public, true);
+        assert!(matches!(r, Response::Joined { .. }), "{r:?}");
+        loop {
+            match faux.recv::<Response>() {
+                Ok(Response::Kicked { reason }) => {
+                    assert!(reason.contains("autre compte"), "{reason}");
+                    break;
+                }
+                Ok(_) => {}
+                Err(e) => panic!("sorti sans qu'on lui dise pourquoi : {e:#}"),
+            }
+        }
+        until("le faux visiteur n'est plus dans la partie", 30, &|| {
+            !hb.state.lock().unwrap().conns.values().any(|c| c.visitor && c.room.is_some())
+        });
+        let (_c, r) = visite(&hb, "Alice", &autre, room_b, sig, &[], hb.public, true);
+        assert_eq!(refus(&r).0, ErrorCode::PseudoTaken);
+        // Une partie qui n'attend pas, ou une autre carte.
+        let (_c, r) = visite(&hb, "Alice", &alice_key, 424_242, sig, &[], hb.public, true);
+        assert!(refus(&r).1.contains("n'attend plus"), "{r:?}");
+        let (_c, r) = visite(&hb, "Alice", &alice_key, room_b, [1; 32], &[], hb.public, true);
+        assert!(refus(&r).1.contains("n'attend plus"), "{r:?}");
+        // 5. Alice a signalé Bob ailleurs : elle n'est pas mise avec lui. B n'a reçu que des
+        // empreintes, pas de pseudo.
+        let (_c, r) = visite(&hb, "Alice", &alice_key, room_b, sig, &["Bob", "Zed"], hb.public, true);
+        assert!(refus(&r).1.contains("pas pour toi"), "{r:?}");
+        // Refusée, son jeu le dit à A et cherche de nouveau : A ne l'envoie plus chez B
+        // pendant un moment.
+        alice.send(Cmd::VisitFailed(hb.public));
+        cherche(&alice, sig);
+        assert!(ha.state.lock().unwrap().attente.refus.contains_key(&("alice".to_string(), hb.public)));
+        // …puis de nouveau (ici au bout de quelques secondes ; dix minutes au vrai).
+        match wait(&alice, |e| matches!(e, Event::SearchElsewhere { .. })) {
+            Event::SearchElsewhere { relay_key, .. } => assert_eq!(relay_key, hb.public),
+            _ => unreachable!(),
+        }
+        alice.send(Cmd::Leave);
+        wait(&alice, |e| matches!(e, Event::Left));
+        // 6. Sans Bob dans ses signalés, mais avec Carl : elle entre.
+        let (mut chez_b, r) = visite(&hb, "Alice", &alice_key, room_b, sig, &["Carl"], hb.public, true);
+        assert!(matches!(r, Response::Joined { room, .. } if room == room_b), "{r:?}");
+        {
+            let st = hb.state.lock().unwrap();
+            let c = st.conns.values().find(|c| c.visitor).unwrap();
+            assert_eq!(c.avoid_marks.as_ref().map(|m| m.1.len()), Some(1));
+            assert!(st.registry.lookup("Alice").is_none());
+        }
+        // Le même compte une seconde fois : refusé.
+        let (_c, r) = visite(&hb, "Alice", &alice_key, room_b, sig, &[], hb.public, true);
+        assert!(refus(&r).1.contains("déjà connecté"), "{r:?}");
+        // 7. Carl, compte de B, cherche sur cette carte : pas mis avec Alice (une partie à lui
+        // s'ouvre). Dan, que personne n'a signalé, entre dans la partie de Bob.
+        let (carl, _) = inscrit(&hb, "Carl");
+        assert_ne!(cherche(&carl, sig), room_b);
+        let (dan, _) = inscrit(&hb, "Dan");
+        dan.send(Cmd::Search {
+            map_sig: sig,
+            map: "Entrepôt".into(),
+            players: 10,
+        });
+        match wait(&dan, |e| matches!(e, Event::Joined { .. })) {
+            Event::Joined { room, .. } => assert_eq!(room, room_b),
+            _ => unreachable!(),
+        }
+        // Un visiteur ne peut demander que ce qui sert à jouer (dit par le relais lui-même).
+        chez_b.send(&Request::Avoids { list: vec!["dan".into()] }).unwrap();
+        loop {
+            match chez_b.recv::<Response>().unwrap() {
+                Response::Error { message, .. } => {
+                    assert!(message.contains("visiteur"));
+                    break;
+                }
+                Response::Avoids { .. } => panic!("un visiteur a donné sa liste en clair"),
+                _ => {}
+            }
+        }
+        drop((alice, bob, carl, dan, chez_b));
+        ha.stop();
+        hb.stop();
+        let _ = std::fs::remove_dir_all(&f.root);
+    }
+
+    /// (v446) Un lobby ne se déplace pas : c'est vers sa partie que les joueurs seuls des
+    /// autres relais sont envoyés, même s'ils attendaient avant lui.
+    #[test]
+    fn a_lobby_keeps_its_room_and_solo_players_come_to_it() {
+        let f = File::new("file-lobby");
+        let (ha, hb) = (f.relay("A", 0xA1), f.relay("B", 0xB2));
+        let sig = [11u8; 32];
+        // Bob, seul, attend le premier sur B.
+        let (bob, bob_key) = inscrit(&hb, "Bob");
+        let room_b = cherche(&bob, sig);
+        until("l'avis de B est au dépôt", 30, &|| f.avis(&hb, &sig).is_some());
+        std::thread::sleep(Duration::from_millis(1100));
+        // Ana et Ben, en lobby sur A, cherchent ensuite.
+        let (ana, _) = inscrit(&ha, "Ana");
+        let (ben, _) = inscrit(&ha, "Ben");
+        ana.send(Cmd::Party {
+            action: proto::PARTY_INVITE,
+            pseudo: "Ben".into(),
+        });
+        wait(&ben, |e| matches!(e, Event::PartyInvite(_)));
+        ben.send(Cmd::Party {
+            action: proto::PARTY_ACCEPT,
+            pseudo: "Ana".into(),
+        });
+        loop {
+            if let Event::Party { members, .. } = wait(&ana, |e| matches!(e, Event::Party { .. })) {
+                if members.len() == 2 {
+                    break;
+                }
+            }
+        }
+        let room_a = cherche(&ana, sig);
+        match wait(&ben, |e| matches!(e, Event::PartyGo { .. })) {
+            Event::PartyGo { room, .. } => {
+                ben.send(Cmd::Join(room));
+                wait(&ben, |e| matches!(e, Event::Joined { .. }));
+            }
+            _ => unreachable!(),
+        }
+        until("l'avis de A dit un lobby de deux", 30, &|| f.avis(&ha, &sig).is_some_and(|a| a.locked && a.waiting == 2));
+        // Bob est envoyé chez eux, bien qu'il ait attendu le premier ; eux ne bougent pas.
+        match wait(&bob, |e| matches!(e, Event::SearchElsewhere { .. })) {
+            Event::SearchElsewhere { relay_key, room, .. } => assert_eq!((relay_key, room), (ha.public, room_a)),
+            _ => unreachable!(),
+        }
+        bob.send(Cmd::Leave);
+        wait(&bob, |e| matches!(e, Event::Left));
+        let (_chez_a, r) = visite(&ha, "Bob", &bob_key, room_a, sig, &[], ha.public, true);
+        assert!(matches!(r, Response::Joined { room, .. } if room == room_a), "{r:?}");
+        assert_ne!(room_b, 0);
+        for c in [&ana, &ben] {
+            while let Some(e) = c.poll() {
+                assert!(!matches!(e, Event::SearchElsewhere { .. }), "un lobby a été déplacé");
+            }
+        }
+        assert!(ha.state.lock().unwrap().attente.envoyes.is_empty());
+        drop((ana, ben, bob));
+        ha.stop();
+        hb.stop();
+        let _ = std::fs::remove_dir_all(&f.root);
+    }
+
+    /// (v446) Sur le vrai réseau (à lancer à la main avec `--ignored --nocapture`) : la file
+    /// commune de bout en bout, chez les vrais gardiens du dépôt et par de vrais tunnels (nœuds
+    /// du jeu sans transport IP, serveurs relais d'iroh). Deux relais d'essai qui ne se
+    /// connaissent pas, hors de la liste des relais ; pseudos et carte au hasard. Le premier
+    /// joueur attend sur A ; le second cherche sur B : B lit l'avis de A chez les gardiens, lui
+    /// demande par un tunnel si sa partie attend toujours, envoie son joueur, qui entre chez A
+    /// en visiteur par un tunnel. Les temps sont dits. À la fin, les avis sont retirés (« plus
+    /// personne n'attend ») puis effacés chez les gardiens : ce sont des bénévoles.
+    #[test]
+    #[ignore]
+    fn real_network_two_players_on_two_pc_relays_meet_through_the_real_guardians_and_tunnels() {
+        use minelib_net::depot as d;
+        ONE_FPS_PER_MACHINE.store(false, std::sync::atomic::Ordering::Relaxed);
+        let t0 = Instant::now();
+        let say = |m: &str| println!("[{:6.1} s] {m}", t0.elapsed().as_secs_f32());
+        let n: u16 = rand::random();
+        let (alice_name, bob_name) = (format!("EssaiA{n:04x}"), format!("EssaiB{n:04x}"));
+        let sig: [u8; 32] = rand::random();
+        let root = std::env::temp_dir().join(format!("minelib-vraie-file-{}", rand::random::<u32>()));
+        let relay = |name: &str| -> (Handle, &'static minelib_p2p::Node) {
+            let h = start(Config {
+                dir: root.join(name),
+                bind: "127.0.0.1:0".into(),
+                pow_bits: 4,
+                name: format!("Relais d'essai {name}"),
+            })
+            .unwrap();
+            h.depot_outside_here(true);
+            h.common_queue_since(0);
+            let node: &'static minelib_p2p::Node =
+                Box::leak(Box::new(minelib_p2p::Node::start_game(rand::random()).expect("nœud du jeu")));
+            node.serve(h.addr);
+            h.set_own_node(node.id());
+            h.set_waiting(federated_waiting(node));
+            (h, node)
+        };
+        let ((ha, na), (hb, nb)) = (relay("A"), relay("B"));
+        say("deux relais d'essai, chacun servi par un nœud du jeu sans transport IP ; ils ne se connaissent pas");
+        let attend = |c: &Client, what: &str, pred: &dyn Fn(&Event) -> bool| -> Event {
+            let t = Instant::now();
+            loop {
+                if let Some(e) = c.poll() {
+                    if pred(&e) {
+                        return e;
+                    }
+                    if let Event::Error(m) = &e {
+                        panic!("{what} : erreur « {m} »");
+                    }
+                }
+                assert!(t.elapsed() < Duration::from_secs(180), "{what} : délai dépassé");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let jusqu_a = |what: &str, f: &dyn Fn() -> bool| {
+            let t = Instant::now();
+            while !f() {
+                assert!(t.elapsed() < Duration::from_secs(180), "{what} : délai dépassé");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        };
+        let gardiens_ou = |h: &Handle| -> usize {
+            let urls = h.state.lock().unwrap().depot.tous();
+            let now = unix_now();
+            depot::lire_chez_par(&urls, &[d::avis_adresse(&sig)])
+                .iter()
+                .filter(|(_, evs, _)| evs.iter().filter_map(|ev| d::avis_lu(&sig, ev, now)).any(|(a, _, _)| a.home == h.public))
+                .count()
+        };
+        // Le premier joueur attend sur A.
+        let (alice, _) = inscrit(&ha, &alice_name);
+        let t = Instant::now();
+        let room_a = cherche(&alice, sig);
+        jusqu_a("l'avis de A est posé", &|| ha.state.lock().unwrap().attente.poses.contains_key(&sig));
+        say(&format!(
+            "A : partie {room_a} en attente, avis posé {:.1} s après la recherche ; lu chez {} des 16 gardiens",
+            t.elapsed().as_secs_f32(),
+            gardiens_ou(&ha)
+        ));
+        std::thread::sleep(Duration::from_millis(1500));
+        // Le second cherche sur B.
+        let (bob, bob_key) = inscrit(&hb, &bob_name);
+        let t = Instant::now();
+        cherche(&bob, sig);
+        let (relay_key, relay_node, room) = match attend(&bob, "B envoie son joueur chez A", &|e| matches!(e, Event::SearchElsewhere { .. })) {
+            Event::SearchElsewhere {
+                relay_key,
+                relay_node,
+                room,
+                ..
+            } => (relay_key, relay_node, room),
+            _ => unreachable!(),
+        };
+        assert_eq!((relay_key, relay_node, room), (ha.public, na.id(), room_a));
+        say(&format!(
+            "B : avis de A lu chez les gardiens, A a confirmé par un tunnel, joueur envoyé {:.1} s après sa recherche",
+            t.elapsed().as_secs_f32()
+        ));
+        bob.send(Cmd::Leave);
+        attend(&bob, "Bob quitte sa partie", &|e| matches!(e, Event::Left));
+        // Il entre chez A en visiteur, par un tunnel.
+        let t = Instant::now();
+        let chez_a = Client::spawn_resolved(Box::new(move || Ok((nb.tunnel(relay_node)?.to_string(), Some(relay_key)))));
+        chez_a.send(Cmd::Visit {
+            pseudo: bob_name.clone(),
+            key: bob_key,
+            room,
+            map_sig: sig,
+            avoid: Vec::new(),
+        });
+        attend(&chez_a, "Bob entre chez A", &|e| matches!(e, Event::Joined { .. }));
+        match attend(&alice, "Alice le voit arriver", &|e| matches!(e, Event::PeerJoined { .. })) {
+            Event::PeerJoined { pseudo, .. } => assert_eq!(pseudo, bob_name),
+            _ => unreachable!(),
+        }
+        say(&format!(
+            "visiteur : entré dans la partie de A {:.1} s après l'envoi (tunnel, preuve par la clé du compte) ; A n'a pas de compte pour lui : {}",
+            t.elapsed().as_secs_f32(),
+            ha.state.lock().unwrap().registry.lookup(&bob_name).is_none()
+        ));
+        // Tout le monde s'en va : les avis sont retirés.
+        chez_a.send(Cmd::Leave);
+        attend(&chez_a, "Bob quitte la partie de A", &|e| matches!(e, Event::Left));
+        alice.send(Cmd::Leave);
+        attend(&alice, "Alice quitte sa partie", &|e| matches!(e, Event::Left));
+        let t = Instant::now();
+        jusqu_a("A et B n'ont plus d'avis posé", &|| {
+            ha.state.lock().unwrap().attente.poses.is_empty() && hb.state.lock().unwrap().attente.poses.is_empty()
+        });
+        say(&format!("avis retirés (« plus personne n'attend ») en {:.1} s", t.elapsed().as_secs_f32()));
+        // Et effacés chez les gardiens (demandes d'effacement signées par les mêmes clés).
+        let urls = ha.state.lock().unwrap().depot.tous();
+        let adresse = d::avis_adresse(&sig);
+        let mut faits = 0;
+        for h in [&ha, &hb] {
+            let seed = h.state.lock().unwrap().id.sign_seed;
+            let ev = minelib_net::nostr::deletion(&d::cle_nostr(d::ATTENTE, &seed), unix_now(), &[crypto::hex(&adresse)]);
+            let json = serde_json::to_string(&ev).unwrap();
+            faits += depot::poser_chez(&urls, &[(adresse, ev.id.clone(), json)]);
+        }
+        say(&format!("effacé : {faits} demandes d'effacement prises par les gardiens (2 avis)"));
+        drop((alice, bob, chez_a));
         ha.stop();
         hb.stop();
         let _ = std::fs::remove_dir_all(&root);
