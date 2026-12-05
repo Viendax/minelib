@@ -2247,19 +2247,9 @@ impl Rig {
                     if lit {
                         lamps += 1;
                         let front = body.transform_vector3(Vec3::Z).normalize_or_zero();
-                        let (intensity, range) = strobe_light(flash, power);
-                        self.show.lights.push(DynLight {
-                            id,
-                            kind: DynKind::Point,
-                            pos: (at + front * 0.25).to_array(),
-                            dir: front.to_array(),
-                            color: c,
-                            intensity,
-                            range,
-                            shadows: false,
-                            beam: 0.0,
-                            ..Default::default()
-                        });
+                        self.show
+                            .lights
+                            .push(strobe_lamp(id, at, front, c, flash, power));
                     }
                 }
             }
@@ -2340,6 +2330,36 @@ impl Opening {
 /// d'avant (5 et 14 blocs) ; 300 % : trois fois plus forte, jusqu'à 24 blocs ; 25 % : 7 blocs.
 fn strobe_light(flash: f32, power: f32) -> (f32, f32) {
     (STROBE_INTENSITY * flash, STROBE_RANGE * power.max(0.0).sqrt())
+}
+
+/// La lumière d'un éclat de stroboscope : une lumière ponctuelle sans rayons, un quart de bloc
+/// devant son tube `at`, de couleur `color` (linéaire). (v448) « Je ne vois pas mon ombre du
+/// stroboscope, je devrais » (Viendax, 5 décembre) : les joueurs lui font de l'ombre
+/// (`shadows`, comme à toute lumière à ombres : la sienne et celle des autres, selon les
+/// réglages des ombres des joueurs). Ses ombres de blocs gardent leur bord net (`sharp`) :
+/// rien d'autre ne change dans ce qu'il éclaire.
+fn strobe_lamp(
+    id: u64,
+    at: Vec3,
+    front: Vec3,
+    color: [f32; 3],
+    flash: f32,
+    power: f32,
+) -> DynLight {
+    let (intensity, range) = strobe_light(flash, power);
+    DynLight {
+        id,
+        kind: DynKind::Point,
+        pos: (at + front * 0.25).to_array(),
+        dir: front.to_array(),
+        color,
+        intensity,
+        range,
+        shadows: true,
+        sharp: true,
+        beam: 0.0,
+        ..Default::default()
+    }
 }
 
 /// (v387) La tache d'un rayon de laser de couleur `color` (linéaire) et de force `force`, de
@@ -4421,6 +4441,36 @@ mod tests {
         }
     }
 
+    /// (v448) « Je ne vois pas mon ombre du stroboscope, je devrais » : la lumière d'un éclat
+    /// prend l'ombre des joueurs (`shadows`), ses ombres de blocs restent à bord net (`sharp`),
+    /// et rien d'autre n'a changé : ponctuelle, sans rayons, un quart de bloc devant le tube,
+    /// de la force et de la portée de `strobe_light`.
+    #[test]
+    fn the_strobe_light_takes_the_players_shadows() {
+        let (at, front) = (Vec3::new(4.0, 12.0, -3.0), Vec3::new(0.0, -0.6, 0.8));
+        let l = strobe_lamp(9, at, front, [1.0, 0.5, 0.25], 1.0, 1.0);
+        assert!(
+            l.shadows && l.sharp,
+            "ombre des joueurs, bord net des blocs"
+        );
+        assert!(!l.no_map && !l.wait_for_map && !l.entities_only && !l.blocks_only);
+        assert_eq!((l.id, l.kind, l.beam), (9, DynKind::Point, 0.0));
+        assert_eq!(l.pos, (at + front * 0.25).to_array());
+        assert_eq!((l.color, l.owner), ([1.0, 0.5, 0.25], 0));
+        assert_eq!((l.intensity, l.range), strobe_light(1.0, 1.0));
+        assert_eq!((l.intensity, l.range), (STROBE_INTENSITY, STROBE_RANGE));
+        // La branche du stroboscope ne fait pas d'autre lumière que celle-là.
+        let src = include_str!("machines.rs");
+        let strobe = &src[src
+            .find(concat!(
+                "MachineKind::Strobe",
+                " => {\n                    let body"
+            ))
+            .unwrap()..];
+        let strobe = &strobe[..strobe.find("self.found = found;").unwrap()];
+        assert!(strobe.contains("strobe_lamp(") && !strobe.contains("DynLight {"));
+    }
+
     /// Le stroboscope : des éclats brefs (allumé un instant, éteint le reste du temps) ; « au
     /// rythme », un éclat par temps fort de la musique ; « fixe », toujours allumé. Jamais
     /// plus d'une dizaine d'éclats par seconde.
@@ -4466,7 +4516,9 @@ mod tests {
         let cam = Vec3::new(4.5, 12.0, 0.0);
         rig.update(&w, cam, 1.0 / 60.0, 10.01, &none, &day, true);
         assert_eq!((rig.show.lights.len(), rig.show.beams.len()), (1, 1));
-        assert!(rig.show.lights[0].kind == DynKind::Point && !rig.show.lights[0].shadows);
+        // (v448) Cette lumière prend l'ombre des joueurs ; ses ombres de blocs restent nettes.
+        let l = rig.show.lights[0];
+        assert!(l.kind == DynKind::Point && l.shadows && l.sharp);
         rig.update(&w, cam, 1.0 / 60.0, 10.25, &none, &day, true);
         assert!(rig.show.lights.is_empty() && rig.show.beams.is_empty() && !rig.show.model.is_empty());
     }

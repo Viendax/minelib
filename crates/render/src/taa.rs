@@ -133,6 +133,10 @@ pub struct Taa {
     /// (v254) Et sa caméra : les shaders la reçoivent comptée depuis celle d'aujourd'hui.
     pub prev_eye: Option<glam::Vec3>,
     pub reset: bool,
+    /// (v448) Anticrénelage allégé demandé (voir `fs_resolve` et `set_light`), et sa variante
+    /// du pipeline, compilée à la première demande.
+    light: bool,
+    resolve_light: Option<wgpu::RenderPipeline>,
 }
 
 /// (v384) La caméra, depuis l'image d'avant (vue-projection `prev`, œil `prev_eye`), n'a-t-elle
@@ -201,6 +205,14 @@ fn tex_entry(binding: u32, sample_type: wgpu::TextureSampleType) -> wgpu::BindGr
         },
         count: None,
     }
+}
+
+/// (v448) La ligne de taa.wgsl qui choisit l'anticrénelage complet, et le shader de la
+/// variante allégée (la même source, cette ligne changée).
+const LIGHT_OFF: &str = "\nconst LIGHT: bool = false;\n";
+
+pub(crate) fn light_source() -> String {
+    include_str!("shaders/taa.wgsl").replacen(LIGHT_OFF, "\nconst LIGHT: bool = true;\n", 1)
 }
 
 fn fullscreen(
@@ -620,6 +632,33 @@ impl Taa {
             prev_view_proj: None,
             prev_eye: None,
             reset: true,
+            light: false,
+            resolve_light: None,
+        }
+    }
+
+    /// (v448) Anticrénelage allégé ou complet (`Renderer::set_aa_economy`). La variante allégée
+    /// est le même shader avec `LIGHT` à `true`, compilée la première fois qu'elle est
+    /// demandée : une carte dédiée ne la compile jamais et garde le code d'avant.
+    pub fn set_light(&mut self, device: &wgpu::Device, on: bool) {
+        self.light = on;
+        if on && self.resolve_light.is_none() {
+            let module = crate::shader_module(
+                device,
+                wgpu::ShaderModuleDescriptor {
+                    label: Some("shaders/taa.wgsl (allégé)"),
+                    source: wgpu::ShaderSource::Wgsl(light_source().into()),
+                },
+            );
+            self.resolve_light = Some(fullscreen(
+                device,
+                "TAA allégé",
+                &module,
+                "fs_resolve",
+                &self.resolve_layout,
+                COLOR_FORMAT,
+                false,
+            ));
         }
     }
 
@@ -846,7 +885,9 @@ impl Taa {
             timestamp_writes: timestamps,
             occlusion_query_set: None,
         });
-        pass.set_pipeline(&self.resolve);
+        // (v448) La variante allégée si elle est demandée (`set_light`).
+        let light = self.resolve_light.as_ref().filter(|_| self.light);
+        pass.set_pipeline(light.unwrap_or(&self.resolve));
         pass.set_bind_group(0, &t.resolve_groups[write], &[]);
         pass.draw(0..3, 0..1);
         drop(pass);
@@ -936,6 +977,26 @@ mod tests {
         assert!(shader.contains(&format!("uv * vec2<f32>({w}.0, {h}.0)")));
         assert!(shader.contains(&format!("vec2<i32>({}, {})", w - 1, h - 1)));
         assert!(shader.contains(&format!("let k = t.y * {w} + t.x;")));
+    }
+
+    /// (v448) La variante allégée est la même source, la ligne `LIGHT` changée : la ligne y est,
+    /// une seule fois, et le reste est identique.
+    #[test]
+    fn the_light_taa_is_the_same_shader_with_one_line_changed() {
+        let full = include_str!("shaders/taa.wgsl");
+        assert_eq!(full.matches(LIGHT_OFF).count(), 1);
+        let light = light_source();
+        assert!(light.contains("\nconst LIGHT: bool = true;\n"));
+        assert!(!light.contains(LIGHT_OFF));
+        assert_eq!(
+            light.replace("const LIGHT: bool = true;", "const LIGHT: bool = false;"),
+            full
+        );
+        let body = full.split("fn fs_resolve").nth(1).expect("fs_resolve");
+        let body = body.split("\n}\n").next().unwrap_or(body);
+        assert_eq!(body.matches("if !LIGHT {").count(), 8);
+        assert_eq!(body.matches("if LIGHT {").count(), 2);
+        assert_eq!(body.matches("select(9.0, 5.0, LIGHT)").count(), 1);
     }
 
     /// (v430) Le voisinage 3 × 3 de l'anticrénelage, sans boucle ni tableau lu à un indice

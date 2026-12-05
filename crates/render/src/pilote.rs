@@ -59,10 +59,13 @@ fn tell(id: u32, raw: u32) -> String {
     }
 }
 
-/// D'où vient la valeur lue (`NVDRS_SETTING_LOCATION`).
-fn from(location: u32) -> &'static str {
+/// D'où vient la valeur lue (`NVDRS_SETTING_LOCATION`). (v448) 0 : le profil lu lui-même, qui
+/// est celui du programme (`own`) ou, sans profil pour lui, les réglages généraux (le journal
+/// du 5 décembre disait « profil du programme » pour des réglages généraux).
+fn from(location: u32, own: bool) -> &'static str {
     match location {
-        0 => "profil du programme",
+        0 if own => "profil du programme",
+        0 => "réglages généraux",
         1 => "profil général",
         2 => "réglages généraux",
         _ => "valeur d'usine",
@@ -91,7 +94,7 @@ const SETTINGS: [(u32, &str); 7] = [
 ];
 
 /// La ligne du journal : le profil lu, puis chaque réglage qui a répondu (valeur, origine).
-fn line(profile: &str, read: &[(u32, u32, u32)]) -> String {
+fn line(profile: &str, own: bool, read: &[(u32, u32, u32)]) -> String {
     let mut out = format!("pilote NVIDIA (réglages lus dans « {profile} ») :");
     if read.is_empty() {
         out.push_str(" aucun réglage lisible");
@@ -103,7 +106,7 @@ fn line(profile: &str, read: &[(u32, u32, u32)]) -> String {
         out.push_str(&format!(
             "{name} : {} ({})",
             tell(*id, *raw),
-            from(*location)
+            from(*location, own)
         ));
     }
     out
@@ -304,7 +307,7 @@ mod win {
                 found.push((id, raw, s.location));
             }
         }
-        line(&name, &found)
+        line(&name, own, &found)
     }
 }
 
@@ -317,7 +320,8 @@ mod tests {
     #[test]
     fn the_log_line_tells_what_holds_the_frames() {
         let l = line(
-            "Base Profile, les réglages généraux",
+            "minelib.exe, le profil de ce programme",
+            true,
             &[
                 (VSYNC, 0x4781_4940, 2),
                 (FRAME_LIMIT, 144, 0),
@@ -328,7 +332,7 @@ mod tests {
         );
         assert!(
             l.starts_with(
-                "pilote NVIDIA (réglages lus dans « Base Profile, les réglages généraux ») : "
+                "pilote NVIDIA (réglages lus dans « minelib.exe, le profil de ce programme ») : "
             ),
             "{l}"
         );
@@ -347,15 +351,27 @@ mod tests {
         );
         assert!(l.contains("latence faible : ultra"), "{l}");
         // Rien de forcé : dit aussi, pour l'écarter.
-        let l = line("X", &[(VSYNC, 0x6092_5292, 3), (FRAME_LIMIT, 0, 3)]);
+        let l = line("X", true, &[(VSYNC, 0x6092_5292, 3), (FRAME_LIMIT, 0, 3)]);
         assert!(
             l.contains("synchronisation verticale : au choix du jeu")
                 && l.contains("limite d'images du pilote : aucune"),
             "{l}"
         );
         // Une valeur inconnue : telle quelle.
-        assert!(line("X", &[(VSYNC, 0x1234, 0)]).contains("0x1234"));
-        assert!(line("X", &[]).contains("aucun réglage lisible"));
+        assert!(line("X", true, &[(VSYNC, 0x1234, 0)]).contains("0x1234"));
+        assert!(line("X", true, &[]).contains("aucun réglage lisible"));
+        // (v448) Sans profil pour le programme, ce qui est lu vient des réglages généraux : dit
+        // ainsi (le journal du 5 décembre disait « profil du programme »).
+        let general = line(
+            "Base Profile, les réglages généraux",
+            false,
+            &[(FRAME_LIMIT, 144, 0)],
+        );
+        assert!(
+            general
+                .contains("limite d'images du pilote : 144 IMAGES PAR SECONDE (réglages généraux)"),
+            "{general}"
+        );
         // Hors de Windows (ou sans pilote NVIDIA) : rien.
         #[cfg(not(windows))]
         assert!(report().is_none());

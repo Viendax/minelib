@@ -77,6 +77,13 @@ pub fn init() -> Result<Paths> {
 
 // ---------------------------------------------------------------- options
 
+/// (v448) Échelle de rendu de départ sur la partie graphique intégrée (`Options::render_scale_igpu`) :
+/// la moitié. Journal du portable de Viendax sur son Intel UHD (5 décembre, 1 600 × 900, 100 %) :
+/// 36 images par seconde sur scène avec 49 lumières (rayons 6,0 ms, lumières 5,5, anticrénelage
+/// 4,3, scène 3,4), 110 sans lumière. À 50 %, tout ce qui se calcule à la taille du monde coûte
+/// quatre fois moins.
+pub const IGPU_SCALE: f32 = 0.5;
+
 /// Options persistées (`clé=valeur` par ligne).
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -113,6 +120,13 @@ pub struct Options {
     /// G-SYNC et FreeSync, mais l'image peut se couper en deux). Oui par défaut.
     /// `sans_dechirure=true` ou `false`.
     pub tear_free: bool,
+    /// (v448) Échelle de rendu quand le jeu dessine sur la partie graphique intégrée au
+    /// processeur (0,5 … 1), à part de `render_scale` : passer d'une carte à l'autre ne porte
+    /// plus les 100 % de la carte dédiée sur l'intégrée (PC fixe de Viendax, 30 novembre : HD 630
+    /// à 100 %, 35 images par seconde). 0,5 par défaut (« carte intégrée : échelle de rendu,
+    /// anticrénelage allégé », « objectif 60 FPS minimum », Viendax, 5 décembre).
+    /// `echelle_integree=0.5`.
+    pub render_scale_igpu: f32,
     /// (v228) Dessiner avec la partie graphique intégrée au processeur plutôt qu'avec la carte
     /// la plus puissante (moins de chaleur et de batterie ; utile aussi quand l'écran est
     /// branché dessus). Non par défaut ; compte au prochain lancement.
@@ -245,6 +259,7 @@ impl Default for Options {
             point_torches: false,
             light_rays: true,
             tear_free: true,
+            render_scale_igpu: IGPU_SCALE,
             igpu: false,
             invisible: false,
             render_scale: 1.0,
@@ -307,6 +322,12 @@ impl Options {
             }
             if let Some(v) = kv.get("sans_dechirure") {
                 o.tear_free = v != "false";
+            }
+            if let Some(v) = kv
+                .get("echelle_integree")
+                .and_then(|v| v.parse::<f32>().ok())
+            {
+                o.render_scale_igpu = v.clamp(0.5, 1.0);
             }
             if let Some(v) = kv.get("carte_integree") {
                 o.igpu = v == "true";
@@ -460,7 +481,7 @@ impl Options {
         fs::write(
             path,
             format!(
-                "resource_pack={}\nrender_distance={}\nreflex={}\nsensitivity={}\nreflets_raytracing={}\nrender_scale={}\ncpu_sharing={}\nfullscreen={}\nvolume={}\naudio_out={}\naudio_in={}\nvolume_mic={}\nvolume_tele={}\nvolume_voice={}\nfps_max={}\nrelay={}\nrelay_key={}\npseudo={}\ngarant={}\nsensitivity_fps={}\nfps_color={}\nlanguage={}\nmute_screens_menu={}\ntorches_ponctuelles={}\ncarte_integree={}\ninvisible={}\nvolume_meteo={}\nhote_direct={}\ninvitation={}\njournal_reseau={}\nrecevoir_journaux={}\npasseur={}\nequipe_fps={}\nplace_mondes_mo={}\npartage_cartes_mo={}\npartage_cartes_ko={}\ncouper_arriere_plan={}\npalier={}\ndepot_dehors={}\nreseau_local={}\nrayons_lumiere={}\nsans_dechirure={}\ncasque_bt_prioritaire={}\n",
+                "resource_pack={}\nrender_distance={}\nreflex={}\nsensitivity={}\nreflets_raytracing={}\nrender_scale={}\ncpu_sharing={}\nfullscreen={}\nvolume={}\naudio_out={}\naudio_in={}\nvolume_mic={}\nvolume_tele={}\nvolume_voice={}\nfps_max={}\nrelay={}\nrelay_key={}\npseudo={}\ngarant={}\nsensitivity_fps={}\nfps_color={}\nlanguage={}\nmute_screens_menu={}\ntorches_ponctuelles={}\ncarte_integree={}\ninvisible={}\nvolume_meteo={}\nhote_direct={}\ninvitation={}\njournal_reseau={}\nrecevoir_journaux={}\npasseur={}\nequipe_fps={}\nplace_mondes_mo={}\npartage_cartes_mo={}\npartage_cartes_ko={}\ncouper_arriere_plan={}\npalier={}\ndepot_dehors={}\nreseau_local={}\nrayons_lumiere={}\nsans_dechirure={}\ncasque_bt_prioritaire={}\nechelle_integree={}\n",
                 self.resource_pack, self.render_distance, self.low_latency, self.sensitivity, self.raytracing, self.render_scale, if self.cpu_uniform { "uniform" } else { "reserved" }, self.fullscreen,
                 self.volume,
                 self.audio_out.replace('\n', " "),
@@ -509,6 +530,7 @@ impl Options {
                 self.light_rays,
                 self.tear_free,
                 self.bt_first,
+                self.render_scale_igpu,
             ),
         )?;
         Ok(())
@@ -1386,6 +1408,9 @@ mod tests {
         // (v443) Image sans déchirure : oui par défaut, gardé ensuite.
         assert!(o.tear_free);
         o.tear_free = false;
+        // (v448) Échelle de rendu de la partie graphique intégrée : 50 % par défaut, gardée.
+        assert_eq!(o.render_scale_igpu, IGPU_SCALE);
+        o.render_scale_igpu = 0.75;
         // (v234) Volume de la météo : 100 % par défaut, gardé ensuite.
         assert_eq!(o.volume_weather, 1.0);
         o.resource_pack = "Autre".into();
@@ -1399,6 +1424,7 @@ mod tests {
         assert!(back.point_torches && back.igpu && back.invisible);
         assert!(!back.light_rays);
         assert!(!back.tear_free);
+        assert_eq!(back.render_scale_igpu, 0.75);
         assert_eq!(back.volume_weather, 0.35);
         let _ = fs::remove_dir_all(dir);
     }

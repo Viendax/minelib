@@ -881,6 +881,11 @@ struct ChunkGpu {
     bytes: u64,
     min: Vec3,
     max: Vec3,
+    /// (v448) La boîte de ses seules faces translucides (coins bas et haut ; sans elles, celle
+    /// du chunk) : la passe des lumières sur l'eau n'a lieu que si une lumière porte jusque-là
+    /// (`DynGpu::reaches_any`). Celle du chunk entier monte du fond au sommet : une lumière
+    /// posée au-dessus d'un lac lointain l'aurait toujours touchée.
+    water: (Vec3, Vec3),
     /// (v190) Miroirs du chunk (voir `MirrorRect`, `planar`).
     mirrors: Vec<minelib_world::mesh::MirrorRect>,
     /// (v223) Ses faces de métal (miroirs de près : voir `planar::METAL_RANGE`).
@@ -1054,6 +1059,12 @@ pub struct Renderer {
     /// image, pour n'en dessiner que quelques-uns.
     reflect_draws: Vec<(usize, u32, u32, i32)>,
     translucent_draws: Vec<(usize, u32, u32, i32)>,
+    /// (v448) Les boîtes des chunks de `translucent_draws` (coins bas et haut) : la passe des
+    /// lumières sur l'eau n'a lieu que si une lumière porte jusqu'à l'une d'elles.
+    translucent_boxes: Vec<(Vec3, Vec3)>,
+    /// (v448) Anticrénelage allégé demandé (`set_aa_economy`), gardé si l'anticrénelage est
+    /// refait.
+    aa_economy: bool,
     /// Triangles des deux listes ci-dessus (pour le bilan).
     extra_triangles: usize,
     overlay: overlay::OverlayRenderer,
@@ -2017,6 +2028,8 @@ impl Renderer {
             draw_list: Vec::new(),
             reflect_draws: Vec::new(),
             translucent_draws: Vec::new(),
+            translucent_boxes: Vec::new(),
+            aa_economy: false,
             extra_triangles: 0,
             adapter_name,
             device_type: info.device_type,
@@ -2197,6 +2210,7 @@ impl Renderer {
             max = max.max(p);
         }
         let bytes = slot.vlen * std::mem::size_of::<Vertex>() as u64 + slot.ilen * 4;
+        let water = faces_box(&mesh.vertices, &mesh.translucent).unwrap_or((min, max));
         self.scene_changed_in(min, max);
         self.mesh_version += 1;
         self.meshes.insert(
@@ -2210,6 +2224,7 @@ impl Renderer {
                 bytes,
                 min,
                 max,
+                water,
                 mirrors: mesh.mirrors.clone(),
                 metals: mesh.metals.clone(),
             },
@@ -2898,6 +2913,8 @@ impl Renderer {
             };
             static STATS_FAILED: std::sync::atomic::AtomicU32 =
                 std::sync::atomic::AtomicU32::new(0);
+            static STATS_FROZEN: std::sync::atomic::AtomicU32 =
+                std::sync::atomic::AtomicU32::new(0);
             match stats {
                 Ok(sent) => {
                     STATS_FAILED.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -2906,25 +2923,33 @@ impl Renderer {
                         let d = |a: u32, b: u32| u64::from(a.wrapping_sub(b));
                         let (sent_d, shown_d, refresh_d) =
                             (d(now.0, before.0), d(now.1, before.1), d(now.2, before.2));
-                        // (Une pause, un changement d'écran : des écarts sans rapport.)
-                        if sent_d <= 4 * PRESENT_SAMPLE
-                            && shown_d <= 4 * PRESENT_SAMPLE
-                            && refresh_d < 10_000
-                        {
+                        // (v448) Windows n'avance pas toujours ces compteurs (journal du 5
+                        // décembre, portable, fenêtre : figés au bout d'une minute, « 0 image
+                        // arrivée, 34 en file » au bilan, faux) : sans un rafraîchissement de
+                        // plus depuis le relevé d'avant, rien n'est dit, ni la file.
+                        if present_stats_fresh(sent_d, shown_d, refresh_d) {
+                            STATS_FROZEN.store(0, std::sync::atomic::Ordering::Relaxed);
                             perf::count("présentation : images envoyées à l'écran", sent_d);
                             perf::count("présentation : images arrivées à l'écran", shown_d);
                             perf::count(
                                 "présentation : rafraîchissements de l'écran pendant ce temps",
                                 refresh_d,
                             );
+                            let queued = sent.wrapping_sub(fs.PresentCount);
+                            if queued < 64 {
+                                perf::gauge(
+                                    "présentation : images en file devant l'écran",
+                                    queued as f32,
+                                );
+                            }
+                        } else if refresh_d == 0
+                            && STATS_FROZEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 64
+                        {
+                            log::info!(
+                                "présentation : Windows n'avance plus les compteurs de l'écran \
+                                 (rien au bilan tant qu'ils sont figés)"
+                            );
                         }
-                    }
-                    let queued = sent.wrapping_sub(fs.PresentCount);
-                    if queued < 64 {
-                        perf::gauge(
-                            "présentation : images en file devant l'écran",
-                            queued as f32,
-                        );
                     }
                 }
                 Err(e) => {
@@ -3174,6 +3199,24 @@ impl Renderer {
                 self.config.format,
             )
         });
+        if let Some(t) = &mut self.taa {
+            t.set_light(&self.device, self.aa_economy);
+        }
+    }
+
+    /// (v448) Anticrénelage allégé : le même calcul avec moitié moins de lectures par pixel
+    /// (`fs_resolve`), pour la partie graphique intégrée (`gpu_plan` du jeu). « Carte intégrée :
+    /// échelle de rendu, anticrénelage allégé » (Viendax, 5 décembre). Rien ne change sinon.
+    pub fn set_aa_economy(&mut self, on: bool) {
+        self.aa_economy = on;
+        if let Some(t) = &mut self.taa {
+            t.set_light(&self.device, on);
+        }
+    }
+
+    /// Voir `set_aa_economy`.
+    pub fn aa_economy(&self) -> bool {
+        self.aa_economy
     }
 
     /// Image sans monde : seulement l'interface (menus).
@@ -3301,6 +3344,7 @@ impl Renderer {
         // (v197) Les chunks qui reflètent et les translucides, repérés une fois ici.
         self.reflect_draws.clear();
         self.translucent_draws.clear();
+        self.translucent_boxes.clear();
         self.extra_triangles = 0;
         for (_, key) in &self.draw_list {
             let c = &self.meshes[key];
@@ -3317,6 +3361,12 @@ impl Renderer {
                     c.translucent,
                     c.slot.vstart as i32,
                 ));
+                // (v448) Seulement si ses faces translucides peuvent être à l'écran : hors de
+                // la vue, les lumières n'ont rien à y éclairer (`Renderer::render`, passe des
+                // lumières sur l'eau).
+                if water_in_view(&planes, eye, c.water) {
+                    self.translucent_boxes.push(c.water);
+                }
             }
         }
 
@@ -4725,8 +4775,11 @@ impl Renderer {
             self.smokes.draw(&mut pass, self.world_group(), true);
             drop(pass);
             // 4. (v199) Lumières de l'éditeur sur l'eau, le verre et la glace : la face que
-            // chaque pixel a gardée, éclairée une seule fois.
-            if lights_on {
+            // chaque pixel a gardée, éclairée une seule fois. (v448) Seulement si une lumière
+            // porte jusqu'à un chunk qui a des faces translucides : sinon aucune face n'en
+            // reçoit rien (mêmes pixels), et la passe coûtait quand même (0,14 ms sur 3,07 au
+            // journal de Viendax du 5 décembre, sa lumière vue de près, sans eau ni verre).
+            if lights_on && self.dyn_gpu.reaches_any(&self.translucent_boxes) {
                 if let Some(l) = self
                     .lit
                     .as_ref()
@@ -5403,6 +5456,39 @@ fn present_note(mode: wgpu::PresentMode) -> &'static str {
     }
 }
 
+/// (v448) La boîte (coins bas et haut) des sommets que ces indices désignent ; `None` sans
+/// indice.
+fn faces_box(vertices: &[Vertex], indices: &[u32]) -> Option<(Vec3, Vec3)> {
+    let mut found = None;
+    for &i in indices {
+        let Some(v) = vertices.get(i as usize) else {
+            continue;
+        };
+        let p = Vec3::from(v.pos);
+        let (lo, hi) = found.unwrap_or((p, p));
+        found = Some((lo.min(p), hi.max(p)));
+    }
+    found
+}
+
+/// (v448) Les faces translucides de cette boîte peuvent-elles être à l'écran ? Avec une marge :
+/// un demi-bloc, plus 0,004 de la distance de son coin le plus loin (plus d'un pixel du monde à
+/// toute taille d'image, pour le décalage sous-pixel de l'anticrénelage). Les quatre plans des
+/// bords de l'écran, comme pour les chunks : une boîte derrière la caméra est dehors aussi.
+fn water_in_view(planes: &[Vec4; 4], eye: Vec3, water: (Vec3, Vec3)) -> bool {
+    let far = (water.0 - eye).abs().max((water.1 - eye).abs()).length();
+    let margin = Vec3::splat(0.5 + 0.004 * far);
+    aabb_visible(planes, water.0 - margin, water.1 + margin)
+}
+
+/// (v448) Les compteurs de l'écran ont-ils avancé depuis le relevé d'avant, d'écarts qui se
+/// tiennent ? `refresh` nul : Windows ne les avance plus (fenêtre composée, écran changé) ;
+/// des écarts énormes : une pause.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn present_stats_fresh(sent: u64, shown: u64, refresh: u64) -> bool {
+    refresh > 0 && refresh < 10_000 && sent <= 4 * PRESENT_SAMPLE && shown <= 4 * PRESENT_SAMPLE
+}
+
 /// (v430) Une image présentée sur 16 : sa sorte de présentation (`Renderer::note_present_mode`).
 #[cfg_attr(not(windows), allow(dead_code))]
 const PRESENT_SAMPLE: u64 = 16;
@@ -5553,6 +5639,68 @@ fn aabb_visible(planes: &[Vec4; 4], min: Vec3, max: Vec3) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (v448) Des faces translucides hors de la vue (à côté, derrière) ne comptent pas pour
+    /// la passe des lumières sur l'eau ; devant, ou au bord de l'écran à la marge près, si.
+    #[test]
+    fn translucent_faces_out_of_view_do_not_count() {
+        let eye = Vec3::new(0.0, 10.0, 0.0);
+        let proj = Mat4::perspective_rh(1.2, 16.0 / 9.0, 0.1, 1000.0);
+        // La caméra regarde vers -Z.
+        let view = Mat4::look_at_rh(eye, eye + Vec3::NEG_Z, Vec3::Y);
+        let planes = frustum_planes(proj * view);
+        let cube = |c: Vec3| (c - Vec3::splat(0.5), c + Vec3::splat(0.5));
+        // Devant.
+        assert!(water_in_view(
+            &planes,
+            eye,
+            cube(Vec3::new(0.0, 10.0, -20.0))
+        ));
+        // Derrière, et loin sur le côté.
+        assert!(!water_in_view(
+            &planes,
+            eye,
+            cube(Vec3::new(0.0, 10.0, 20.0))
+        ));
+        assert!(!water_in_view(
+            &planes,
+            eye,
+            cube(Vec3::new(200.0, 10.0, -20.0))
+        ));
+        assert!(!water_in_view(
+            &planes,
+            eye,
+            cube(Vec3::new(0.0, 200.0, -20.0))
+        ));
+        // Juste hors du bord gauche de l'écran (à 20 blocs, le bord est à x = -24,3 ; la face
+        // la plus proche à -25,0) : gardée par la marge. Trois blocs plus loin : dehors.
+        assert!(!aabb_visible(
+            &planes,
+            cube(Vec3::new(-25.5, 10.0, -20.0)).0,
+            cube(Vec3::new(-25.5, 10.0, -20.0)).1
+        ));
+        assert!(water_in_view(
+            &planes,
+            eye,
+            cube(Vec3::new(-25.5, 10.0, -20.0))
+        ));
+        assert!(!water_in_view(
+            &planes,
+            eye,
+            cube(Vec3::new(-28.5, 10.0, -20.0))
+        ));
+    }
+
+    /// (v448) Les compteurs de l'écran ne sont dits que s'ils ont avancé : figés (aucun
+    /// rafraîchissement de plus), ou d'écarts sans rapport (une pause), rien.
+    #[test]
+    fn frozen_screen_counters_are_not_reported() {
+        assert!(present_stats_fresh(16, 16, 7));
+        assert!(present_stats_fresh(16, 0, 1));
+        assert!(!present_stats_fresh(16, 0, 0));
+        assert!(!present_stats_fresh(16, 16, 20_000));
+        assert!(!present_stats_fresh(5_000, 16, 7));
+    }
 
     /// (v443) « Image sans déchirure » (oui par défaut) : l'image montrée entière, sans jamais
     /// plafonner tant que la fenêtre propose un mode sans attente ; coupé : montrée tout de
@@ -5999,7 +6147,7 @@ mod tests {
         use wgpu::naga;
         // Nom, source, constantes fixées.
         type Variant = (&'static str, String, &'static [(&'static str, f64)]);
-        let cases: [Variant; 16] = [
+        let cases: [Variant; 17] = [
             (
                 "éclairage différé",
                 lights::with_dynlights_glass(include_str!("shaders/dyn_deferred.wgsl")),
@@ -6077,6 +6225,8 @@ mod tests {
                 include_str!("shaders/taa.wgsl").to_string(),
                 &[],
             ),
+            // (v448) Et sa variante allégée (partie graphique intégrée).
+            ("anticrénelage allégé", taa::light_source(), &[]),
         ];
         for (name, src, constants) in cases {
             let module = naga::front::wgsl::parse_str(&src)

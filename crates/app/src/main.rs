@@ -6793,7 +6793,9 @@ impl Game {
                 self.options.low_latency = on;
             }
             self.options.raytracing = renderer.raytracing();
-            self.options.render_scale = renderer.render_scale();
+            // (v448) Dans le réglage de la carte qui dessine (la partie intégrée a le sien).
+            *gpu_plan::scale_option(&mut self.options, renderer.device_type) =
+                renderer.render_scale();
             if let Err(e) = self.options.save(&self.paths.options) {
                 log::error!("options : {e:#}");
             }

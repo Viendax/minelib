@@ -183,11 +183,25 @@ fn clip_box(c: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>, center: vec3<f32>) -> ve
     return c;
 }
 
+// (v448) Anticrénelage allégé (voir `fs_resolve`) : `true` dans la variante compilée pour la
+// partie graphique intégrée (taa.rs, `Taa::set_light`, qui remplace cette ligne). Une constante
+// et non un réglage lu à chaque pixel : sur une carte dédiée, le code compilé reste celui
+// d'avant, sans un seul branchement de plus.
+const LIGHT: bool = false;
+
 @fragment
 fn fs_resolve(i: FsOut) -> @location(0) vec4<f32> {
     // Pixels du monde (plus petit que l'écran si l'échelle de rendu est réduite).
     let size = vec2<i32>(params.internal.xy);
     let upscale = params.internal.z < 0.999;
+    // (v448) Anticrénelage allégé (partie graphique intégrée, `Renderer::set_aa_economy`) : le
+    // même calcul avec moitié moins de lectures par pixel (27 → 12) : les voisins en croix (5
+    // au lieu de 9), le mouvement du pixel et de son voisin le plus proche sans les quatre
+    // moyennes autour, l'image d'avant en une lecture (au lieu de cinq), la profondeur d'avant
+    // en une lecture groupée (au lieu de deux). « Carte intégrée : échelle de rendu,
+    // anticrénelage allégé » (Viendax, 5 décembre) : sur sa HD 630 à 1 920 × 1 080, cette passe
+    // prenait 12 ms par image, plus que la scène. Un peu plus de flou quand la vue bouge, des
+    // bords un peu moins bien suivis ; rien ne change sur une carte dédiée (`LIGHT`).
     let p = select(vec2<i32>(i.clip.xy), clamp(vec2<i32>(i.uv * params.internal.xy), vec2<i32>(0), size - 1), upscale);
     // Voisinage 3×3 : moyenne et écart type (en YCoCg), et le voisin le plus proche de la
     // caméra (Z inversé : profondeur la plus grande) dont on prend le mouvement — les bords
@@ -201,9 +215,23 @@ fn fs_resolve(i: FsOut) -> @location(0) vec4<f32> {
     let corner = vec2<f32>(p);
     // Ordre de `textureGather` : (x0, y1), (x1, y1), (x1, y0), (x0, y0).
     let g00 = textureGather(cur_depth, lin_sampler, corner / isize);
-    let g10 = textureGather(cur_depth, lin_sampler, (corner + vec2<f32>(1.0, 0.0)) / isize);
-    let g01 = textureGather(cur_depth, lin_sampler, (corner + vec2<f32>(0.0, 1.0)) / isize);
     let g11 = textureGather(cur_depth, lin_sampler, (corner + vec2<f32>(1.0, 1.0)) / isize);
+    // (v448) Allégé : ces deux lectures suffisent aux cinq pixels de la croix (haut, gauche et
+    // milieu dans la première ; droite et bas dans la seconde). Complet : les deux autres, et
+    // les mêmes neuf valeurs qu'avant (le pixel de droite et celui du bas sont les mêmes pixels
+    // dans l'une ou l'autre lecture).
+    var d2 = g00.y;
+    var d5 = g11.z;
+    var d6 = g00.y;
+    var d7 = g11.x;
+    if !LIGHT {
+        let g10 = textureGather(cur_depth, lin_sampler, (corner + vec2<f32>(1.0, 0.0)) / isize);
+        let g01 = textureGather(cur_depth, lin_sampler, (corner + vec2<f32>(0.0, 1.0)) / isize);
+        d2 = g10.z;
+        d5 = g10.y;
+        d6 = g01.x;
+        d7 = g01.y;
+    }
     // Les neuf profondeurs, ligne par ligne (dy = -1, 0, 1 ; dx = -1, 0, 1).
     //
     // (v430) Sans tableau ni boucle : les neuf voisins un à un, mêmes calculs dans le même
@@ -213,20 +241,20 @@ fn fs_resolve(i: FsOut) -> @location(0) vec4<f32> {
     // (0,44 → 0,9-1 ms par image sur la scène de soirée).
     let d0 = g00.w;
     let d1 = g00.z;
-    let d2 = g10.z;
     let d3 = g00.x;
     let d4 = g00.y;
-    let d5 = g10.y;
-    let d6 = g01.x;
-    let d7 = g01.y;
     let d8 = g11.y;
     let d_cur = d4;
     // (v268) Le pixel lui-même à profondeur égale (avant : le premier des neuf, celui d'en haut
     // à gauche, dont le mouvement passait à tout un ciel ou un mur plat).
     var h = Hood(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(1e9), vec3<f32>(-1e9), d_cur, p);
-    h = hood_tap(h, p, size, vec2<i32>(-1, -1), d0);
+    if !LIGHT {
+        h = hood_tap(h, p, size, vec2<i32>(-1, -1), d0);
+    }
     h = hood_tap(h, p, size, vec2<i32>(0, -1), d1);
-    h = hood_tap(h, p, size, vec2<i32>(1, -1), d2);
+    if !LIGHT {
+        h = hood_tap(h, p, size, vec2<i32>(1, -1), d2);
+    }
     h = hood_tap(h, p, size, vec2<i32>(-1, 0), d3);
     // Le pixel du milieu : sa couleur, et (v371) la part de la lumière sans profondeur (rayons,
     // boules de lumière) dans ce pixel.
@@ -236,9 +264,13 @@ fn fs_resolve(i: FsOut) -> @location(0) vec4<f32> {
     let lit = light_share(texel4);
     h = hood_add(h, q4, d4, center);
     h = hood_tap(h, p, size, vec2<i32>(1, 0), d5);
-    h = hood_tap(h, p, size, vec2<i32>(-1, 1), d6);
+    if !LIGHT {
+        h = hood_tap(h, p, size, vec2<i32>(-1, 1), d6);
+    }
     h = hood_tap(h, p, size, vec2<i32>(0, 1), d7);
-    h = hood_tap(h, p, size, vec2<i32>(1, 1), d8);
+    if !LIGHT {
+        h = hood_tap(h, p, size, vec2<i32>(1, 1), d8);
+    }
     let m1 = h.m1;
     let m2 = h.m2;
     let cmin = h.cmin;
@@ -256,13 +288,16 @@ fn fs_resolve(i: FsOut) -> @location(0) vec4<f32> {
     // neuf pixels bouge de plus d'un centième de pixel. (v204) Lu en quatre moyennes de
     // 2 × 2 pixels, aux quatre coins du pixel : un seul pixel qui bouge de 0,01 y compte
     // pour 0,0025.
-    let ma = textureSampleLevel(cur_motion, lin_sampler, corner / isize, 0.0).xy;
-    let mb = textureSampleLevel(cur_motion, lin_sampler, (corner + vec2<f32>(1.0, 0.0)) / isize, 0.0).xy;
-    let mc = textureSampleLevel(cur_motion, lin_sampler, (corner + vec2<f32>(0.0, 1.0)) / isize, 0.0).xy;
-    let md = textureSampleLevel(cur_motion, lin_sampler, (corner + vec2<f32>(1.0, 1.0)) / isize, 0.0).xy;
-    let mmax = max(max(dot(ma, ma), dot(mb, mb)), max(dot(mc, mc), dot(md, md)));
-    let near_motion = mmax > 6.25e-6;
     let mv_here = textureLoad(cur_motion, p, 0).xy;
+    // (v448) Allégé : le mouvement de ce pixel (et plus bas celui de son voisin le plus proche).
+    var mmax = dot(mv_here, mv_here) * 0.0625;
+    if !LIGHT {
+        let ma = textureSampleLevel(cur_motion, lin_sampler, corner / isize, 0.0).xy;
+        let mb = textureSampleLevel(cur_motion, lin_sampler, (corner + vec2<f32>(1.0, 0.0)) / isize, 0.0).xy;
+        let mc = textureSampleLevel(cur_motion, lin_sampler, (corner + vec2<f32>(0.0, 1.0)) / isize, 0.0).xy;
+        let md = textureSampleLevel(cur_motion, lin_sampler, (corner + vec2<f32>(1.0, 1.0)) / isize, 0.0).xy;
+        mmax = max(max(dot(ma, ma), dot(mb, mb)), max(dot(mc, mc), dot(md, md)));
+    }
     var motion = mv_here;
     // (v268) Le mouvement du voisin le plus proche de la caméra, seulement s'il est à peu près
     // sur la même surface que ce pixel : un pixel nettement derrière lui (le ciel par un trou
@@ -272,9 +307,15 @@ fn fs_resolve(i: FsOut) -> @location(0) vec4<f32> {
     if any(best != p) && d_cur >= best_depth * 0.8 {
         motion = textureLoad(cur_motion, best, 0).xy;
         d_ref = best_depth;
+        if LIGHT {
+            mmax = max(mmax, dot(motion, motion) * 0.0625);
+        }
     }
-    let mean = m1 / 9.0;
-    let sigma = sqrt(max(m2 / 9.0 - mean * mean, vec3<f32>(0.0)));
+    let near_motion = mmax > 6.25e-6;
+    // (v448) Neuf voisins, ou cinq (allégé).
+    let taps = select(9.0, 5.0, LIGHT);
+    let mean = m1 / taps;
+    let sigma = sqrt(max(m2 / taps - mean * mean, vec3<f32>(0.0)));
     let prev_uv = i.uv + motion / params.internal.xy;
 
     let offscreen = any(prev_uv < vec2<f32>(0.0)) || any(prev_uv > vec2<f32>(1.0));
@@ -302,15 +343,17 @@ fn fs_resolve(i: FsOut) -> @location(0) vec4<f32> {
         // de 5 % d'un pixel à l'autre ; sans elle, il aurait perdu son lissage en bougeant.
         // (v430) Les neuf un à un, comme le voisinage plus haut.
         var slope = 0.0;
-        slope = slope_add(slope, d0, d_cur);
         slope = slope_add(slope, d1, d_cur);
-        slope = slope_add(slope, d2, d_cur);
         slope = slope_add(slope, d3, d_cur);
         slope = slope_add(slope, d4, d_cur);
         slope = slope_add(slope, d5, d_cur);
-        slope = slope_add(slope, d6, d_cur);
         slope = slope_add(slope, d7, d_cur);
-        slope = slope_add(slope, d8, d_cur);
+        if !LIGHT {
+            slope = slope_add(slope, d0, d_cur);
+            slope = slope_add(slope, d2, d_cur);
+            slope = slope_add(slope, d6, d_cur);
+            slope = slope_add(slope, d8, d_cur);
+        }
         let tol = 0.05 + slope + params.still.z * d_ref + 1.2 * params.still.w;
         // Ordre de `textureGather` : (x0, y1), (x1, y1), (x1, y0), (x0, y0).
         let w4 = vec4<f32>((1.0 - pf.x) * pf.y, pf.x * pf.y, pf.x * (1.0 - pf.y), (1.0 - pf.x) * (1.0 - pf.y));
@@ -334,7 +377,12 @@ fn fs_resolve(i: FsOut) -> @location(0) vec4<f32> {
     // mouvement. (v374) « Ici » : dans cette case de l'écran, plus sur tout l'écran.
     let age = scene_age(i.uv);
     let moving = max(smoothstep(0.05, 1.0, speed), select(0.0, 1.0, age < SCENE_FRESH));
-    let hist4 = sample_history(prev_uv);
+    var hist4: vec4<f32>;
+    if LIGHT {
+        hist4 = textureSampleLevel(history, lin_sampler, prev_uv, 0.0);
+    } else {
+        hist4 = sample_history(prev_uv);
+    }
     let hist_raw = to_ycocg(hist4.rgb);
     // (v202) Alpha de l'historique : 1 là où un objet bougeait à l'image d'avant (et sur
     // un pixel autour), divisé par deux à chaque image. Un PNJ qui marche avance de plus
@@ -355,7 +403,10 @@ fn fs_resolve(i: FsOut) -> @location(0) vec4<f32> {
     // (v204) Deux lectures groupées au lieu de six pixels : les coins haut-gauche et
     // bas-droite du pixel donnent la croix (et deux diagonales, laissées de côté).
     let h0 = textureGather(prev_depth, lin_sampler, corner / isize);
-    let h1 = textureGather(prev_depth, lin_sampler, (corner + vec2<f32>(1.0, 1.0)) / isize);
+    var h1 = h0.yyyy;
+    if !LIGHT {
+        h1 = textureGather(prev_depth, lin_sampler, (corner + vec2<f32>(1.0, 1.0)) / isize);
+    }
     let d_prev = h0.y;
     let pmin = min(min(d_prev, h0.z), min(min(h0.x, h1.z), h1.x));
     let pmax = max(max(d_prev, h0.z), max(max(h0.x, h1.z), h1.x));

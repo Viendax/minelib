@@ -673,6 +673,10 @@ pub struct DynLight {
     /// deux : celui qui la crée le vérifie). Ni case dans l'atlas, ni calcul de carte à chaque
     /// image où elle bouge, ni lecture d'ombre par pixel ; elle éclaire tout de suite.
     pub no_map: bool,
+    /// (v448) Avec `shadows` : les joueurs lui font de l'ombre, mais ses ombres de blocs gardent
+    /// leur bord net, même quand les ombres douces des blocs sont réglées. Pour une lumière qui
+    /// n'avait pas d'ombres et à qui on ne veut ajouter que celle des joueurs (le stroboscope).
+    pub sharp: bool,
 }
 
 impl Default for DynLight {
@@ -703,6 +707,7 @@ impl Default for DynLight {
             gobo_invert: false,
             wait_for_map: false,
             no_map: false,
+            sharp: false,
         }
     }
 }
@@ -1256,6 +1261,37 @@ fn dense_wanted(was: bool, calm: &mut u32, need: u32, roomy: u32) -> bool {
     *calm <= DENSE_HOLD
 }
 
+/// (v448) Une des lumières peut-elle éclairer un point d'une de ces boîtes (coins bas et haut) ?
+/// Une lumière n'éclaire rien au-delà de sa portée (`d2 < r * r` dans `dynlights.wgsl`) : une
+/// boîte plus loin que ça de toutes n'en reçoit rien. « Si tu peux rendre à peine plus vite ce
+/// genre de cas » (Viendax, 5 décembre : sa lumière vue de près) : la passe des lumières sur
+/// l'eau, le verre et la glace n'a plus lieu quand aucun chunk qui a de ces faces n'est à
+/// portée d'une lumière. Une demi-case de marge.
+fn lights_reach(lights: &[DynLight], boxes: &[(Vec3, Vec3)]) -> bool {
+    if lights.is_empty() || boxes.is_empty() {
+        return false;
+    }
+    let reach = |l: &DynLight| (Vec3::from(l.pos), l.range.max(0.05) + 0.5);
+    // D'abord la boîte qui contient toutes les lumières et leur portée : la plupart des chunks
+    // sont écartés en une comparaison.
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    for l in lights {
+        let (p, r) = reach(l);
+        lo = lo.min(p - r);
+        hi = hi.max(p + r);
+    }
+    boxes.iter().any(|&(low, high)| {
+        if low.cmpgt(hi).any() || high.cmplt(lo).any() {
+            return false;
+        }
+        lights.iter().any(|l| {
+            let (p, r) = reach(l);
+            p.clamp(low, high).distance_squared(p) <= r * r
+        })
+    })
+}
+
 /// (v378) La lumière `l` attend-elle sa carte d'ombre pour s'allumer (`DynLight::wait_for_map`) ?
 /// `block_maps` : les cartes se calculent (la grille de blocs est là) ; `tile` : la sienne est
 /// prête. (v418) Toute lumière posée aussi (pas portée par un joueur) : une lyre qui se rallume
@@ -1314,6 +1350,12 @@ fn bake_lists(
     first.retain(|&i| !now[i]);
     again.retain(|&i| !now[i]);
     urgent
+}
+
+/// Ombres douces des blocs pour cette lumière : le réglage général, celui des ombres des blocs,
+/// et les ombres de la lumière ; (v448) jamais pour une lumière à bord net (`DynLight::sharp`).
+fn soft_blocks(st: &DynSettings, l: &DynLight) -> bool {
+    st.shadows && st.block_shadows && l.shadows && !l.sharp
 }
 
 /// Une lumière dans le format du shader. `tile` : première case d'ombre prête (sinon pas
@@ -4071,7 +4113,7 @@ impl DynGpu {
             let sphere = boxes_sphere(&boxes[..nboxes], mask);
             // Ombres douces des blocs : réglage général, ombres des blocs, et celles de la
             // lumière ; sinon arrêt net par les murs.
-            let soft = st.shadows && st.block_shadows && l.shadows;
+            let soft = soft_blocks(&st, l);
             // (Une lumière sans carte prête n'a pas d'ombre des blocs, douce ou non.)
             self.any_soft |= soft && tiles_of[i].is_some();
             self.any_player_shadow |= mask != 0 || ent_of[i];
@@ -4385,6 +4427,12 @@ impl DynGpu {
             pass.set_scissor_rect(x, y, tt, tt);
             pass.draw(0..3, k as u32..k as u32 + 1);
         }
+    }
+
+    /// (v448) Une lumière de cette image peut-elle éclairer quelque chose dans une de ces
+    /// boîtes (coins bas et haut, repère du monde) ? Voir `lights_reach`.
+    pub fn reaches_any(&self, boxes: &[(Vec3, Vec3)]) -> bool {
+        lights_reach(&self.lights, boxes)
     }
 
     /// Lumière volumétrique à ajouter à cette image ?
@@ -5126,6 +5174,70 @@ mod tests {
             inner_deg: outer * 0.7,
             ..Default::default()
         }
+    }
+
+    /// (v448) Une lumière à bord net (`DynLight::sharp`, le stroboscope) garde ses ombres de
+    /// blocs nettes même quand les ombres douces des blocs sont réglées ; les autres lumières à
+    /// ombres ne changent pas.
+    #[test]
+    fn a_sharp_light_keeps_hard_block_shadows() {
+        let st = DynSettings::default();
+        assert!(st.shadows && st.block_shadows);
+        let with = DynLight {
+            shadows: true,
+            ..Default::default()
+        };
+        let sharp = DynLight {
+            sharp: true,
+            ..with
+        };
+        let without = DynLight {
+            shadows: false,
+            ..with
+        };
+        assert!(soft_blocks(&st, &with));
+        assert!(!soft_blocks(&st, &sharp));
+        assert!(!soft_blocks(&st, &without));
+        let hard = DynSettings {
+            block_shadows: false,
+            ..st
+        };
+        assert!(!soft_blocks(&hard, &with) && !soft_blocks(&hard, &sharp));
+        let off = DynSettings {
+            shadows: false,
+            ..st
+        };
+        assert!(!soft_blocks(&off, &with));
+    }
+
+    /// (v448) La passe des lumières sur l'eau n'a lieu que si une lumière porte jusqu'à un
+    /// chunk qui a des faces translucides.
+    #[test]
+    fn the_water_pass_runs_only_when_a_light_reaches_translucent_blocks() {
+        let light = |x: f32, range: f32| DynLight {
+            pos: [x, 70.0, 8.0],
+            range,
+            ..Default::default()
+        };
+        let chunk = |x: f32| (Vec3::new(x, 60.0, 0.0), Vec3::new(x + 16.0, 64.0, 16.0));
+        // Ni lumière, ni chunk translucide : rien à éclairer.
+        assert!(!lights_reach(&[], &[chunk(0.0)]));
+        assert!(!lights_reach(&[light(8.0, 20.0)], &[]));
+        // Une lumière au-dessus d'un chunk d'eau, à portée (6 blocs plus haut, portée 20).
+        assert!(lights_reach(&[light(8.0, 20.0)], &[chunk(0.0)]));
+        // Trop courte (portée 5 : l'eau est 6 blocs plus bas), ou le chunk trop loin.
+        assert!(!lights_reach(&[light(8.0, 5.0)], &[chunk(0.0)]));
+        assert!(!lights_reach(&[light(8.0, 20.0)], &[chunk(64.0)]));
+        // Plusieurs lumières et plusieurs chunks : une seule paire à portée suffit, même quand
+        // la boîte de toutes les lumières couvre des chunks qu'aucune n'atteint.
+        let far = [light(8.0, 5.0), light(200.0, 5.0)];
+        assert!(!lights_reach(&far, &[chunk(96.0)]));
+        assert!(lights_reach(
+            &[light(8.0, 5.0), light(104.0, 20.0)],
+            &[chunk(0.0), chunk(96.0)]
+        ));
+        // Juste au bord de la portée : à une demi-case près, la passe a lieu.
+        assert!(lights_reach(&[light(8.0, 6.2)], &[chunk(0.0)]));
     }
 
     /// (v443) « Quand je bouge ma souris ou que je me déplace il y a du bruit […] ; la lumière
