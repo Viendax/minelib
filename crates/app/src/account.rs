@@ -36,6 +36,9 @@ struct Moving {
     /// (v449) La route est une liaison directe avec cet ami (le propriétaire du relais), pas
     /// des passeurs.
     direct: Option<String>,
+    /// (v450) Pour une liaison directe : par où repasser quand elle se fermera (l'adresse du
+    /// lien d'avant, la clé du relais, et comment il avait été joint).
+    after: Option<(String, [u8; 32], Avant)>,
 }
 
 /// (v449) Liaison directe ami par ami : un nœud à part (`minelib_p2p::Node::start_friends`)
@@ -48,6 +51,101 @@ type FriendsSlot =
 enum DirectTry {
     Making(FriendsSlot, std::time::Instant),
     Asked(minelib_p2p::Node, std::time::Instant),
+}
+
+/// (v450) Le lien direct ouvert avec un ami, côté invité (`Accounts::tend_direct_link`).
+struct DirectLink {
+    /// Le nœud à part qui le porte. Il ne survit pas au lien : fermé dès que le lien l'est
+    /// (par l'ami, par son relais quand notre dernière connexion le quitte, ou par nous).
+    node: Option<minelib_p2p::Node>,
+    /// L'adresse locale de son tunnel : celle que dit la connexion tant qu'elle passe par lui.
+    addr: String,
+    /// Celle du lien d'avant, la clé du relais, et comment il avait été joint : par où
+    /// repasser quand il se ferme (`Accounts::client_after_direct`).
+    back: String,
+    key: [u8; 32],
+    avant: Avant,
+    /// Ouvert depuis quand (un lien qui a tenu n'est pas un essai raté : `direct_fell`).
+    since: std::time::Instant,
+    /// Dernière fois qu'on a regardé s'il est encore ouvert (vingt fois par seconde
+    /// suffisent : pas à chaque image d'une partie).
+    checked: std::time::Instant,
+}
+
+/// (v450) Un lien direct qui a tenu ce temps était un bon lien : s'il tombe, le nouvel essai
+/// n'attend que `DIRECT_AGAIN`. Tombé plus tôt, coup sur coup : 1, 2, 4… minutes.
+const DIRECT_HELD: Duration = Duration::from_secs(60);
+const DIRECT_AGAIN: Duration = Duration::from_secs(5);
+
+/// (v450) Ferme un nœud à part proprement (`minelib_p2p::Node::close` : l'autre bout
+/// l'apprend tout de suite), sur un fil : la fermeture attend le réseau.
+fn close_node(n: minelib_p2p::Node) {
+    let _ = std::thread::Builder::new()
+        .name("liaison directe".into())
+        .spawn(move || n.close());
+}
+
+/// (v450) Par où le relais où l'on est avait été joint, avant le lien direct : de quoi le
+/// rejoindre de la même façon si le lien d'avant ne tient plus.
+#[derive(Clone)]
+enum Avant {
+    /// Le relais d'un autre PC (`go_elsewhere`) : son adresse sur le réseau local, son nœud.
+    Ailleurs(String, [u8; 32]),
+    /// Le relais trouvé tout seul (`auto_relay`).
+    Auto,
+    /// Une adresse réglée à la main.
+    Fixe,
+}
+
+/// (v450) Joint le relais d'un autre PC (`go_elsewhere`) : directement s'il donne une adresse
+/// joignable (un relais du réseau local, en mode local seulement), sinon par un tunnel neuf
+/// vers son nœud.
+fn reach_elsewhere(
+    dir: &std::path::Path,
+    addr: &str,
+    key: [u8; 32],
+    node: [u8; 32],
+    lan: bool,
+) -> anyhow::Result<(String, Option<[u8; 32]>)> {
+    if let Some(a) = addr.parse::<SocketAddr>().ok().filter(|_| lan) {
+        if TcpStream::connect_timeout(&a, Duration::from_millis(800)).is_ok() {
+            return Ok((addr.to_string(), Some(key)));
+        }
+    }
+    if node == [0; 32] {
+        anyhow::bail!("relais du réseau local injoignable");
+    }
+    let n = p2p_node(dir).ok_or_else(|| anyhow::anyhow!("relais injoignable"))?;
+    Ok((n.tunnel(node)?.to_string(), Some(key)))
+}
+
+/// (v450) Par où entre la connexion ouverte pour un lien direct, chaque fois qu'elle doit
+/// joindre le relais (`state` : 0 au départ). D'abord le lien direct (`direct`) ; s'il ne
+/// s'ouvre pas, rien : la première connexion reste. Ouvert puis fermé (tombé, ou coupé par
+/// l'ami) : le lien d'avant (`back`), une fois ; s'il ne tient plus, comme la première
+/// connexion avait joint ce relais (`again`), autant de fois qu'il le faut. Le jeu ne reste
+/// jamais sur une adresse morte.
+fn direct_route(
+    state: &mut u8,
+    direct: impl FnOnce() -> anyhow::Result<String>,
+    back: &str,
+    key: [u8; 32],
+    again: impl FnOnce() -> anyhow::Result<(String, Option<[u8; 32]>)>,
+) -> anyhow::Result<(String, Option<[u8; 32]>)> {
+    match *state {
+        0 => {
+            *state = 2;
+            let addr = direct()?;
+            *state = 1;
+            Ok((addr, Some(key)))
+        }
+        1 => {
+            *state = 3;
+            Ok((back.to_string(), Some(key)))
+        }
+        3 => again(),
+        _ => Err(anyhow::anyhow!("pas de liaison directe")),
+    }
 }
 
 /// (v449) Une entrée dans un monde attend la liaison directe au plus ce temps (elle sert
@@ -920,6 +1018,13 @@ fn auto_relay(
 /// le même dossier. Un PC qui redevient son relais à chaque fois rendait ce cas courant.
 static BECAME: std::sync::Mutex<Option<(SocketAddr, [u8; 32])>> = std::sync::Mutex::new(None);
 
+/// (v450) Le relais que ce jeu a lancé en devenant le relais de ce PC (`become_relay` : le
+/// mode « auto », celui de tout le monde). Le jeu lui parle sans passer par une connexion :
+/// c'est à lui qu'il dit pour quels amis le joueur accepte une liaison directe. (Avant, seul
+/// le relais « intégré » — adresse du relais réglée à la main — était gardé en main.)
+static BECAME_RELAY: std::sync::Mutex<Option<std::sync::Arc<minelib_relay::Handle>>> =
+    std::sync::Mutex::new(None);
+
 /// Ce PC devient le relais (`auto_relay`), visible du réseau local en mode local et inscrit
 /// dans le DHT ; renvoie de quoi s'y connecter.
 fn become_relay(
@@ -959,6 +1064,8 @@ fn become_relay(
         h.addr,
         t0.elapsed().as_secs_f32()
     );
+    let h = std::sync::Arc::new(h);
+    *BECAME_RELAY.lock().unwrap() = Some(h.clone());
     // (v427) L'annonce ne part qu'en mode local (`minelib_net::lan::announce`). (v429) Et
     // seulement pour un relais joignable du réseau local (mode local choisi au lancement).
     if lan {
@@ -1598,8 +1705,23 @@ pub struct Accounts {
     /// il le dit de lui-même : l'ami vient de changer d'avis).
     direct_waiting: u8,
     /// Le lien direct vient de tomber et le jeu rentre par le lien d'avant : ce que la
-    /// connexion perdue dit encore (déconnecté, erreur) n'est pas à montrer.
-    direct_back: u8,
+    /// connexion perdue dit encore (déconnecté, erreur) n'est pas à montrer. (v450) Jusqu'à
+    /// ce que la nouvelle connexion commence (`Event::Progress`) : des demandes parties
+    /// juste avant la coupure peuvent encore répondre « pas connecté », en nombre quelconque.
+    direct_back: bool,
+    /// (v450) Le relais de ce PC lancé par ce jeu en mode « auto » (`BECAME_RELAY`), et la
+    /// clé du relais de ce PC, lue dans son dossier à chaque connexion à un relais
+    /// (`on_own_relay`). Propriétaire : dernier passage de `tend_direct_owner` (quelques
+    /// fois par seconde suffisent), et les amis dont le lien direct est ouvert, relus alors.
+    became: Option<std::sync::Arc<minelib_relay::Handle>>,
+    own_key: Option<[u8; 32]>,
+    owner_at: Option<std::time::Instant>,
+    direct_open: Vec<String>,
+    /// (v450) Invité : le lien direct ouvert avec un ami (`tend_direct_link`) ; et par où le
+    /// relais d'un autre PC a été joint (`go_elsewhere` : adresse, clé, nœud), pour le
+    /// rejoindre de la même façon si le lien d'avant ne tient plus (`direct_route`).
+    direct_link: Option<DirectLink>,
+    elsewhere: Option<(String, [u8; 32], [u8; 32])>,
 }
 
 /// (v146) Retour au relais du monde après la veille : nouvel essai au bout de… ; au-delà de
@@ -1744,7 +1866,13 @@ impl Accounts {
             direct_fails: 0,
             direct_ask: None,
             direct_waiting: 0,
-            direct_back: 0,
+            direct_back: false,
+            became: None,
+            own_key: None,
+            owner_at: None,
+            direct_open: Vec::new(),
+            direct_link: None,
+            elsewhere: None,
             link_auto: false,
             idle: false,
             link_moved: false,
@@ -2176,7 +2304,16 @@ impl Accounts {
         // (v320) Lien par des passeurs : la seconde connexion entre ; entrée, elle remplace la
         // première, et ce qu'elle a dit est lu comme ce que dit la connexion.
         // (v449) Liaison directe ami par ami : le nœud à part, les essais.
-        self.tend_direct(now);
+        // (v450) Le lien direct par où passait la connexion du compte vient de se fermer : une
+        // connexion neuve a pris sa place, et la perte est lue ici comme si l'ancienne l'avait
+        // dite (elle peut mettre dix secondes à le faire, retenue par une demande en cours).
+        if self.tend_direct(now, events.is_empty()) {
+            events = vec![
+                Event::Lost,
+                Event::LoggedOut,
+                Event::Error("Connexion au relais perdue.".into()),
+            ];
+        }
         if events.is_empty() {
             if let Some(replay) = self.tend_move(now) {
                 events = replay;
@@ -2215,6 +2352,13 @@ impl Accounts {
                         v.relay_name
                     );
                 }
+            }
+            // (v450) La connexion du compte passait par le lien direct avec un ami, et elle
+            // vient de tomber : il n'est plus tenu pour ouvert, quoi que le jeu fasse ensuite
+            // de cette perte (relais de secours, retour de veille, sortie de la partie).
+            let fell = matches!(e, Event::Lost) && self.direct_on;
+            if fell {
+                self.direct_fell();
             }
             match e {
                 // (v446) File commune : entré en visiteur sur le relais d'une partie en
@@ -2327,7 +2471,11 @@ impl Accounts {
                         self.new_relay_key = Some(crypto::hex(&k));
                     }
                 }
-                Event::Progress(p) => self.busy = Some(p.into()),
+                Event::Progress(p) => {
+                    // (v450) La nouvelle connexion commence : ce qu'elle dira compte.
+                    self.direct_back = false;
+                    self.busy = Some(p.into());
+                }
                 Event::Identity(key) => self.identity = Some(key),
                 Event::LoggedIn {
                     pseudo,
@@ -2405,8 +2553,9 @@ impl Accounts {
                     // suite, comme avant.
                     self.direct_owner = None;
                     self.direct_try = None;
-                    self.direct_back = 0;
-                    self.direct_on = std::mem::take(&mut self.direct_entered);
+                    self.direct_back = false;
+                    self.direct_on =
+                        std::mem::take(&mut self.direct_entered) || self.direct_through();
                     let ailleurs = !self.on_own_relay()
                         && self.relay_level >= proto::DIRECT_FRIENDS_LEVEL;
                     self.direct_waiting = 0;
@@ -2591,11 +2740,9 @@ impl Accounts {
                     self.passkeys = list;
                 }
                 // (v449) Le lien direct vient de tomber et le compte rentre déjà par le lien
-                // d'avant (`direct_reenter`) : ce que la connexion perdue dit encore n'est
-                // pas montré au joueur.
-                Event::LoggedOut | Event::Error(_) if self.direct_back > 0 => {
-                    self.direct_back -= 1;
-                }
+                // d'avant (`direct_reenter`, au menu seulement) : ce que la connexion perdue
+                // dit encore n'est pas montré au joueur.
+                Event::LoggedOut | Event::Error(_) if self.direct_back => {}
                 Event::LoggedOut => {
                     self.busy = None;
                     self.account = None;
@@ -2626,10 +2773,12 @@ impl Accounts {
                         t.1 = now + Duration::from_millis(guard::PROBE_MS);
                     }
                 }
-                // (v449) Le lien direct avec un ami est tombé, ou l'ami l'a coupé : le jeu rentre
-                // de nouveau par le lien d'avant, sans rien demander (ce que la connexion dit
-                // ensuite de sa perte n'est pas montré au joueur).
-                Event::Lost if self.direct_on && self.direct_reenter() => {}
+                // (v449) Le lien direct avec un ami est tombé, ou l'ami l'a coupé : au menu, le
+                // jeu rentre de nouveau par le lien d'avant, sans rien demander (ce que la
+                // connexion dit ensuite de sa perte n'est pas montré au joueur). (v450) En
+                // partie ou dans un monde, la perte est dite comme toute perte de connexion :
+                // le jeu doit en sortir proprement.
+                Event::Lost if fell && self.direct_reenter() => {}
                 Event::Lost => {}
                 // Monde en pause, ou qui repart (le jeu garde les modifications du joueur
                 // en attendant).
@@ -2713,6 +2862,29 @@ impl Accounts {
                 Event::Relay { addr, key } => {
                     self.relay_at = Some((addr, key));
                     self.relay_level = 0;
+                    // (v450) Est-ce le relais de ce PC (`on_own_relay`) ? Sa clé est lue dans
+                    // son dossier (il vient peut-être d'être créé) ; et si c'est ce jeu qui l'a
+                    // lancé en mode « auto », il est pris en main.
+                    self.own_key = minelib_relay::public_key(&self.relay_dir);
+                    let became = BECAME_RELAY
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .filter(|h| Some(h.public) == self.own_key);
+                    let same = match (&became, &self.became) {
+                        (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    if !same {
+                        // (Un autre relais que celui qu'on avait en main — relancé, par
+                        // exemple : tout lui est redit, et le nœud à part, qui servait
+                        // l'ancien, est refait dès que plus personne ne s'en sert.)
+                        self.became = became;
+                        self.direct_told = None;
+                        self.friends_stale |= self.friends_node.is_some();
+                        self.owner_at = None;
+                    }
                 }
                 Event::Joined { .. } => {
                     self.stored_wake = None;
@@ -3055,8 +3227,23 @@ impl Accounts {
             }
             let m = self.moving.take()?;
             if let Some((node, addr)) = m.slot.lock().unwrap().take() {
-                self.link_node = Some(node);
-                if m.direct.is_none() {
+                if let Some((back, key, avant)) = m.after.clone() {
+                    // (v450) Le nœud à part du lien direct est gardé à part : celui du lien
+                    // d'avant (par des passeurs) reste, pour y repasser.
+                    if let Some(n) = self.direct_link.take().and_then(|l| l.node) {
+                        close_node(n);
+                    }
+                    self.direct_link = Some(DirectLink {
+                        node: Some(node),
+                        addr,
+                        back,
+                        key,
+                        avant,
+                        since: now,
+                        checked: now,
+                    });
+                } else {
+                    self.link_node = Some(node);
                     self.passeur_link = Some((addr, m.relay));
                 }
             }
@@ -3065,7 +3252,8 @@ impl Accounts {
             match &m.direct {
                 Some(owner) => {
                     self.direct_entered = true;
-                    self.direct_fails = 0;
+                    // (v450) Les essais ratés d'avant ne sont oubliés que si ce lien tient
+                    // (`direct_fell`).
                     self.direct_next = None;
                     log::info!(
                         "lien vers le relais : il passe maintenant par la liaison directe avec \
@@ -3126,6 +3314,7 @@ impl Accounts {
             relay: node,
             slot,
             direct: None,
+            after: None,
         });
         None
     }
@@ -3821,7 +4010,7 @@ impl Accounts {
         if !self.logged_in() || self.visiting.is_some() || friend.is_empty() {
             return None;
         }
-        let ici = self.on_own_relay()
+        let ici = self.own_relay().is_some()
             || self
                 .direct_owner
                 .as_ref()
@@ -3839,10 +4028,7 @@ impl Accounts {
     /// (v449) Le lien direct avec cet ami est-il ouvert en ce moment ?
     pub fn direct_linked(&self, friend: &str) -> bool {
         if self.on_own_relay() {
-            let low = friend.to_ascii_lowercase();
-            self.embedded
-                .as_ref()
-                .is_some_and(|h| h.direct_guests().contains(&low))
+            self.direct_open.contains(&friend.to_ascii_lowercase())
         } else {
             self.direct_on && self.direct_friend_wants(friend)
         }
@@ -3850,10 +4036,14 @@ impl Accounts {
 
     /// (v449) Les amis dont le lien direct avec ce PC est ouvert (en minuscules) : pour la
     /// règle d'équité d'une partie servie par ce PC.
+    ///
+    /// (v450) Relus au relais quelques fois par seconde (`tend_direct_owner`), pas à chaque
+    /// image : cette fonction est appelée à chaque image d'une partie servie par ce PC.
     pub fn direct_guests(&self) -> Vec<String> {
-        match &self.embedded {
-            Some(h) if self.on_own_relay() => h.direct_guests(),
-            _ => Vec::new(),
+        if self.on_own_relay() {
+            self.direct_open.clone()
+        } else {
+            Vec::new()
         }
     }
 
@@ -3880,13 +4070,34 @@ impl Accounts {
         );
         if self.on_own_relay() {
             self.friends_stale |= !on;
+            // (v450) Dit au relais au prochain passage, sans attendre.
+            self.owner_at = None;
         } else if on {
             self.direct_next = None;
             self.direct_fails = 0;
         } else {
             self.direct_try = None;
-            if let Some((owner, _)) = self.direct_owner.clone() {
-                self.direct_say(owner, None);
+            // (v450) Coupée de ce côté tout de suite, sans attendre que le relais de l'ami le
+            // fasse : un essai en cours est abandonné, et le lien ouvert est fermé (son nœud
+            // à part n'existe plus). Si la connexion du compte y passait, le relais de l'ami
+            // l'apprend en la voyant partir, et le jeu rentre par le lien d'avant
+            // (`direct_reenter`) ; sinon il faut le lui dire.
+            if self.moving.as_ref().is_some_and(|m| m.direct.is_some()) {
+                if let Some(m) = self.moving.take() {
+                    if let Some((n, _)) = m.slot.lock().unwrap().take() {
+                        close_node(n);
+                    }
+                }
+            }
+            let closed = self.direct_link.as_mut().and_then(|l| l.node.take());
+            let through = closed.is_some() && self.direct_on;
+            if let Some(n) = closed {
+                close_node(n);
+            }
+            if !through {
+                if let Some((owner, _)) = self.direct_owner.clone() {
+                    self.direct_say(owner, None);
+                }
             }
         }
     }
@@ -3926,6 +4137,12 @@ impl Accounts {
         let answer = self.direct_waiting > 0;
         self.direct_waiting = self.direct_waiting.saturating_sub(1);
         let mine = self.direct_mine_for(&owner);
+        // (v450) L'ami vient de l'accepter (le relais le dit de lui-même) : l'essai n'attend
+        // pas le délai d'un essai raté ou d'un lien tombé d'avant.
+        if !answer && wanted && !self.direct_friend_wants(&owner) {
+            self.direct_next = None;
+            self.direct_fails = 0;
+        }
         self.direct_owner = (!owner.is_empty()).then(|| (owner.clone(), wanted));
         // L'ami vient de l'accepter avec nous, et nous pas encore : la question se pose.
         if !answer && wanted && !mine && !owner.is_empty() {
@@ -3945,14 +4162,62 @@ impl Accounts {
         }
     }
 
-    /// (v449) Le lien direct en service vient de tomber (l'ami l'a coupé, ou son jeu s'est
-    /// fermé) : le compte rentre de nouveau, par le lien d'avant (la connexion le rouvre
-    /// d'elle-même : voir `start_direct_move`), avec le mot de passe de la session. Faux :
-    /// pas de quoi rentrer sans rien demander (la perte est alors dite comme d'habitude).
-    fn direct_reenter(&mut self) -> bool {
+    /// (v450) La connexion du compte passe-t-elle par le lien direct ? (Elle dit l'adresse
+    /// par où elle est entrée : celle du tunnel du lien direct, tant qu'il est ouvert.)
+    fn direct_through(&self) -> bool {
+        self.direct_link.as_ref().is_some_and(|l| {
+            l.node.is_some() && self.relay_at.as_ref().is_some_and(|r| r.0 == l.addr)
+        })
+    }
+
+    /// (v450) La connexion du compte, qui passait par le lien direct, est perdue (l'ami l'a
+    /// coupé, son jeu s'est fermé, le réseau est tombé) : le lien n'est plus tenu pour ouvert,
+    /// et un nouvel essai attendra un peu.
+    ///
+    /// Un lien qui avait tenu (`DIRECT_HELD`) n'était pas un essai raté : le premier nouvel
+    /// essai n'attend que quelques secondes (`DIRECT_AGAIN`) — si l'ami l'a coupé, il n'aura
+    /// pas lieu ; s'il l'accepte de nouveau, il n'attendra pas. Des liens qui tombent coup
+    /// sur coup espacent les essais.
+    fn direct_fell(&mut self) {
         self.direct_on = false;
+        if self.direct_link.as_ref().is_some_and(|l| l.since.elapsed() >= DIRECT_HELD) {
+            self.direct_fails = 0;
+        }
         self.direct_fails = self.direct_fails.saturating_add(1);
-        self.direct_next = Some(std::time::Instant::now() + move_wait(self.direct_fails));
+        let wait = if self.direct_fails == 1 {
+            DIRECT_AGAIN
+        } else {
+            move_wait(self.direct_fails - 1)
+        };
+        self.direct_next = Some(std::time::Instant::now() + wait);
+        log::info!(
+            "liaison directe : le lien direct est fermé (coupé par l'ami, ou tombé) — nouvel \
+             essai possible dans {} s",
+            wait.as_secs()
+        );
+    }
+
+    /// (v449) Le lien direct en service vient de tomber. Au menu, le compte rentre de
+    /// nouveau sans rien demander, par la même connexion (elle repasse par le lien d'avant,
+    /// ou rejoint le relais comme la première fois : `direct_route`), avec le mot de passe de
+    /// la session ; ce que la connexion perdue dit encore n'est pas montré. Faux : la perte
+    /// est dite comme d'habitude.
+    ///
+    /// (v450) Seulement au menu, quand rien n'est en cours : en partie ou dans un monde, dans
+    /// un lobby, ou pendant une entrée dans une partie, la perte est dite comme toute perte
+    /// de connexion (le jeu doit en sortir proprement, et le joueur doit le savoir). Et le
+    /// compte n'est plus tenu pour connecté tant qu'il n'est pas rentré : si c'est le PC de
+    /// l'ami qui s'est arrêté, le jeu se retrouve bien déconnecté, avec l'erreur du relais
+    /// injoignable.
+    fn direct_reenter(&mut self) -> bool {
+        if !self.idle
+            || self.party.0 != 0
+            || self.join_after_login.is_some()
+            || self.wake_after_login.is_some()
+            || self.room_at.is_some_and(|t| t.elapsed() < Duration::from_secs(20))
+        {
+            return false;
+        }
         let (Some(a), Some((pseudo, password))) = (
             &self.account,
             self.login_secret.clone().or_else(|| self.remembered()),
@@ -3967,14 +4232,11 @@ impl Accounts {
             return false;
         }
         let backup = std::fs::read(self.backup_path(&pseudo)).ok();
-        log::info!(
-            "liaison directe : le lien direct est fermé (coupé par l'ami, ou tombé) — retour au \
-             lien d'avant"
-        );
-        // (Ce que le relais tenait pour cette connexion est perdu avec elle.)
-        self.party = (0, Vec::new());
-        self.invites.clear();
-        self.direct_back = 2;
+        log::info!("liaison directe : le compte rentre de nouveau, par le lien d'avant");
+        // (Comme à toute connexion : une erreur affichée juste avant — une demande partie
+        // pendant que le lien se fermait — n'a plus lieu d'être.)
+        self.error = None;
+        self.direct_back = true;
         self.link_moved = true;
         self.client().send(Cmd::Login {
             pseudo,
@@ -3983,6 +4245,13 @@ impl Accounts {
             backup,
             device,
         });
+        // (Comme à toute déconnexion : ce que le relais tenait pour cette connexion est perdu
+        // avec elle, et le compte n'est connecté de nouveau qu'une fois rentré.)
+        self.busy = None;
+        self.account = None;
+        self.party = (0, Vec::new());
+        self.invites.clear();
+        self.forget_friends();
         true
     }
 
@@ -4061,8 +4330,15 @@ impl Accounts {
     /// Invité (sur le relais d'un ami, les deux ayant dit oui) : un nœud à part est créé
     /// pour l'essai, dit au relais, qui répond avec celui de l'ami ; une seconde connexion
     /// entre par le lien direct et remplace la première (`tend_move`).
-    fn tend_direct(&mut self, now: std::time::Instant) {
+    ///
+    /// (v450) Vrai : le lien direct par où passait la connexion du compte vient de se fermer,
+    /// et une connexion neuve a pris sa place (`tend_direct_link`) ; la perte est à lire.
+    /// `quiet` : ce passage n'a encore rien à lire d'autre.
+    fn tend_direct(&mut self, now: std::time::Instant, quiet: bool) -> bool {
         self.tend_direct_owner(now);
+        if self.tend_direct_link(quiet) {
+            return true;
+        }
         if let Some(t) = self.direct_hold.filter(|t| now >= *t) {
             let trying = self.direct_try.is_some()
                 || self.moving.as_ref().is_some_and(|m| m.direct.is_some());
@@ -4108,12 +4384,113 @@ impl Accounts {
                 }
             }
         }
+        false
     }
 
+    /// (v450) Invité : le lien direct ouvert avec un ami, à chaque passage. Son nœud à part
+    /// ne lui survit pas : le lien fermé (par l'ami ; par son relais quand notre dernière
+    /// connexion le quitte — une veille, un départ ; par nous ; ou tombé), le nœud l'est
+    /// aussi. `direct_on` ne reste vrai que tant que la connexion du compte passe par lui.
+    ///
+    /// Fermé alors que la connexion du compte y passait : elle est perdue avec lui. Le jeu
+    /// n'attend pas qu'elle le dise (retenue par une demande en cours, elle peut y mettre dix
+    /// secondes) : une connexion neuve prend sa place, qui repassera par le lien d'avant
+    /// (`client_after_direct`), et la fonction rend vrai — la perte est alors lue comme si
+    /// l'ancienne connexion l'avait dite (`poll`). `quiet` faux (ce passage lit déjà autre
+    /// chose) : au passage suivant.
+    ///
+    /// Fermé sans que rien n'y passe (une veille : notre connexion était partie) : ce qui
+    /// gardait son adresse (le retour de veille, la seconde connexion de garant) repart par
+    /// le lien d'avant.
+    fn tend_direct_link(&mut self, quiet: bool) -> bool {
+        let Some(l) = &mut self.direct_link else {
+            self.direct_on = false;
+            return false;
+        };
+        if l.node.is_some() && l.checked.elapsed() >= Duration::from_millis(50) {
+            l.checked = std::time::Instant::now();
+            if !minelib_p2p::link_open(&l.addr) {
+                if let Some(n) = l.node.take() {
+                    close_node(n);
+                }
+                log::info!("liaison directe : le lien est fermé, son nœud à part aussi");
+            }
+        }
+        let open = l.node.is_some();
+        let here = self.relay_at.as_ref().is_some_and(|r| r.0 == l.addr);
+        // La connexion du compte passe-t-elle par lui ? (En veille, elle y reviendra.)
+        let through =
+            here && self.account.is_some() && (self.client.is_some() || self.dozing.is_some());
+        if !through {
+            self.direct_on = false;
+        }
+        if open {
+            return false;
+        }
+        if self.direct_on && self.client.is_some() {
+            if !quiet {
+                return false;
+            }
+            let fresh = Self::client_after_direct(&self.relay_dir, l);
+            self.client = Some(fresh);
+            return true;
+        }
+        if here {
+            let back = l.back.clone();
+            if let Some(r) = &mut self.relay_at {
+                r.0 = back;
+            }
+        }
+        self.direct_on = false;
+        self.direct_link = None;
+        false
+    }
+
+    /// (v450) La connexion qui prend la place de celle d'un lien direct fermé : elle joint le
+    /// relais par le lien d'avant, puis, s'il ne tient plus, comme il avait été joint la
+    /// première fois (`direct_route`, sans le lien direct).
+    fn client_after_direct(dir: &std::path::Path, l: &DirectLink) -> Client {
+        let (back, key, avant) = (l.back.clone(), l.key, l.avant.clone());
+        let dir = dir.to_path_buf();
+        let lan = minelib_net::lan::enabled();
+        let mut failed: Vec<[u8; 32]> = Vec::new();
+        let mut state = 1u8;
+        Client::spawn_resolved(Box::new(move || {
+            direct_route(
+                &mut state,
+                || Err(anyhow::anyhow!("liaison directe fermée")),
+                &back,
+                key,
+                || match &avant {
+                    Avant::Ailleurs(addr, n) => reach_elsewhere(&dir, addr, key, *n, lan),
+                    Avant::Auto => auto_relay(&dir, &mut failed),
+                    Avant::Fixe => Ok((back.clone(), Some(key))),
+                },
+            )
+        }))
+    }
+
+    /// (v449) Propriétaire : le nœud à part de ce jeu, et ce que le relais de ce PC en sait.
+    ///
+    /// (v450) Le relais est celui que ce jeu a lancé, intégré ou en mode « auto »
+    /// (`relay_handle`). Quelques fois par seconde suffisent. Et quand le joueur coupe un
+    /// ami, le relais est prévenu **avant** que le nœud à part s'en aille : c'est lui qui
+    /// ferme le lien, et l'ami l'apprend tout de suite (un nœud lâché d'abord ne dit rien :
+    /// l'ami restait 20 à 35 s sans réponse).
     fn tend_direct_owner(&mut self, now: std::time::Instant) {
-        let Some((mine, addr)) = self.embedded.as_ref().map(|h| (h.public, h.addr)) else {
+        let due = self
+            .owner_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(200));
+        if !due && self.friends_making.is_none() {
+            return;
+        }
+        self.owner_at = Some(now);
+        let Some((mine, port)) = self.relay_handle().map(|h| (h.public, h.addr.port())) else {
             return;
         };
+        // (Le relais écoute peut-être sur toutes les cartes réseau du PC, en mode local :
+        // sur ce PC, il se joint par 127.0.0.1.)
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
         let owner = if self.on_own_relay() && self.logged_in() && self.visiting.is_none() {
             self.pseudo()
         } else {
@@ -4153,7 +4530,13 @@ impl Accounts {
             }
         }
         if yes.is_empty() {
-            if self.friends_node.take().is_some() {
+            // (v450) Le relais d'abord (plus bas) : il ferme lui-même les liens ouverts. Le
+            // nœud à part s'en va au passage suivant, quand plus personne ne s'en sert.
+            let dit = self.direct_told.as_ref().is_some_and(|t| t.1.is_empty());
+            if dit && self.friends_node.as_ref().is_some_and(|(_, f)| f.live() == 0) {
+                if let Some((n, _)) = self.friends_node.take() {
+                    close_node(n);
+                }
                 log::info!("liaison directe : plus aucun ami accepté, le nœud à part est fermé");
             }
         } else if self.friends_node.is_none() {
@@ -4165,17 +4548,31 @@ impl Accounts {
         {
             // Un ami a été coupé : il connaissait l'identité du nœud. Plus personne ne s'en
             // sert : il est refait avec une autre.
-            self.friends_node = None;
+            if let Some((n, _)) = self.friends_node.take() {
+                close_node(n);
+            }
             log::info!("liaison directe : le nœud à part change d'identité (un ami a été coupé)");
         }
         let node = self.friends_node.as_ref().map(|(n, f)| (n.id(), f.clone()));
+        // (v450) Tant que le nœud à part n'est pas prêt, les oui ne sont pas dits au relais :
+        // un ami prévenu trop tôt essaierait pour rien, puis attendrait le délai d'un essai
+        // raté.
+        if node.is_none() {
+            yes.clear();
+        }
         let told = (owner, yes, node.as_ref().map(|n| n.0));
         if self.direct_told.as_ref() != Some(&told) {
-            if let Some(h) = &self.embedded {
+            if let Some(h) = self.relay_handle() {
                 h.set_direct(&told.0, &told.1, node);
             }
             self.direct_told = Some(told);
         }
+        // (v450) Les amis dont le lien direct est ouvert, pour l'affichage et la règle
+        // d'équité (`direct_guests`) : relus ici, pas à chaque image.
+        self.direct_open = match self.relay_handle() {
+            Some(h) if self.friends_node.is_some() => h.direct_guests(),
+            _ => Vec::new(),
+        };
     }
 
     /// (v449) Le relais a donné le nœud à part de l'ami : une seconde connexion du compte
@@ -4195,22 +4592,37 @@ impl Accounts {
             std::sync::Arc::default();
         let put = slot.clone();
         let mut node = Some(node);
-        // 0 : à ouvrir ; 1 : ouvert (une reconnexion plus tard, lien direct tombé ou coupé
-        // par l'ami, repasse par le lien d'avant) ; 2 : raté (la première connexion reste).
+        // (v450) Par où ce relais avait été joint : si le lien direct se ferme et que le lien
+        // d'avant ne tient plus, la connexion le rejoint de la même façon (`direct_route`).
+        let avant = match &self.elsewhere {
+            Some((addr, k, n)) if *k == key => Avant::Ailleurs(addr.clone(), *n),
+            _ if self.link_auto => Avant::Auto,
+            _ => Avant::Fixe,
+        };
+        let (back2, avant2) = (back.clone(), avant.clone());
+        let dir = self.relay_dir.clone();
+        let lan = minelib_net::lan::enabled();
+        let mut failed: Vec<[u8; 32]> = Vec::new();
         let mut state = 0u8;
-        let client = Client::spawn_by_passeurs(Box::new(move || match state {
-            0 => {
-                state = 2;
-                let n = node
-                    .take()
-                    .ok_or_else(|| anyhow::anyhow!("nœud à part déjà pris"))?;
-                let addr = n.tunnel_direct(friend, DIRECT_PUNCH)?.to_string();
-                *put.lock().unwrap() = Some((n, addr.clone()));
-                state = 1;
-                Ok((addr, Some(key)))
-            }
-            1 => Ok((back.clone(), Some(key))),
-            _ => Err(anyhow::anyhow!("pas de liaison directe")),
+        let client = Client::spawn_by_passeurs(Box::new(move || {
+            direct_route(
+                &mut state,
+                || {
+                    let n = node
+                        .take()
+                        .ok_or_else(|| anyhow::anyhow!("nœud à part déjà pris"))?;
+                    let addr = n.tunnel_direct(friend, DIRECT_PUNCH)?.to_string();
+                    *put.lock().unwrap() = Some((n, addr.clone()));
+                    Ok(addr)
+                },
+                &back,
+                key,
+                || match &avant {
+                    Avant::Ailleurs(addr, n) => reach_elsewhere(&dir, addr, key, *n, lan),
+                    Avant::Auto => auto_relay(&dir, &mut failed),
+                    Avant::Fixe => Ok((back.clone(), Some(key))),
+                },
+            )
         }));
         client.send(Cmd::Login {
             pseudo,
@@ -4228,6 +4640,7 @@ impl Accounts {
             relay: friend,
             slot,
             direct: Some(owner),
+            after: Some((back2, key, avant2)),
         });
     }
 
@@ -4343,17 +4756,11 @@ impl Accounts {
         // local seulement), sinon par un tunnel vers son nœud.
         let direct = minelib_net::lan::enabled();
         self.link_auto = false;
+        // (v450) Retenu : une connexion ouverte plus tard pour un lien direct avec le
+        // propriétaire de ce relais saura le rejoindre de la même façon (`direct_route`).
+        self.elsewhere = Some((addr.clone(), key, node));
         self.client = Some(Client::spawn_resolved(Box::new(move || {
-            if let Some(a) = addr.parse::<SocketAddr>().ok().filter(|_| direct) {
-                if TcpStream::connect_timeout(&a, Duration::from_millis(800)).is_ok() {
-                    return Ok((addr.clone(), Some(key)));
-                }
-            }
-            if node == [0; 32] {
-                anyhow::bail!("relais du réseau local injoignable");
-            }
-            let n = p2p_node(&dir).ok_or_else(|| anyhow::anyhow!("relais injoignable"))?;
-            Ok((n.tunnel(node)?.to_string(), Some(key)))
+            reach_elsewhere(&dir, &addr, key, node, direct)
         })));
         // (La clé du relais d'origine reste celle des options.)
         self.lan_before = self.lan_relay;
@@ -4506,9 +4913,27 @@ impl Accounts {
     }
 
     /// (v442) Le relais où l'on est connecté est-il celui de ce PC ?
+    ///
+    /// (v450) Reconnu à sa clé (celle du dossier du relais de ce PC, relue à chaque
+    /// connexion : `own_key`), que ce jeu l'ait lancé « intégré » ou en devenant le relais
+    /// en mode « auto ». Avant, seul le relais intégré comptait : en mode « auto » — le
+    /// réglage de tout le monde — la réponse était toujours non, et ni le rattrapage des
+    /// cartes certifiées (v442) ni le côté propriétaire de la liaison directe (v449) ne se
+    /// faisaient.
     fn on_own_relay(&self) -> bool {
         let here = self.relay_at.as_ref().map(|r| r.1).or(self.relay_key);
-        self.embedded.is_some() && here.is_some() && here == minelib_relay::public_key(&self.relay_dir)
+        here.is_some() && here == self.own_key
+    }
+
+    /// (v450) Le relais de ce PC, quand c'est ce jeu qui l'a lancé (intégré, ou devenu le
+    /// relais en mode « auto ») : de quoi lui parler sans passer par une connexion.
+    fn relay_handle(&self) -> Option<&minelib_relay::Handle> {
+        self.embedded.as_ref().or(self.became.as_deref())
+    }
+
+    /// (v450) De même, quand le compte y est connecté : il en est le propriétaire.
+    fn own_relay(&self) -> Option<&minelib_relay::Handle> {
+        self.relay_handle().filter(|_| self.on_own_relay())
     }
 
     /// (v442) Une fois par connexion, sur le relais de ce PC seulement, pour un compte qui a le
@@ -5483,7 +5908,238 @@ mod relay_tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(acc.moving.is_none() && acc.direct_try.is_none() && attendus.live() == 0);
+        // (v450) Il dit oui de nouveau : le lien direct se rouvre. En partie (plus au menu),
+        // l'hôte coupe : la perte est dite comme toute perte de connexion, et le compte
+        // n'est plus tenu pour connecté.
+        acc.set_direct_choice("HoteLien", true);
+        until(&mut acc, "le lien direct, de nouveau", &|a| a.take_link_moved());
+        until(&mut acc, "l'entrée par le lien direct", &|a| a.direct_on && a.logged_in());
+        acc.set_idle(false);
+        acc.error = None;
+        h.set_direct("HoteLien", &[], Some((hote_node.id(), attendus.clone())));
+        until(&mut acc, "la perte dite au joueur", &|a| !a.logged_in() && a.error.is_some());
+        assert!(!acc.direct_on && !acc.direct_back);
         *TEST_NET.lock().unwrap() = None;
+        drop(hote);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// (v450) La connexion ouverte pour un lien direct ne reste jamais sur une adresse morte :
+    /// le lien direct d'abord ; fermé, le lien d'avant, une fois ; puis comme la première
+    /// connexion avait joint le relais, autant de fois qu'il le faut. Un lien direct qui ne
+    /// s'ouvre pas : rien, jamais (la première connexion reste).
+    #[test]
+    fn a_direct_connection_falls_back_on_the_previous_link_then_joins_like_the_first_time() {
+        let key = [7u8; 32];
+        let again = || Ok(("neuf".to_string(), Some([7u8; 32])));
+        let no = || -> anyhow::Result<String> { panic!("le lien direct ne se rouvre pas seul") };
+        let mut state = 0u8;
+        let got = direct_route(&mut state, || Ok("direct".into()), "avant", key, again).unwrap();
+        assert_eq!(got, ("direct".to_string(), Some(key)));
+        assert_eq!(direct_route(&mut state, no, "avant", key, again).unwrap().0, "avant");
+        assert_eq!(direct_route(&mut state, no, "avant", key, again).unwrap().0, "neuf");
+        assert_eq!(direct_route(&mut state, no, "avant", key, again).unwrap().0, "neuf");
+        let mut state = 0u8;
+        let raté = || Err(anyhow::anyhow!("pas de chemin direct"));
+        assert!(direct_route(&mut state, raté, "avant", key, again).is_err());
+        assert!(direct_route(&mut state, no, "avant", key, again).is_err());
+        assert!(direct_route(&mut state, no, "avant", key, again).is_err());
+    }
+
+    /// (v450) La liaison directe, des deux côtés par le jeu. Le propriétaire joue sur le
+    /// relais de son PC, lancé par son jeu comme en mode « auto » (pas « intégré ») : son jeu
+    /// le reconnaît à sa clé et l'a en main. Il accepte un ami ; l'ami, prévenu, accepte : le
+    /// lien s'ouvre. Le propriétaire coupe son seul ami : l'ami l'apprend tout de suite (son
+    /// jeu rentre par le lien d'avant en quelques secondes, pas après un long silence), puis
+    /// le nœud à part du propriétaire est fermé. Il accepte de nouveau : le lien se rouvre
+    /// sans attendre. L'ami coupe de son côté : son nœud à part est fermé sur-le-champ, son
+    /// jeu rentre par le lien d'avant. Enfin une veille dans un monde : le relais ferme le
+    /// lien quand la connexion de l'ami s'en va, et le retour de veille est préparé par le
+    /// lien d'avant.
+    #[test]
+    fn the_owner_in_auto_mode_and_a_friend_link_directly_and_every_cut_is_told_at_once() {
+        let _lock = chosen_lock();
+        let root =
+            std::env::temp_dir().join(format!("minelib-lien-auto-{}", rand::random::<u32>()));
+        let dir_hote = root.join("hote").join("relais");
+        let h = std::sync::Arc::new(
+            minelib_relay::start(minelib_relay::Config {
+                dir: dir_hote.clone(),
+                bind: "127.0.0.1:0".into(),
+                pow_bits: 4,
+                name: "essai".into(),
+            })
+            .unwrap(),
+        );
+        // (Les jeux des essais n'ont pas de version.)
+        h.direct_friends_since(0);
+        let net = minelib_p2p::LocalNet::new();
+        *TEST_NET.lock().unwrap() = Some(net.clone());
+        // Comme `become_relay` : le relais lancé par ce jeu est gardé en main.
+        *BECAME_RELAY.lock().unwrap() = Some(h.clone());
+        // L'ami joint le relais comme du dehors : par un tunnel, qui dit une adresse qui
+        // n'est pas celle de ce PC.
+        let dehors = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let par_tunnel = dehors.local_addr().unwrap().to_string();
+        let relais = h.addr;
+        std::thread::spawn(move || {
+            use std::io::Write;
+            for c in dehors.incoming().flatten() {
+                let Ok(mut r) = TcpStream::connect(relais) else {
+                    continue;
+                };
+                if r.write_all(&minelib_p2p::preamble("203.0.113.9")).is_err() {
+                    continue;
+                }
+                let (mut c2, mut r2) = (c.try_clone().unwrap(), r.try_clone().unwrap());
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut c2, &mut r2);
+                    let _ = r2.shutdown(std::net::Shutdown::Both);
+                });
+                let mut c = c;
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut r, &mut c);
+                    let _ = c.shutdown(std::net::Shutdown::Both);
+                });
+            }
+        });
+        fn both(
+            hote: &mut Accounts,
+            ami: &mut Accounts,
+            quoi: &str,
+            f: &dyn Fn(&mut Accounts, &mut Accounts) -> bool,
+        ) {
+            let t = std::time::Instant::now();
+            loop {
+                hote.poll();
+                ami.poll();
+                if f(hote, ami) {
+                    if t.elapsed() > Duration::from_secs(2) {
+                        println!("LIAISON DIRECTE (lent) : {quoi} — {:?}", t.elapsed());
+                    }
+                    return;
+                }
+                assert!(t.elapsed() < Duration::from_secs(40), "{quoi} : délai dépassé");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        // Le propriétaire : son jeu joint le relais de ce PC, qui n'est pas « intégré ».
+        let mut hote = Accounts::new(
+            h.addr.to_string(),
+            &crypto::hex(&h.public),
+            dir_hote.clone(),
+            String::new(),
+        );
+        hote.sent = Some(("HoteAuto".into(), "motdepasse".into()));
+        hote.send(Cmd::Register {
+            pseudo: "HoteAuto".into(),
+            password: "motdepasse".into(),
+        });
+        let mut acc = Accounts::new(
+            par_tunnel.clone(),
+            &crypto::hex(&h.public),
+            root.join("joueur").join("relais"),
+            String::new(),
+        );
+        acc.sent = Some(("AmiAuto".into(), "motdepasse".into()));
+        acc.send(Cmd::Register {
+            pseudo: "AmiAuto".into(),
+            password: "motdepasse".into(),
+        });
+        both(&mut hote, &mut acc, "les deux connexions", &|h, a| {
+            h.logged_in() && h.relay_level > 0 && a.logged_in() && a.relay_level > 0
+        });
+        assert!(hote.embedded.is_none(), "pas de relais intégré : comme en mode « auto »");
+        assert!(hote.on_own_relay() && hote.own_relay().is_some());
+        assert!(!acc.on_own_relay() && acc.own_relay().is_none());
+        acc.set_idle(true);
+        // Amis dans les deux sens.
+        hote.client().send(Cmd::Friend {
+            pseudo: "AmiAuto".into(),
+            add: true,
+        });
+        acc.client().send(Cmd::Friend {
+            pseudo: "HoteAuto".into(),
+            add: true,
+        });
+        both(&mut hote, &mut acc, "les amis", &|h, a| {
+            h.friends.iter().any(|f| f.0 == "AmiAuto") && a.friends.iter().any(|f| f.0 == "HoteAuto")
+        });
+        // Chez le propriétaire, la liaison se règle avec tout ami ; rien n'est encore accepté,
+        // et l'ami ne sait même pas chez qui il est.
+        assert_eq!(hote.direct_choice("AmiAuto"), Some(false));
+        assert_eq!(acc.direct_choice("HoteAuto"), None);
+        hote.note_friend_accepted("AmiAuto");
+        assert_eq!(hote.take_direct_ask().as_deref(), Some("AmiAuto"));
+        hote.set_direct_choice("AmiAuto", true);
+        // L'ami est prévenu par le relais : la question se pose chez lui.
+        both(&mut hote, &mut acc, "la question chez l'ami", &|_, a| {
+            a.direct_friend_wants("HoteAuto")
+        });
+        assert_eq!(acc.take_direct_ask().as_deref(), Some("HoteAuto"));
+        assert!(hote.friends_node.is_some() && !acc.direct_on);
+        acc.set_direct_choice("HoteAuto", true);
+        both(&mut hote, &mut acc, "le lien direct", &|h, a| {
+            a.direct_on && a.logged_in() && a.direct_linked("HoteAuto") && h.direct_linked("AmiAuto")
+        });
+        assert!(acc.take_link_moved());
+        assert_eq!(hote.direct_guests(), vec!["amiauto".to_string()]);
+        assert!(acc
+            .direct_link
+            .as_ref()
+            .is_some_and(|l| l.node.is_some() && l.back == par_tunnel));
+        // Le propriétaire coupe son seul ami : l'ami l'apprend tout de suite, et son jeu
+        // rentre par le lien d'avant sans rien demander.
+        let t = std::time::Instant::now();
+        hote.set_direct_choice("AmiAuto", false);
+        both(&mut hote, &mut acc, "le retour de l'ami au lien d'avant", &|_, a| {
+            !a.direct_on && a.logged_in() && a.direct_link.is_none()
+        });
+        let pris = t.elapsed();
+        println!("LIAISON DIRECTE : coupée par le propriétaire, l'ami est rentré en {pris:?}");
+        assert!(pris < Duration::from_secs(8), "l'ami a attendu {pris:?}");
+        assert_eq!(acc.relay_at.as_ref().map(|r| r.0.clone()), Some(par_tunnel.clone()));
+        assert!(acc.error.is_none(), "rien n'est montré au joueur : {:?}", acc.error);
+        both(&mut hote, &mut acc, "le nœud à part du propriétaire fermé", &|h, _| {
+            h.friends_node.is_none() && h.direct_guests().is_empty()
+        });
+        // Il accepte de nouveau : le lien se rouvre sans attendre le délai d'un lien tombé.
+        hote.set_direct_choice("AmiAuto", true);
+        both(&mut hote, &mut acc, "le lien direct, de nouveau", &|h, a| {
+            a.direct_on && a.logged_in() && h.direct_linked("AmiAuto")
+        });
+        // L'ami coupe de son côté : son nœud à part est fermé sur-le-champ, sans attendre le
+        // relais ; son jeu rentre par le lien d'avant.
+        acc.set_direct_choice("HoteAuto", false);
+        assert!(acc.direct_link.as_ref().is_none_or(|l| l.node.is_none()));
+        both(&mut hote, &mut acc, "le retour de l'ami, coupé par lui", &|h, a| {
+            !a.direct_on && a.logged_in() && a.direct_link.is_none() && !h.direct_linked("AmiAuto")
+        });
+        both(&mut hote, &mut acc, "le relais redit son propriétaire", &|_, a| {
+            a.direct_choice("HoteAuto") == Some(false)
+        });
+        let (ask, err) = (acc.take_direct_ask(), acc.error.clone());
+        assert!(ask.is_none() && err.is_none(), "question : {ask:?} ; erreur : {err:?}");
+        // Il accepte de nouveau, le lien se rouvre ; puis une veille dans un monde : sa
+        // connexion s'en va, le relais ferme le lien (c'était la dernière de l'ami). Personne
+        // ne dira « connexion perdue » : le retour de veille est préparé par le lien d'avant.
+        acc.set_direct_choice("HoteAuto", true);
+        both(&mut hote, &mut acc, "le lien direct, une troisième fois", &|h, a| {
+            a.direct_on && a.logged_in() && h.direct_linked("AmiAuto")
+        });
+        assert_ne!(acc.relay_at.as_ref().map(|r| r.0.clone()), Some(par_tunnel.clone()));
+        acc.dozing = Some(7);
+        acc.client = None;
+        both(&mut hote, &mut acc, "le retour de veille par le lien d'avant", &|h, a| {
+            a.direct_link.is_none()
+                && !a.direct_on
+                && a.relay_at.as_ref().map(|r| r.0.clone()) == Some(par_tunnel.clone())
+                && !h.direct_linked("AmiAuto")
+        });
+        acc.dozing = None;
+        *TEST_NET.lock().unwrap() = None;
+        *BECAME_RELAY.lock().unwrap() = None;
+        drop(acc);
         drop(hote);
         let _ = std::fs::remove_dir_all(root);
     }

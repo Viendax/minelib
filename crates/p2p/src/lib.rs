@@ -517,6 +517,19 @@ fn link_probe(addr: &str) -> Option<bool> {
     })
 }
 
+/// (v450) Le tunnel de ce jeu joint à l'adresse locale `addr` est-il encore ouvert ? Faux :
+/// sa connexion est fermée (par l'autre bout, ou tombée), ou ce n'est pas un tunnel de ce jeu.
+pub fn link_open(addr: &str) -> bool {
+    let Ok(a) = addr.parse::<SocketAddr>() else {
+        return false;
+    };
+    LOCAL_LINKS
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(x, c, _)| *x == a && c.close_reason().is_none())
+}
+
 /// (v341) Le tunnel de ce jeu vers le nœud `remote` passe-t-il en ce moment par TURN (le
 /// chemin choisi par iroh est une route de passeurs, et son saut en cours le saut TURN) ?
 /// `None` s'il n'y a pas de tunnel vers lui (réseau local, même machine).
@@ -759,8 +772,22 @@ async fn pipe(
     };
     let down = async {
         let _ = tokio::io::copy(&mut recv, &mut w).await;
+        // (v450) Ce sens est fini (l'autre bout a fermé sa connexion TCP, ou le flux est
+        // rompu) : le bout TCP d'ici l'apprend tout de suite, comme s'ils étaient reliés
+        // directement. Avant, il ne l'apprenait pas : un relais gardait une vingtaine de
+        // secondes la connexion d'un joueur parti (ou passé sur un autre lien), jusqu'à se
+        // lasser de son silence.
+        let _ = tokio::io::AsyncWriteExt::shutdown(&mut w).await;
     };
-    tokio::join!(up, down);
+    // (v450) La connexion du tunnel fermée (coupée par l'autre bout, ou tombée), plus rien ne
+    // passera dans aucun sens : la connexion TCP est refermée tout de suite. Avant, elle
+    // restait ouverte tant que son bout n'écrivait pas (le sens qui lit le TCP attendait) :
+    // un relais gardait ainsi une connexion morte une vingtaine de secondes, et pouvait lui
+    // envoyer ce qui était pour le joueur revenu par un autre lien.
+    tokio::select! {
+        _ = async { tokio::join!(up, down) } => {}
+        _ = conn.closed() => {}
+    }
 }
 
 /// (v347) Combien de temps le chemin d'une connexion reste tenu pour sûr (`on_iroh_servers`).
@@ -1060,6 +1087,16 @@ impl Node {
 
     pub fn id(&self) -> [u8; 32] {
         *self.ep.id().as_bytes()
+    }
+
+    /// (v450) Ferme ce nœud proprement : ses connexions sont refermées, l'autre bout l'apprend
+    /// tout de suite (un nœud simplement lâché ne dit rien : l'autre bout attend un délai).
+    /// Puis il s'en va. Attend une demi-seconde au plus : à appeler hors du fil des images.
+    pub fn close(self) {
+        let ep = self.ep.clone();
+        let _ = self.rt.block_on(async move {
+            tokio::time::timeout(Duration::from_millis(500), ep.close()).await
+        });
     }
 
     /// (v320) Adresse IPv4 publique de ce nœud, telle que la voient les serveurs d'iroh
@@ -2349,18 +2386,23 @@ mod tests {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         host.serve(l.local_addr().unwrap());
         let (tx, rx) = std::sync::mpsc::channel::<String>();
+        // (v450) Il ne dit jamais rien, et note quand une connexion se referme (« fin »).
         std::thread::spawn(move || {
             for mut c in l.incoming().flatten() {
-                let mut head = [0u8; 5];
-                if c.read_exact(&mut head).is_err() {
-                    continue;
-                }
-                let mut who = vec![0u8; head[4] as usize];
-                if c.read_exact(&mut who).is_ok() {
-                    let _ = tx.send(String::from_utf8_lossy(&who).into_owned());
-                }
-                let mut rest = [0u8; 16];
-                while matches!(c.read(&mut rest), Ok(n) if n > 0) {}
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    let mut head = [0u8; 5];
+                    if c.read_exact(&mut head).is_err() {
+                        return;
+                    }
+                    let mut who = vec![0u8; head[4] as usize];
+                    if c.read_exact(&mut who).is_ok() {
+                        let _ = tx.send(String::from_utf8_lossy(&who).into_owned());
+                    }
+                    let mut rest = [0u8; 16];
+                    while matches!(c.read(&mut rest), Ok(n) if n > 0) {}
+                    let _ = tx.send("fin".into());
+                });
             }
         });
         let guest = Node::start_local(&net).expect("nœud de l'ami");
@@ -2384,11 +2426,46 @@ mod tests {
         assert_eq!(friends.live(), 1);
         assert_eq!(friends.linked(), vec![guest.id()]);
         assert_eq!(node_direct(host.id()), Some(true));
+        // (v450) Le jeu de l'ami sait si son lien est encore ouvert, par son adresse locale.
+        assert!(link_open(&addr.to_string()));
+        assert!(!link_open("127.0.0.1:9") && !link_open("pas une adresse"));
         // Coupé : la connexion est fermée, et il n'est plus attendu.
         friends.forget(guest.id());
         assert_eq!(friends.live(), 0);
         assert!(!friends.allowed(guest.id()));
+        // (v450) L'ami l'apprend tout de suite (la fermeture lui est dite), sans attendre un
+        // délai.
+        let t = std::time::Instant::now();
+        while link_open(&addr.to_string()) {
+            assert!(t.elapsed() < Duration::from_secs(2), "coupure pas dite à l'ami");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // (v450) Et le relais aussi, bien qu'il n'ait rien écrit : sa connexion est refermée
+        // (avant, elle restait ouverte jusqu'à ce qu'il écrive ou se lasse).
+        let fin = rx.recv_timeout(Duration::from_secs(2));
+        assert_eq!(fin.as_deref(), Ok("fin"), "le relais garde une connexion morte");
         assert!(guest.tunnel_direct(host.id(), Duration::from_secs(3)).is_err());
+        // (v450) Le jeu de l'ami ferme sa connexion sans que le lien se ferme (il passe sur
+        // une autre, ou se déconnecte) : le relais l'apprend tout de suite aussi.
+        friends.allow_as(guest.id(), jeu);
+        let addr = guest
+            .tunnel_direct(host.id(), Duration::from_secs(5))
+            .expect("lien direct, de nouveau");
+        let mut tcp = std::net::TcpStream::connect(addr).unwrap();
+        tcp.write_all(b"x").unwrap();
+        rx.recv_timeout(Duration::from_secs(5)).expect("préambule");
+        drop(tcp);
+        let fin = rx.recv_timeout(Duration::from_secs(2));
+        assert_eq!(fin.as_deref(), Ok("fin"), "le relais garde la connexion d'un joueur parti");
+        assert_eq!(friends.live(), 1, "le lien, lui, reste ouvert");
+        // (v450) Dans l'autre sens : l'ami ferme son nœud proprement (`Node::close`), et le
+        // PC d'en face l'apprend tout de suite lui aussi.
+        guest.close();
+        let t = std::time::Instant::now();
+        while friends.live() != 0 {
+            assert!(t.elapsed() < Duration::from_secs(2), "fermeture pas dite au PC d'en face");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// (v449) Vrai réseau (serveurs d'iroh) : deux nœuds à part se relient en direct ; un
@@ -2403,18 +2480,23 @@ mod tests {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         host.serve(l.local_addr().unwrap());
         let (tx, rx) = std::sync::mpsc::channel::<String>();
+        // (v450) Il ne dit jamais rien, et note quand une connexion se referme (« fin »).
         std::thread::spawn(move || {
             for mut c in l.incoming().flatten() {
-                let mut head = [0u8; 5];
-                if c.read_exact(&mut head).is_err() {
-                    continue;
-                }
-                let mut who = vec![0u8; head[4] as usize];
-                if c.read_exact(&mut who).is_ok() {
-                    let _ = tx.send(String::from_utf8_lossy(&who).into_owned());
-                }
-                let mut rest = [0u8; 16];
-                while matches!(c.read(&mut rest), Ok(n) if n > 0) {}
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    let mut head = [0u8; 5];
+                    if c.read_exact(&mut head).is_err() {
+                        return;
+                    }
+                    let mut who = vec![0u8; head[4] as usize];
+                    if c.read_exact(&mut who).is_ok() {
+                        let _ = tx.send(String::from_utf8_lossy(&who).into_owned());
+                    }
+                    let mut rest = [0u8; 16];
+                    while matches!(c.read(&mut rest), Ok(n) if n > 0) {}
+                    let _ = tx.send("fin".into());
+                });
             }
         });
         let guest = Node::start_friends(&Friends::new()).expect("nœud à part de l'ami");
@@ -2452,8 +2534,22 @@ mod tests {
         assert_eq!(node, Some(guest.id()));
         assert_eq!(friends.live(), 1);
         assert_eq!(node_direct(host.id()), Some(true));
+        // (v450) Coupé par l'hôte : l'ami et le relais l'apprennent tout de suite.
+        assert!(link_open(&addr.to_string()));
+        let t = std::time::Instant::now();
         friends.forget(guest.id());
         assert_eq!(friends.live(), 0);
+        while link_open(&addr.to_string()) {
+            assert!(t.elapsed() < Duration::from_secs(10), "coupure pas dite à l'ami");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        println!("VRAI RÉSEAU : coupé par l'hôte, l'ami le sait après {:?}", t.elapsed());
+        let fin = rx.recv_timeout(Duration::from_secs(10));
+        println!(
+            "VRAI RÉSEAU : coupé par l'hôte, le relais voit la connexion fermée après {:?}",
+            t.elapsed()
+        );
+        assert_eq!(fin.as_deref(), Ok("fin"));
         let t = std::time::Instant::now();
         let again = guest.tunnel_direct(host.id(), Duration::from_secs(10));
         println!(
@@ -2462,5 +2558,30 @@ mod tests {
             t.elapsed()
         );
         assert!(again.is_err());
+        // (v450) Le jeu de l'ami ferme sa connexion, le lien reste : le relais l'apprend.
+        friends.allow(guest.id());
+        let addr = guest
+            .tunnel_direct(host.id(), Duration::from_secs(10))
+            .expect("lien direct, de nouveau");
+        let mut tcp = std::net::TcpStream::connect(addr).unwrap();
+        tcp.write_all(b"x").unwrap();
+        rx.recv_timeout(Duration::from_secs(10)).expect("préambule");
+        let t = std::time::Instant::now();
+        drop(tcp);
+        let fin = rx.recv_timeout(Duration::from_secs(10));
+        println!(
+            "VRAI RÉSEAU : connexion fermée par le jeu de l'ami, le relais le voit après {:?}",
+            t.elapsed()
+        );
+        assert_eq!(fin.as_deref(), Ok("fin"));
+        assert_eq!(friends.live(), 1);
+        // (v450) L'ami ferme son nœud à part proprement : le PC d'en face l'apprend.
+        let t = std::time::Instant::now();
+        guest.close();
+        while friends.live() != 0 {
+            assert!(t.elapsed() < Duration::from_secs(10), "fermeture pas dite");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        println!("VRAI RÉSEAU : nœud de l'ami fermé, l'hôte le sait après {:?}", t.elapsed());
     }
 }

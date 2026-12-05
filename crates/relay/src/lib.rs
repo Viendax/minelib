@@ -9455,7 +9455,6 @@ fn party_leave(st: &mut State, id: u64) {
     party_push(st, pid);
 }
 
-/// Connexion d'un joueur en ligne, par son pseudo.
 /// (v449) Liaison directe ami par ami : est-elle ouverte à ce joueur ? Le propriétaire du
 /// relais a dit oui pour lui, et ils sont amis dans les deux sens.
 fn direct_ok(st: &State, pseudo: &str) -> bool {
@@ -9519,10 +9518,16 @@ pub(crate) fn direct_gone(st: &mut State, pseudo: &str) {
     }
 }
 
+/// Connexion d'un joueur en ligne, par son pseudo.
+///
+/// (v450) La plus récente, s'il en a plusieurs : quand son jeu change de lien (passeurs,
+/// liaison directe, retour au lien d'avant), l'ancienne connexion reste ouverte un instant à
+/// côté de la nouvelle. Avant, l'une des deux était prise au hasard : ce que le relais
+/// envoyait alors au joueur pouvait partir dans celle qui se fermait, et se perdre.
 fn conn_of(st: &State, pseudo: &str) -> Option<u64> {
     st.conns
         .iter()
-        .find(|(_, c)| {
+        .filter(|(_, c)| {
             !c.kicked
                 && !c.garant_only
                 && c.pseudo
@@ -9530,6 +9535,7 @@ fn conn_of(st: &State, pseudo: &str) -> Option<u64> {
                     .is_some_and(|p| p.eq_ignore_ascii_case(pseudo))
         })
         .map(|(&i, _)| i)
+        .max()
 }
 
 /// Requêtes du lobby.
