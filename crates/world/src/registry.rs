@@ -2040,6 +2040,8 @@ fn build() -> Registry {
     black_truss(&mut b);
     // (v388) Haut-parleur : à la fin aussi.
     speaker(&mut b);
+    // (v447) Les programmes 6 à 25 de la lyre : à la fin aussi.
+    more_lyre_programs(&mut b);
     b.r
 }
 
@@ -2195,6 +2197,21 @@ const MACHINE_STATES: u16 = MACHINE_PRESETS as u16
     * MACHINE_COLORS as u16
     * MACHINE_MOUNTS as u16
     * MACHINE_YAWS as u16;
+/// (v447) Blocs d'un programme : un par couleur, face et sens.
+const PRESET_STATES: u16 = MACHINE_COLORS as u16 * MACHINE_MOUNTS as u16 * MACHINE_YAWS as u16;
+/// (v447) Programmes de la lyre en tout : les six d'avant (`MACHINE_PRESETS`, comme le laser et
+/// le stroboscope), puis vingt de plus, en blocs à la toute fin du registre
+/// (`more_lyre_programs`). « Ajoute d'autres programmes pour la lyre, de d'autres projets open
+/// source, qu'on ait plus de choix » ; « un mode synchroniser » (Viendax, 5 décembre).
+pub const LYRE_PRESETS: u8 = 26;
+
+/// (v447) Programmes de cette sorte de machine : 26 pour la lyre, 6 pour les autres.
+pub fn presets_of(kind: MachineKind) -> u8 {
+    match kind {
+        MachineKind::Lyre => LYRE_PRESETS,
+        MachineKind::Laser | MachineKind::Strobe => MACHINE_PRESETS,
+    }
+}
 
 /// (v377) Une machine de soirée posée : tout son réglage tient dans le numéro de son bloc (il
 /// est enregistré avec le monde et partagé en ligne comme n'importe quel bloc ; le changer,
@@ -2266,23 +2283,48 @@ fn machine_state(kind: MachineKind, state: u16) -> Machine {
     }
 }
 
-/// (v377) La machine qu'est ce bloc, s'il en est une.
-pub fn machine_of(id: BlockId) -> Option<Machine> {
-    let i = id.0.checked_sub(machine_base())?;
-    let kind = *MachineKind::ALL.get(usize::from(i / MACHINE_STATES))?;
-    Some(machine_state(kind, i % MACHINE_STATES))
+/// (v447) Premier bloc des programmes de la lyre au-delà des six d'avant
+/// (`more_lyre_programs`, à la toute fin du registre).
+fn more_lyre_base() -> u16 {
+    static B: OnceLock<u16> = OnceLock::new();
+    *B.get_or_init(|| {
+        let key = format!("lyre:{MACHINE_PRESETS}:0:0:0");
+        registry().by_key(&key).map_or(u16::MAX, |b| b.0)
+    })
 }
 
-/// (v377) Le bloc de cette machine (réglages ramenés dans leurs bornes).
+/// (v447) Blocs des programmes de la lyre au-delà des six d'avant.
+const MORE_LYRE_STATES: u16 = (LYRE_PRESETS - MACHINE_PRESETS) as u16 * PRESET_STATES;
+
+/// (v377) La machine qu'est ce bloc, s'il en est une. (v447) Les programmes 6 à 25 de la lyre
+/// sont dans une deuxième plage, à la fin du registre.
+pub fn machine_of(id: BlockId) -> Option<Machine> {
+    if let Some(i) = id.0.checked_sub(machine_base()) {
+        if let Some(kind) = MachineKind::ALL.get(usize::from(i / MACHINE_STATES)) {
+            return Some(machine_state(*kind, i % MACHINE_STATES));
+        }
+    }
+    let j = id.0.checked_sub(more_lyre_base())?;
+    (j < MORE_LYRE_STATES).then(|| {
+        let mut m = machine_state(MachineKind::Lyre, j);
+        m.preset += MACHINE_PRESETS;
+        m
+    })
+}
+
+/// (v377) Le bloc de cette machine (réglages ramenés dans leurs bornes ; (v447) jusqu'au
+/// programme 25 pour une lyre, 5 pour les autres).
 pub fn machine_block(m: Machine) -> BlockId {
     let kind = MachineKind::ALL.iter().position(|k| *k == m.kind).unwrap_or(0) as u16;
-    let state = ((u16::from(m.preset.min(MACHINE_PRESETS - 1)) * u16::from(MACHINE_COLORS)
-        + u16::from(m.color.min(MACHINE_COLORS - 1)))
-        * u16::from(MACHINE_MOUNTS)
+    let preset = m.preset.min(presets_of(m.kind) - 1);
+    let rest = (u16::from(m.color.min(MACHINE_COLORS - 1)) * u16::from(MACHINE_MOUNTS)
         + u16::from(m.mount.min(MACHINE_MOUNTS - 1)))
         * u16::from(MACHINE_YAWS)
         + u16::from(m.yaw % MACHINE_YAWS);
-    BlockId(machine_base() + kind * MACHINE_STATES + state)
+    if preset >= MACHINE_PRESETS {
+        return BlockId(more_lyre_base() + u16::from(preset - MACHINE_PRESETS) * PRESET_STATES + rest);
+    }
+    BlockId(machine_base() + kind * MACHINE_STATES + u16::from(preset) * PRESET_STATES + rest)
 }
 
 /// (v377) Une machine de soirée ?
@@ -2354,6 +2396,24 @@ fn party_machines(b: &mut Builder) {
             // tournée (comme les têtes des cartes).
             b.r.defs[id as usize].hidden = true;
         }
+    }
+}
+
+/// (v447) « Ajoute d'autres programmes pour la lyre, de d'autres projets open source, qu'on ait
+/// plus de choix » ; « un mode synchroniser » (Viendax, 5 décembre, 15 h 11) : les programmes 6
+/// à 25 de la lyre (`LYRE_PRESETS`), un bloc par réglage comme ceux d'avant (le programme est
+/// dans le numéro du bloc : enregistré avec le monde, partagé en ligne, copié au clic molette),
+/// à la toute fin du registre, après le haut-parleur (les numéros d'avant ne changent pas).
+fn more_lyre_programs(b: &mut Builder) {
+    let kind = MachineKind::Lyre;
+    let tex = [TexSrc::Machine(0, 0), TexSrc::Machine(0, 1), TexSrc::Machine(0, 2)];
+    for state in 0..MORE_LYRE_STATES {
+        let mut m = machine_state(kind, state);
+        m.preset += MACHINE_PRESETS;
+        let key = format!("{}:{}:{}:{}:{}", kind.key(), m.preset, m.color, m.mount, m.yaw);
+        let (min, max) = machine_box(m, 0);
+        let id = b.add(key, kind.name().into(), Shape::Box { min, max }, &tex, PART);
+        b.r.defs[id as usize].hidden = true;
     }
 }
 
@@ -4879,8 +4939,9 @@ mod tests {
         println!("{} blocs, {} textures", r.len(), r.textures.len());
         // (v377) 3 888 de plus : les machines de soirée (un bloc par réglage : programme,
         // couleur, face, sens). Rien ne limite ce nombre sous 65 536 (au-delà de 4 096, le
-        // raytracing prend un remplaçant : `rt_stand_in`).
-        assert!(r.len() > 500 && r.len() < 8400, "{} blocs", r.len());
+        // raytracing prend un remplaçant : `rt_stand_in`). (v447) 4 320 de plus : les
+        // programmes 6 à 25 de la lyre (12 442 blocs).
+        assert!(r.len() > 500 && r.len() < 12_600, "{} blocs", r.len());
         assert!(r.textures.len() < 1024);
     }
 
@@ -5083,11 +5144,12 @@ mod lying_wall_tests {
 
     /// (v388) Le haut-parleur : un bloc plein à la fin du registre (après la poutre noire),
     /// tenu dans la liste des blocs de son chunk (on les retrouve sans parcourir le monde).
+    /// (v447) Après lui, les programmes 6 à 25 de la lyre (`more_lyre_programs`).
     #[test]
     fn the_speaker_is_a_full_block_at_the_end() {
         let reg = registry();
         let sp = reg.by_key("speaker").unwrap();
-        assert_eq!(usize::from(sp.0), reg.defs.len() - 1);
+        assert_eq!(usize::from(sp.0) + 1 + usize::from(MORE_LYRE_STATES), reg.defs.len());
         assert_eq!(sp.0, reg.by_key("truss_black:z").unwrap().0 + 1);
         let d = sp.def();
         assert_eq!(d.name, "haut-parleur");
@@ -5190,7 +5252,7 @@ mod lying_wall_tests {
             let plain = Machine { kind, preset: 0, color: 0, mount: 0, yaw: 0 };
             assert_eq!(machine_of(base), Some(plain));
             assert_eq!(machine_block(plain), base);
-            for preset in 0..MACHINE_PRESETS {
+            for preset in 0..presets_of(kind) {
                 for color in 0..MACHINE_COLORS {
                     for mount in 0..MACHINE_MOUNTS {
                         for yaw in 0..MACHINE_YAWS {
@@ -5212,9 +5274,21 @@ mod lying_wall_tests {
             // Un réglage hors bornes est ramené dedans.
             let wild = Machine { kind, preset: 200, color: 200, mount: 99, yaw: 7 };
             let got = machine_of(machine_block(wild)).unwrap();
-            assert_eq!((got.kind, got.preset, got.color, got.mount, got.yaw), (kind, 5, 8, 5, 3));
+            let last = presets_of(kind) - 1;
+            assert_eq!((got.kind, got.preset, got.color, got.mount, got.yaw), (kind, last, 8, 5, 3));
         }
-        assert_eq!(seen.len(), 3 * usize::from(MACHINE_STATES));
+        // (v447) Les programmes 6 à 25 de la lyre : à la fin du registre, juste après le
+        // haut-parleur ; leurs clés disent leur programme.
+        let more = reg.by_key("lyre:6:0:0:0").unwrap();
+        assert_eq!(reg.by_key("speaker").unwrap().0 + 1, more.0, "juste après le haut-parleur");
+        assert_eq!(
+            reg.by_key("lyre:25:8:5:3").unwrap().0,
+            more.0 + MORE_LYRE_STATES - 1,
+            "les 4 320 blocs se suivent"
+        );
+        assert_eq!(machine_of(BlockId(more.0 + MORE_LYRE_STATES)), None, "rien après eux");
+        let extra = usize::from(LYRE_PRESETS - MACHINE_PRESETS) * usize::from(PRESET_STATES);
+        assert_eq!(seen.len(), 3 * usize::from(MACHINE_STATES) + extra);
         for other in [BlockId::AIR, BlockId::STONE, reg.by_key("truss").unwrap()] {
             assert!(!is_machine(other));
         }

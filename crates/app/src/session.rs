@@ -1188,6 +1188,9 @@ pub struct Session {
     /// (v405) Les machines en test (bouton « Tester » de leur page) : les secondes qui restent.
     /// Elles marchent avec leurs réglages, même sans vidéo ; chez ce joueur seulement.
     machine_tests: HashMap<[i32; 3], f32>,
+    /// (v447) La page d'une lyre montre la liste de ses programmes (à la place des réglages de
+    /// sa lumière) : son bouton « Liste ».
+    machine_list: bool,
     /// (v377) La souris est libre pour cette page (à reprendre quand elle se referme) ; le
     /// clic qui l'a refermée est encore tenu.
     machine_cursor: bool,
@@ -1806,6 +1809,7 @@ impl Session {
             machines: Default::default(),
             machine_page: None,
             machine_tests: HashMap::new(),
+            machine_list: false,
             machine_cursor: false,
             machine_latch: false,
             ears: HashMap::new(),
@@ -5969,6 +5973,9 @@ impl Session {
             && self.game.mode != GameMode::Fps
         {
             self.machine_page = Some(hit.block);
+            // (v447) La page s'ouvre sur les réglages de la lumière (la liste des programmes
+            // d'une lyre, fermée).
+            self.machine_list = false;
             self.place_cooldown = 0.22;
             return;
         }
@@ -14127,8 +14134,18 @@ impl Session {
             return;
         };
         let page = crate::machines::Page::new(self.screen_size, m.kind);
-        let change = match page.pick(cursor) {
+        let change = match page.pick(cursor, self.machine_list) {
             Some(crate::machines::Pick::Preset(preset)) => Some(minelib_world::registry::Machine { preset, ..m }),
+            // (v447) Une lyre : « < » et « > » passent au programme d'avant ou d'après (les
+            // « … sync » d'abord) ; son programme ou « Liste » ouvrent ou ferment la liste.
+            Some(crate::machines::Pick::Step(by)) => {
+                let preset = crate::machines::step_program(m.kind, m.preset, by);
+                Some(minelib_world::registry::Machine { preset, ..m })
+            }
+            Some(crate::machines::Pick::List) => {
+                self.machine_list = !self.machine_list;
+                None
+            }
             Some(crate::machines::Pick::Color(color)) => Some(minelib_world::registry::Machine { color, ..m }),
             Some(crate::machines::Pick::Close) => {
                 self.machine_page = None;
@@ -14816,7 +14833,8 @@ impl Session {
         }) {
             let (note, auto) = self.machine_note(at);
             let test = self.machine_tests.get(&at).copied();
-            crate::machines::Page::new(size, m.kind).draw(ui, m, input.cursor, note, auto, test);
+            let list = self.machine_list;
+            crate::machines::Page::new(size, m.kind).draw(ui, m, input.cursor, note, auto, test, list);
         }
         self.chat.draw(ui, size);
     }
@@ -14862,6 +14880,11 @@ impl Session {
                     self.lyre_send = Some(at);
                 }
             }
+            return;
+        }
+        // (v447) La liste de ses programmes est ouverte : elle prend la place des réglages de sa
+        // lumière (dessinée avec la page).
+        if self.machine_list {
             return;
         }
         let before = self
@@ -15036,6 +15059,13 @@ impl Session {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0.0, |d| d.as_secs_f64() % 86_400.0);
         let lights = self.lights_allowed();
+        // (v447) Le point commun des lyres « … sync » de chaque écran à portée d'une machine.
+        let syncs: HashMap<u32, crate::machines::SyncRef> = self
+            .shown
+            .iter()
+            .filter(|s| near.iter().any(|n| n.0 == s.0.id()))
+            .map(|s| (s.0.id(), sync_ref(&self.world, &s.0)))
+            .collect();
         let (ears, palettes, displays, world) = (&self.ears, &self.palettes, &self.displays, &self.world);
         // (v387) La machine suit l'écran le plus proche à 32 blocs (v388) dont la vidéo joue
         // (hors publicité) ; sans lui, elle est arrêtée (« elles sont arrêtées par défaut »).
@@ -15050,15 +15080,28 @@ impl Session {
                     // (v405) Leur intensité suit la clarté de la scène.
                     scene: palettes.get(&id).map(|p| p.scene()),
                     playing: true,
+                    // (v447) Le point commun de la télé qu'elle suit.
+                    sync: syncs.get(&id).copied(),
+                    test: false,
                 },
                 None => Default::default(),
             };
             // (v405) En test : elle marche et s'allume avec ses réglages, à pleine intensité,
             // même sans vidéo (le tempo tranquille, ses couleurs ; en Auto sans vidéo, du blanc).
+            // (v447) Sans télé qui joue, le point commun de la plus proche.
             if tests.contains_key(&f.pos) {
                 h.playing = true;
                 h.dark = false;
                 h.scene = None;
+                h.test = true;
+                if h.sync.is_none() {
+                    h.sync = near
+                        .iter()
+                        .map(|(id, c)| (*id, c.distance(f.center())))
+                        .filter(|s| s.1 <= crate::machines::HEAR)
+                        .min_by(|a, b| a.1.total_cmp(&b.1))
+                        .and_then(|(id, _)| syncs.get(&id).copied());
+                }
             }
             h
         };
@@ -19450,6 +19493,48 @@ mod stairs_tests {
         assert_eq!(machine_hears(&near, at, |_| false), None);
         assert_eq!(machine_hears(&[], at, |_| true), None);
     }
+
+    /// (v447) Le point commun des lyres « … sync » : le milieu du dessus du bloc du sol, 16 blocs
+    /// devant la télé (posée sur le sol ou au mur, même haut) ; dans une colline, son dessus ;
+    /// une dalle, sa moitié ; à plat, la droite de la télé et où elle regarde ; le même numéro
+    /// pour la même télé.
+    #[test]
+    fn the_sync_point_is_the_floor_16_blocks_in_front_of_the_tv() {
+        let mut w = World::new(0);
+        for cz in -3..3 {
+            for cx in -3..3 {
+                w.insert_empty(ChunkPos { x: cx, z: cz });
+            }
+        }
+        for z in -40..40 {
+            for x in -40..40 {
+                w.set(x, 9, z, BlockId::STONE);
+            }
+        }
+        // Une télé posée sur le sol, tournée vers −x.
+        let tv = crate::screen::Placed { block: [0, 9, 0], normal: [0, 1, 0], facing: [-1, 0, 0], size: 3 };
+        let r = sync_ref(&w, &tv);
+        assert_eq!(r.point, Vec3::new(-15.5, 10.0, 0.5));
+        assert_eq!(r.front, Vec3::NEG_X);
+        assert!(r.right.y == 0.0 && (r.right.length() - 1.0).abs() < 1e-6 && r.right.dot(r.front).abs() < 1e-6);
+        assert_eq!(r, sync_ref(&w, &tv));
+        // Au mur, son bas trois blocs au-dessus du sol : le sol devant elle.
+        let wall = crate::screen::Placed { block: [5, 13, 5], normal: [0, 0, 1], facing: [0, 0, 1], size: 1 };
+        let r = sync_ref(&w, &wall);
+        assert_eq!((r.point, r.front), (Vec3::new(5.5, 10.0, 22.5), Vec3::Z));
+        // Une colline : son dessus ; une dalle : sa moitié.
+        for y in 10..13 {
+            w.set(-16, y, 0, BlockId::STONE);
+        }
+        assert_eq!(sync_ref(&w, &tv).point, Vec3::new(-15.5, 13.0, 0.5));
+        for y in 10..13 {
+            w.set(-16, y, 0, BlockId::AIR);
+        }
+        let slab = minelib_world::registry::registry().by_key("slab:stone:bottom").unwrap();
+        w.set(-16, 10, 0, slab);
+        assert_eq!(sync_ref(&w, &tv).point, Vec3::new(-15.5, 10.5, 0.5));
+        assert_ne!(sync_ref(&w, &tv).seed, sync_ref(&w, &wall).seed);
+    }
 }
 
 #[cfg(test)]
@@ -20045,6 +20130,54 @@ fn bomb_beep_gap(left: f32) -> f32 {
 /// (`machines::HEAR`) dont la vidéo joue (`playing` : hors publicité). `None` : pas de vidéo qui
 /// joue à portée, la machine est arrêtée (« quand la vidéo s'arrête, pendant les pubs aussi,
 /// toutes les machines s'arrêtent ; et aussi, elles sont arrêtées par défaut »).
+/// (v447) « Toutes les lyres doivent pouvoir avoir le même point de référence, qui sera donc le
+/// bloc à 16 blocs devant la télé, en bas » (Viendax, 5 décembre, 15 h 11) : le point commun des
+/// lyres « … sync » qui suivent l'écran `s`. Du pied de l'écran (le milieu de son bas), 16 blocs
+/// devant lui (à plat, vers où il regarde), puis le sol : le premier bloc solide en descendant
+/// (48 blocs au plus ; dans un bloc solide, le dernier solide au-dessus, 16 au plus). Le point
+/// est au milieu du dessus de ce bloc (à sa hauteur : une dalle, sa moitié). Le même chez tous
+/// les joueurs : le monde et l'écran sont les mêmes.
+fn sync_ref(world: &World, s: &crate::screen::Placed) -> crate::machines::SyncRef {
+    let a = s.anchor();
+    let foot = Vec3::from(a.center) - Vec3::from(a.up) * (a.size[1] * 0.5);
+    let flat = |v: Vec3| Vec3::new(v.x, 0.0, v.z).try_normalize().unwrap_or(Vec3::Z);
+    let front = flat(Vec3::new(s.facing[0] as f32, s.facing[1] as f32, s.facing[2] as f32));
+    let right = flat(Vec3::from(a.right));
+    let ahead = foot + front * crate::machines::SYNC_AHEAD;
+    let (x, z) = (ahead.x.floor() as i32, ahead.z.floor() as i32);
+    let solid = |y: i32| world.get(x, y, z).def().solid;
+    let mut y = ahead.y.floor() as i32;
+    if solid(y) {
+        for _ in 0..16 {
+            if !solid(y + 1) {
+                break;
+            }
+            y += 1;
+        }
+    } else {
+        for _ in 0..48 {
+            if solid(y) {
+                break;
+            }
+            y -= 1;
+        }
+    }
+    let top = if solid(y) {
+        let boxes = world.get(x, y, z).def().boxes();
+        let high = boxes.iter().map(|(_, max)| max[1]).max().unwrap_or(16);
+        y as f32 + f32::from(high) / 16.0
+    } else {
+        ahead.y
+    };
+    let point = Vec3::new(x as f32 + 0.5, top, z as f32 + 0.5);
+    crate::machines::SyncRef {
+        point,
+        right,
+        front,
+        seed: crate::machines::seed_of([x, y, z]),
+    }
+}
+
 fn machine_hears(near: &[(u32, Vec3)], at: Vec3, playing: impl Fn(u32) -> bool) -> Option<u32> {
     near.iter()
         .map(|(id, c)| (*id, c.distance(at)))

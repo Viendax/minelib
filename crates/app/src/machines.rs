@@ -134,13 +134,79 @@ const TILT_SPEED: f32 = 4.8;
 /// machine. Elle y revient, à sa vitesse, quand la vidéo de l'écran voisin s'arrête.
 pub const LYRE_REST: (f32, f32) = (0.0, 0.0);
 
-/// Noms des programmes de chaque machine (`Machine::preset`), dans l'ordre.
-pub fn preset_names(kind: MachineKind) -> [&'static str; 6] {
+/// (v447) Les programmes de la lyre, par numéro (`Machine::preset`, le numéro de son bloc). Les
+/// six premiers sont ceux d'avant. « Ajoute d'autres programmes pour la lyre, de d'autres
+/// projets open source, qu'on ait plus de choix » (Viendax, 5 décembre, 15 h 11) : les figures
+/// des effets de mouvement (EFX) de QLC+ (licence Apache 2.0 : cercle, huit, ligne, ligne dans un
+/// sens, losange, carré, carré saccadé, feuille, Lissajous ; ses trois ordres : toutes ensemble,
+/// l'une après l'autre, décalées) et de l'effet « Moving Head » de xLights (éventail en pan,
+/// motif qui tourne, décalage dans le temps d'une lyre à l'autre). Rien n'en est copié : ce sont
+/// des courbes, écrites ici (`figure`). « Je veux un mode synchronisé aussi : toutes les lyres
+/// doivent pouvoir avoir le même point de référence, le bloc à 16 blocs devant la télé en bas ;
+/// une fonction qui utilise le point synchronisé, écris sync à la fin du nom du programme, mais
+/// les sync en premier dans la liste » : les programmes `FIRST_SYNC` et suivants (`SyncRef`).
+pub const LYRE_PROGRAMS: [&str; 26] = [
+    "Auto",
+    "Balayage",
+    "Cercles",
+    "Huit",
+    "Saccades",
+    "Fixe",
+    "Losange",
+    "Carré",
+    "Coins",
+    "Feuille",
+    "Lissajous",
+    "Ligne",
+    "Dents de scie",
+    "Vague",
+    "Rosace",
+    "Auto sync",
+    "Fixe sync",
+    "Cercle sync",
+    "Huit sync",
+    "Losange sync",
+    "Carré sync",
+    "Ligne sync",
+    "Lissajous sync",
+    "Saccades sync",
+    "Éventail sync",
+    "Croix sync",
+];
+
+/// (v447) Le premier programme de la lyre qui vise le point commun (« … sync »).
+pub const FIRST_SYNC: u8 = 15;
+
+/// Noms des programmes de chaque machine (`Machine::preset`), par numéro. (v447) 26 pour la
+/// lyre, 6 pour les autres.
+pub fn preset_names(kind: MachineKind) -> &'static [&'static str] {
     match kind {
-        MachineKind::Lyre => ["Auto", "Balayage", "Cercles", "Huit", "Saccades", "Fixe"],
-        MachineKind::Laser => ["Auto", "Éventail", "Tunnel", "Vagues", "Grille", "Rideau"],
-        MachineKind::Strobe => ["Au rythme", "Lent", "Moyen", "Rapide", "Rafales", "Fixe"],
+        MachineKind::Lyre => &LYRE_PROGRAMS,
+        MachineKind::Laser => &["Auto", "Éventail", "Tunnel", "Vagues", "Grille", "Rideau"],
+        MachineKind::Strobe => &["Au rythme", "Lent", "Moyen", "Rapide", "Rafales", "Fixe"],
     }
+}
+
+/// (v447) Le nom du programme `preset` (ramené dans les bornes).
+pub fn preset_name(kind: MachineKind, preset: u8) -> &'static str {
+    let names = preset_names(kind);
+    names[usize::from(preset).min(names.len() - 1)]
+}
+
+/// (v447) Les programmes dans l'ordre de la page : pour la lyre, les « … sync » d'abord (« les
+/// sync en premier dans la liste »), puis les autres dans leur ordre.
+pub fn program_order(kind: MachineKind) -> Vec<u8> {
+    let n = registry::presets_of(kind);
+    match kind {
+        MachineKind::Lyre => (FIRST_SYNC..n).chain(0..FIRST_SYNC).collect(),
+        MachineKind::Laser | MachineKind::Strobe => (0..n).collect(),
+    }
+}
+
+/// (v447) Un programme de lyre qui vise le point commun (`SyncRef`) ?
+#[cfg(test)]
+fn is_sync(m: Machine) -> bool {
+    m.kind == MachineKind::Lyre && m.preset >= FIRST_SYNC
 }
 
 /// Noms des couleurs (`Machine::color`), dans l'ordre : la première est automatique (les
@@ -917,7 +983,7 @@ pub struct LyreLight {
     #[serde(rename = "bl")]
     pub blocks_only: bool,
     /// (v419) L'angle de son faisceau suit l'intensité du son de la télé : celui réglé ici au
-    /// plus fort, `SOUND_ANGLE_MIN` de lui au silence (`sound_open`, `opened`). « Un bouton pour
+    /// plus fort, (v447) 1° au silence (`Opening`, `opened`). « Un bouton pour
     /// activer/désactiver que l'angle du faisceau varie selon l'intensité du son de la télé,
     /// angle maximum celui qui est réglé par le joueur » (Viendax, 30 novembre, 0 h 55).
     #[serde(rename = "sa")]
@@ -1039,11 +1105,19 @@ impl LyreLight {
     }
 
     /// (v419) Cette lumière, son faisceau ouvert à la part `open` de son angle (et de la douceur
-    /// de son bord) : celle d'une lyre dont l'angle suit le son (`sound_angle`).
+    /// de son bord) : celle d'une lyre dont l'angle suit le son (`sound_angle`). (v447) De 1°
+    /// (`SOUND_ANGLE_MIN_DEG`, `open` à 0) à l'angle réglé (`open` à 1) ; le bord dans la même
+    /// proportion. Une lumière tout autour (au-delà de l'angle le plus grand) ne change pas.
     pub fn opened(self, open: f32) -> Self {
+        if self.angle > crate::lights::ANGLE_MAX + 0.5 {
+            return self;
+        }
+        let min = SOUND_ANGLE_MIN_DEG.min(self.angle);
+        let angle = min + (self.angle - min) * open.clamp(0.0, 1.0);
+        let k = if self.angle > 0.0 { angle / self.angle } else { 1.0 };
         Self {
-            angle: (self.angle * open).max(1.0),
-            edge: self.edge * open,
+            angle,
+            edge: self.edge * k,
             ..self
         }
     }
@@ -1226,19 +1300,70 @@ fn dice(a: u32, b: u32) -> f32 {
 
 /// Le numéro d'une machine d'après sa place (pour que deux voisines ne fassent pas le même
 /// geste au même instant).
-fn seed_of(pos: [i32; 3]) -> u32 {
+pub(crate) fn seed_of(pos: [i32; 3]) -> u32 {
     (pos[0] as u32).wrapping_mul(73_856_093)
         ^ (pos[1] as u32).wrapping_mul(19_349_663)
         ^ (pos[2] as u32).wrapping_mul(83_492_791)
 }
 
+// (v447) Les programmes de la lyre, par numéro (`LYRE_PROGRAMS`).
+const L_SWEEP: u8 = 1;
+const L_CIRCLES: u8 = 2;
+const L_EIGHT: u8 = 3;
+const L_JUMPS: u8 = 4;
+const L_FIXED: u8 = 5;
+const L_DIAMOND: u8 = 6;
+const L_SQUARE: u8 = 7;
+const L_CORNERS: u8 = 8;
+const L_LEAF: u8 = 9;
+const L_LISSAJOUS: u8 = 10;
+const L_LINE: u8 = 11;
+const L_SAW: u8 = 12;
+const L_WAVE: u8 = 13;
+const L_ROSETTE: u8 = 14;
+const S_AUTO: u8 = 15;
+const S_FIXED: u8 = 16;
+const S_CIRCLE: u8 = 17;
+const S_EIGHT: u8 = 18;
+const S_DIAMOND: u8 = 19;
+const S_SQUARE: u8 = 20;
+const S_LINE: u8 = 21;
+const S_LISSAJOUS: u8 = 22;
+const S_JUMPS: u8 = 23;
+const S_FAN: u8 = 24;
+const S_CROSS: u8 = 25;
+
+/// (v447) Les figures que fait tour à tour « Auto sync » (toutes les lyres la même, au même
+/// instant).
+const SYNC_TOUR: [u8; 8] = [S_CIRCLE, S_EIGHT, S_FAN, S_DIAMOND, S_LINE, S_CROSS, S_LISSAJOUS, S_SQUARE];
+
 /// Le programme qui tourne : celui choisi ; « Auto » (0, lyre et laser) en change toutes les
-/// 16 temps forts, parmi les quatre figures (1 à 4).
+/// 16 temps forts, parmi les quatre figures (1 à 4). (v447) « Auto sync » (lyre) : toutes les
+/// 16 temps forts, la figure suivante de `SYNC_TOUR`, la même pour toutes les lyres.
 fn program(m: Machine, sound: &Sound, seed: u32) -> u8 {
-    if m.preset == 0 && m.kind != MachineKind::Strobe {
-        1 + ((sound.beats / 16).wrapping_add(seed % 4) % 4) as u8
-    } else {
-        m.preset
+    match (m.kind, m.preset) {
+        (MachineKind::Strobe, p) => p,
+        (_, 0) => 1 + ((sound.beats / 16).wrapping_add(seed % 4) % 4) as u8,
+        (MachineKind::Lyre, S_AUTO) => SYNC_TOUR[(sound.beats / 16) as usize % SYNC_TOUR.len()],
+        (_, p) => p,
+    }
+}
+
+/// (v447) Le programme « … sync » sans point commun (aucune télé à portée) : la figure qui lui
+/// ressemble, autour du devant de la lyre.
+fn unsynced(prog: u8) -> u8 {
+    match prog {
+        S_FIXED => L_FIXED,
+        S_CIRCLE => L_CIRCLES,
+        S_EIGHT => L_EIGHT,
+        S_DIAMOND => L_DIAMOND,
+        S_SQUARE => L_SQUARE,
+        S_LINE => L_LINE,
+        S_LISSAJOUS => L_LISSAJOUS,
+        S_JUMPS => L_JUMPS,
+        S_FAN => L_SWEEP,
+        S_CROSS => L_WAVE,
+        p => p,
     }
 }
 
@@ -1255,30 +1380,245 @@ fn phase_speed(bpm: f32) -> f32 {
     bpm.clamp(50.0, 230.0) / 60.0 / 8.0 * TAU
 }
 
+/// (v447) Les figures, en x (de gauche à droite) et y (de bas en haut ; sur le sol : de la télé
+/// vers le fond), de −1 à 1, à la phase `t` (un tour : 2π). Celles des effets de mouvement de
+/// QLC+ (EFX, licence Apache 2.0), refaites ici : cercle (x = cos(t + π/2), y = cos t), huit
+/// (x = cos(2t + π/2)), ligne (x = y = cos t : plus vite au milieu, plus lente aux bouts),
+/// losange (des cubes de cosinus : ses côtés creusés), feuille (x = cos⁵(t + π/2)), Lissajous
+/// (fréquences 3 et 2, déphasées d'un quart) et le carré, parcouru à vitesse égale.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Figure {
+    Circle,
+    Eight,
+    Line,
+    Diamond,
+    Square,
+    Leaf,
+    Lissajous,
+}
+
+fn figure(f: Figure, t: f32) -> (f32, f32) {
+    match f {
+        Figure::Circle => ((t + FRAC_PI_2).cos(), t.cos()),
+        Figure::Eight => ((2.0 * t + FRAC_PI_2).cos(), t.cos()),
+        Figure::Line => (t.cos(), t.cos()),
+        Figure::Diamond => ((t - FRAC_PI_2).cos().powi(3), t.cos().powi(3)),
+        Figure::Square => {
+            let u = (t / TAU).rem_euclid(1.0) * 4.0;
+            let k = u.fract() * 2.0 - 1.0;
+            match u as u32 {
+                0 => (k, -1.0),
+                1 => (1.0, k),
+                2 => (-k, 1.0),
+                _ => (-1.0, -k),
+            }
+        }
+        Figure::Leaf => ((t + FRAC_PI_2).cos().powi(5), t.cos()),
+        Figure::Lissajous => ((3.0 * t).cos(), (2.0 * t - FRAC_PI_2).cos()),
+    }
+}
+
+/// (v447) Une figure en (pan, tilt) devant la lyre : `PAN_SPAN` de part et d'autre, `TILT_SPAN`
+/// autour de `TILT_MID` (comme Cercles).
+const PAN_SPAN: f32 = 0.9;
+const TILT_MID: f32 = 0.8;
+const TILT_SPAN: f32 = 0.4;
+
+fn pose((x, y): (f32, f32)) -> (f32, f32) {
+    (PAN_SPAN * x, TILT_MID + TILT_SPAN * y)
+}
+
+/// (v447) Ce qui mène la tête d'une lyre à un instant : la phase de sa figure (`own`, un tour :
+/// 2π, décalée d'une lyre à l'autre), la phase commune (`common` : la même pour toutes les lyres
+/// qui suivent la même télé), le décalage de Vague (`along`, d'après sa place) et l'heure commune.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Moment {
+    pub own: f32,
+    pub common: f32,
+    pub along: f32,
+    pub clock: f64,
+}
+
+/// (v447) Le décalage de phase de Vague pour une lyre en `pos` : d'une case à la voisine (en x
+/// ou en z), un quatorzième de tour ; la même vague passe d'un bout de la rangée à l'autre
+/// (l'ordre « l'une après l'autre » de QLC+, le décalage dans le temps de xLights).
+fn along_of(pos: [i32; 3]) -> f32 {
+    (pos[0] + pos[2]).rem_euclid(14) as f32 * TAU / 14.0
+}
+
 /// Où la lyre veut pointer, à la phase `p` de sa figure : (pan, tilt) en radians (tilt 0 : la
 /// tête droite, vers le haut de la machine ; positif : vers son devant), et sa force (0 … 1).
-pub fn lyre_aim(m: Machine, p: f32, sound: &Sound, seed: u32) -> (f32, f32, f32) {
+/// (v447) Un programme « … sync » sans point commun : la figure qui lui ressemble. (Le jeu passe
+/// par `lyre_pose`, avec la phase commune et la place de la lyre.)
+#[cfg(test)]
+fn lyre_aim(m: Machine, p: f32, sound: &Sound, seed: u32) -> (f32, f32, f32) {
+    let prog = unsynced(program(m, sound, seed));
+    lyre_pose(prog, Moment { own: p, common: p, ..Default::default() }, sound, seed)
+}
+
+/// (v447) La pose et la force que demande le programme `prog` (déjà choisi : pas « Auto », pas
+/// « … sync »), au moment `t`.
+fn lyre_pose(prog: u8, t: Moment, sound: &Sound, seed: u32) -> (f32, f32, f32) {
+    let p = t.own;
     let dim = 0.55 + 0.45 * sound.beat.max(sound.bass * 0.6);
-    match program(m, sound, seed) {
+    let jumpy = 0.35 + 0.65 * sound.beat;
+    match prog {
         // Balayage : de gauche à droite devant elle.
-        1 => (1.05 * p.sin(), 0.9, dim),
+        L_SWEEP => (1.05 * p.sin(), 0.9, dim),
         // Cercles : le faisceau décrit un rond devant elle (sa tête ne fait pas de tours
         // sans fin : comme la vraie, elle a des butées).
-        2 => (0.8 * p.sin(), 0.85 + 0.45 * p.cos(), dim),
+        L_CIRCLES => (0.8 * p.sin(), 0.85 + 0.45 * p.cos(), dim),
         // Huit.
-        3 => (1.2 * p.sin(), 0.65 + 0.35 * (2.0 * p).sin(), dim),
+        L_EIGHT => (1.2 * p.sin(), 0.65 + 0.35 * (2.0 * p).sin(), dim),
         // Saccades : à chaque temps fort, un autre endroit.
-        4 => {
+        L_JUMPS => {
             let k = sound.beats;
             (
                 (dice(seed, k) - 0.5) * 2.0 * 2.6,
                 0.25 + 1.3 * dice(seed ^ 0x5bd1, k),
-                0.35 + 0.65 * sound.beat,
+                jumpy,
             )
+        }
+        // (v447) Les figures de QLC+.
+        L_DIAMOND => with(pose(figure(Figure::Diamond, p)), dim),
+        L_SQUARE => with(pose(figure(Figure::Square, p)), dim),
+        // Coins : d'un coin du carré au suivant à chaque temps fort (le carré saccadé de QLC+,
+        // au rythme).
+        L_CORNERS => {
+            const CORNERS: [(f32, f32); 4] = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+            let k = sound.beats.wrapping_add(seed % 4) % 4;
+            with(pose(CORNERS[k as usize]), jumpy)
+        }
+        L_LEAF => with(pose(figure(Figure::Leaf, p)), dim),
+        L_LISSAJOUS => with(pose(figure(Figure::Lissajous, p)), dim),
+        L_LINE => with(pose(figure(Figure::Line, p)), dim),
+        // Dents de scie : la ligne de QLC+ « dans un seul sens, à vitesse égale » ; au bout, la
+        // tête revient d'un coup (à sa vitesse).
+        L_SAW => {
+            let k = (p / TAU).rem_euclid(1.0) * 2.0 - 1.0;
+            with(pose((k, k)), dim)
+        }
+        // Vague : toutes les lyres font le même mouvement, chacune un peu après sa voisine
+        // (l'ordre « l'une après l'autre » de QLC+) : une vague qui passe le long de la rangée.
+        L_WAVE => {
+            let w = t.common + t.along;
+            (0.35 * w.cos(), TILT_MID + 0.5 * w.sin(), dim)
+        }
+        // Rosace : un huit qui tourne lentement sur lui-même (le motif tourné de xLights), un
+        // tour en 24 secondes.
+        L_ROSETTE => {
+            let (x, y) = figure(Figure::Eight, p);
+            let a = (t.clock / 24.0).fract() as f32 * TAU;
+            let (sin, cos) = a.sin_cos();
+            with(pose((x * cos - y * sin, x * sin + y * cos)), dim)
         }
         // Fixe : devant elle, à 45°.
         _ => (0.0, FRAC_PI_2 / 2.0, 0.85),
     }
+}
+
+fn with((pan, tilt): (f32, f32), dim: f32) -> (f32, f32, f32) {
+    (pan, tilt, dim)
+}
+
+/// (v447) « Je veux un mode synchronisé aussi : toutes les lyres doivent pouvoir avoir le même
+/// point de référence, qui sera donc le bloc à 16 blocs devant la télé, en bas » (Viendax,
+/// 5 décembre, 15 h 11). Le point commun des programmes « … sync » des lyres qui suivent une
+/// télé : le milieu du dessus du bloc du sol à `SYNC_AHEAD` blocs devant elle
+/// (`session::sync_ref`) ; à plat, la droite de la télé (vue de devant) et la direction où elle
+/// regarde ; `seed` : un numéro tiré du point (les Saccades sync de toutes les lyres).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SyncRef {
+    pub point: Vec3,
+    pub right: Vec3,
+    pub front: Vec3,
+    pub seed: u32,
+}
+
+/// (v447) « Le bloc à 16 blocs devant la télé. »
+pub const SYNC_AHEAD: f32 = 16.0;
+/// (v447) Les figures « … sync » sur le sol autour du point commun : tant de blocs de part et
+/// d'autre (en travers de la télé), tant vers elle et vers le fond ; Éventail et Croix : chaque
+/// lyre au plus à tant du point, en travers.
+const SYNC_ACROSS: f32 = 4.0;
+const SYNC_DEPTH: f32 = 3.0;
+const SYNC_FAN: f32 = 10.0;
+
+/// (v447) Un programme « … sync » ?
+fn sync_prog(prog: u8) -> bool {
+    prog >= FIRST_SYNC
+}
+
+/// (v447) Où vise une lyre en `at` du programme « … sync » `prog` (déjà choisi : pas « Auto
+/// sync ») : le point commun, ou autour de lui sur le sol, la figure, à la phase commune
+/// (`common`) : toutes les lyres qui suivent la même télé visent le même endroit au même
+/// instant. Éventail et Croix : chacune d'après sa place en travers de la télé (l'éventail en
+/// pan de xLights) : l'éventail s'ouvre et se referme sur le point, les faisceaux de la Croix se
+/// croisent au-dessus de lui.
+fn sync_target(prog: u8, r: &SyncRef, common: f32, sound: &Sound, at: Vec3) -> Vec3 {
+    let floor = |(x, y): (f32, f32)| r.point + r.right * (SYNC_ACROSS * x) + r.front * (SYNC_DEPTH * y);
+    let side = (at - r.point).dot(r.right);
+    match prog {
+        S_CIRCLE => floor(figure(Figure::Circle, common)),
+        S_EIGHT => floor(figure(Figure::Eight, common)),
+        S_DIAMOND => floor(figure(Figure::Diamond, common)),
+        S_SQUARE => floor(figure(Figure::Square, common)),
+        S_LINE => floor((common.cos(), 0.0)),
+        S_LISSAJOUS => floor(figure(Figure::Lissajous, common)),
+        S_JUMPS => {
+            let k = sound.beats;
+            floor((dice(r.seed, k) * 2.0 - 1.0, dice(r.seed ^ 0x5bd1, k) * 2.0 - 1.0))
+        }
+        S_FAN => r.point + r.right * (side * (0.5 - 0.5 * common.cos())).clamp(-SYNC_FAN, SYNC_FAN),
+        S_CROSS => r.point - r.right * (side * (0.65 + 0.35 * common.sin())).clamp(-SYNC_FAN, SYNC_FAN),
+        _ => r.point,
+    }
+}
+
+/// (v447) La force d'une lyre d'un programme « … sync ».
+fn sync_dim(prog: u8, sound: &Sound) -> f32 {
+    match prog {
+        S_FIXED => 0.85,
+        S_JUMPS => 0.35 + 0.65 * sound.beat,
+        _ => 0.55 + 0.45 * sound.beat.max(sound.bass * 0.6),
+    }
+}
+
+/// (v447) Les butées de la tête d'une lyre : pan de ±270° (540° de course), tilt de ±135°.
+const PAN_LIMIT: f32 = 1.5 * std::f32::consts::PI;
+const TILT_LIMIT: f32 = 0.75 * std::f32::consts::PI;
+
+/// (v447) Le pan et le tilt qui tournent vers `target` (monde) la tête de la lyre posée par
+/// `base` (son repère, `Found::frame`) : son faisceau part de l'axe de bascule et passe par ce
+/// point. Deux poses y mènent, (pan, tilt) et (pan ± π, −tilt), et chaque pan aussi à un tour
+/// près : celle que la tête, en `now`, rejoint le plus vite (à ses vitesses), dans ses butées.
+/// Une cible hors d'atteinte (plus de 135° de son axe) : au bout de la course du tilt.
+fn aim_at(base: Mat4, target: Vec3, now: (f32, f32)) -> (f32, f32) {
+    let pivot = base.transform_point3(Vec3::new(0.0, LYRE_TURNTABLE + LYRE_PIVOT, 0.0));
+    let d = target - pivot;
+    let axis = |v: glam::Vec4| v.truncate().normalize_or_zero();
+    let local = Vec3::new(d.dot(axis(base.x_axis)), d.dot(axis(base.y_axis)), d.dot(axis(base.z_axis)));
+    let Some(l) = local.try_normalize() else {
+        return now;
+    };
+    let tilt = l.y.clamp(-1.0, 1.0).acos();
+    let pan = if tilt < 1e-4 { now.0 } else { l.x.atan2(l.z) };
+    let mut best = now;
+    let mut cost = f32::INFINITY;
+    for (p, t) in [(pan, tilt), (pan + std::f32::consts::PI, -tilt), (pan - std::f32::consts::PI, -tilt)] {
+        for turn in [-TAU, 0.0, TAU] {
+            let p = p + turn;
+            if p.abs() > PAN_LIMIT {
+                continue;
+            }
+            let t = t.clamp(-TILT_LIMIT, TILT_LIMIT);
+            let c = ((p - now.0).abs() / PAN_SPEED).max((t - now.1).abs() / TILT_SPEED);
+            if c < cost {
+                (best, cost) = ((p, t), c);
+            }
+        }
+    }
+    best
 }
 
 /// Les rayons du laser à la phase `p` de sa figure : pour chacun, sa direction dans le repère de la machine (x à sa
@@ -1420,6 +1760,12 @@ pub struct Heard {
     /// sont arrêtées par défaut » (Viendax, 29 novembre) : sans elle (vidéo arrêtée, en pause,
     /// publicité, rien d'ouvert, pas d'écran à portée), la machine est arrêtée.
     pub playing: bool,
+    /// (v447) Le point commun des programmes « … sync » : celui de la télé qu'elle suit (à
+    /// défaut, en test, de la plus proche) ; `None` : pas de télé à portée.
+    pub sync: Option<SyncRef>,
+    /// (v447) En test (le bouton « Tester » de sa page) : sans son entendu, l'angle d'une lyre
+    /// qui suit le son bat au tempo tranquille (sinon, rien d'entendu : 1°).
+    pub test: bool,
 }
 
 /// Ce que les machines ajoutent à l'image.
@@ -1443,9 +1789,13 @@ pub struct Rig {
     /// (v401) Les réglages de la lumière de chaque lyre, lus de leur texte quand il change
     /// (`World::machine_data`).
     lyre_lights: HashMap<[i32; 3], (Vec<u8>, LyreLight)>,
-    /// (v419) L'ouverture du faisceau de chaque lyre dont l'angle suit le son (`sound_open`),
-    /// suivie image après image (`follow_open`).
-    lyre_open: HashMap<[i32; 3], f32>,
+    /// (v419) L'ouverture du faisceau de chaque lyre dont l'angle suit le son, suivie image
+    /// après image ((v447) `Opening`).
+    lyre_open: HashMap<[i32; 3], Opening>,
+    /// (v447) La phase commune des lyres qui suivent une même télé (par `SyncRef::seed`) : elle
+    /// avance au tempo entendu, une fois par image (`frame`).
+    common: HashMap<u32, (f32, u64)>,
+    frame: u64,
     /// (v416) Les réglages de chaque laser (v419 : et de chaque stroboscope) : son intensité,
     /// lue de leur texte quand il change.
     intensities: HashMap<[i32; 3], (Vec<u8>, IntensitySettings)>,
@@ -1646,6 +1996,11 @@ impl Rig {
         self.show.beams.clear();
         self.show.lights.clear();
         self.show.model.clear();
+        // (v447) Les phases communes : une image de plus ; celles d'une télé qu'aucune lyre ne
+        // suit plus depuis 600 images (dix secondes à 60 images par seconde) sont oubliées.
+        self.frame = self.frame.wrapping_add(1);
+        let frame = self.frame;
+        self.common.retain(|_, c| frame.wrapping_sub(c.1) < 600);
         // (La liste est reprise à la fin : la boucle touche aux têtes et au spectacle.)
         let found = std::mem::take(&mut self.found);
         // Lumières des lyres et des stroboscopes (`MAX_LIGHTS`), taches des lasers (`MAX_DOTS`).
@@ -1684,10 +2039,40 @@ impl Rig {
             match f.machine.kind {
                 MachineKind::Lyre => {
                     let ll = lyre_light_of(&mut self.lyre_lights, world, f.pos);
+                    // (v447) La phase commune des lyres qui suivent la même télé : avancée une
+                    // fois par image, au tempo entendu ; sans télé, celle de l'heure commune.
+                    let common = match h.sync {
+                        Some(r) => {
+                            let c = self.common.entry(r.seed).or_insert_with(|| (idle_phase(clock, 0), frame));
+                            if c.1 != frame {
+                                c.1 = frame;
+                                c.0 = match h.sound {
+                                    Some(s) => (c.0 + phase_speed(s.bpm) * dt).rem_euclid(TAU),
+                                    None => idle_phase(clock, 0),
+                                };
+                            }
+                            c.0
+                        }
+                        None => idle_phase(clock, 0),
+                    };
                     let (pan_to, tilt_to, dim) = if !h.playing {
                         (LYRE_REST.0, LYRE_REST.1, 0.0)
                     } else {
-                        lyre_aim(f.machine, turn, &sound, seed)
+                        let prog = program(f.machine, &sound, seed);
+                        match h.sync.filter(|_| sync_prog(prog)) {
+                            // (v447) « … sync » : vers le point commun, ou la figure autour de
+                            // lui sur le sol, la tête tournée par le chemin le plus court.
+                            Some(r) => {
+                                let now = self.heads.get(&f.pos).copied().unwrap_or(LYRE_REST);
+                                let target = sync_target(prog, &r, common, &sound, f.center());
+                                let (pan, tilt) = aim_at(base, target, now);
+                                (pan, tilt, sync_dim(prog, &sound))
+                            }
+                            None => {
+                                let t = Moment { own: turn, common, along: along_of(f.pos), clock };
+                                lyre_pose(unsynced(prog), t, &sound, seed)
+                            }
+                        }
                     };
                     let head = self.heads.entry(f.pos).or_insert((pan_to, tilt_to));
                     head.0 += (pan_to - head.0).clamp(-PAN_SPEED * dt, PAN_SPEED * dt);
@@ -1725,10 +2110,14 @@ impl Rig {
                     }
                     // (v419) Son angle (et la douceur de son bord) suit l'intensité du son de la
                     // télé, si sa page le dit : l'angle réglé au plus fort.
+                    // (v447) De 1° (rien d'entendu) à l'angle réglé ; en test sans vidéo, un
+                    // coup à chaque temps du tempo tranquille l'ouvre en grand.
                     let ll = if ll.sound_angle {
-                        let open = self.lyre_open.entry(f.pos).or_insert(1.0);
-                        *open = follow_open(*open, sound_open(&sound), dt);
-                        ll.opened(*open)
+                        let i = match h.sound {
+                            Some(s) => Some(loudness(&s)),
+                            None => h.test.then_some(0.1 + 0.85 * sound.beat),
+                        };
+                        ll.opened(self.lyre_open.entry(f.pos).or_default().follow(i, dt))
                     } else {
                         self.lyre_open.remove(&f.pos);
                         ll
@@ -1879,26 +2268,67 @@ impl Rig {
     }
 }
 
-/// (v419) Ouverture du faisceau d'une lyre dont l'angle suit le son (`LyreLight::sound_angle`),
-/// en part de l'angle réglé sur sa page : au silence, et au plus fort (1). Elle s'ouvre vite
-/// (`SOUND_OPEN_RISE`, secondes) et se referme plus doucement (`SOUND_OPEN_FALL`) : elle bat avec
-/// la musique sans trembler.
-const SOUND_ANGLE_MIN: f32 = 0.25;
-const SOUND_OPEN_RISE: f32 = 0.04;
-const SOUND_OPEN_FALL: f32 = 0.25;
+/// (v419) L'angle du faisceau d'une lyre dont l'angle suit le son (`LyreLight::sound_angle`).
+/// (v447) « On devrait clairement voir l'angle du faisceau varier en fonction de l'intensité
+/// jusqu'à sa valeur définie (qui est le maximum en variation et 1 en minimum) du son »
+/// (Viendax, 5 décembre, 15 h 11) : de 1° au silence à l'angle réglé au plus fort
+/// (`LyreLight::opened`). Avant (v419) : du quart de l'angle réglé à lui, d'après la moyenne des
+/// trois bandes de 0,1 à 0,8 ; sur une musique forte, elle restait entre 0,6 et 1 : l'angle ne
+/// bougeait presque pas.
+pub const SOUND_ANGLE_MIN_DEG: f32 = 1.0;
+/// Il s'ouvre sur le coup (un coup l'ouvre aussitôt à sa mesure) et se referme en tant de
+/// secondes (assez vite pour qu'on voie chaque coup, sans trembler).
+const SOUND_OPEN_FALL: f32 = 0.12;
+/// Le plus faible et le plus fort récents : un nouveau creux, un nouveau sommet, les prennent
+/// aussitôt ; puis ils reviennent vers le son, le creux en tant de secondes, le sommet en tant
+/// (un passage plus calme retrouve tout l'écart).
+const SOUND_LOW_RISE: f32 = 1.5;
+const SOUND_HIGH_FALL: f32 = 3.0;
+/// L'écart entre le plus faible et le plus fort récents à partir duquel l'ouverture va du creux
+/// (1°) au sommet (l'angle réglé) ; plus petit (un son tenu), elle suit de plus en plus
+/// l'intensité elle-même (un son fort tenu, grand ouvert).
+const SOUND_SPAN: f32 = 0.2;
 
-/// (v419) L'ouverture que demande le son `s` : son intensité (la moyenne de ses trois bandes, de
-/// 0 à 1 sur l'échelle de l'oreille, qui suit le plus fort récent), de 0,1 (calme) à 0,8 (fort),
-/// de `SOUND_ANGLE_MIN` à 1.
-fn sound_open(s: &Sound) -> f32 {
-    let loud = (s.bass + s.mid + s.treble) / 3.0;
-    SOUND_ANGLE_MIN + (1.0 - SOUND_ANGLE_MIN) * ((loud - 0.1) / 0.7).clamp(0.0, 1.0)
+/// (v447) L'intensité du son à cet instant (0 … 1, sur l'échelle de l'oreille, qui suit le plus
+/// fort récent) : surtout les graves (les coups), un peu les médiums et les aigus.
+fn loudness(s: &Sound) -> f32 {
+    0.6 * s.bass + 0.25 * s.mid + 0.15 * s.treble
 }
 
-/// (v419) L'ouverture `open` suivie vers `target` pendant `dt` secondes.
-fn follow_open(open: f32, target: f32, dt: f32) -> f32 {
-    let tau = if target > open { SOUND_OPEN_RISE } else { SOUND_OPEN_FALL };
-    open + (target - open) * (1.0 - (-dt.max(0.0) / tau).exp())
+/// (v447) L'ouverture du faisceau d'une lyre dont l'angle suit le son, image après image.
+#[derive(Clone, Copy, Debug, Default)]
+struct Opening {
+    open: f32,
+    /// Le plus faible et le plus fort récents (`None` : rien entendu encore).
+    range: Option<(f32, f32)>,
+}
+
+impl Opening {
+    /// Suit l'intensité `i` du son (`loudness` ; `None` : rien d'entendu, le silence) pendant
+    /// `dt` secondes ; rend l'ouverture, de 0 (1°) à 1 (l'angle réglé) : l'intensité rapportée à
+    /// l'écart entre le plus faible et le plus fort récents (chaque coup ouvre grand, le creux
+    /// d'après referme), jamais plus que l'intensité elle-même (de 0,08, presque rien, à 0,78,
+    /// fort : un passage calme reste serré ; le silence, 1°) ; un son tenu (sans écart), son
+    /// intensité.
+    fn follow(&mut self, i: Option<f32>, dt: f32) -> f32 {
+        let dt = dt.max(0.0);
+        let i = i.unwrap_or(0.0).clamp(0.0, 1.0);
+        let (low, high) = self.range.unwrap_or((i, i));
+        let low = if i < low { i } else { low + (i - low) * (dt / SOUND_LOW_RISE).min(1.0) };
+        let high = if i > high { i } else { high + (i - high) * (dt / SOUND_HIGH_FALL).min(1.0) };
+        self.range = Some((low, high));
+        let span = high - low;
+        let punch = if span > 0.0 { ((i - low) / span).clamp(0.0, 1.0) } else { 0.0 };
+        let level = ((i - 0.08) / 0.7).clamp(0.0, 1.0);
+        let w = (span / SOUND_SPAN).min(1.0);
+        let target = w * punch.min(level) + (1.0 - w) * level;
+        self.open = if target > self.open {
+            target
+        } else {
+            self.open + (target - self.open) * (1.0 - (-dt / SOUND_OPEN_FALL).exp())
+        };
+        self.open
+    }
 }
 
 /// (v419) La lumière d'un éclat de stroboscope de force `flash` (déjà multipliée par son
@@ -2175,26 +2605,56 @@ pub enum Pick {
     /// (v405) « Tester » : la machine marche `TEST_S` secondes avec ses réglages, même sans
     /// vidéo.
     Test,
+    /// (v447) Une lyre : le programme d'avant (−1) ou d'après (1) dans l'ordre de la page.
+    Step(i8),
+    /// (v447) Une lyre : ouvre ou referme la liste de ses programmes.
+    List,
 }
 
 /// (v405) « Ajoute un bouton test aux machines de scène pour les voir bouger et s'allumer même
 /// sans vidéo pendant 20 secondes avec leurs réglages » (Viendax, 29 novembre, 19 h 04).
 pub const TEST_S: f32 = 20.0;
 
+/// (v447) Le programme d'après (`by` 1) ou d'avant (−1) `preset` dans l'ordre de la page
+/// (`program_order` : pour la lyre, les « … sync » d'abord), en boucle.
+pub fn step_program(kind: MachineKind, preset: u8, by: i8) -> u8 {
+    let order = program_order(kind);
+    let n = order.len() as i32;
+    let i = order.iter().position(|p| *p == preset).unwrap_or(0) as i32;
+    order[(i + i32::from(by)).rem_euclid(n) as usize]
+}
+
+/// (v447) Les deux titres de la liste des programmes d'une lyre : les « … sync » d'abord, puis
+/// les autres.
+pub const LIST_SYNC: &str = "Synchronisés : le sol à 16 blocs devant la télé";
+pub const LIST_OTHERS: &str = "Autres programmes";
+
+type Rect = (f32, f32, f32, f32);
+
 /// La page d'une machine : une seule page, ses programmes sur une rangée, ses couleurs sur
-/// une autre. Rectangles (x, y, largeur, hauteur) en pixels.
+/// une autre. Rectangles (x, y, largeur, hauteur) en pixels. (v447) Une lyre a 26 programmes :
+/// sur sa rangée, « < », son programme, « > » et « Liste », qui montre à la place des réglages
+/// de sa lumière la liste de tous ses programmes, les « … sync » d'abord.
 pub struct Page {
     pub s: f32,
-    pub panel: (f32, f32, f32, f32),
-    pub presets: [(f32, f32, f32, f32); 6],
-    pub colors: [(f32, f32, f32, f32); 9],
-    pub close: (f32, f32, f32, f32),
+    pub panel: Rect,
+    /// Les boutons des programmes, avec leur numéro (`Machine::preset`) : sur la rangée
+    /// (laser, stroboscope) ; (v447) pour une lyre, ceux de sa liste, dans l'ordre de
+    /// `program_order`, qui ne comptent que la liste ouverte.
+    pub presets: Vec<(u8, Rect)>,
+    /// (v447) Une lyre : « < », le bouton de son programme, « > », « Liste » (ou « Lumière »).
+    pub stepper: Option<[Rect; 4]>,
+    /// (v447) Une lyre : où s'écrivent les deux titres de sa liste (`LIST_SYNC`, `LIST_OTHERS`).
+    pub titles: Option<[(f32, f32); 2]>,
+    pub colors: [Rect; 9],
+    pub close: Rect,
     /// (v405) Le bouton « Tester », à gauche de « Fermer ».
-    pub test: (f32, f32, f32, f32),
+    pub test: Rect,
     /// (v401) Une lyre : la place des réglages de sa lumière, sous ce qu'elle entend
-    /// (`light_editor::Editor::lyre_panel`). (v416) Un laser, (v419) un stroboscope : celle de
-    /// son intensité (`light_editor::Editor::intensity_panel`).
-    pub light: Option<(f32, f32, f32, f32)>,
+    /// (`light_editor::Editor::lyre_panel`) ; (v447) celle de la liste de ses programmes quand
+    /// elle est ouverte. (v416) Un laser, (v419) un stroboscope : celle de son intensité
+    /// (`light_editor::Editor::intensity_panel`).
+    pub light: Option<Rect>,
 }
 
 /// (v401) Hauteur ajoutée à la page d'une lyre pour les réglages de sa lumière (pixels à
@@ -2203,6 +2663,10 @@ const LYRE_PANEL_H: f32 = 196.0;
 /// (v416) Hauteur ajoutée à la page d'un laser pour son intensité (pixels à l'échelle 1) :
 /// deux lignes (le curseur, « Réinitialiser »). (v419) Celle d'un stroboscope aussi.
 const INTENSITY_PANEL_H: f32 = 40.0;
+
+fn inside(r: &Rect, c: (f32, f32)) -> bool {
+    c.0 >= r.0 && c.0 < r.0 + r.2 && c.1 >= r.1 && c.1 < r.1 + r.3
+}
 
 impl Page {
     /// La page d'une machine de cette sorte dans une fenêtre de taille `size`.
@@ -2218,17 +2682,54 @@ impl Page {
         let (w, h) = (484.0 * s, 150.0 * s + extra);
         let (x, y) = (((size.0 - w) / 2.0).round(), ((size.1 - h) / 2.0).round());
         let (pad, gap) = (10.0 * s, 4.0 * s);
-        let bw = (w - 2.0 * pad - 5.0 * gap) / 6.0;
-        let presets = std::array::from_fn(|i| (x + pad + i as f32 * (bw + gap), y + 40.0 * s, bw, 18.0 * s));
+        let row = y + 40.0 * s;
+        let light = (extra > 0.0).then_some((x + pad, y + 130.0 * s, w - 2.0 * pad, h - 160.0 * s));
+        let (presets, stepper, titles) = match (kind, light) {
+            (MachineKind::Lyre, Some(area)) => {
+                // La rangée : « < », le programme, « > », « Liste ».
+                let (arrow, list_w, bh) = (24.0 * s, 96.0 * s, 18.0 * s);
+                let prev = (x + pad, row, arrow, bh);
+                let list = (x + w - pad - list_w, row, list_w, bh);
+                let next = (list.0 - gap - arrow, row, arrow, bh);
+                let name = (prev.0 + arrow + gap, row, next.0 - gap - (prev.0 + arrow + gap), bh);
+                // La liste, à la place des réglages de la lumière : quatre colonnes ; un titre,
+                // les « … sync », un titre, les autres.
+                let cw = (area.2 - 3.0 * gap) / 4.0;
+                let (bh, step, title_h) = (16.0 * s, 19.0 * s, 11.0 * s);
+                let mut presets = Vec::new();
+                let mut top = area.1;
+                let mut titles = [(area.0, top); 2];
+                let order = program_order(kind);
+                let (sync, others): (Vec<u8>, Vec<u8>) = order.into_iter().partition(|p| *p >= FIRST_SYNC);
+                for (k, group) in [sync, others].into_iter().enumerate() {
+                    titles[k] = (area.0, top);
+                    top += title_h;
+                    for (i, preset) in group.iter().enumerate() {
+                        let (c, r) = ((i % 4) as f32, (i / 4) as f32);
+                        presets.push((*preset, (area.0 + c * (cw + gap), top + r * step, cw, bh)));
+                    }
+                    top += group.len().div_ceil(4) as f32 * step + gap;
+                }
+                (presets, Some([prev, name, next, list]), Some(titles))
+            }
+            _ => {
+                let n = registry::presets_of(kind);
+                let bw = (w - 2.0 * pad - f32::from(n - 1) * gap) / f32::from(n);
+                let presets =
+                    (0..n).map(|i| (i, (x + pad + f32::from(i) * (bw + gap), row, bw, 18.0 * s))).collect();
+                (presets, None, None)
+            }
+        };
         let cw = (w - 2.0 * pad - 8.0 * gap) / 9.0;
         let colors = std::array::from_fn(|i| (x + pad + i as f32 * (cw + gap), y + 78.0 * s, cw, 18.0 * s));
         let close = (x + w - pad - 64.0 * s, y + h - 22.0 * s, 64.0 * s, 16.0 * s);
         let test = (close.0 - gap - 96.0 * s, close.1, 96.0 * s, close.3);
-        let light = (extra > 0.0).then_some((x + pad, y + 130.0 * s, w - 2.0 * pad, h - 160.0 * s));
         Self {
             s,
             panel: (x, y, w, h),
             presets,
+            stepper,
+            titles,
             colors,
             close,
             test,
@@ -2236,13 +2737,25 @@ impl Page {
         }
     }
 
-    /// Ce qu'il y a sous le curseur.
-    pub fn pick(&self, cursor: (f32, f32)) -> Option<Pick> {
-        let inside = |r: &(f32, f32, f32, f32)| {
-            cursor.0 >= r.0 && cursor.0 < r.0 + r.2 && cursor.1 >= r.1 && cursor.1 < r.1 + r.3
-        };
-        if let Some(i) = self.presets.iter().position(inside) {
-            return Some(Pick::Preset(i as u8));
+    /// Ce qu'il y a sous le curseur ; `list` : (v447) la liste des programmes d'une lyre est
+    /// ouverte.
+    pub fn pick(&self, cursor: (f32, f32), list: bool) -> Option<Pick> {
+        let inside = |r: &Rect| inside(r, cursor);
+        if let Some([prev, name, next, toggle]) = &self.stepper {
+            if inside(prev) {
+                return Some(Pick::Step(-1));
+            }
+            if inside(next) {
+                return Some(Pick::Step(1));
+            }
+            if inside(name) || inside(toggle) {
+                return Some(Pick::List);
+            }
+        }
+        if self.stepper.is_none() || list {
+            if let Some((preset, _)) = self.presets.iter().find(|(_, r)| inside(r)) {
+                return Some(Pick::Preset(*preset));
+            }
         }
         if let Some(i) = self.colors.iter().position(inside) {
             return Some(Pick::Color(i as u8));
@@ -2255,12 +2768,14 @@ impl Page {
 
     /// Le curseur est-il sur la page ?
     pub fn over(&self, cursor: (f32, f32)) -> bool {
-        let r = self.panel;
-        cursor.0 >= r.0 && cursor.0 < r.0 + r.2 && cursor.1 >= r.1 && cursor.1 < r.1 + r.3
+        inside(&self.panel, cursor)
     }
 
     /// Dessine la page de la machine `m` ; `note` : ce qu'elle entend (une ligne) ; `auto` :
-    /// les couleurs automatiques du moment ; `test` : (v405) les secondes de test qui restent.
+    /// les couleurs automatiques du moment ; `test` : (v405) les secondes de test qui restent ;
+    /// `list` : (v447) la liste des programmes d'une lyre est ouverte (dessinée à la place des
+    /// réglages de sa lumière).
+    #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &self,
         ui: &mut Ui,
@@ -2269,12 +2784,16 @@ impl Page {
         note: &str,
         auto: Palette,
         test: Option<f32>,
+        list: bool,
     ) {
         let s = self.s;
         let (x, y, w, h) = self.panel;
         const INK: [f32; 4] = [0.92, 0.93, 0.96, 1.0];
         const DIM: [f32; 4] = [0.55, 0.58, 0.66, 1.0];
         const GOLD: [f32; 4] = [1.0, 0.78, 0.25, 1.0];
+        const ON: [f32; 4] = [0.16, 0.34, 0.75, 1.0];
+        const HOT: [f32; 4] = [0.16, 0.17, 0.22, 1.0];
+        const OFF: [f32; 4] = [0.085, 0.09, 0.115, 1.0];
         ui.rect(x - s, y - s, w + 2.0 * s, h + 2.0 * s, [0.3, 0.32, 0.38, 1.0]);
         ui.rect(x, y, w, h, [0.035, 0.037, 0.047, 0.97]);
         let title = match m.kind {
@@ -2283,23 +2802,41 @@ impl Page {
             MachineKind::Strobe => "Stroboscope",
         };
         ui.text(x + 10.0 * s, y + 8.0 * s, 2.0 * s, INK, title);
-        let named = format!("Programme : {}", preset_names(m.kind)[usize::from(m.preset).min(5)]);
+        let named = format!("Programme : {}", preset_name(m.kind, m.preset));
         ui.text(x + 10.0 * s, y + 29.0 * s, s, DIM, named);
-        let hot = |r: &(f32, f32, f32, f32)| {
-            cursor.is_some_and(|c| c.0 >= r.0 && c.0 < r.0 + r.2 && c.1 >= r.1 && c.1 < r.1 + r.3)
-        };
-        for (i, (r, name)) in self.presets.iter().zip(preset_names(m.kind)).enumerate() {
-            let on = usize::from(m.preset) == i;
+        let hot = |r: &Rect| cursor.is_some_and(|c| inside(r, c));
+        let button = |ui: &mut Ui, r: &Rect, label: &str, on: bool| {
             let back = if on {
-                [0.16, 0.34, 0.75, 1.0]
+                ON
             } else if hot(r) {
-                [0.16, 0.17, 0.22, 1.0]
+                HOT
             } else {
-                [0.085, 0.09, 0.115, 1.0]
+                OFF
             };
             ui.rect(r.0, r.1, r.2, r.3, back);
-            let tw = Ui::text_width(name, s);
-            ui.text(r.0 + (r.2 - tw) / 2.0, r.1 + (r.3 - 8.0 * s) / 2.0, s, if on { INK } else { DIM }, name);
+            let tw = Ui::text_width(label, s);
+            ui.text(r.0 + (r.2 - tw) / 2.0, r.1 + (r.3 - 8.0 * s) / 2.0, s, if on { INK } else { DIM }, label);
+        };
+        match (&self.stepper, &self.titles) {
+            (Some([prev, name, next, toggle]), Some(titles)) => {
+                button(ui, prev, "<", false);
+                button(ui, name, preset_name(m.kind, m.preset), true);
+                button(ui, next, ">", false);
+                button(ui, toggle, if list { "Lumière" } else { "Liste" }, list);
+                if list {
+                    for ((tx, ty), t) in titles.iter().zip([LIST_SYNC, LIST_OTHERS]) {
+                        ui.text(*tx, *ty + s, s, GOLD, t);
+                    }
+                    for (preset, r) in &self.presets {
+                        button(ui, r, preset_name(m.kind, *preset), *preset == m.preset);
+                    }
+                }
+            }
+            _ => {
+                for (preset, r) in &self.presets {
+                    button(ui, r, preset_name(m.kind, *preset), *preset == m.preset);
+                }
+            }
         }
         let named = format!("Couleur : {}", COLOR_NAMES[usize::from(m.color).min(8)]);
         ui.text(x + 10.0 * s, y + 67.0 * s, s, DIM, named);
@@ -2348,7 +2885,7 @@ impl Page {
             ui.text(x + 10.0 * s, y + (104.0 + 10.0 * k as f32) * s, s, DIM, line);
         }
         // (v401) Une lyre : un filet au-dessus des réglages de sa lumière (dessinés ensuite,
-        // `Session::machine_page_ui`).
+        // `Session::machine_page_ui`) ou (v447) de la liste de ses programmes.
         if let Some(r) = self.light {
             ui.rect(r.0, r.1 - 5.0 * s, r.2, s, [0.2, 0.21, 0.27, 1.0]);
         }
@@ -2359,7 +2896,7 @@ impl Page {
         // (v405) « Tester » ; pendant le test, les secondes qui restent (un clic l'arrête).
         let r = self.test;
         let back = match (test.is_some(), hot(&r)) {
-            (true, _) => [0.16, 0.34, 0.75, 1.0],
+            (true, _) => ON,
             (false, true) => [0.2, 0.21, 0.27, 1.0],
             (false, false) => [0.11, 0.115, 0.15, 1.0],
         };
@@ -3056,7 +3593,7 @@ mod tests {
         assert_ne!(a.colors[0], b.colors[0]);
         assert_eq!(COLOR_NAMES.len(), usize::from(registry::MACHINE_COLORS));
         for kind in MachineKind::ALL {
-            assert_eq!(preset_names(kind).len(), usize::from(registry::MACHINE_PRESETS));
+            assert_eq!(preset_names(kind).len(), usize::from(registry::presets_of(kind)));
         }
     }
 
@@ -3370,7 +3907,7 @@ mod tests {
     fn the_laser_fans_thin_rays_from_its_window_towards_its_front() {
         let w = world();
         let video = Palette { colors: [[1.0, 0.0, 0.0], [0.0, 1.0, 1.0], [1.0, 0.0, 0.0]], count: 2 };
-        let seen = move |_: &Found| Heard { sound: None, palette: Some(video), playing: true, dark: false, scene: None };
+        let seen = move |_: &Found| Heard { sound: None, palette: Some(video), playing: true, dark: false, scene: None, ..Default::default() };
         let day = |_: Vec3| [1.0; 3];
         let mut all_spots = 0;
         for (yaw, front) in [(0u8, Vec3::Z), (1, Vec3::X), (2, Vec3::NEG_Z), (3, Vec3::NEG_X)] {
@@ -3757,6 +4294,7 @@ mod tests {
                 playing: true,
                 dark: false,
                 scene: None,
+                ..Default::default()
             };
             let mut rig = Rig { found: vec![f], ..Default::default() };
             rig.update(&w, cam, 0.0, 50.0, &music, &day, true);
@@ -3781,6 +4319,7 @@ mod tests {
                 playing: true,
                 dark: false,
                 scene: None,
+                ..Default::default()
             };
             rig.update(&w, cam, 1.0 / 60.0, 50.0 + i as f64 / 60.0, &music, &day, true);
             let p = rig.spin[&f.pos];
@@ -3806,6 +4345,7 @@ mod tests {
                 playing: true,
                 dark: false,
                 scene: None,
+                ..Default::default()
             }
         };
         rig.update(&w, cam, 1.0 / 60.0, 7.3, &heard(1.0), &day, true);
@@ -3831,6 +4371,7 @@ mod tests {
             playing: true,
             dark: false,
             scene: None,
+            ..Default::default()
         };
         let stopped = |_: &Found| Heard::default();
         // La lyre « Fixe », posée sans vidéo : arrêtée, la tête à sa place de départ.
@@ -3932,9 +4473,12 @@ mod tests {
 
     /// (v419) « Un bouton pour activer/désactiver que l'angle du faisceau varie selon l'intensité
     /// du son de la télé, angle maximum celui qui est réglé par le joueur » : gardé dans ses
-    /// réglages (rien par défaut) ; allumé, une lyre de 30° s'ouvre à 30° sur un son fort et se
-    /// referme au quart sur un son calme (son bord aussi), vite à l'ouverture, plus doucement à la
-    /// fermeture ; éteint, 30° toujours.
+    /// réglages (rien par défaut). (v447) « On devrait clairement voir l'angle du faisceau varier
+    /// en fonction de l'intensité jusqu'à sa valeur définie (qui est le maximum en variation et 1
+    /// en minimum) » : allumé, une lyre de 30° bat de 1° (le creux d'après chaque coup) à 30° (le
+    /// coup) sur une musique ; 1° au silence et sur un son très calme ; grand ouvert sur un son
+    /// fort tenu, à moitié environ sur un son moyen tenu ; son bord dans la même proportion ;
+    /// éteint, 30° toujours.
     #[test]
     fn the_beam_of_a_lyre_follows_the_sound_when_asked() {
         assert!(!LyreLight::default().sound_angle);
@@ -3944,32 +4488,81 @@ mod tests {
         assert!(LyreLight::from_data(br#"{"a":20}"#).is_some_and(|l| !l.sound_angle), "réglages d'avant la v419");
         // Ce que garde la page (le panneau de l'éditeur ne le connaît pas).
         assert!(LyreLight::from_placed(&set.to_placed(), &set).sound_angle);
-        let loud = Sound { bass: 0.95, mid: 0.9, treble: 0.85, beat: 0.0, beats: 0, bpm: 120.0 };
-        let calm = Sound { bass: 0.05, mid: 0.05, treble: 0.02, ..loud };
-        assert_eq!((sound_open(&loud), sound_open(&calm)), (1.0, SOUND_ANGLE_MIN));
-        assert!(follow_open(SOUND_ANGLE_MIN, 1.0, 0.1) > 0.9, "s'ouvre vite");
-        assert!(follow_open(1.0, SOUND_ANGLE_MIN, 0.1) > 0.7, "se referme doucement");
+        assert_eq!(set.opened(0.0).angle, SOUND_ANGLE_MIN_DEG);
+        assert_eq!((set.opened(1.0).angle, set.opened(1.0).edge), (30.0, 8.0));
+        assert!((set.opened(0.5).angle - 15.5).abs() < 1e-4 && (set.opened(0.5).edge - 15.5 / 30.0 * 8.0).abs() < 1e-4);
+        // Une musique : des coups de graves deux fois par seconde.
+        let dt = 1.0 / 60.0;
+        let music = |k: usize| {
+            let hit = (-((k % 30) as f32 * dt) * 8.0).exp();
+            Sound { bass: 0.45 + 0.5 * hit, mid: 0.6 + 0.1 * hit, treble: 0.5, beat: hit, beats: (k / 30) as u32, bpm: 120.0 }
+        };
+        let mut o = Opening::default();
+        let (mut low, mut high) = (f32::MAX, 0.0f32);
+        for k in 0..600 {
+            let open = o.follow(Some(loudness(&music(k))), dt);
+            if k >= 240 {
+                (low, high) = (low.min(open), high.max(open));
+            }
+        }
+        assert!(high > 0.97 && low < 0.1, "elle bat : de {low} à {high}");
+        // Le silence : 1° (après la dernière note, il se referme en moins d'une seconde).
+        for _ in 0..60 {
+            o.follow(None, dt);
+        }
+        assert!(o.open < 0.01, "silence : {}", o.open);
         let mut w = world();
         let f = found(MachineKind::Lyre, 5, 2, 0);
         w.set(f.pos[0], f.pos[1], f.pos[2], registry::machine_block(f.machine));
         let cam = Vec3::new(4.5, 12.0, 0.0);
         let day = |_: Vec3| [1.0; 3];
-        let run = |w: &World, s: Sound| {
-            let heard = move |_: &Found| Heard { playing: true, sound: Some(s), ..Default::default() };
+        // L'angle et le bord de sa lumière après 5 secondes d'un son tenu (`None` : rien).
+        let run = |w: &World, s: Option<Sound>| {
+            let heard = move |_: &Found| Heard { playing: true, sound: s, ..Default::default() };
             let mut rig = Rig { found: vec![f], rays: true, ..Default::default() };
-            for _ in 0..90 {
-                rig.update(w, cam, 1.0 / 60.0, 5.0, &heard, &day, true);
+            for k in 0..300 {
+                rig.update(w, cam, dt, 5.0 + k as f64 * f64::from(dt), &heard, &day, true);
             }
             let l = rig.show.lights[0];
             (l.outer_deg, l.outer_deg - l.inner_deg)
         };
+        let loud = Sound { bass: 0.95, mid: 0.9, treble: 0.85, beat: 0.0, beats: 0, bpm: 120.0 };
+        let middle = Sound { bass: 0.4, mid: 0.4, treble: 0.4, ..loud };
+        let calm = Sound { bass: 0.05, mid: 0.05, treble: 0.02, ..loud };
         w.set_machine_data(f.pos, &set.to_data());
-        let (a, e) = run(&w, loud);
+        let (a, e) = run(&w, Some(loud));
         assert!((a - 30.0).abs() < 0.1 && (e - 8.0).abs() < 0.1, "fort : {a}° (bord {e}°)");
-        let (a, e) = run(&w, calm);
-        assert!((a - 7.5).abs() < 0.1 && (e - 2.0).abs() < 0.1, "calme : {a}° (bord {e}°)");
+        let (a, e) = run(&w, Some(middle));
+        assert!((12.0..18.0).contains(&a) && (e - a / 30.0 * 8.0).abs() < 0.1, "moyen : {a}° (bord {e}°)");
+        let (a, _) = run(&w, Some(calm));
+        assert!((a - SOUND_ANGLE_MIN_DEG).abs() < 0.1, "calme : {a}°");
+        let (a, _) = run(&w, None);
+        assert!((a - SOUND_ANGLE_MIN_DEG).abs() < 0.1, "rien : {a}°");
         w.set_machine_data(f.pos, &LyreLight { sound_angle: false, ..set }.to_data());
-        assert!((run(&w, calm).0 - 30.0).abs() < 0.1, "bouton éteint : l'angle réglé");
+        assert!((run(&w, Some(calm)).0 - 30.0).abs() < 0.1, "bouton éteint : l'angle réglé");
+    }
+
+    /// (v447) En test (le bouton « Tester » de sa page), sans vidéo : le tempo tranquille fait
+    /// battre l'angle de 1° à l'angle réglé.
+    #[test]
+    fn a_tested_lyre_beats_its_angle_without_video() {
+        let mut w = world();
+        let f = found(MachineKind::Lyre, 5, 2, 0);
+        w.set(f.pos[0], f.pos[1], f.pos[2], registry::machine_block(f.machine));
+        w.set_machine_data(f.pos, &LyreLight { angle: 30.0, sound_angle: true, ..Default::default() }.to_data());
+        let cam = Vec3::new(4.5, 12.0, 0.0);
+        let day = |_: Vec3| [1.0; 3];
+        let heard = |_: &Found| Heard { playing: true, test: true, ..Default::default() };
+        let mut rig = Rig { found: vec![f], rays: true, ..Default::default() };
+        let (mut low, mut high) = (f32::MAX, 0.0f32);
+        for k in 0..600 {
+            rig.update(&w, cam, 1.0 / 60.0, 5.0 + k as f64 / 60.0, &heard, &day, true);
+            if k >= 120 {
+                let a = rig.show.lights[0].outer_deg;
+                (low, high) = (low.min(a), high.max(a));
+            }
+        }
+        assert!(low < 3.0 && high > 28.0, "de {low}° à {high}°");
     }
 
     /// (v419) « Ajoute un curseur d'intensité au stroboscope, d'intensité/distance en une
@@ -4177,61 +4770,324 @@ mod tests {
         }
     }
 
-    /// La page d'une machine : une seule page ; ses six programmes et ses neuf couleurs se
-    /// cliquent, sans se chevaucher, dans son cadre, à toutes les tailles de fenêtre.
+    /// La page d'une machine : une seule page ; ses programmes et ses neuf couleurs se cliquent,
+    /// sans se chevaucher, dans son cadre, à toutes les tailles de fenêtre. (v447) Une lyre : « < »,
+    /// son programme, « > » et « Liste » sur sa rangée ; ses 26 programmes dans sa liste, à la
+    /// place des réglages de sa lumière (qui ne s'y cliquent que la liste ouverte), les « … sync »
+    /// d'abord sous leur titre, les autres sous le leur ; leurs noms et les titres tiennent, dans
+    /// toutes les langues.
     #[test]
     fn the_page_of_a_machine_has_its_programs_and_colours_on_one_page() {
+        let apart = |r: &Rect, o: &Rect| r.0 >= o.0 + o.2 || o.0 >= r.0 + r.2 || r.1 >= o.1 + o.3 || o.1 >= r.1 + r.3;
+        let within = |r: &Rect, o: &Rect| r.0 >= o.0 && r.0 + r.2 <= o.0 + o.2 && r.1 >= o.1 && r.1 + r.3 <= o.1 + o.3;
+        let center = |r: &Rect| (r.0 + r.2 / 2.0, r.1 + r.3 / 2.0);
+        // Un texte dans toutes les langues de l'interface.
+        let langs = |fr: &str| -> Vec<String> {
+            (0..crate::i18n::LANGS.len()).map(|l| crate::i18n::lookup(l, fr).unwrap_or(fr).to_string()).collect()
+        };
         for (size, kind) in [(960.0f32, 540.0f32), (1280.0, 720.0), (1920.0, 1080.0), (2560.0, 1440.0), (800.0, 600.0), (1366.0, 768.0), (1920.0, 1079.0)]
             .into_iter()
             .flat_map(|size| MachineKind::ALL.map(|k| (size, k)))
         {
             let p = Page::new(size, kind);
-            let mut rects: Vec<(f32, f32, f32, f32)> = p.presets.to_vec();
-            rects.extend(p.colors);
+            let mut rects: Vec<Rect> = p.colors.to_vec();
             rects.push(p.close);
             rects.push(p.test);
             // (v401) Une lyre : la place des réglages de sa lumière, sur sa page, sous ce
             // qu'elle entend, au-dessus de « Fermer », d'au moins douze lignes. (v416) Un laser,
             // (v419) un stroboscope : celle de son intensité, deux lignes.
-            assert!(p.light.is_some());
-            if let Some(r) = p.light {
-                let rows = if kind == MachineKind::Lyre { 12.0 } else { 2.0 };
-                assert!(r.1 >= p.panel.1 + 116.0 * p.s && r.3 >= rows * 12.0 * p.s, "{size:?} : {r:?}");
-                assert_eq!(p.pick((r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)), None);
-                rects.push(r);
+            let area = p.light.expect("la place de ses réglages");
+            let rows = if kind == MachineKind::Lyre { 12.0 } else { 2.0 };
+            assert!(area.1 >= p.panel.1 + 116.0 * p.s && area.3 >= rows * 12.0 * p.s, "{size:?} : {area:?}");
+            assert_eq!(p.pick(center(&area), false), None);
+            rects.push(area);
+            let width = |t: &str| Ui::text_width(t, p.s);
+            match p.stepper {
+                Some(row) => {
+                    assert_eq!(kind, MachineKind::Lyre);
+                    rects.extend(row);
+                    let [prev, name, next, toggle] = row;
+                    for list in [false, true] {
+                        assert_eq!(p.pick(center(&prev), list), Some(Pick::Step(-1)));
+                        assert_eq!(p.pick(center(&next), list), Some(Pick::Step(1)));
+                        assert_eq!(p.pick(center(&name), list), Some(Pick::List));
+                        assert_eq!(p.pick(center(&toggle), list), Some(Pick::List));
+                    }
+                    for t in ["Liste", "Lumière"].into_iter().flat_map(langs) {
+                        assert!(width(&t) <= toggle.2, "{t} à {size:?}");
+                    }
+                    // Sa liste : tous ses programmes, une fois chacun, dans l'ordre de la page.
+                    let order: Vec<u8> = p.presets.iter().map(|x| x.0).collect();
+                    assert_eq!(order, program_order(kind));
+                    let titles = p.titles.expect("ses titres");
+                    let mut list: Vec<Rect> = Vec::new();
+                    for (&(x, y), t) in titles.iter().zip([LIST_SYNC, LIST_OTHERS]) {
+                        for t in langs(t) {
+                            assert!(x >= area.0 && x + width(&t) <= area.0 + area.2, "{t} à {size:?}");
+                        }
+                        list.push((x, y, width(t), 10.0 * p.s));
+                    }
+                    for (preset, r) in &p.presets {
+                        assert!(within(r, &area), "{size:?} : {r:?} hors de {area:?}");
+                        for o in &list {
+                            assert!(apart(r, o), "{size:?} : {r:?} sur {o:?}");
+                        }
+                        list.push(*r);
+                        assert_eq!(p.pick(center(r), true), Some(Pick::Preset(*preset)));
+                        assert_eq!(p.pick(center(r), false), None, "liste fermée : les réglages de sa lumière");
+                        for n in langs(preset_name(kind, *preset)) {
+                            assert!(width(&n) <= r.2 && width(&n) <= name.2, "{n} à {size:?}");
+                        }
+                        // Les « … sync » sous le premier titre, les autres sous le second.
+                        let under = if sync_prog(*preset) { 0 } else { 1 };
+                        assert!(r.1 > titles[under].1, "{preset}");
+                        if under == 0 {
+                            assert!(r.1 < titles[1].1, "{preset}");
+                        }
+                    }
+                }
+                None => {
+                    assert_ne!(kind, MachineKind::Lyre);
+                    assert!(p.titles.is_none());
+                    assert_eq!(p.presets.len(), usize::from(registry::presets_of(kind)));
+                    for (i, (preset, r)) in p.presets.iter().enumerate() {
+                        assert_eq!(usize::from(*preset), i);
+                        rects.push(*r);
+                        for list in [false, true] {
+                            assert_eq!(p.pick(center(r), list), Some(Pick::Preset(*preset)));
+                        }
+                        assert!(width(preset_name(kind, *preset)) <= r.2, "{} à {size:?}", preset_name(kind, *preset));
+                    }
+                }
             }
             for (i, r) in rects.iter().enumerate() {
-                assert!(r.0 >= p.panel.0 && r.0 + r.2 <= p.panel.0 + p.panel.2, "{size:?} : {r:?}");
-                assert!(r.1 >= p.panel.1 && r.1 + r.3 <= p.panel.1 + p.panel.3);
+                assert!(within(r, &p.panel), "{size:?} : {r:?}");
                 for o in &rects[..i] {
-                    let apart = r.0 >= o.0 + o.2 || o.0 >= r.0 + r.2 || r.1 >= o.1 + o.3 || o.1 >= r.1 + r.3;
-                    assert!(apart, "{size:?} : {r:?} sur {o:?}");
+                    assert!(apart(r, o), "{size:?} : {r:?} sur {o:?}");
                 }
             }
             assert!(p.panel.0 >= 0.0 && p.panel.0 + p.panel.2 <= size.0);
             assert!(p.panel.1 >= 0.0 && p.panel.1 + p.panel.3 <= size.1);
-            for i in 0..6 {
-                let r = p.presets[i];
-                assert_eq!(p.pick((r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)), Some(Pick::Preset(i as u8)));
+            for list in [false, true] {
+                for i in 0..9 {
+                    let r = p.colors[i];
+                    assert_eq!(p.pick(center(&r), list), Some(Pick::Color(i as u8)));
+                }
+                let r = p.close;
+                assert_eq!(p.pick((r.0 + 2.0, r.1 + 2.0), list), Some(Pick::Close));
+                // (v405) « Tester », à côté.
+                assert_eq!(p.pick(center(&p.test), list), Some(Pick::Test));
+                assert_eq!(p.pick((p.panel.0 + 3.0, p.panel.1 + 3.0), list), None);
             }
-            for i in 0..9 {
-                let r = p.colors[i];
-                assert_eq!(p.pick((r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)), Some(Pick::Color(i as u8)));
-            }
-            let r = p.close;
-            assert_eq!(p.pick((r.0 + 2.0, r.1 + 2.0)), Some(Pick::Close));
-            // (v405) « Tester », à côté.
-            let r = p.test;
-            assert_eq!(p.pick((r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)), Some(Pick::Test));
-            assert!(Ui::text_width("Test : 20 s", p.s) <= r.2 && Ui::text_width("Tester", p.s) <= r.2);
-            assert_eq!(p.pick((p.panel.0 + 3.0, p.panel.1 + 3.0)), None);
+            assert!(width("Test : 20 s") <= p.test.2 && width("Tester") <= p.test.2);
             assert!(p.over((p.panel.0 + 3.0, p.panel.1 + 3.0)) && !p.over((1.0, 1.0)));
-            // Les noms des programmes tiennent dans leurs boutons.
-            for kind in MachineKind::ALL {
-                for name in preset_names(kind) {
-                    assert!(Ui::text_width(name, p.s) <= p.presets[0].2, "{name} à {size:?}");
+        }
+    }
+
+    /// (v447) Les programmes de la lyre : « sync » à la fin du nom de ceux qui visent le point
+    /// commun, et d'eux seuls ; dans l'ordre de la page, les « … sync » d'abord ; « < » et « > »
+    /// font le tour de la liste ; « Auto » ne prend que des programmes sans « sync », « Auto
+    /// sync » que des « … sync », les mêmes pour toutes les lyres au même temps fort ; chaque
+    /// « … sync » a son pareil sans point commun (une lyre sans télé).
+    #[test]
+    fn the_sync_programs_of_a_lyre_come_first_and_say_so() {
+        for kind in MachineKind::ALL {
+            let order = program_order(kind);
+            let mut sorted = order.clone();
+            sorted.sort_unstable();
+            assert_eq!(sorted, (0..registry::presets_of(kind)).collect::<Vec<_>>());
+            let mut p = order[0];
+            for want in order.iter().cycle().skip(1).take(order.len()) {
+                p = step_program(kind, p, 1);
+                assert_eq!(p, *want);
+            }
+            assert_eq!(step_program(kind, order[0], -1), *order.last().unwrap());
+            assert_eq!(step_program(kind, *order.last().unwrap(), 1), order[0]);
+        }
+        assert_eq!(LYRE_PROGRAMS.len(), usize::from(registry::LYRE_PRESETS));
+        for (i, name) in LYRE_PROGRAMS.iter().enumerate() {
+            let m = Machine { kind: MachineKind::Lyre, preset: i as u8, color: 0, mount: 0, yaw: 0 };
+            assert_eq!(name.ends_with(" sync"), is_sync(m), "{name}");
+            assert_eq!(is_sync(m), sync_prog(i as u8), "{name}");
+            if is_sync(m) && i as u8 != S_AUTO {
+                let plain = unsynced(i as u8);
+                assert!(!sync_prog(plain) && plain != 0, "{name}");
+                // Le même mouvement, sans point commun (Éventail : le Balayage ; Croix : la Vague).
+                let base = LYRE_PROGRAMS[usize::from(plain)];
+                let stem: String = name.chars().take(4).collect();
+                assert!(base.starts_with(&stem) || matches!(i as u8, S_FAN | S_CROSS), "{name} : {base}");
+            }
+        }
+        assert!(!is_sync(Machine { kind: MachineKind::Laser, preset: 5, color: 0, mount: 0, yaw: 0 }));
+        let order = program_order(MachineKind::Lyre);
+        let first_other = order.iter().position(|p| !sync_prog(*p)).unwrap();
+        assert_eq!(first_other, usize::from(registry::LYRE_PRESETS - FIRST_SYNC));
+        assert!(order[first_other..].iter().all(|p| !sync_prog(*p)));
+        let lyre = |preset| Machine { kind: MachineKind::Lyre, preset, color: 0, mount: 0, yaw: 0 };
+        let mut tour = std::collections::HashSet::new();
+        for beats in 0..400 {
+            let s = Sound { beats, ..Sound::idle(1.0) };
+            for seed in [1, 2, 3, 77] {
+                let a = program(lyre(0), &s, seed);
+                assert!(!sync_prog(a) && a != 0);
+                let b = program(lyre(S_AUTO), &s, seed);
+                assert!(sync_prog(b) && b != S_AUTO);
+                assert_eq!(b, program(lyre(S_AUTO), &s, 1), "les mêmes pour toutes");
+                tour.insert(b);
+            }
+        }
+        assert_eq!(tour.len(), SYNC_TOUR.len());
+    }
+
+    /// (v447) Viser un point : pour toutes les poses de la lyre (au sol, au plafond, aux murs,
+    /// tournée de quart en quart), le faisceau de la tête tournée par `aim_at` passe par le point
+    /// visé (à moins de 135° de son axe), dans les butées de la tête ; de deux poses qui y mènent,
+    /// celle que la tête rejoint le plus vite.
+    #[test]
+    fn a_lyre_aims_its_beam_at_a_point_however_it_is_mounted() {
+        for mount in 0..registry::MACHINE_MOUNTS {
+            for yaw in 0..registry::MACHINE_YAWS {
+                let f = Found {
+                    pos: [3, 20, -2],
+                    machine: Machine { kind: MachineKind::Lyre, preset: S_FIXED, color: 0, mount, yaw },
+                    gap: 0.0,
+                };
+                let base = f.frame();
+                let pivot = base.transform_point3(Vec3::new(0.0, LYRE_TURNTABLE + LYRE_PIVOT, 0.0));
+                let (up, front) = f.axes();
+                let right = up.cross(front);
+                for a in 0..12 {
+                    for b in 1..9 {
+                        // De l'axe de la lyre à 120° de lui, tout autour.
+                        let (az, el) = (a as f32 * TAU / 12.0, b as f32 * 15.0f32.to_radians());
+                        let d = up * el.cos() + (right * az.cos() + front * az.sin()) * el.sin();
+                        let target = pivot + d * 12.0;
+                        for now in [(0.0, 0.0), (2.5, -1.0), (-4.0, 2.0)] {
+                            let (pan, tilt) = aim_at(base, target, now);
+                            assert!(pan.abs() <= PAN_LIMIT + 1e-4 && tilt.abs() <= TILT_LIMIT + 1e-4);
+                            let (_, head) = lyre_head(base, pan, tilt);
+                            let from = head.transform_point3(Vec3::ZERO);
+                            let dir = head.transform_vector3(Vec3::Y).normalize();
+                            let to = target - from;
+                            assert!(to.cross(dir).length() < 1e-3 * to.length() && to.dot(dir) > 0.0, "pose {mount}/{yaw}, visé {d}, de {now:?}");
+                            // L'autre pose qui y mène (pan ± π, −tilt) n'est pas plus rapide à rejoindre.
+                            let cost = |p: f32, t: f32| ((p - now.0).abs() / PAN_SPEED).max((t - now.1).abs() / TILT_SPEED);
+                            for flip in [std::f32::consts::PI, -std::f32::consts::PI] {
+                                let p = pan + flip;
+                                if p.abs() <= PAN_LIMIT {
+                                    assert!(cost(pan, tilt) <= cost(p, -tilt) + 1e-4);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
+    }
+
+    /// Des lyres de toutes les poses autour d'une télé, au programme `prog`, qui la suivent
+    /// (`r`) : leurs têtes après `frames` images, et ce qu'elles visent sur le sol (`r.point.y`)
+    /// à chacune des `then` images d'après.
+    fn synced(prog: u8, r: SyncRef, frames: usize, then: usize) -> Vec<Vec<Vec3>> {
+        let w = world();
+        let mount_of = |n: [i32; 3]| (0..registry::MACHINE_MOUNTS).find(|m| registry::machine_normal(*m) == n).unwrap();
+        let lyre = |pos: [i32; 3], mount: u8, yaw: u8| Found {
+            pos,
+            machine: Machine { kind: MachineKind::Lyre, preset: prog, color: 0, mount, yaw },
+            gap: 0.0,
+        };
+        let lyres = [
+            lyre([0, 11, 0], mount_of([0, 1, 0]), 0),
+            lyre([6, 19, 3], mount_of([0, -1, 0]), 1),
+            lyre([-5, 15, 8], mount_of([0, 0, -1]), 2),
+            lyre([-3, 18, -9], mount_of([0, -1, 0]), 3),
+        ];
+        let cam = Vec3::new(0.0, 14.0, 0.0);
+        let day = |_: Vec3| [1.0; 3];
+        let music = Sound { bass: 0.5, mid: 0.5, treble: 0.5, beat: 0.0, beats: 3, bpm: 120.0 };
+        let heard = move |_: &Found| Heard { playing: true, sound: Some(music), sync: Some(r), ..Default::default() };
+        let mut rig = Rig { found: lyres.to_vec(), ..Default::default() };
+        let mut out = Vec::new();
+        for k in 0..frames + then {
+            rig.update(&w, cam, 1.0 / 60.0, 3.0 + k as f64 / 60.0, &heard, &day, true);
+            if k >= frames {
+                out.push(
+                    lyres
+                        .iter()
+                        .map(|f| {
+                            let (pan, tilt) = rig.heads[&f.pos];
+                            let (_, head) = lyre_head(f.frame(), pan, tilt);
+                            let from = head.transform_point3(Vec3::ZERO);
+                            let dir = head.transform_vector3(Vec3::Y).normalize();
+                            assert!(dir.y < 0.0, "vers le sol");
+                            from + dir * ((r.point.y - from.y) / dir.y)
+                        })
+                        .collect(),
+                );
+            }
+        }
+        assert_eq!(rig.common.len(), 1, "une phase commune par télé");
+        out
+    }
+
+    /// (v447) « Toutes les lyres doivent pouvoir avoir le même point de référence » : en « Fixe
+    /// sync », des lyres posées au sol, au plafond et au mur, tournées chacune autrement, visent
+    /// toutes le point commun ; en « Cercle sync » et « Huit sync », toutes visent le même endroit
+    /// du sol au même instant, qui fait la figure autour du point ; en « Éventail sync », elles
+    /// se rejoignent sur le point puis s'écartent chacune de son côté ; en « Croix sync », leurs
+    /// faisceaux se croisent (celle de gauche vise à droite du point).
+    #[test]
+    fn synced_lyres_share_the_point_in_front_of_the_tv() {
+        let r = SyncRef { point: Vec3::new(-10.5, 11.0, 0.5), right: Vec3::Z, front: Vec3::NEG_X, seed: 1234 };
+        for hits in synced(S_FIXED, r, 180, 30) {
+            for h in hits {
+                assert!(h.distance(r.point) < 0.02, "{h} au lieu de {}", r.point);
+            }
+        }
+        for prog in [S_CIRCLE, S_EIGHT, S_SQUARE, S_LISSAJOUS] {
+            let frames = synced(prog, r, 180, 90);
+            for hits in &frames {
+                for h in hits {
+                    assert!(h.distance(hits[0]) < 0.02, "{prog} : {h} et {}", hits[0]);
+                    let (x, y) = ((*h - r.point).dot(r.right), (*h - r.point).dot(r.front));
+                    assert!(x.abs() <= SYNC_ACROSS + 0.01 && y.abs() <= SYNC_DEPTH + 0.01, "{prog} : {h}");
+                }
+            }
+            assert!(frames[0][0].distance(frames[89][0]) > 1.0, "{prog} : la figure avance");
+        }
+        let music = Sound { bass: 0.5, mid: 0.5, treble: 0.5, beat: 0.0, beats: 3, bpm: 120.0 };
+        let (left, right) = (r.point - r.right * 6.0 + Vec3::Y * 8.0, r.point + r.right * 3.0 + Vec3::Y * 8.0);
+        assert_eq!(sync_target(S_FAN, &r, 0.0, &music, left), r.point);
+        assert_eq!(sync_target(S_FAN, &r, 0.0, &music, right), r.point);
+        let open = std::f32::consts::PI;
+        assert!(sync_target(S_FAN, &r, open, &music, left).distance(r.point - r.right * 6.0) < 1e-4);
+        assert!(sync_target(S_FAN, &r, open, &music, right).distance(r.point + r.right * 3.0) < 1e-4);
+        for common in [0.0, 1.0, 2.0, 4.0] {
+            assert!((sync_target(S_CROSS, &r, common, &music, left) - r.point).dot(r.right) > 0.0);
+            assert!((sync_target(S_CROSS, &r, common, &music, right) - r.point).dot(r.right) < 0.0);
+        }
+        // Saccades sync : toutes au même endroit du sol, un autre à chaque temps fort.
+        let a = sync_target(S_JUMPS, &r, 0.0, &music, left);
+        assert_eq!(a, sync_target(S_JUMPS, &r, 2.0, &music, right));
+        assert_ne!(a, sync_target(S_JUMPS, &r, 0.0, &Sound { beats: 4, ..music }, left));
+    }
+
+    /// (v447) Sans télé qui joue (pas de point commun), une lyre « … sync » fait la figure pareille
+    /// sans point commun : elle bouge quand même.
+    #[test]
+    fn a_synced_lyre_without_a_tv_still_moves() {
+        let w = world();
+        let f = found(MachineKind::Lyre, S_CIRCLE, 0, 0);
+        let cam = Vec3::new(4.5, 12.0, 0.0);
+        let day = |_: Vec3| [1.0; 3];
+        let mut rig = Rig { found: vec![f], ..Default::default() };
+        let mut seen = Vec::new();
+        for k in 0..240 {
+            rig.update(&w, cam, 1.0 / 60.0, 3.0 + k as f64 / 60.0, &playing, &day, true);
+            seen.push(rig.heads[&f.pos]);
+        }
+        let (a, b) = (seen[120], seen[239]);
+        assert!((a.0 - b.0).abs() + (a.1 - b.1).abs() > 0.1, "{a:?} {b:?}");
+        assert!(rig.common.is_empty());
     }
 }
