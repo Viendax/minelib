@@ -14894,11 +14894,15 @@ impl Session {
             .unwrap_or_default();
         let mut l = before.to_placed();
         let defaults = crate::machines::LyreLight::default().to_placed();
-        // (v419) Son bouton « Angle selon le son ».
-        let mut sound_angle = before.sound_angle;
-        if self.lyre_panel.lyre_panel(ui, input, area, page.s, &mut l, &defaults, &mut sound_angle) {
+        // (v419) Son bouton « Angle selon le son » ; (v451) coché au départ (le décocher garde
+        // l'angle réglé), et son curseur « Angle minimum » (`LyreLight::sound`).
+        let mut sound = before.sound();
+        if self
+            .lyre_panel
+            .lyre_panel(ui, input, area, page.s, &mut l, &defaults, &mut sound)
+        {
             let mut after = crate::machines::LyreLight::from_placed(&l, &before);
-            after.sound_angle = sound_angle;
+            after.set_sound(sound);
             if after != before {
                 self.world.set_machine_data(at, &after.to_data());
                 self.lyre_send = Some(at);
@@ -15083,6 +15087,9 @@ impl Session {
                     // (v447) Le point commun de la télé qu'elle suit.
                     sync: syncs.get(&id).copied(),
                     test: false,
+                    // (v451) Cet écran n'a jamais rien fait entendre : sa page ne sait pas
+                    // écouter sa vidéo (l'angle des lyres bat alors au tempo tranquille).
+                    deaf: ears.get(&id).is_none_or(|e| e.0.deaf()),
                 },
                 None => Default::default(),
             };

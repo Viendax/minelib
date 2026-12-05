@@ -1236,6 +1236,17 @@ const TABLE: &[[&str; 7]] = &[
         "Ângulo conforme o som",
         "Hoek volgt het geluid",
     ],
+    // (v451) Sous ce bouton : l'angle minimum du faisceau quand il suit le son (un curseur, en
+    // pour cent de l'angle réglé).
+    [
+        "Angle minimum",
+        "Minimum angle",
+        "Ángulo mínimo",
+        "Kleinster Winkel",
+        "Angolo minimo",
+        "Ângulo mínimo",
+        "Kleinste hoek",
+    ],
     [
         "Rayon",
         "Radius",

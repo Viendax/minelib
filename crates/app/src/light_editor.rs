@@ -133,6 +133,41 @@ enum Drag {
     ListBar,
 }
 
+/// (v419) Ce que la page d'une lyre règle en plus d'une lumière de l'éditeur, sous « Angle du
+/// faisceau » (`Editor::lyre_panel`) : son angle suit-il le son (`on` : la case « Angle selon le
+/// son », (v451) cochée au départ), et (v451) jusqu'où il se referme (`min`, de 0 à 1 : le curseur
+/// « Angle minimum », l'angle minimum en part de l'angle réglé, montré quand la case est
+/// cochée). Dans ses réglages : `machines::LyreLight::fixed_angle` et `min_angle`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SoundAngle {
+    pub on: bool,
+    pub min: f32,
+}
+
+impl Default for SoundAngle {
+    /// Il le suit, en entier : de 1° à l'angle réglé.
+    fn default() -> Self {
+        Self { on: true, min: 0.0 }
+    }
+}
+
+/// (v451) Ce que dit le curseur « Angle minimum » d'une lyre réglée à `angle` degrés, pour la part
+/// `min` (0 … 1) : son pour cent, puis d'où à où va le faisceau avec le son (« 0 % (1° → 52°) »,
+/// « 50 % (26° → 52°) ») ; à l'angle réglé, lui seul (« 100 % (52°) » : il ne varie plus). Une
+/// lumière tout autour (`spot` faux) ne varie pas : le pour cent seul.
+fn sound_angle_text(spot: bool, angle: f32, min: f32) -> String {
+    let pct = format!("{:.0} %", min * 100.0);
+    if !spot {
+        return pct;
+    }
+    let low = crate::machines::sound_angle_min(angle, min);
+    if low > angle - 0.5 {
+        format!("{pct} ({angle:.0}°)")
+    } else {
+        format!("{pct} ({low:.0}° → {angle:.0}°)")
+    }
+}
+
 /// Éditeur de lumières.
 pub struct Editor {
     pub open: bool,
@@ -1931,13 +1966,14 @@ impl Editor {
     /// (v401) Aussi pour la page d'une lyre (`lyre`) : sans sa couleur ni sa teinte. Renvoie
     /// vrai si un réglage a changé.
     /// (v419) `sound_angle` : une lyre, son bouton « Angle selon le son », sous l'angle du
-    /// faisceau (`machines::LyreLight::sound_angle`).
+    /// faisceau ; (v451) coché au départ, il sert à le couper, et sous lui le curseur « Angle
+    /// minimum » (`SoundAngle`).
     fn light_tab(
         &mut self,
         p: &mut P,
         l: &mut PlacedLight,
         lyre: bool,
-        sound_angle: Option<&mut bool>,
+        sound_angle: Option<&mut SoundAngle>,
     ) -> bool {
         let (row, ts) = (p.row, p.ts);
         let mut changed = false;
@@ -2079,8 +2115,25 @@ impl Editor {
                     changed = true;
                 }
                 // (v419) Une lyre : son angle suit l'intensité du son de la télé, au plus celui-ci.
-                if let Some(b) = sound_angle {
-                    changed |= self.check(p, "Angle selon le son", b);
+                if let Some(sound) = sound_angle {
+                    changed |= self.check(p, "Angle selon le son", &mut sound.on);
+                    // (v451) « Fais un curseur pour l'intensité de cette variation » (Viendax,
+                    // 5 décembre, 21 h 34) ; « 1° à l'angle réglé, jusqu'à 100 % de l'angle
+                    // réglé, et Intensité de la variation augmente l'angle minimum par rapport
+                    // au réglé » (21 h 38) ; curseur plus haut, angle minimum plus haut : « oui »
+                    // (22 h 46). Sous la case, quand elle est cochée : « Angle minimum », en pour
+                    // cent de l'angle réglé (0 % au départ : 1°). Il dit d'où à où va le
+                    // faisceau (« 50 % (26° → 52°) ») ; le plus grand angle est toujours celui
+                    // réglé.
+                    if sound.on {
+                        let text = sound_angle_text(l.kind == Kind::Spot, angle, sound.min);
+                        if let Some(v) =
+                            self.slider(p, 127, "Angle minimum", sound.min, 0.0, 1.0, 1.0, &text)
+                        {
+                            sound.min = (v * 100.0).round() / 100.0;
+                            changed = true;
+                        }
+                    }
                 }
                 if l.kind == Kind::Spot {
                     if let Some(v) = self.slider(
@@ -2265,7 +2318,7 @@ impl Editor {
         s: f32,
         l: &mut PlacedLight,
         defaults: &PlacedLight,
-        sound_angle: &mut bool,
+        sound_angle: &mut SoundAngle,
     ) -> bool {
         if !input.mouse_held(Mouse::Left) {
             self.drag = None;
@@ -2280,7 +2333,8 @@ impl Editor {
         match p.buttons(&["Base", "Rayons", "Ombres", "Réinitialiser"], cur) {
             Some(3) => {
                 *l = defaults.clone();
-                *sound_angle = false;
+                // (v451) Par défaut, l'angle suit le son, de 1° à l'angle réglé.
+                *sound_angle = SoundAngle::default();
                 changed = true;
             }
             Some(k) => self.tab = TABS[k].1,
@@ -3329,7 +3383,9 @@ mod tests {
             input
         };
         let mut ui = Ui::default();
-        let mut sound = false;
+        // (v451) L'angle suit le son au départ, de 1° à l'angle réglé.
+        let mut sound = SoundAngle::default();
+        assert_eq!(crate::machines::LyreLight::default().sound(), sound);
         // La première ligne sous les onglets : la saturation (le bas de sa barre : 0 %).
         let first = area.1 + row + 3.0 * s + row / 2.0;
         let bar = area.0 + area.2 * LABEL + 1.0;
@@ -3341,15 +3397,70 @@ mod tests {
         let end = area.0 + area.2 - 1.0;
         assert!(ed.lyre_panel(&mut ui, &click((end, first + 3.0 * row)), area, s, &mut l, &defaults, &mut sound));
         assert!(l.reach() > crate::lights::REACH_MAX - 1.0, "{}", l.reach());
-        // (v419) La sixième, sous l'angle du faisceau : « Angle selon le son », un bouton.
+        // (v419) La sixième, sous l'angle du faisceau : « Angle selon le son », un bouton ;
+        // (v451) coché au départ. La septième : « Angle minimum », un curseur (le bout de sa
+        // barre : 100 %, l'angle réglé ; son milieu : 50 %).
+        let sound_is = |sound: SoundAngle, on: bool, min: f32| {
+            sound.on == on && (sound.min - min).abs() < 1e-6
+        };
+        ed.drag = None;
+        assert!(ed.lyre_panel(
+            &mut ui,
+            &click((end, first + 6.0 * row)),
+            area,
+            s,
+            &mut l,
+            &defaults,
+            &mut sound
+        ));
+        assert!(sound_is(sound, true, 1.0), "{sound:?}");
+        ed.drag = None;
+        let middle = area.0 + area.2 * (LABEL + (1.0 - LABEL) / 2.0);
+        assert!(ed.lyre_panel(
+            &mut ui,
+            &click((middle, first + 6.0 * row)),
+            area,
+            s,
+            &mut l,
+            &defaults,
+            &mut sound
+        ));
+        assert!(sound_is(sound, true, 0.5), "{sound:?}");
+        // Un clic sur la case la décoche : le curseur s'en va (la septième ligne est la douceur
+        // du bord), son réglage reste.
         ed.drag = None;
         assert!(ed.lyre_panel(&mut ui, &click((area.0 + 10.0, first + 5.0 * row)), area, s, &mut l, &defaults, &mut sound));
-        assert!(sound);
+        assert!(sound_is(sound, false, 0.5), "{sound:?}");
+        ed.drag = None;
+        assert!(ed.lyre_panel(
+            &mut ui,
+            &click((bar, first + 6.0 * row)),
+            area,
+            s,
+            &mut l,
+            &defaults,
+            &mut sound
+        ));
+        assert!(
+            l.edge == 0.0 && sound_is(sound, false, 0.5),
+            "{} {sound:?}",
+            l.edge
+        );
         // Réinitialiser, au bout de la rangée des onglets (le bouton aussi).
         ed.drag = None;
         assert!(ed.lyre_panel(&mut ui, &click((end, area.1 + row / 2.0)), area, s, &mut l, &defaults, &mut sound));
         assert_eq!(l, defaults);
-        assert!(!sound);
+        assert_eq!(
+            sound,
+            SoundAngle::default(),
+            "Réinitialiser : l'angle suit de nouveau le son, de 1° à l'angle réglé"
+        );
+        // Ce que dit le curseur : d'où à où va le faisceau (le plus grand angle reste celui réglé).
+        assert_eq!(sound_angle_text(true, 52.0, 0.0), "0 % (1° → 52°)");
+        assert_eq!(sound_angle_text(true, 52.0, 0.5), "50 % (26° → 52°)");
+        assert_eq!(sound_angle_text(true, 30.0, 0.25), "25 % (8° → 30°)");
+        assert_eq!(sound_angle_text(true, 52.0, 1.0), "100 % (52°)");
+        assert_eq!(sound_angle_text(false, 360.0, 0.0), "0 %");
         // L'onglet Rayons (le deuxième) : sa première ligne coupe les rayons.
         let mut input = Input::default();
         input.cursor = Some((area.0 + area.2 * 0.22, area.1 + row / 2.0));

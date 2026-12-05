@@ -285,6 +285,8 @@ pub struct Ear {
     /// Secondes depuis le dernier niveau reçu, et depuis le dernier niveau non nul.
     age: f32,
     silent: f32,
+    /// (v451) Un niveau non nul est arrivé un jour (`deaf`).
+    heard: bool,
 }
 
 impl Default for Ear {
@@ -301,6 +303,7 @@ impl Default for Ear {
             free: false,
             age: 10.0,
             silent: 10.0,
+            heard: false,
         }
     }
 }
@@ -327,6 +330,7 @@ impl Ear {
             return;
         }
         self.silent = 0.0;
+        self.heard = true;
         for ((band, hi), level) in bands.iter().zip(&mut self.hi).zip(&mut self.level) {
             let x = f32::from(*band);
             *hi = x.max(*hi - Self::SINK * dt);
@@ -404,6 +408,13 @@ impl Ear {
             self.beats = self.beats.wrapping_add(1);
             self.free = true;
         }
+    }
+
+    /// (v451) Cette oreille n'a jamais rien entendu : aucun niveau de la page, ou rien que des
+    /// zéros depuis toujours. Ce n'est pas un silence : la page de cet écran ne sait pas écouter
+    /// sa vidéo (`Heard::deaf`).
+    pub fn deaf(&self) -> bool {
+        !self.heard
     }
 
     /// Ce qu'on entend maintenant ; `None` : rien (plus de niveaux depuis une demi-seconde,
@@ -986,8 +997,27 @@ pub struct LyreLight {
     /// plus fort, (v447) 1° au silence (`Opening`, `opened`). « Un bouton pour
     /// activer/désactiver que l'angle du faisceau varie selon l'intensité du son de la télé,
     /// angle maximum celui qui est réglé par le joueur » (Viendax, 30 novembre, 0 h 55).
-    #[serde(rename = "sa")]
-    pub sound_angle: bool,
+    ///
+    /// (v451) Il le suit **d'office** : ce réglage dit qu'il ne le suit pas (la case « Angle
+    /// selon le son » de sa page, décochée). Jusque-là la case était décochée au départ
+    /// (`sound_angle`, clé « sa ») : « on devrait clairement voir l'angle du faisceau varier en
+    /// fonction de l'intensité […] corrige, une autre session y arrive pas » (Viendax,
+    /// 5 décembre, 21 h 04), puis, de la case : « non je ne l'avais pas vu » (21 h 15). Aucune
+    /// de ses dix lyres ne l'avait cochée : rien ne variait. Un « sa » faux dans des réglages
+    /// d'avant ne dit donc rien de ce que voulait le joueur : il n'est plus lu. Il reste écrit
+    /// pour les jeux d'avant (`to_data`).
+    #[serde(rename = "af")]
+    pub fixed_angle: bool,
+    /// (v451) « Fais un curseur pour l'intensité de cette variation, vu que tu y es » (Viendax,
+    /// 5 décembre, 21 h 34) ; « 1° à l'angle réglé, jusqu'à 100 % de l'angle réglé, et Intensité
+    /// de la variation augmente l'angle minimum par rapport au réglé » (21 h 38) ; et, à ma
+    /// question « curseur plus haut = angle minimum plus haut ? » : « oui » (22 h 46). L'angle
+    /// minimum de son faisceau quand il suit le son, en part de l'angle réglé, de 0 à 1 (le
+    /// curseur « Angle minimum » de sa page, sous la case) : 0, au départ, 1° ; 0,5, la moitié de
+    /// l'angle réglé ; 1, l'angle réglé (il ne varie plus). Jamais sous 1° (`sound_angle_min`,
+    /// `opened`). Le plus grand angle reste toujours celui réglé.
+    #[serde(rename = "am")]
+    pub min_angle: f32,
 }
 
 impl Default for LyreLight {
@@ -1013,7 +1043,8 @@ impl Default for LyreLight {
             bulb: 0.0,
             entities_only: false,
             blocks_only: false,
-            sound_angle: false,
+            fixed_angle: false,
+            min_angle: 0.0,
         }
     }
 }
@@ -1028,6 +1059,7 @@ impl LyreLight {
         let f = |v: f32, d: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { d };
         self.saturation = f(keep.saturation, 1.0);
         self.value = f(keep.value, 1.0);
+        self.min_angle = f(keep.min_angle, 0.0);
     }
 
     /// Ses réglages lus du texte d'une machine (`World::machine_data`) ; illisibles : `None`.
@@ -1038,11 +1070,26 @@ impl LyreLight {
     }
 
     /// Son texte (court, sur une ligne) ; vide pour les réglages par défaut.
+    ///
+    /// (v451) À la fin, pour les jeux d'avant (v419 à v450) : leur clé « sa », vraie quand
+    /// l'angle suit le son. Eux ne lisent ni « af » ni « am » ; ce jeu-ci ne lit plus « sa »
+    /// (`fixed_angle`). Chez eux, une lyre réglée ici suit donc le son ou non comme ici (de 1° à
+    /// l'angle réglé : ils n'ont pas l'angle minimum).
     pub fn to_data(self) -> Vec<u8> {
         if self == Self::default() {
             return Vec::new();
         }
-        serde_json::to_vec(&self).unwrap_or_default()
+        #[derive(serde::Serialize)]
+        struct Text {
+            #[serde(flatten)]
+            now: LyreLight,
+            sa: bool,
+        }
+        let text = Text {
+            now: self,
+            sa: !self.fixed_angle && self.min_angle < 1.0,
+        };
+        serde_json::to_vec(&text).unwrap_or_default()
     }
 
     /// En lumière de l'éditeur, pour son panneau : un projecteur (ou une lumière ponctuelle à
@@ -1099,20 +1146,23 @@ impl LyreLight {
             bulb: l.bulb,
             entities_only: l.entities_only,
             blocks_only: l.blocks_only,
-            // (v419) Pas dans le panneau de l'éditeur : celui d'avant.
-            sound_angle: before.sound_angle,
+            // (v419) Pas dans le panneau de l'éditeur : ceux d'avant.
+            fixed_angle: before.fixed_angle,
+            min_angle: before.min_angle,
         }
     }
 
     /// (v419) Cette lumière, son faisceau ouvert à la part `open` de son angle (et de la douceur
-    /// de son bord) : celle d'une lyre dont l'angle suit le son (`sound_angle`). (v447) De 1°
+    /// de son bord) : celle d'une lyre dont l'angle suit le son (`fixed_angle`). (v447) De 1°
     /// (`SOUND_ANGLE_MIN_DEG`, `open` à 0) à l'angle réglé (`open` à 1) ; le bord dans la même
     /// proportion. Une lumière tout autour (au-delà de l'angle le plus grand) ne change pas.
+    /// (v451) Le plus serré est son angle minimum (`min_angle`, `sound_angle_min`) : 1° au départ,
+    /// la moitié de l'angle réglé à 0,5 (pour 30° : de 15° à 30°), l'angle réglé à 1.
     pub fn opened(self, open: f32) -> Self {
         if self.angle > crate::lights::ANGLE_MAX + 0.5 {
             return self;
         }
-        let min = SOUND_ANGLE_MIN_DEG.min(self.angle);
+        let min = sound_angle_min(self.angle, self.min_angle);
         let angle = min + (self.angle - min) * open.clamp(0.0, 1.0);
         let k = if self.angle > 0.0 { angle / self.angle } else { 1.0 };
         Self {
@@ -1120,6 +1170,25 @@ impl LyreLight {
             edge: self.edge * k,
             ..self
         }
+    }
+
+    /// (v451) Ce que sa page règle sous « Angle du faisceau » : la case « Angle selon le son » et
+    /// le curseur « Angle minimum » (`light_editor::SoundAngle`).
+    pub fn sound(&self) -> crate::light_editor::SoundAngle {
+        crate::light_editor::SoundAngle {
+            on: !self.fixed_angle,
+            min: self.min_angle,
+        }
+    }
+
+    /// (v451) Ces deux réglages, d'après sa page.
+    pub fn set_sound(&mut self, s: crate::light_editor::SoundAngle) {
+        self.fixed_angle = !s.on;
+        self.min_angle = if s.min.is_finite() {
+            s.min.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
     }
 
     /// La couleur `c` (sRGB) de la lyre, nuancée par sa saturation et sa valeur.
@@ -1766,6 +1835,13 @@ pub struct Heard {
     /// (v447) En test (le bouton « Tester » de sa page) : sans son entendu, l'angle d'une lyre
     /// qui suit le son bat au tempo tranquille (sinon, rien d'entendu : 1°).
     pub test: bool,
+    /// (v451) L'écran qu'elle suit n'a jamais rien fait entendre (`Ear::deaf` : aucun niveau de
+    /// sa page, ou rien que des zéros depuis toujours). Ce n'est pas un silence : sa page ne sait
+    /// pas écouter sa vidéo (le lecteur du jeu, où la vidéo est dans un cadre : voir
+    /// `edge/scripts.rs` ; ou une page dont l'analyseur ne reçoit rien). L'angle des lyres suit
+    /// le son d'office : sans cela il resterait à 1° pour toujours devant un tel écran. Il bat
+    /// alors au tempo tranquille, comme en test et comme le reste de la machine.
+    pub deaf: bool,
 }
 
 /// Ce que les machines ajoutent à l'image.
@@ -1792,6 +1868,8 @@ pub struct Rig {
     /// (v419) L'ouverture du faisceau de chaque lyre dont l'angle suit le son, suivie image
     /// après image ((v447) `Opening`).
     lyre_open: HashMap<[i32; 3], Opening>,
+    /// (v451) Ce qu'elles ont fait depuis la dernière ligne du journal (`OpenLog`).
+    open_log: OpenLog,
     /// (v447) La phase commune des lyres qui suivent une même télé (par `SyncRef::seed`) : elle
     /// avance au tempo entendu, une fois par image (`frame`).
     common: HashMap<u32, (f32, u64)>,
@@ -2109,18 +2187,30 @@ impl Rig {
                         self.show.beams.push(beam(from, from + dir * len, c, 0.8 * dim, 0.3 * dim, LYRE_HALF));
                     }
                     // (v419) Son angle (et la douceur de son bord) suit l'intensité du son de la
-                    // télé, si sa page le dit : l'angle réglé au plus fort.
+                    // télé : l'angle réglé au plus fort. (v451) D'office ; sa page peut le couper
+                    // (`fixed_angle`).
                     // (v447) De 1° (rien d'entendu) à l'angle réglé ; en test sans vidéo, un
                     // coup à chaque temps du tempo tranquille l'ouvre en grand.
-                    let ll = if ll.sound_angle {
-                        let i = match h.sound {
-                            Some(s) => Some(loudness(&s)),
-                            None => h.test.then_some(0.1 + 0.85 * sound.beat),
-                        };
-                        ll.opened(self.lyre_open.entry(f.pos).or_default().follow(i, dt))
-                    } else {
+                    let ll = if ll.fixed_angle {
                         self.lyre_open.remove(&f.pos);
                         ll
+                    } else {
+                        let i = match h.sound {
+                            Some(s) => Some(loudness(&s)),
+                            // (v451) Pareil devant un écran qui n'a jamais rien fait entendre
+                            // (`Heard::deaf`). Après du son, un silence : 1°.
+                            None => (h.test || h.deaf).then_some(0.1 + 0.85 * sound.beat),
+                        };
+                        let open = self.lyre_open.entry(f.pos).or_default().follow(i, dt);
+                        let now = ll.opened(open);
+                        // (v451) Pour le journal.
+                        self.open_log.note(
+                            i.filter(|_| h.sound.is_some()),
+                            open,
+                            ll.angle,
+                            now.angle,
+                        );
+                        now
                     };
                     // (v411) Le projecteur de l'éditeur qu'elle est à cet instant : sa lumière,
                     // ses rayons et sa boule, par le code des projecteurs de l'éditeur.
@@ -2255,10 +2345,15 @@ impl Rig {
             }
         }
         self.found = found;
+        // (v451) Ce qu'ont fait les lyres dont l'angle suit le son : au journal, de temps en temps.
+        if let Some(line) = self.open_log.frame(dt) {
+            log::info!("{line}");
+        }
     }
 }
 
-/// (v419) L'angle du faisceau d'une lyre dont l'angle suit le son (`LyreLight::sound_angle`).
+/// (v419) L'angle du faisceau d'une lyre dont l'angle suit le son ((v451) toutes, sauf celles
+/// dont la page le coupe : `LyreLight::fixed_angle`).
 /// (v447) « On devrait clairement voir l'angle du faisceau varier en fonction de l'intensité
 /// jusqu'à sa valeur définie (qui est le maximum en variation et 1 en minimum) du son »
 /// (Viendax, 5 décembre, 15 h 11) : de 1° au silence à l'angle réglé au plus fort
@@ -2278,6 +2373,18 @@ const SOUND_HIGH_FALL: f32 = 3.0;
 /// (1°) au sommet (l'angle réglé) ; plus petit (un son tenu), elle suit de plus en plus
 /// l'intensité elle-même (un son fort tenu, grand ouvert).
 const SOUND_SPAN: f32 = 0.2;
+
+/// (v451) L'angle le plus serré (degrés) d'un faisceau réglé à `set` degrés dont l'angle suit le
+/// son : sa part `part` de l'angle réglé (0 … 1, `LyreLight::min_angle`, le curseur « Angle
+/// minimum » de sa page), jamais moins de 1°. À 0 (au départ) : 1° ; à 0,5 : la moitié de l'angle
+/// réglé ; à 1 : l'angle réglé. « 1° à l'angle réglé, jusqu'à 100 % de l'angle réglé, et Intensité
+/// de la variation augmente l'angle minimum par rapport au réglé » (Viendax, 5 décembre,
+/// 21 h 38) : le plus grand angle reste toujours celui réglé ; c'est le plus petit que le curseur
+/// remonte (sa page montre les deux à côté du pour cent).
+pub fn sound_angle_min(set: f32, part: f32) -> f32 {
+    let tight = SOUND_ANGLE_MIN_DEG.min(set);
+    (set * part.clamp(0.0, 1.0)).max(tight)
+}
 
 /// (v447) L'intensité du son à cet instant (0 … 1, sur l'échelle de l'oreille, qui suit le plus
 /// fort récent) : surtout les graves (les coups), un peu les médiums et les aigus.
@@ -2318,6 +2425,107 @@ impl Opening {
             self.open + (target - self.open) * (1.0 - (-dt / SOUND_OPEN_FALL).exp())
         };
         self.open
+    }
+}
+
+/// (v451) La première ligne du journal sur les lyres dont l'angle suit le son vient tant de
+/// secondes après qu'elles s'y mettent ; les suivantes, toutes les tant de secondes où elles le
+/// suivent.
+const OPEN_LOG_FIRST: f32 = 5.0;
+const OPEN_LOG_EVERY: f32 = 60.0;
+
+/// (v451) Ce qu'ont fait les lyres dont l'angle suit le son, pour le journal : combien, ce
+/// qu'elles ont entendu, de combien leur faisceau s'est ouvert et refermé. L'angle qui suit le
+/// son a été demandé trois fois sans être vu (v419, v447, puis le 5 décembre à 21 h 04) : ces
+/// lignes disent, chez le joueur, s'il varie et de combien, ou qu'il reste à 1° faute de son.
+#[derive(Clone, Copy, Debug, Default)]
+struct OpenLog {
+    /// Une première ligne a été écrite.
+    said: bool,
+    /// Les secondes où des lyres ont suivi le son depuis la dernière ligne, et leurs images.
+    since: f32,
+    frames: u32,
+    /// Les lyres qui le suivent dans l'image en cours, et le plus à la fois depuis la ligne.
+    now: usize,
+    lyres: usize,
+    /// Les images où un son était entendu.
+    heard_frames: u32,
+    heard_now: bool,
+    /// L'intensité entendue, puis l'ouverture (0 … 1) : la plus faible et la plus forte.
+    heard: Option<(f32, f32)>,
+    open: Option<(f32, f32)>,
+    /// Le faisceau réglé le plus large : son angle réglé, puis le plus petit et le plus grand
+    /// qu'il a eus (degrés).
+    widest: Option<(f32, f32, f32)>,
+}
+
+impl OpenLog {
+    /// Une lyre vient de suivre le son dans cette image : `heard`, l'intensité entendue (`None` :
+    /// rien, ou le tempo d'un test sans vidéo) ; `open`, son ouverture ; `set`, son angle réglé ;
+    /// `angle`, celui de son faisceau à cet instant.
+    fn note(&mut self, heard: Option<f32>, open: f32, set: f32, angle: f32) {
+        let wider =
+            |r: Option<(f32, f32)>, v: f32| Some(r.map_or((v, v), |(a, b)| (a.min(v), b.max(v))));
+        self.now += 1;
+        if let Some(i) = heard {
+            self.heard_now = true;
+            self.heard = wider(self.heard, i);
+        }
+        self.open = wider(self.open, open);
+        self.widest = match self.widest {
+            Some((s, a, b)) if s > set => Some((s, a, b)),
+            Some((s, a, b)) if s == set => Some((s, a.min(angle), b.max(angle))),
+            _ => Some((set, angle, angle)),
+        };
+    }
+
+    /// La fin d'une image de `dt` secondes ; rend la ligne du journal quand c'est l'heure.
+    fn frame(&mut self, dt: f32) -> Option<String> {
+        let now = std::mem::take(&mut self.now);
+        let heard_now = std::mem::take(&mut self.heard_now);
+        if now == 0 {
+            return None;
+        }
+        self.since += dt.max(0.0);
+        self.frames += 1;
+        self.heard_frames += u32::from(heard_now);
+        self.lyres = self.lyres.max(now);
+        let due = if self.said {
+            OPEN_LOG_EVERY
+        } else {
+            OPEN_LOG_FIRST
+        };
+        if self.since < due {
+            return None;
+        }
+        let n = self.lyres;
+        let s = if n > 1 { "x" } else { "" };
+        let (o0, o1) = self.open.unwrap_or_default();
+        let (set, a0, a1) = self.widest.unwrap_or_default();
+        let line = match self.heard {
+            Some((h0, h1)) => format!(
+                "lyres : l'angle de {n} faisceau{s} suit le son — en {:.0} s, intensité entendue de \
+                 {h0:.2} à {h1:.2} ({:.0} % du temps), ouverture de {:.0} % à {:.0} % (le plus large, \
+                 réglé à {set:.0}° : de {a0:.1}° à {a1:.1}°)",
+                self.since,
+                100.0 * self.heard_frames as f32 / self.frames.max(1) as f32,
+                100.0 * o0,
+                100.0 * o1,
+            ),
+            None => format!(
+                "lyres : l'angle de {n} faisceau{s} suit le son — en {:.0} s, aucun niveau de son reçu \
+                 de la page, ouverture de {:.0} % à {:.0} % (le plus large, réglé à {set:.0}° : de \
+                 {a0:.1}° à {a1:.1}°)",
+                self.since,
+                100.0 * o0,
+                100.0 * o1,
+            ),
+        };
+        *self = Self {
+            said: true,
+            ..Default::default()
+        };
+        Some(line)
     }
 }
 
@@ -3661,8 +3869,15 @@ mod tests {
         let l = &rig.show.lights[0];
         // (v401) La même lumière qu'avant (11°, bord de 5°, intensité 6), avec ses rayons de
         // projecteur (dessinés seulement si le réglage général les montre : ici, le trait).
+        // (v451) Son angle suit le son d'office : rien d'entendu ici, il est à 1° (11° au plus
+        // fort), sans bord (le cône du milieu ne descend pas sous 1°).
         assert!(l.kind == DynKind::Spot && !l.shadows && l.beam == 1.0);
-        assert!(l.outer_deg == 11.0 && l.inner_deg == 6.0 && l.intensity > 0.0 && l.intensity <= 6.0, "{l:?}");
+        assert_eq!(
+            (l.outer_deg, l.inner_deg),
+            (SOUND_ANGLE_MIN_DEG, 1.0),
+            "{l:?}"
+        );
+        assert!(l.intensity > 0.0 && l.intensity <= 6.0, "{l:?}");
         // (v411) Jusqu'à sa portée, comme un projecteur de l'éditeur sans ombres (avant : arrêtée
         // au mur, sa tache coupée).
         assert_eq!(l.range, LYRE_REACH);
@@ -3778,12 +3993,20 @@ mod tests {
         assert_eq!(line(&s), 0);
         let l = &s.lights[0];
         assert!(l.kind == DynKind::Spot && l.beam == 1.0 && !l.shadows && l.beam_fade == Some(0.0));
-        assert!(l.outer_deg == 11.0 && l.inner_deg == 6.0 && l.intensity > 0.0 && l.intensity <= 6.0, "{l:?}");
+        // (v451) Son angle suit le son d'office : rien d'entendu ici, il est à 1° (11° au plus
+        // fort, bord de 5°), sans bord (le cône du milieu ne descend pas sous 1°).
+        assert_eq!(
+            (l.outer_deg, l.inner_deg),
+            (SOUND_ANGLE_MIN_DEG, 1.0),
+            "{l:?}"
+        );
+        assert!(l.intensity > 0.0 && l.intensity <= 6.0, "{l:?}");
         // (L'intensité suit la musique : `dim`, de 0 à 1.)
         let dim = l.intensity / 6.0;
         assert_eq!(l.range, LYRE_REACH, "jusqu'à sa portée, pas arrêtée au mur");
         assert!(s.beams.iter().any(|b| b.a[3] == minelib_render::BOLT_BULB));
-        // Réglée sur sa page.
+        // Réglée sur sa page ((v451) dont la case « Angle selon le son » décochée : son angle
+        // reste celui réglé).
         let set = LyreLight {
             angle: 30.0,
             edge: 10.0,
@@ -3795,6 +4018,7 @@ mod tests {
             near_source: 0.3,
             ball: 0.5,
             ball_edge: 0.2,
+            fixed_angle: true,
             ..Default::default()
         };
         w.set_machine_data(f.pos, &set.to_data());
@@ -3849,8 +4073,9 @@ mod tests {
             saturation: 0.25,
             value: 0.75,
             volumetric: false,
-            // (v419)
-            sound_angle: true,
+            // (v419, v451)
+            fixed_angle: true,
+            min_angle: 0.35,
         };
         let data = set.to_data();
         assert!(!data.is_empty() && data.len() <= minelib_world::MACHINE_DATA_MAX && !data.contains(&b'\n'));
@@ -3861,9 +4086,21 @@ mod tests {
         assert_eq!(LyreLight::from_placed(&d.to_placed(), &d), d);
         let dark = LyreLight { value: 0.0, saturation: 0.4, ..d };
         assert_eq!(LyreLight::from_placed(&dark.to_placed(), &dark).saturation, 0.4);
-        let l = LyreLight::from_data(br#"{"i":1e9,"p":-5,"a":720,"e":-3,"s":7,"v":-1,"f":99,"zz":1}"#).unwrap();
-        assert_eq!((l.intensity, l.range, l.edge, l.saturation, l.value, l.beam), (20.0, 0.1, 0.0, 1.0, 0.0, 5.0));
+        let l = LyreLight::from_data(
+            br#"{"i":1e9,"p":-5,"a":720,"e":-3,"s":7,"v":-1,"f":99,"am":7,"zz":1}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (l.intensity, l.range, l.edge, l.saturation, l.value, l.beam),
+            (20.0, 0.1, 0.0, 1.0, 0.0, 5.0)
+        );
         assert!(l.angle >= 359.0);
+        // (v451) Son angle minimum aussi : de 0 à 1.
+        assert_eq!(l.min_angle, 1.0);
+        assert_eq!(
+            LyreLight::from_data(br#"{"am":-2}"#).map(|l| l.min_angle),
+            Some(0.0)
+        );
         assert_eq!(LyreLight::from_data(b"pas du json"), None);
     }
 
@@ -4525,21 +4762,113 @@ mod tests {
 
     /// (v419) « Un bouton pour activer/désactiver que l'angle du faisceau varie selon l'intensité
     /// du son de la télé, angle maximum celui qui est réglé par le joueur » : gardé dans ses
-    /// réglages (rien par défaut). (v447) « On devrait clairement voir l'angle du faisceau varier
-    /// en fonction de l'intensité jusqu'à sa valeur définie (qui est le maximum en variation et 1
-    /// en minimum) » : allumé, une lyre de 30° bat de 1° (le creux d'après chaque coup) à 30° (le
-    /// coup) sur une musique ; 1° au silence et sur un son très calme ; grand ouvert sur un son
-    /// fort tenu, à moitié environ sur un son moyen tenu ; son bord dans la même proportion ;
-    /// éteint, 30° toujours.
+    /// réglages. (v447) « On devrait clairement voir l'angle du faisceau varier en fonction de
+    /// l'intensité jusqu'à sa valeur définie (qui est le maximum en variation et 1 en minimum) » :
+    /// une lyre de 30° bat de 1° (le creux d'après chaque coup) à 30° (le coup) sur une musique ;
+    /// 1° au silence et sur un son très calme ; grand ouvert sur un son fort tenu, à moitié
+    /// environ sur un son moyen tenu ; son bord dans la même proportion ; coupé sur sa page, 30°
+    /// toujours.
+    ///
+    /// (v451) Elle le fait d'office (Viendax n'avait pas vu la case, décochée au départ : rien ne
+    /// variait chez lui) : une lyre jamais réglée, et ses dix lyres telles qu'elles sont
+    /// enregistrées, avec leur « sa » faux d'avant. Seule sa page le coupe (« af »). Les jeux
+    /// d'avant lisent toujours « sa » : il est écrit comme ils l'attendent.
     #[test]
-    fn the_beam_of_a_lyre_follows_the_sound_when_asked() {
-        assert!(!LyreLight::default().sound_angle);
-        let set = LyreLight { angle: 30.0, edge: 8.0, sound_angle: true, ..Default::default() };
-        assert!(String::from_utf8(set.to_data()).unwrap().contains(r#""sa":true"#));
+    fn the_beam_of_a_lyre_follows_the_sound_unless_its_page_says_no() {
+        assert!(!LyreLight::default().fixed_angle);
+        let set = LyreLight {
+            angle: 30.0,
+            edge: 8.0,
+            ..Default::default()
+        };
+        let fixed = LyreLight {
+            fixed_angle: true,
+            ..set
+        };
+        let text = |l: LyreLight| String::from_utf8(l.to_data()).unwrap();
+        assert!(
+            text(set).contains(r#""af":false"#) && text(set).ends_with(r#","sa":true}"#),
+            "{}",
+            text(set)
+        );
+        assert!(
+            text(fixed).contains(r#""af":true"#) && text(fixed).ends_with(r#","sa":false}"#),
+            "{}",
+            text(fixed)
+        );
         assert_eq!(LyreLight::from_data(&set.to_data()), Some(set));
-        assert!(LyreLight::from_data(br#"{"a":20}"#).is_some_and(|l| !l.sound_angle), "réglages d'avant la v419");
+        assert_eq!(LyreLight::from_data(&fixed.to_data()), Some(fixed));
+        // Le texte reste court, et le relais le prend.
+        assert!(text(fixed).len() < 256 && minelib_net::game::machine_data_sane(&fixed.to_data()));
+        // Des réglages d'avant : sans « sa » (avant la v419), ou avec un « sa » faux que personne
+        // n'avait choisi (trois lyres de Viendax, telles qu'enregistrées le 5 décembre à 21 h 04) :
+        // elles suivent le son. Un « sa » vrai d'avant aussi.
+        assert!(LyreLight::from_data(br#"{"a":20}"#).is_some_and(|l| !l.fixed_angle));
+        for old in [
+            &br#"{"i":20.0,"p":47.657764,"a":52.0,"e":5.0,"b":0.0,"bf":0.0,"s":1.0,"v":1.0,"r":true,"f":1.9999021,"d":0.05,"di":0.4,"ps":0.0,"o":true,"od":0.0,"en":false,"bl":false,"sa":false}"#[..],
+            &br#"{"i":6.0,"p":40.0,"a":30.0,"e":5.0,"b":0.0,"bf":0.0,"s":1.0,"v":1.0,"r":true,"f":5.0,"d":0.05,"di":0.4,"ps":0.0,"o":true,"od":0.0,"en":false,"bl":false}"#[..],
+            &br#"{"a":23.0,"sa":true}"#[..],
+        ] {
+            let l = LyreLight::from_data(old).unwrap();
+            assert!(!l.fixed_angle && l.angle >= 23.0, "{l:?}");
+        }
         // Ce que garde la page (le panneau de l'éditeur ne le connaît pas).
-        assert!(LyreLight::from_placed(&set.to_placed(), &set).sound_angle);
+        assert!(LyreLight::from_placed(&fixed.to_placed(), &fixed).fixed_angle);
+        assert!(!LyreLight::from_placed(&set.to_placed(), &set).fixed_angle);
+        // (v451) « Fais un curseur pour l'intensité de cette variation » ; « Intensité de la
+        // variation augmente l'angle minimum par rapport au réglé » : le curseur « Angle
+        // minimum », en part de l'angle réglé. Au départ, 0 : de 1° à l'angle réglé. À moitié, de
+        // 15° à 30°. À 1, 30° toujours. Jamais sous 1°. Gardé avec ses réglages (« am ») ; un jeu
+        // d'avant, qui ne le connaît pas, lit « sa » : faux quand l'angle ne varie plus.
+        assert_eq!(LyreLight::default().min_angle, 0.0);
+        let half = LyreLight {
+            min_angle: 0.5,
+            ..set
+        };
+        let full = LyreLight {
+            min_angle: 1.0,
+            ..set
+        };
+        assert_eq!(
+            (half.opened(0.0).angle, half.opened(1.0).angle),
+            (15.0, 30.0)
+        );
+        assert!(
+            (half.opened(0.5).angle - 22.5).abs() < 1e-4
+                && (half.opened(0.0).edge - 4.0).abs() < 1e-4
+        );
+        assert_eq!(
+            (
+                full.opened(0.0).angle,
+                full.opened(0.3).angle,
+                full.opened(0.0).edge
+            ),
+            (30.0, 30.0, 8.0)
+        );
+        let tiny = LyreLight {
+            min_angle: 0.01,
+            ..set
+        };
+        assert_eq!(tiny.opened(0.0).angle, SOUND_ANGLE_MIN_DEG);
+        assert_eq!(
+            (
+                sound_angle_min(52.0, 0.0),
+                sound_angle_min(52.0, 0.5),
+                sound_angle_min(52.0, 1.0)
+            ),
+            (1.0, 26.0, 52.0)
+        );
+        assert!(
+            text(half).contains(r#""am":0.5"#) && text(half).ends_with(r#","sa":true}"#),
+            "{}",
+            text(half)
+        );
+        assert!(text(full).ends_with(r#","sa":false}"#), "{}", text(full));
+        assert_eq!(LyreLight::from_data(&half.to_data()), Some(half));
+        assert_eq!(
+            LyreLight::from_placed(&half.to_placed(), &half).min_angle,
+            0.5
+        );
         assert_eq!(set.opened(0.0).angle, SOUND_ANGLE_MIN_DEG);
         assert_eq!((set.opened(1.0).angle, set.opened(1.0).edge), (30.0, 8.0));
         assert!((set.opened(0.5).angle - 15.5).abs() < 1e-4 && (set.opened(0.5).edge - 15.5 / 30.0 * 8.0).abs() < 1e-4);
@@ -4590,8 +4919,48 @@ mod tests {
         assert!((a - SOUND_ANGLE_MIN_DEG).abs() < 0.1, "calme : {a}°");
         let (a, _) = run(&w, None);
         assert!((a - SOUND_ANGLE_MIN_DEG).abs() < 0.1, "rien : {a}°");
-        w.set_machine_data(f.pos, &LyreLight { sound_angle: false, ..set }.to_data());
-        assert!((run(&w, Some(calm)).0 - 30.0).abs() < 0.1, "bouton éteint : l'angle réglé");
+        w.set_machine_data(f.pos, &fixed.to_data());
+        assert!(
+            (run(&w, Some(calm)).0 - 30.0).abs() < 0.1,
+            "coupé sur sa page : l'angle réglé"
+        );
+        // (v451) Angle minimum à la moitié : un son très calme la laisse à 15°, un son fort à 30°.
+        w.set_machine_data(f.pos, &half.to_data());
+        let (a, e) = run(&w, Some(calm));
+        assert!(
+            (a - 15.0).abs() < 0.1 && (e - 4.0).abs() < 0.1,
+            "minimum à la moitié, calme : {a}° (bord {e}°)"
+        );
+        assert!(
+            (run(&w, Some(loud)).0 - 30.0).abs() < 0.1,
+            "minimum à la moitié, fort"
+        );
+        w.set_machine_data(f.pos, &full.to_data());
+        assert!(
+            (run(&w, Some(calm)).0 - 30.0).abs() < 0.1,
+            "minimum à l'angle réglé : il ne varie plus"
+        );
+        // (v451) Une lyre jamais réglée (aucun texte) : son angle par défaut, 11°, suit le son.
+        w.set_machine_data(f.pos, &[]);
+        let (a, _) = run(&w, Some(loud));
+        assert!((a - 11.0).abs() < 0.1, "jamais réglée, fort : {a}°");
+        let (a, _) = run(&w, Some(calm));
+        assert!(
+            (a - SOUND_ANGLE_MIN_DEG).abs() < 0.1,
+            "jamais réglée, calme : {a}°"
+        );
+        // Et une des siennes, telle qu'enregistrée (« sa » faux) : de 52° à 1°.
+        w.set_machine_data(
+            f.pos,
+            br#"{"i":20.0,"p":47.657764,"a":52.0,"e":5.0,"r":true,"o":true,"sa":false}"#,
+        );
+        let (a, _) = run(&w, Some(loud));
+        assert!((a - 52.0).abs() < 0.1, "la sienne, fort : {a}°");
+        let (a, _) = run(&w, Some(calm));
+        assert!(
+            (a - SOUND_ANGLE_MIN_DEG).abs() < 0.1,
+            "la sienne, calme : {a}°"
+        );
     }
 
     /// (v447) En test (le bouton « Tester » de sa page), sans vidéo : le tempo tranquille fait
@@ -4601,7 +4970,14 @@ mod tests {
         let mut w = world();
         let f = found(MachineKind::Lyre, 5, 2, 0);
         w.set(f.pos[0], f.pos[1], f.pos[2], registry::machine_block(f.machine));
-        w.set_machine_data(f.pos, &LyreLight { angle: 30.0, sound_angle: true, ..Default::default() }.to_data());
+        w.set_machine_data(
+            f.pos,
+            &LyreLight {
+                angle: 30.0,
+                ..Default::default()
+            }
+            .to_data(),
+        );
         let cam = Vec3::new(4.5, 12.0, 0.0);
         let day = |_: Vec3| [1.0; 3];
         let heard = |_: &Found| Heard { playing: true, test: true, ..Default::default() };
@@ -4615,6 +4991,134 @@ mod tests {
             }
         }
         assert!(low < 3.0 && high > 28.0, "de {low}° à {high}°");
+        // (v451) Pareil devant un écran qui n'a jamais rien fait entendre (sa page ne sait pas
+        // écouter sa vidéo) : sans cela l'angle, qui suit le son d'office, resterait à 1° pour
+        // toujours. Après du son, un silence : 1°.
+        let deaf = |_: &Found| Heard {
+            playing: true,
+            deaf: true,
+            ..Default::default()
+        };
+        let mut rig = Rig {
+            found: vec![f],
+            rays: true,
+            ..Default::default()
+        };
+        let (mut low, mut high) = (f32::MAX, 0.0f32);
+        for k in 0..600 {
+            rig.update(
+                &w,
+                cam,
+                1.0 / 60.0,
+                5.0 + k as f64 / 60.0,
+                &deaf,
+                &day,
+                true,
+            );
+            if k >= 120 {
+                let a = rig.show.lights[0].outer_deg;
+                (low, high) = (low.min(a), high.max(a));
+            }
+        }
+        assert!(
+            low < 3.0 && high > 28.0,
+            "écran sourd : de {low}° à {high}°"
+        );
+        let silent = |_: &Found| Heard {
+            playing: true,
+            ..Default::default()
+        };
+        for k in 0..120 {
+            rig.update(
+                &w,
+                cam,
+                1.0 / 60.0,
+                15.0 + k as f64 / 60.0,
+                &silent,
+                &day,
+                true,
+            );
+        }
+        let a = rig.show.lights[0].outer_deg;
+        assert!((a - SOUND_ANGLE_MIN_DEG).abs() < 0.1, "silence : {a}°");
+        // L'oreille d'un écran est sourde tant qu'aucun niveau non nul n'est arrivé, puis ne
+        // l'est plus jamais, même dans un long silence.
+        let mut ear = Ear::default();
+        assert!(ear.deaf());
+        for _ in 0..50 {
+            ear.hear([0; 3], 0.04);
+        }
+        assert!(ear.deaf() && ear.sound().is_none());
+        ear.hear([120, 80, 40], 0.04);
+        assert!(!ear.deaf() && ear.sound().is_some());
+        for _ in 0..100 {
+            ear.hear([0; 3], 0.04);
+        }
+        assert!(!ear.deaf() && ear.sound().is_none());
+    }
+
+    /// (v451) Le journal dit ce que font les lyres dont l'angle suit le son : une première ligne
+    /// après 5 secondes, puis une par minute où elles le suivent ; combien de faisceaux, l'intensité
+    /// entendue, leur ouverture, et les angles du plus large. Sans niveau reçu de la page, il le
+    /// dit (le faisceau reste à 1°). Rien tant qu'aucune ne le suit.
+    #[test]
+    fn the_log_says_how_far_the_beams_open_with_the_sound() {
+        let dt = 1.0 / 60.0;
+        let mut log = OpenLog::default();
+        // Aucune lyre ne suit le son : rien, et le temps ne compte pas.
+        for _ in 0..6000 {
+            assert_eq!(log.frame(dt), None);
+        }
+        // Deux lyres (30° et 52°) sur une musique, dix secondes : une ligne, à 5 secondes.
+        let mut o = Opening::default();
+        let mut lines = Vec::new();
+        for k in 0..600 {
+            let i = 0.3 + 0.6 * (-((k % 30) as f32 * dt) * 8.0).exp();
+            let open = o.follow(Some(i), dt);
+            log.note(Some(i), open, 30.0, 1.0 + 29.0 * open);
+            log.note(Some(i), open, 52.0, 1.0 + 51.0 * open);
+            lines.extend(log.frame(dt).map(|l| (k, l)));
+        }
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let (k, l) = &lines[0];
+        assert!((298..=301).contains(k), "à 5 s : image {k}");
+        assert!(
+            l.starts_with(
+                "lyres : l'angle de 2 faisceaux suit le son — en 5 s, intensité entendue de 0.3"
+            ),
+            "{l}"
+        );
+        assert!(l.contains(" à 0.90 (100 % du temps), ouverture de "), "{l}");
+        assert!(
+            l.contains(" % à 100 % (le plus large, réglé à 52° : de ") && l.ends_with("° à 52.0°)"),
+            "{l}"
+        );
+        // Puis une par minute. La page n'envoie plus de niveaux : le faisceau reste à 1°, et la
+        // ligne le dit.
+        let mut lines = Vec::new();
+        for _ in 0..(55 * 60 + 5) {
+            o.follow(None, dt);
+            log.note(None, o.open, 30.0, 1.0 + 29.0 * o.open);
+            lines.extend(log.frame(dt));
+        }
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].starts_with(
+                "lyres : l'angle de 2 faisceaux suit le son — en 60 s, intensité entendue de"
+            ),
+            "{}",
+            lines[0]
+        );
+        let mut lines = Vec::new();
+        for _ in 0..(60 * 60 + 2) {
+            log.note(None, 0.0, 30.0, 1.0);
+            lines.extend(log.frame(dt));
+        }
+        assert_eq!(
+            lines,
+            ["lyres : l'angle de 1 faisceau suit le son — en 60 s, aucun niveau de son reçu de la page, \
+              ouverture de 0 % à 0 % (le plus large, réglé à 30° : de 1.0° à 1.0°)"]
+        );
     }
 
     /// (v419) « Ajoute un curseur d'intensité au stroboscope, d'intensité/distance en une
