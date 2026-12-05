@@ -1700,6 +1700,11 @@ pub struct Lights {
     /// (v201) Réglage vidéo « torches en lumières ponctuelles » : les lumières automatiques
     /// remplacent la lumière des blocs autour de soi (voir `torch_swap`).
     pub point_torches: bool,
+    /// (v443) Réglage vidéo « Rayons de lumière » : coupé, plus aucun rayon dans l'air (rayons
+    /// volumétriques, traits des machines de soirée) ; la lumière sur les surfaces, les ombres
+    /// et les boules de lumière restent (voir `Session::update_machines` et l'envoi des
+    /// lumières au rendu).
+    pub rays_on: bool,
     /// (v224) Lumières placées chargées (indices dans `scene`, dans son ordre) : proches de
     /// la caméra, dans des chunks chargés (voir `refresh_loaded`). Elles seules sont
     /// allumées et listées dans l'éditeur.
@@ -1767,6 +1772,7 @@ impl Lights {
             auto_timer: 0.0,
             auto_center: None,
             point_torches: false,
+            rays_on: true,
             loaded: Vec::new(),
             scene_gen: 0,
             loaded_at: None,

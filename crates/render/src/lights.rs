@@ -129,6 +129,32 @@ fn vl_fresh(step: f32) -> f32 {
 /// Caméra qui saute plus loin que ça d'une image à l'autre (téléportation) : historique oublié.
 const VL_JUMP: f32 = 8.0;
 
+/// (v443) Part du pré-lissage de l'image de la marche (`fs_prebox` : ses neuf voisins à parts
+/// égales), fait avant la reprise, qui la lisse ensuite le long des droites des lumières.
+///
+/// « Quand je bouge ma souris ou que je me déplace il y a du bruit sur la scène derrière, ça ne
+/// doit pas être possible » ; « la lumière doit être lisse jusqu'à au moins la vitesse maximale
+/// de course + saut en même temps » (Viendax, 5 décembre). L'image de la marche est très
+/// grumeleuse (16 pas par rayon : un rayon qui traverse un feuillage ou une poutre touche ses
+/// faisceaux fins ou les manque) ; c'est l'image d'avant, reprise image après image, qui la
+/// rend lisse. Dès qu'elle ne compte plus (`fresh` monte avec le chemin de la caméra, jusqu'à 1
+/// à 2 blocs par seconde à 144 images par seconde ; ou elle ne vaut plus : une lyre qui tourne,
+/// une lumière changée), il ne restait que sept voisins utiles le long de la droite, ou neuf
+/// autour : la trame du tramage à l'écran. Les deux à la suite en font une soixantaine, de quoi
+/// rester lisse sans image d'avant, à n'importe quelle vitesse.
+///
+/// 0 : pas de pré-lissage (caméra immobile ou qui tourne, image d'avant bonne : l'image est
+/// celle d'avant cette version, au pixel près) ; 1 : tout (plus d'image d'avant du tout, ou
+/// plus de 0,3 de nouvelle image par image). Entre les deux, la même pente que le lissage de la
+/// part nouvelle d'avant (`moving` de `fs_temporal`).
+fn vl_prebox(fresh: f32, valid: bool) -> f32 {
+    if valid {
+        smoothstep(0.1, 0.3, fresh)
+    } else {
+        1.0
+    }
+}
+
 /// (v223) Image des rayons effacée puis écrite par une passe.
 fn vl_attach(view: &wgpu::TextureView) -> Option<wgpu::RenderPassColorAttachment<'_>> {
     Some(wgpu::RenderPassColorAttachment {
@@ -642,6 +668,11 @@ pub struct DynLight {
     /// lumineux). En attendant son calcul (quelques images quand il y en a beaucoup d'un
     /// coup), elle reste éteinte, au lieu d'éclairer un instant à travers les murs.
     pub wait_for_map: bool,
+    /// (v443) Sans carte d'ombre : rien ne peut lui faire d'ombre (la tache d'un laser, une
+    /// petite lumière posée tout contre la surface pleine qu'elle éclaire, de l'air entre les
+    /// deux : celui qui la crée le vérifie). Ni case dans l'atlas, ni calcul de carte à chaque
+    /// image où elle bouge, ni lecture d'ombre par pixel ; elle éclaire tout de suite.
+    pub no_map: bool,
 }
 
 impl Default for DynLight {
@@ -671,6 +702,7 @@ impl Default for DynLight {
             gobo_scale: 1.0,
             gobo_invert: false,
             wait_for_map: false,
+            no_map: false,
         }
     }
 }
@@ -1231,7 +1263,8 @@ fn dense_wanted(was: bool, calm: &mut u32, need: u32, roomy: u32) -> bool {
 /// une image ou plus à travers les blocs. Sa carte est presque toujours faite à l'image même
 /// (`bake_lists`) ; sinon elle attend, éteinte. Une lumière portée (lampe torche) reste allumée.
 fn waits_for_map(l: &DynLight, block_maps: bool, tile: Option<u32>) -> bool {
-    (l.wait_for_map || l.owner == 0) && block_maps && tile.is_none()
+    // (v443) Une lumière sans carte (`DynLight::no_map`) n'attend rien.
+    (l.wait_for_map || l.owner == 0) && block_maps && tile.is_none() && !l.no_map
 }
 
 /// (v418) Les cartes d'ombre à faire sans attendre (renvoyées), retirées des premières cartes
@@ -1951,6 +1984,12 @@ struct VlTargets {
     vl_groups: [wgpu::BindGroup; 2],
     temporal_groups: [[wgpu::BindGroup; 2]; 2],
     comp_groups: [wgpu::BindGroup; 2],
+    /// (v443) L'image de la marche pré-lissée (`fs_prebox`, voir `vl_prebox`), ses liaisons
+    /// selon la profondeur lue, et celles de la reprise quand elle lit cette image à la place
+    /// de celle de la marche.
+    boxed_view: wgpu::TextureView,
+    prebox_groups: [wgpu::BindGroup; 2],
+    temporal_boxed_groups: [[wgpu::BindGroup; 2]; 2],
 }
 
 pub(crate) struct VlPipes {
@@ -1964,6 +2003,8 @@ pub(crate) struct VlPipes {
     /// lissage seul de la v215).
     temporal: wgpu::RenderPipeline,
     composite: wgpu::RenderPipeline,
+    /// (v443) Pré-lissage de l'image de la marche avant la reprise (`fs_prebox`).
+    prebox: wgpu::RenderPipeline,
 }
 
 /// Éclairage différé (voir `dyn_deferred.wgsl`) : un pixel sur quatre (`half`), la moyenne
@@ -2826,6 +2867,21 @@ pub(crate) fn light_pipes(
                 )
             })
         });
+        // (v443) Une seule image des rayons, écrite en entier.
+        let prebox = sc.spawn(|| {
+            timed("pré-lissage des rayons", || {
+                fullscreen_pipeline(
+                    device,
+                    "volumétrique : pré-lissage",
+                    &comp_layout,
+                    &comp_shader,
+                    "vs_full",
+                    "fs_prebox",
+                    VL_FORMAT,
+                    None,
+                )
+            })
+        });
         (
             (
                 bake.join().expect("pipeline des ombres des lumières"),
@@ -2842,6 +2898,7 @@ pub(crate) fn light_pipes(
                     .expect("pipeline volumétrique (marge, sans bruit)"),
                 temporal: temporal.join().expect("pipeline de reprise des rayons"),
                 composite: composite.join().expect("pipeline de recomposition"),
+                prebox: prebox.join().expect("pipeline de pré-lissage des rayons"),
             },
             DeferredPipes {
                 half: half
@@ -3801,7 +3858,12 @@ impl DynGpu {
         if block_maps && !self.lights.is_empty() {
             // (v378) Plus de cartes à faire que la qualité n'a de cases : l'atlas aux 1024
             // cases, tant qu'il en faut plus de la moitié.
-            let need: u32 = self.lights.iter().map(|l| ShadowKey::of(l).tiles()).sum();
+            let need: u32 = self
+                .lights
+                .iter()
+                .filter(|l| !l.no_map)
+                .map(|l| ShadowKey::of(l).tiles())
+                .sum();
             let (size, tile) = shadow_layout(st.shadow_quality, false);
             let roomy = (size / tile.max(1)).pow(2);
             self.wants_dense = dense_wanted(self.wants_dense, &mut self.dense_calm, need, roomy);
@@ -3818,6 +3880,10 @@ impl DynGpu {
                 self.cache.invalidate_all();
             }
             for (i, l) in self.lights.iter().enumerate() {
+                // (v443) Rien ne peut lui faire d'ombre : pas de carte (`DynLight::no_map`).
+                if l.no_map {
+                    continue;
+                }
                 match self.cache.request(l, frame) {
                     Some(s) => {
                         // (v247) Faite avec une grille qui voyait bien moins de la lumière que
@@ -4760,6 +4826,7 @@ impl DynGpu {
                 image("volumétrique : historique 1"),
             ];
             let combined_view = image("volumétrique : reprise");
+            let boxed_view = image("volumétrique : marche pré-lissée");
             // Reprise puis recomposition : chacune lit les images de la passe d'avant.
             let comp_group = |i: usize,
                               src: &wgpu::TextureView,
@@ -4818,6 +4885,27 @@ impl DynGpu {
                     "volumétrique : recomposition",
                 )
             });
+            // (v443) Pré-lissage : lit la marche ; puis la reprise lit l'image pré-lissée.
+            let prebox_groups = std::array::from_fn(|i| {
+                comp_group(
+                    i,
+                    &fixed_view,
+                    &carried_view,
+                    &hist_views[0],
+                    "volumétrique : pré-lissage",
+                )
+            });
+            let temporal_boxed_groups = std::array::from_fn(|w| {
+                std::array::from_fn(|i| {
+                    comp_group(
+                        i,
+                        &boxed_view,
+                        &carried_view,
+                        &hist_views[1 - w],
+                        "volumétrique : reprise",
+                    )
+                })
+            });
             let vl_groups = std::array::from_fn(|i| {
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("volumétrique"),
@@ -4856,6 +4944,9 @@ impl DynGpu {
                 vl_groups,
                 temporal_groups,
                 comp_groups,
+                boxed_view,
+                prebox_groups,
+                temporal_boxed_groups,
             });
         }
         // (v223) L'image d'avant vaut-elle encore ? Pas si les images viennent d'être
@@ -4882,6 +4973,8 @@ impl DynGpu {
         // fait tout le carré (le détail des faisceaux, repris image après image).
         let calm = 1.0 - smoothstep(0.1, 0.3, fresh);
         let spread = 0.25 + 0.75 * calm;
+        // (v443) Pré-lissage de l'image de la marche avant la reprise (voir `vl_prebox`).
+        let prebox = vl_prebox(fresh, valid);
         let mut epi_lights = [[0.0f32; 4]; 2 * VL_EPI_LIGHTS];
         let found = vl_epi_lights(&self.lights, eye);
         for (i, (a, l)) in found.iter().enumerate() {
@@ -4913,7 +5006,13 @@ impl DynGpu {
                 (self.settings.vl_steps / 2).max(8) as f32,
             ],
             // (v406) z : pixels des rayons par radian au milieu de l'écran (`vl_cone_weight`).
-            epi: [found.len() as f32, VL_EPI_HALF, vl_px_per_rad(&cur_rel, size.1, k), 0.0],
+            // (v443) w : la part du pré-lissage faite avant la reprise (`vl_prebox`).
+            epi: [
+                found.len() as f32,
+                VL_EPI_HALF,
+                vl_px_per_rad(&cur_rel, size.1, k),
+                prebox,
+            ],
             lights: epi_lights,
         };
         queue.write_buffer(&self.vl_frame_buf, 0, bytemuck::bytes_of(&frame));
@@ -4948,6 +5047,25 @@ impl DynGpu {
                 pass.draw(0..6, 0..4);
             }
         }
+        // (v443) Pré-lissage de la marche, quand la reprise ne peut pas compter sur l'image
+        // d'avant (`vl_prebox`) : compté avec la reprise au bilan (une seule mesure, du début de
+        // l'une à la fin de l'autre).
+        let boxed = prebox > 0.0;
+        let span = |first: bool, last: bool| {
+            timer.and_then(|t| t.span(crate::gpu_timer::VL_RESUME, first, last))
+        };
+        if boxed {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("lumière volumétrique : pré-lissage"),
+                color_attachments: &[attach(&t.boxed_view)],
+                depth_stencil_attachment: None,
+                timestamp_writes: span(true, false),
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&pipes.prebox);
+            pass.set_bind_group(0, &t.prebox_groups[depth_index], &[]);
+            pass.draw(0..3, 0..1);
+        }
         // (v223) Reprise d'une image à l'autre (lumières posées), lissage (portées) : toute
         // l'image des rayons, un triangle.
         {
@@ -4955,11 +5073,16 @@ impl DynGpu {
                 label: Some("lumière volumétrique : reprise"),
                 color_attachments: &[attach(&t.hist_views[write]), attach(&t.combined_view)],
                 depth_stencil_attachment: None,
-                timestamp_writes: ts(crate::gpu_timer::VL_RESUME),
+                timestamp_writes: span(!boxed, true),
                 occlusion_query_set: None,
             });
             pass.set_pipeline(&pipes.temporal);
-            pass.set_bind_group(0, &t.temporal_groups[write][depth_index], &[]);
+            let groups = if boxed {
+                &t.temporal_boxed_groups
+            } else {
+                &t.temporal_groups
+            };
+            pass.set_bind_group(0, &groups[write][depth_index], &[]);
             pass.draw(0..3, 0..1);
         }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -5003,6 +5126,90 @@ mod tests {
             inner_deg: outer * 0.7,
             ..Default::default()
         }
+    }
+
+    /// (v443) « Quand je bouge ma souris ou que je me déplace il y a du bruit […] ; la lumière
+    /// doit être lisse jusqu'à au moins la vitesse maximale de course + saut » : l'image de la
+    /// marche est pré-lissée avant la reprise dès que l'image d'avant ne peut plus aider, et
+    /// seulement alors (immobile ou en tournant, image d'avant bonne : rien ne change).
+    #[test]
+    fn the_march_is_pre_smoothed_only_when_the_previous_image_cannot_help() {
+        // Immobile, ou en tournant seulement : rien.
+        assert_eq!(vl_prebox(vl_fresh(0.0), true), 0.0);
+        // À pied (4,4 blocs/s), en courant et sautant (6,6 et 8,6 : 10,8 blocs/s), en vol
+        // rapide (30), à 60, 144 ou 300 images par seconde : tout.
+        for speed in [4.4f32, 10.8, 30.0] {
+            for fps in [60.0f32, 144.0, 300.0] {
+                assert_eq!(
+                    vl_prebox(vl_fresh(speed / fps), true),
+                    1.0,
+                    "{speed} blocs/s à {fps} images/s"
+                );
+            }
+        }
+        // Très lentement : une part, qui monte avec la vitesse.
+        let (slow, slower) = (
+            vl_prebox(vl_fresh(0.5 / 144.0), true),
+            vl_prebox(vl_fresh(0.25 / 144.0), true),
+        );
+        assert!(
+            slow > slower && slower > 0.0 && slow < 1.0,
+            "{slow} {slower}"
+        );
+        // Plus d'image d'avant (une lyre qui tourne, une lumière changée, première image) :
+        // tout, même immobile.
+        assert_eq!(vl_prebox(vl_fresh(0.0), false), 1.0);
+        // Le shader a la passe, la reprise lit la part faite, et l'en-tête la porte.
+        let shader = include_str!("shaders/vl_composite.wgsl");
+        assert!(shader.contains("fn fs_prebox(") && shader.contains("let pre = vf.epi.w > 0.0;"));
+        assert!(include_str!("shaders/volumetric.wgsl").contains("epi: vec4<f32>,"));
+    }
+
+    /// (v443) `vl_thin` de vl_composite.wgsl : le même calcul, sur une couleur.
+    fn vl_thin(n: f32, far_n: f32, f: f32, wn: f32, wf: f32) -> f32 {
+        let thin = 1.0 - smoothstep(0.3, 0.6, wn / wf.max(1e-6));
+        if thin <= 0.0 {
+            return n;
+        }
+        let share = (n / far_n.max(1e-6)).clamp(0.0, 1.0);
+        n + (f * share - n) * thin
+    }
+
+    /// (v443) « Du bruit sur la scène derrière » : la couche proche d'un objet fin (une poutre
+    /// de scène devant le ciel) n'a que deux ou trois voisins qui ont sa surface ; le grain de
+    /// la marche y passait. Elle prend maintenant la couche lointaine, lissée chez tous, pour la
+    /// part de lumière que ces rares voisins voient devant la surface.
+    #[test]
+    fn the_rays_on_a_thin_object_come_from_the_smooth_far_layer() {
+        let shader = include_str!("shaders/vl_composite.wgsl");
+        assert!(shader.contains(
+            "fn vl_thin(n: vec3<f32>, far_n: vec3<f32>, f: vec3<f32>, wn: f32, wf: f32)"
+        ));
+        assert!(shader.contains("let thin = 1.0 - smoothstep(0.3, 0.6, wn / max(wf, 1e-6));"));
+        // Trois voisins sur dix-sept ont la poutre ; la lumière est devant elle (toute la
+        // lumière du regard est reçue avant la poutre : leurs deux couches sont égales). Leur
+        // moyenne est grumeleuse (0,3 ou 1,7 pour une vraie valeur de 1) : la poutre reçoit
+        // exactement la couche lointaine lissée.
+        for noisy in [0.3f32, 1.7] {
+            assert!((vl_thin(noisy, noisy, 1.0, 3.0, 17.0) - 1.0).abs() < 1e-6);
+        }
+        // La lumière est derrière la poutre : rien devant elle, quel que soit le fond.
+        assert_eq!(vl_thin(0.0, 0.8, 1.0, 3.0, 17.0), 0.0);
+        // La poutre au milieu de la lumière : la part vue par ses voisins (un tiers ici).
+        assert!((vl_thin(0.25, 0.75, 1.2, 3.0, 17.0) - 0.4).abs() < 1e-6);
+        // Jamais plus que la couche lointaine.
+        assert!(vl_thin(2.0, 1.0, 1.0, 1.0, 17.0) <= 1.0 + 1e-6);
+        // Un mur, un sol, le bord d'un gros objet (autant de voisins pour les deux couches, ou
+        // plus de la moitié) : la couche proche telle quelle.
+        for (wn, wf) in [(17.0f32, 17.0f32), (9.0, 8.0), (10.2, 17.0)] {
+            assert_eq!(vl_thin(0.37, 0.9, 1.0, wn, wf), 0.37);
+        }
+        // Entre les deux, on passe de l'une à l'autre sans marche.
+        let (a, b) = (
+            vl_thin(0.3, 0.3, 1.0, 0.45 * 17.0, 17.0),
+            vl_thin(0.3, 0.3, 1.0, 0.46 * 17.0, 17.0),
+        );
+        assert!(a > b && a - b < 0.05 && b > 0.3 && a < 1.0, "{a} {b}");
     }
 
     /// (v399) « La pointe d'un projecteur n'est plus placée au bon endroit en la comparant avec

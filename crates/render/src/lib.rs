@@ -29,6 +29,7 @@ mod lazy;
 mod lights;
 mod overlay;
 pub mod perf;
+mod pilote;
 mod planar;
 mod rain;
 pub mod rt;
@@ -976,6 +977,12 @@ pub struct Renderer {
     in_flight: std::collections::VecDeque<wgpu::SubmissionIndex>,
     /// (v430) Images présentées (une sur `PRESENT_SAMPLE` : sorte de présentation au bilan).
     present_samples: u64,
+    /// (v443) Au relevé d'avant : images envoyées à l'écran, images qui y sont arrivées,
+    /// rafraîchissements de l'écran (`Renderer::note_present_mode`).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    present_stats: Option<(u32, u32, u32)>,
+    /// (v443) Les modes d'affichage que propose la fenêtre (`set_tear_free` y choisit).
+    present_modes: Vec<wgpu::PresentMode>,
     /// (v204) Images envoyées, et images finies par la carte (comptées quand elle le dit).
     sent: u64,
     done: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -1413,19 +1420,24 @@ impl Renderer {
             .copied()
             .find(|f| f.is_srgb())
             .unwrap_or(caps.formats[0]);
-        // Sans synchro verticale : immédiat (le plus de FPS) si possible, sinon « mailbox ».
-        let present_mode = [
-            wgpu::PresentMode::Immediate,
-            wgpu::PresentMode::Mailbox,
-            wgpu::PresentMode::Fifo,
-        ]
-        .into_iter()
-        .find(|m| caps.present_modes.contains(m))
-        .unwrap_or(wgpu::PresentMode::Fifo);
+        // Sans synchro verticale, jamais de plafond : (v443) sans déchirure si le réglage le
+        // demande (voir `pick_present_mode`).
+        let tear_free = TEAR_FREE.load(std::sync::atomic::Ordering::Relaxed);
+        let present_mode = pick_present_mode(&caps.present_modes, tear_free);
         log::info!(
-            "affichage : {present_mode:?} (modes possibles : {:?})",
+            "affichage : {present_mode:?} ({} ; modes possibles : {:?})",
+            present_note(present_mode),
             caps.present_modes
         );
+        // (v443) Les réglages du pilote qui passent par-dessus ce choix (synchronisation
+        // verticale forcée, limite d'images…) : lus sur un fil à part, dits au journal.
+        let _ = std::thread::Builder::new()
+            .name("réglages du pilote".into())
+            .spawn(|| {
+                if let Some(line) = pilote::report() {
+                    log::info!("{line}");
+                }
+            });
         // Image de la fenêtre lisible (captures d'écran) quand la carte le permet.
         let usage =
             wgpu::TextureUsages::RENDER_ATTACHMENT | (caps.usages & wgpu::TextureUsages::COPY_SRC);
@@ -1930,6 +1942,8 @@ impl Renderer {
             ahead: None,
             in_flight: std::collections::VecDeque::new(),
             present_samples: 0,
+            present_stats: None,
+            present_modes: caps.present_modes.clone(),
             sent: 0,
             done: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             queue_depth: gpu_queue_depth(),
@@ -2746,6 +2760,21 @@ impl Renderer {
         ]
     }
 
+    /// (v443) Réglage « Image sans déchirure » changé en jeu : le mode d'affichage qui va avec
+    /// (`pick_present_mode`), et une chaîne d'images neuve s'il change.
+    pub fn set_tear_free(&mut self, on: bool) {
+        TEAR_FREE.store(on, std::sync::atomic::Ordering::Relaxed);
+        let mode = pick_present_mode(&self.present_modes, on);
+        if mode == self.config.present_mode {
+            return;
+        }
+        self.config.present_mode = mode;
+        self.ahead = None;
+        self.surface.configure(&self.device, &self.config);
+        self.present_stats = None;
+        log::info!("affichage : {mode:?} ({})", present_note(mode));
+    }
+
     pub fn set_low_latency(&mut self, on: bool) {
         let Some(l) = &mut self.latency else { return };
         if l.enabled() == on {
@@ -2855,6 +2884,58 @@ impl Renderer {
             let Some(sc) = sc else {
                 return;
             };
+            // (v443) Ce que l'écran a fait des images envoyées (`GetFrameStatistics`) : au bilan,
+            // les images envoyées, celles qui sont arrivées à l'écran, les rafraîchissements de
+            // l'écran pendant ce temps, et les images en file devant lui (envoyées, pas encore
+            // montrées). Autant d'images arrivées que de rafraîchissements, avec une attente dans
+            // la présentation : la synchronisation verticale est faite hors du jeu (pilote,
+            // Windows), quel que soit le mode demandé ; des images en file : du retard à l'écran.
+            let mut fs = DXGI_FRAME_STATISTICS::default();
+            // SAFETY : appels documentés de la chaîne d'images, structure à sa taille.
+            let stats = unsafe {
+                sc.GetFrameStatistics(&mut fs)
+                    .and_then(|()| sc.GetLastPresentCount())
+            };
+            static STATS_FAILED: std::sync::atomic::AtomicU32 =
+                std::sync::atomic::AtomicU32::new(0);
+            match stats {
+                Ok(sent) => {
+                    STATS_FAILED.store(0, std::sync::atomic::Ordering::Relaxed);
+                    let now = (sent, fs.PresentCount, fs.SyncRefreshCount);
+                    if let Some(before) = self.present_stats.replace(now) {
+                        let d = |a: u32, b: u32| u64::from(a.wrapping_sub(b));
+                        let (sent_d, shown_d, refresh_d) =
+                            (d(now.0, before.0), d(now.1, before.1), d(now.2, before.2));
+                        // (Une pause, un changement d'écran : des écarts sans rapport.)
+                        if sent_d <= 4 * PRESENT_SAMPLE
+                            && shown_d <= 4 * PRESENT_SAMPLE
+                            && refresh_d < 10_000
+                        {
+                            perf::count("présentation : images envoyées à l'écran", sent_d);
+                            perf::count("présentation : images arrivées à l'écran", shown_d);
+                            perf::count(
+                                "présentation : rafraîchissements de l'écran pendant ce temps",
+                                refresh_d,
+                            );
+                        }
+                    }
+                    let queued = sent.wrapping_sub(fs.PresentCount);
+                    if queued < 64 {
+                        perf::gauge(
+                            "présentation : images en file devant l'écran",
+                            queued as f32,
+                        );
+                    }
+                }
+                Err(e) => {
+                    self.present_stats = None;
+                    // (Une erreur passagère après un changement de fenêtre est normale : dite
+                    // seulement si elle dure.)
+                    if STATS_FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 8 {
+                        log::info!("présentation : compteurs de l'écran indisponibles ({e})");
+                    }
+                }
+            }
             // (v437) Sans l'interface (« No such interface supported » à chaque fois sur le PC de
             // Viendax, 30 novembre) : dit une fois, puis plus rien à relever ni au bilan.
             static NO_MEDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -5276,6 +5357,52 @@ fn gpu_clock(device: &wgpu::Device) -> Option<gpu_timer::Calibrate> {
     }))
 }
 
+/// (v443) Réglage « Image sans déchirure » (oui par défaut), posé avant de créer le rendu
+/// (`prefer_tear_free`) puis en jeu (`Renderer::set_tear_free`).
+static TEAR_FREE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// (v443) Le réglage « Image sans déchirure » du joueur, avant de créer le rendu.
+pub fn prefer_tear_free(on: bool) {
+    TEAR_FREE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// (v443) Le mode d'affichage parmi ceux que propose la fenêtre. Jamais de synchronisation
+/// verticale qui plafonne (`Fifo` seulement s'il n'y a rien d'autre).
+///
+/// « J'ai un décalage sur l'affichage de l'image sur mon PC fixe parfois […] comme un mini
+/// dégradé progressif de décalage d'image vers le bas de l'écran, et en dessous un peu décalé,
+/// mais synchro entre eux sur le bas, synchro entre eux sur le haut » (Viendax, 5 décembre) :
+/// une image coupée en deux, le haut d'une image et le bas de la précédente. Le jeu demandait
+/// `Immediate` : l'image est montrée tout de suite, même au milieu d'un rafraîchissement de
+/// l'écran (sous DirectX 12, `Present` avec « déchirure permise »). `Mailbox` la montre entière
+/// au rafraîchissement suivant, sans attendre ni plafonner : une image plus récente remplace
+/// celle qui attendait (`Present` sans « déchirure permise », intervalle 0). Les deux ne
+/// retiennent jamais le jeu ; `Mailbox` ne peut pas couper l'image.
+///
+/// `tear_free` faux (réglage coupé) : `Immediate` d'abord, comme avant (la latence la plus
+/// basse ; G-SYNC et FreeSync en ont besoin dans une fenêtre).
+fn pick_present_mode(modes: &[wgpu::PresentMode], tear_free: bool) -> wgpu::PresentMode {
+    use wgpu::PresentMode::{Fifo, Immediate, Mailbox};
+    let order = if tear_free {
+        [Mailbox, Immediate, Fifo]
+    } else {
+        [Immediate, Mailbox, Fifo]
+    };
+    order
+        .into_iter()
+        .find(|m| modes.contains(m))
+        .unwrap_or(Fifo)
+}
+
+/// (v443) Ce que fait ce mode d'affichage, pour le journal.
+fn present_note(mode: wgpu::PresentMode) -> &'static str {
+    match mode {
+        wgpu::PresentMode::Mailbox => "image entière au rafraîchissement suivant, sans plafond",
+        wgpu::PresentMode::Immediate => "image montrée tout de suite, déchirure possible",
+        _ => "synchronisation verticale, plafonné à la fréquence de l'écran",
+    }
+}
+
 /// (v430) Une image présentée sur 16 : sa sorte de présentation (`Renderer::note_present_mode`).
 #[cfg_attr(not(windows), allow(dead_code))]
 const PRESENT_SAMPLE: u64 = 16;
@@ -5426,6 +5553,25 @@ fn aabb_visible(planes: &[Vec4; 4], min: Vec3, max: Vec3) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (v443) « Image sans déchirure » (oui par défaut) : l'image montrée entière, sans jamais
+    /// plafonner tant que la fenêtre propose un mode sans attente ; coupé : montrée tout de
+    /// suite, comme avant.
+    #[test]
+    fn the_image_is_shown_whole_unless_the_setting_says_otherwise() {
+        use wgpu::PresentMode::{Fifo, Immediate, Mailbox};
+        let all = [Mailbox, Fifo, Immediate];
+        assert_eq!(pick_present_mode(&all, true), Mailbox);
+        assert_eq!(pick_present_mode(&all, false), Immediate);
+        // Jamais la synchronisation qui plafonne tant qu'il y a autre chose.
+        assert_eq!(pick_present_mode(&[Fifo, Immediate], true), Immediate);
+        assert_eq!(pick_present_mode(&[Fifo, Mailbox], false), Mailbox);
+        assert_eq!(pick_present_mode(&[Fifo], true), Fifo);
+        assert_eq!(pick_present_mode(&[], false), Fifo);
+        for m in [Mailbox, Immediate, Fifo] {
+            assert!(!present_note(m).is_empty());
+        }
+    }
 
     /// (v268) Ce que la caméra a fait d'une image à l'autre, pour l'anticrénelage (marge de la
     /// comparaison des profondeurs) : rien à l'arrêt ; un pas d'un bloc, 20 (rapporté au plan

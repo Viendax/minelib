@@ -2179,6 +2179,26 @@ const TABLE: &[[&str; 7]] = &[
         "Tochas pontuais",
         "Puntlicht-fakkels",
     ],
+    // (v443) Rayons de lumière (paramètres graphiques).
+    [
+        "Rayons de lumière",
+        "Light rays",
+        "Rayos de luz",
+        "Lichtstrahlen",
+        "Raggi di luce",
+        "Raios de luz",
+        "Lichtstralen",
+    ],
+    // (v443) Image sans déchirure (paramètres graphiques).
+    [
+        "Image sans déchirure",
+        "Tear-free image",
+        "Imagen sin desgarros",
+        "Bild ohne Zerreißen",
+        "Immagine senza strappi",
+        "Imagem sem cortes",
+        "Beeld zonder scheuren",
+    ],
     // (v215) Les réglages des lumières dans les paramètres graphiques.
     [
         "réglages dans « Lumières », onglet Auto.",

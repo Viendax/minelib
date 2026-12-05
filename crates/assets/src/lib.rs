@@ -101,6 +101,18 @@ pub struct Options {
     /// lumineux) éclaire comme une lumière ponctuelle de l'éditeur, au lieu de la lumière
     /// des blocs. Non par défaut.
     pub point_torches: bool,
+    /// (v443) Rayons de lumière (paramètres graphiques) : les rayons dans l'air de toutes les
+    /// lumières du jeu (rayons volumétriques des lumières posées, des lampes et des lyres,
+    /// traits des lasers). Coupés : la lumière au sol, les ombres et le reste ne changent pas.
+    /// Oui par défaut. `rayons_lumiere=true` ou `false`.
+    pub light_rays: bool,
+    /// (v443) Image sans déchirure (paramètres graphiques) : chaque image est montrée entière,
+    /// au rafraîchissement suivant de l'écran, sans attendre ni plafonner les images par
+    /// seconde (une image plus récente remplace celle qui attendait). Coupé : l'image est
+    /// montrée tout de suite, même au milieu d'un rafraîchissement (la latence la plus basse,
+    /// G-SYNC et FreeSync, mais l'image peut se couper en deux). Oui par défaut.
+    /// `sans_dechirure=true` ou `false`.
+    pub tear_free: bool,
     /// (v228) Dessiner avec la partie graphique intégrée au processeur plutôt qu'avec la carte
     /// la plus puissante (moins de chaleur et de batterie ; utile aussi quand l'écran est
     /// branché dessus). Non par défaut ; compte au prochain lancement.
@@ -226,6 +238,8 @@ impl Default for Options {
             palier: "12".into(),
             raytracing: false,
             point_torches: false,
+            light_rays: true,
+            tear_free: true,
             igpu: false,
             invisible: false,
             render_scale: 1.0,
@@ -281,6 +295,12 @@ impl Options {
             }
             if let Some(v) = kv.get("torches_ponctuelles") {
                 o.point_torches = v == "true";
+            }
+            if let Some(v) = kv.get("rayons_lumiere") {
+                o.light_rays = v != "false";
+            }
+            if let Some(v) = kv.get("sans_dechirure") {
+                o.tear_free = v != "false";
             }
             if let Some(v) = kv.get("carte_integree") {
                 o.igpu = v == "true";
@@ -431,7 +451,7 @@ impl Options {
         fs::write(
             path,
             format!(
-                "resource_pack={}\nrender_distance={}\nreflex={}\nsensitivity={}\nreflets_raytracing={}\nrender_scale={}\ncpu_sharing={}\nfullscreen={}\nvolume={}\naudio_out={}\naudio_in={}\nvolume_mic={}\nvolume_tele={}\nvolume_voice={}\nfps_max={}\nrelay={}\nrelay_key={}\npseudo={}\ngarant={}\nsensitivity_fps={}\nfps_color={}\nlanguage={}\nmute_screens_menu={}\ntorches_ponctuelles={}\ncarte_integree={}\ninvisible={}\nvolume_meteo={}\nhote_direct={}\ninvitation={}\njournal_reseau={}\nrecevoir_journaux={}\npasseur={}\nequipe_fps={}\nplace_mondes_mo={}\npartage_cartes_mo={}\npartage_cartes_ko={}\ncouper_arriere_plan={}\npalier={}\ndepot_dehors={}\nreseau_local={}\n",
+                "resource_pack={}\nrender_distance={}\nreflex={}\nsensitivity={}\nreflets_raytracing={}\nrender_scale={}\ncpu_sharing={}\nfullscreen={}\nvolume={}\naudio_out={}\naudio_in={}\nvolume_mic={}\nvolume_tele={}\nvolume_voice={}\nfps_max={}\nrelay={}\nrelay_key={}\npseudo={}\ngarant={}\nsensitivity_fps={}\nfps_color={}\nlanguage={}\nmute_screens_menu={}\ntorches_ponctuelles={}\ncarte_integree={}\ninvisible={}\nvolume_meteo={}\nhote_direct={}\ninvitation={}\njournal_reseau={}\nrecevoir_journaux={}\npasseur={}\nequipe_fps={}\nplace_mondes_mo={}\npartage_cartes_mo={}\npartage_cartes_ko={}\ncouper_arriere_plan={}\npalier={}\ndepot_dehors={}\nreseau_local={}\nrayons_lumiere={}\nsans_dechirure={}\n",
                 self.resource_pack, self.render_distance, self.low_latency, self.sensitivity, self.raytracing, self.render_scale, if self.cpu_uniform { "uniform" } else { "reserved" }, self.fullscreen,
                 self.volume,
                 self.audio_out.replace('\n', " "),
@@ -477,6 +497,8 @@ impl Options {
                 self.palier,
                 self.depot_outside,
                 self.local_network,
+                self.light_rays,
+                self.tear_free,
             ),
         )?;
         Ok(())
@@ -1333,6 +1355,12 @@ mod tests {
         // (v201) Torches en lumières ponctuelles : non par défaut, gardé ensuite. (v228)
         // Pareil pour la partie graphique intégrée.
         assert!(!o.point_torches && !o.igpu && !o.invisible);
+        // (v443) Rayons de lumière : oui par défaut, gardé ensuite.
+        assert!(o.light_rays);
+        o.light_rays = false;
+        // (v443) Image sans déchirure : oui par défaut, gardé ensuite.
+        assert!(o.tear_free);
+        o.tear_free = false;
         // (v234) Volume de la météo : 100 % par défaut, gardé ensuite.
         assert_eq!(o.volume_weather, 1.0);
         o.resource_pack = "Autre".into();
@@ -1344,6 +1372,8 @@ mod tests {
         let back = Options::load(&paths.options);
         assert_eq!(back.resource_pack, "Autre");
         assert!(back.point_torches && back.igpu && back.invisible);
+        assert!(!back.light_rays);
+        assert!(!back.tear_free);
         assert_eq!(back.volume_weather, 0.35);
         let _ = fs::remove_dir_all(dir);
     }

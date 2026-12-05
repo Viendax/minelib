@@ -62,9 +62,19 @@ pub const HEAR: f32 = 32.0;
 pub const SEEN_FAR: f32 = 192.0;
 pub const MODEL_FAR: f32 = 64.0;
 pub const LIGHT_FAR: f32 = 56.0;
-/// Longueur au plus d'un rayon de laser, du faisceau d'une lyre (blocs).
-pub const LASER_REACH: f32 = 64.0;
+/// Longueur au plus d'un rayon de laser, du faisceau d'une lyre (blocs). (v443) 256 pour le
+/// laser (64 avant) : « les lasers, leurs rayons, fais-les plus longs, assez longs pour qu'on
+/// ait l'illusion qu'ils sont infinis, si on commence à s'éloigner aussi, et si on s'éloigne
+/// assez ils disparaissent » (Viendax, 5 décembre).
+pub const LASER_REACH: f32 = 256.0;
 pub const LYRE_REACH: f32 = 40.0;
+/// (v443) Passé tant de blocs, un rayon de laser s'efface peu à peu, jusqu'à rien à
+/// `LASER_REACH` : un rayon qui ne touche rien n'a pas de bout qu'on voie (avant : il s'arrêtait
+/// net en l'air à 64 blocs).
+pub const LASER_FADE_FROM: f32 = 96.0;
+/// (v443) À plus de tant de blocs d'un laser, ses rayons s'effacent peu à peu, jusqu'à rien à
+/// `SEEN_FAR` (avant : entiers jusque-là, puis plus rien d'un coup).
+pub const LASER_DIM_FROM: f32 = 128.0;
 /// Demi-largeur (blocs) du faisceau d'une lyre, d'un rayon de laser (un trait fin : de loin,
 /// le rendu lui garde quelques pixels).
 const LYRE_HALF: f32 = 0.2;
@@ -203,6 +213,9 @@ pub struct Ear {
     beats: u32,
     gaps: VecDeque<f32>,
     bpm: f32,
+    /// (v443) Le dernier temps fort compté n'a pas été entendu : le tempo continue seul
+    /// (`Ear::tick`).
+    free: bool,
     /// Secondes depuis le dernier niveau reçu, et depuis le dernier niveau non nul.
     age: f32,
     silent: f32,
@@ -219,6 +232,7 @@ impl Default for Ear {
             beats: 0,
             gaps: VecDeque::new(),
             bpm: 120.0,
+            free: false,
             age: 10.0,
             silent: 10.0,
         }
@@ -232,6 +246,9 @@ impl Ear {
     const SINK: f32 = 3.0;
     /// Pas deux temps forts à moins de ça (s) : 230 par minute au plus.
     const MIN_GAP: f32 = 0.26;
+    /// (v443) Un temps fort attendu qui n'arrive pas est compté quand même, en retard de cette
+    /// part du temps (un temps et quart après le précédent) ; les suivants, pile à leur heure.
+    const LATE: f32 = 1.25;
 
     /// Un niveau vient d'arriver (`dt` : secondes depuis le précédent).
     pub fn hear(&mut self, bands: [u8; 3], dt: f32) {
@@ -259,18 +276,28 @@ impl Ear {
             let dev = self.hist.iter().map(|v| (v - mean).abs()).sum::<f32>() / n;
             let low = self.hist.iter().rev().take(5).copied().fold(x, f32::min);
             let loud = x - low > (1.5 * dev).max(14.0) && x > mean;
-            if loud && x >= self.prev && self.since_beat >= Self::MIN_GAP {
-                if self.since_beat < 2.0 {
-                    self.gaps.push_back(self.since_beat);
-                    if self.gaps.len() > 9 {
-                        self.gaps.pop_front();
+            if loud && x >= self.prev {
+                if self.since_beat >= Self::MIN_GAP {
+                    // (v443) L'écart ne dit le tempo qu'entre deux temps forts entendus (pas
+                    // depuis un temps compté à vide).
+                    if self.since_beat < 2.0 && !self.free {
+                        self.gaps.push_back(self.since_beat);
+                        if self.gaps.len() > 9 {
+                            self.gaps.pop_front();
+                        }
+                        let mut g: Vec<f32> = self.gaps.iter().copied().collect();
+                        g.sort_by(f32::total_cmp);
+                        self.bpm = (60.0 / g[g.len() / 2]).clamp(50.0, 230.0);
                     }
-                    let mut g: Vec<f32> = self.gaps.iter().copied().collect();
-                    g.sort_by(f32::total_cmp);
-                    self.bpm = (60.0 / g[g.len() / 2]).clamp(50.0, 230.0);
+                    self.since_beat = 0.0;
+                    self.beats = self.beats.wrapping_add(1);
+                    self.free = false;
+                } else if self.free {
+                    // (v443) Le temps fort qu'on vient de compter à vide arrive, un peu en
+                    // retard : c'est le même, on se recale sur lui sans le compter deux fois.
+                    self.since_beat = 0.0;
+                    self.free = false;
                 }
-                self.since_beat = 0.0;
-                self.beats = self.beats.wrapping_add(1);
             }
         }
         self.prev = x;
@@ -281,9 +308,36 @@ impl Ear {
     }
 
     /// Une image du jeu passe.
+    ///
+    /// (v443) « Les machines qui font de la lumière, ça arrive qu'elles arrêtent de bouger /
+    /// changer d'état […] ça ne doit pas arriver » (Viendax, 5 décembre) : les figures qui
+    /// avancent avec les temps forts (la Grille du laser, les Saccades de la lyre, le programme
+    /// Auto qui change tous les 16 temps, les couleurs, le stroboscope « Au rythme ») ne
+    /// bougeaient plus tant que la musique jouait sans qu'un temps fort soit reconnu : graves
+    /// tenus ou écrêtés par la page (une basse forte y plafonnait à 255), passage calme, voix.
+    /// Maintenant le tempo continue seul : un temps fort attendu qui ne vient pas est compté
+    /// quand même (`LATE`), puis les suivants à leur heure, au dernier tempo connu (120 par
+    /// minute avant tout temps fort entendu), jusqu'au prochain temps fort entendu, qui recale.
     pub fn tick(&mut self, dt: f32) {
         self.since_beat += dt;
         self.age += dt;
+        let period = 60.0 / self.bpm;
+        let wait = if self.free {
+            period
+        } else {
+            period * Self::LATE
+        };
+        if self.since_beat >= wait {
+            // Sur la grille des temps d'avant si elle est encore proche ; sinon (oreille
+            // neuve, long silence) elle repart d'ici.
+            self.since_beat = if self.since_beat < 2.0 * period {
+                self.since_beat - period
+            } else {
+                0.0
+            };
+            self.beats = self.beats.wrapping_add(1);
+            self.free = true;
+        }
     }
 
     /// Ce qu'on entend maintenant ; `None` : rien (plus de niveaux depuis une demi-seconde,
@@ -1401,6 +1455,10 @@ pub struct Rig {
     /// (v401) Les rayons volumétriques sont-ils dessinés (le réglage général) ? Sans eux, le
     /// faisceau d'une lyre est son trait d'avant.
     pub rays: bool,
+    /// (v443) Réglage vidéo « Rayons de lumière » coupé : aucun trait non plus (ni les rayons
+    /// des lasers, ni le trait d'une lyre sans rayons) ; leurs taches, leur lumière et leurs
+    /// boules restent.
+    pub no_beams: bool,
     pub show: Show,
 }
 
@@ -1475,6 +1533,58 @@ fn stops_light(id: BlockId) -> bool {
 fn ray_len(world: &World, from: Vec3, dir: Vec3, reach: f32) -> f32 {
     minelib_world::raycast::raycast_with(world, from.to_array(), dir.to_array(), reach, stops_light)
         .map_or(reach, |h| h.distance.clamp(0.0, reach))
+}
+
+/// (v443) La même longueur que `ray_len`, pour les longs rayons des lasers (`LASER_REACH`, à
+/// chaque image, une dizaine par laser) : chunk par chunk. Là où le rayon passe au-dessus de
+/// tout ce que contient un chunk (`Chunk::top`), ou hors du monde chargé, rien n'est cherché ;
+/// ailleurs, bloc par bloc le temps de traverser ce chunk. Un rayon parti vers le ciel ne coûte
+/// qu'un coup d'œil par chunk survolé.
+fn long_ray_len(world: &World, from: Vec3, dir: Vec3, reach: f32) -> f32 {
+    let size = CHUNK_SIZE as i32;
+    let (bx, bz) = (from.x.floor() as i32, from.z.floor() as i32);
+    let mut pos = minelib_world::ChunkPos::containing(bx, bz);
+    // Distance le long du rayon jusqu'au prochain bord de chunk sur chaque axe, puis d'un bord
+    // au suivant.
+    let side = |o: f32, d: f32, c: i32| -> (i32, f32, f32) {
+        if d > 1e-9 {
+            (1, (((c + 1) * size) as f32 - o) / d, size as f32 / d)
+        } else if d < -1e-9 {
+            (-1, ((c * size) as f32 - o) / d, size as f32 / -d)
+        } else {
+            (0, f32::INFINITY, f32::INFINITY)
+        }
+    };
+    let (step_x, mut next_x, every_x) = side(from.x, dir.x, pos.x);
+    let (step_z, mut next_z, every_z) = side(from.z, dir.z, pos.z);
+    let mut t = 0.0f32;
+    while t < reach {
+        let out = next_x.min(next_z).min(reach);
+        let low = (from.y + dir.y * t).min(from.y + dir.y * out);
+        if world.chunk(pos).is_some_and(|c| low < c.top() as f32) {
+            let start = from + dir * t;
+            let hit = minelib_world::raycast::raycast_with(
+                world,
+                start.to_array(),
+                dir.to_array(),
+                out - t + 0.01,
+                stops_light,
+            );
+            if let Some(h) = hit {
+                return (t + h.distance).clamp(0.0, reach);
+            }
+        }
+        if next_x < next_z {
+            pos.x += step_x;
+            t = next_x;
+            next_x += every_x;
+        } else {
+            pos.z += step_z;
+            t = next_z;
+            next_z += every_z;
+        }
+    }
+    reach
 }
 
 impl Rig {
@@ -1610,7 +1720,7 @@ impl Rig {
                     // trait d'avant quand ils ne sont pas dessinés : rayons coupés (sur sa page
                     // ou dans les réglages), trop loin ou au-delà des lumières permises.
                     let rays = lit && self.rays && ll.volumetric && ll.beam > 0.0;
-                    if !rays {
+                    if !rays && !self.no_beams {
                         self.show.beams.push(beam(from, from + dir * len, c, 0.8 * dim, 0.3 * dim, LYRE_HALF));
                     }
                     // (v419) Son angle (et la douceur de son bord) suit l'intensité du son de la
@@ -1664,20 +1774,50 @@ impl Rig {
                         continue;
                     }
                     let from = body.transform_point3(Vec3::new(0.0, 0.0, 6.0));
+                    // (v443) Vus de loin, ses rayons s'effacent peu à peu (`LASER_DIM_FROM`).
+                    let seen = 1.0 - smoothstep(LASER_DIM_FROM, SEEN_FAR, far);
                     for (r, (d, k, force)) in laser_rays(f.machine, turn, &sound, seed).into_iter().enumerate() {
                         let dir = body.transform_vector3(d).normalize_or_zero();
-                        let len = ray_len(world, from, dir, LASER_REACH);
+                        let len = long_ray_len(world, from, dir, LASER_REACH);
                         let c = lin(pal.colors[k % pal.count.max(1)]);
                         let hit = from + dir * len;
                         // (v412) Léger, comme de la lumière dans la fumée, d'égale force jusqu'au
-                        // point touché.
-                        let light = LASER_LIGHT * force * power;
-                        self.show.beams.push(beam(from, hit, c, light, light, LASER_HALF));
+                        // point touché. (v443) Jusqu'à `LASER_FADE_FROM` ; plus loin, il s'efface
+                        // peu à peu (un deuxième trait, dans le prolongement du premier), jusqu'à
+                        // rien au bout de sa portée : on ne voit pas où il finit.
+                        let light = LASER_LIGHT * force * power * seen;
+                        if !self.no_beams && light > 0.0 {
+                            let near = len.min(LASER_FADE_FROM);
+                            let turn_at = from + dir * near;
+                            self.show
+                                .beams
+                                .push(beam(from, turn_at, c, light, light, LASER_HALF));
+                            if len > LASER_FADE_FROM {
+                                let left =
+                                    1.0 - (len - LASER_FADE_FROM) / (LASER_REACH - LASER_FADE_FROM);
+                                self.show.beams.push(beam(
+                                    turn_at,
+                                    hit,
+                                    c,
+                                    light,
+                                    light * left.clamp(0.0, 1.0),
+                                    LASER_HALF,
+                                ));
+                            }
+                        }
                         // (v387) La tache qu'il fait sur ce qu'il touche : une petite lumière de
                         // projecteur, comme celle d'une lyre (avant : une boule de lumière).
                         if len < LASER_REACH - 0.01 && dots < MAX_DOTS && hit.distance(cam) <= LIGHT_FAR {
                             dots += 1;
-                            self.show.lights.push(laser_dot(id | (r as u64 + 1), hit, dir, len, c, force * power));
+                            self.show.lights.push(laser_dot(
+                                world,
+                                id | (r as u64 + 1),
+                                hit,
+                                dir,
+                                len,
+                                c,
+                                force * power,
+                            ));
                         }
                     }
                 }
@@ -1777,23 +1917,118 @@ fn strobe_light(flash: f32, power: f32) -> (f32, f32) {
 /// le point touché (`DOT_BACK`, moins si le rayon est plus court), de cône assez serré pour une
 /// tache de `DOT_RADIUS` blocs, qui ne porte qu'un demi-bloc au-delà (dans le bloc touché : rien
 /// n'est éclairé derrière lui).
-fn laser_dot(id: u64, hit: Vec3, dir: Vec3, len: f32, color: [f32; 3], force: f32) -> DynLight {
+fn laser_dot(
+    world: &World,
+    id: u64,
+    hit: Vec3,
+    dir: Vec3,
+    len: f32,
+    color: [f32; 3],
+    force: f32,
+) -> DynLight {
     let back = DOT_BACK.min(len * 0.5).max(0.05);
     let outer = 2.0 * (DOT_RADIUS / back).atan().to_degrees();
+    let (pos, range) = (hit - dir * back, back + 0.5);
     DynLight {
         id,
         kind: DynKind::Spot,
-        pos: (hit - dir * back).to_array(),
+        pos: pos.to_array(),
         dir: dir.to_array(),
         color,
         intensity: DOT_INTENSITY * force,
-        range: back + 0.5,
+        range,
         outer_deg: outer,
         inner_deg: 0.45 * outer,
         shadows: false,
         beam: 0.0,
+        // (v443) Sans carte d'ombre quand rien ne peut lui en faire (`dot_clear`).
+        no_map: dot_clear(world, pos, dir, range, DOT_RADIUS / back),
         ..Default::default()
     }
+}
+
+/// (v443) Rien ne peut faire d'ombre dans la tache d'un laser : sa carte d'ombre ne changerait
+/// aucun pixel. Une trentaine de taches bougent à chaque image sur une scène : chacune faisait
+/// recalculer sa carte (« cases d'ombre refaites par image : 38 » au journal du 1er décembre),
+/// pour une lumière d'un demi-bloc de portée collée à la surface qu'elle éclaire.
+///
+/// Vrai quand, dans toutes les cases que son cône peut toucher (du sommet `apex`, vers `dir`,
+/// demi-angle de tangente `tan_half`, jusqu'à `range`) :
+/// - il n'y a que de l'air et des blocs pleins et opaques (une vitre, une plante, une dalle,
+///   une poutre, un feuillage : faux) ;
+/// - un rayon entré dans un bloc plein n'en ressort jamais à l'air : pour chaque bloc plein,
+///   la case d'après, par chaque face d'où un rayon parti du sommet peut sortir, est pleine
+///   aussi (ou hors du cône). Un sol, un mur, un angle rentrant : vrai. Une arête, un coin
+///   qui dépasse, un trou, deux blocs en diagonale : faux (un rayon y coupe le coin d'un bloc
+///   et éclairerait, sans carte, ce qui est dans son ombre).
+///
+/// Alors tout ce que la tache éclaire est vu directement de son sommet. Faux : elle garde sa
+/// carte (la même image qu'avant).
+fn dot_clear(world: &World, apex: Vec3, dir: Vec3, range: f32, tan_half: f32) -> bool {
+    // Marge autour du cône (bords de case, arrondis).
+    const EDGE: f32 = 0.02;
+    let half = tan_half.atan();
+    let (a, d) = (apex.to_array(), dir.to_array());
+    // Par axe : la première case, le nombre de cases, et les sens (vers le haut de l'axe,
+    // vers le bas) où vont des rayons du cône.
+    let mut low = [0i32; 3];
+    let mut count = [0i32; 3];
+    let mut ways = [(false, false); 3];
+    for i in 0..3 {
+        let to_axis = d[i].clamp(-1.0, 1.0).acos();
+        let most = (to_axis - half).max(0.0).cos();
+        let least = (to_axis + half).min(std::f32::consts::PI).cos();
+        low[i] = (a[i] + range * least.min(0.0) - EDGE).floor() as i32;
+        count[i] = (a[i] + range * most.max(0.0) + EDGE).floor() as i32 - low[i] + 1;
+        if count[i] > 4 {
+            return false;
+        }
+        ways[i] = (most > 0.0, least < 0.0);
+    }
+    let at = |c: [i32; 3]| ((c[0] * 4 + c[1]) * 4 + c[2]) as usize;
+    let inside = |c: [i32; 3]| (0..3).all(|i| c[i] >= 0 && c[i] < count[i]);
+    let mut full = [false; 64];
+    for x in 0..count[0] {
+        for y in 0..count[1] {
+            for z in 0..count[2] {
+                let id = world.get(low[0] + x, low[1] + y, low[2] + z);
+                if id != BlockId::AIR {
+                    if !stops_light(id) {
+                        return false;
+                    }
+                    full[at([x, y, z])] = true;
+                }
+            }
+        }
+    }
+    for x in 0..count[0] {
+        for y in 0..count[1] {
+            for z in 0..count[2] {
+                let c = [x, y, z];
+                if !full[at(c)] {
+                    continue;
+                }
+                for i in 0..3 {
+                    // Un rayon parti du sommet ne sort par la face du haut de l'axe que s'il
+                    // monte sur cet axe et que le sommet est en deçà de cette face ; de même
+                    // en bas.
+                    let cell = (low[i] + c[i]) as f32;
+                    let exits = [
+                        (1, ways[i].0 && a[i] < cell + 1.0),
+                        (-1, ways[i].1 && a[i] > cell),
+                    ];
+                    for (step, can) in exits {
+                        let mut next = c;
+                        next[i] += step;
+                        if can && inside(next) && !full[at(next)] {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Un faisceau droit de `from` à `to` (`BOLT_BEAM`), de demi-largeur `half` (blocs).
@@ -2198,20 +2433,28 @@ mod tests {
             }
         }
         // Dix secondes à 120 : vingt coups (les premiers, avant d'avoir une moyenne, peuvent
-        // manquer).
-        assert!((17..=20).contains(&beats_at.len()), "{beats_at:?}");
+        // manquer). (v443) Et un de plus, compté d'office à la première image : le tempo part
+        // seul avant tout temps fort entendu (`Ear::tick`).
+        assert!((18..=21).contains(&beats_at.len()), "{beats_at:?}");
         for w in beats_at.windows(2) {
             assert!((12..=13).contains(&(w[1] - w[0])), "{beats_at:?}");
         }
         let s = ear.sound().unwrap();
         assert!((s.bpm - 120.0).abs() < 8.0, "{}", s.bpm);
-        // Un son continu, sans coup : aucun temps fort.
+        // Un son continu, sans coup : aucun temps fort entendu. (v443) Le tempo continue seul
+        // (120 par minute avant tout temps fort entendu) : huit secondes, seize temps, plus
+        // celui de la première image.
         let mut flat = Ear::default();
         for i in 0..200 {
             flat.tick(0.04);
             flat.hear([160 + (i % 3) as u8, 150, 100], 0.04);
         }
-        assert_eq!(flat.sound().unwrap().beats, 0);
+        assert!(
+            (16..=17).contains(&flat.sound().unwrap().beats),
+            "{:?}",
+            flat.sound()
+        );
+        assert_eq!(flat.sound().unwrap().bpm, 120.0);
         // La page dit le silence (la vidéo en pause) : plus de musique au bout d'une seconde.
         for _ in 0..30 {
             ear.tick(0.04);
@@ -2287,13 +2530,132 @@ mod tests {
                 beats_at.push(i);
             }
         }
-        // Sept secondes : treize coups après le premier (qui arrive avant toute moyenne).
-        assert_eq!(beats_at.len(), 13, "{beats_at:?}");
+        // Sept secondes : treize coups après le premier (qui arrive avant toute moyenne ;
+        // (v443) compté d'office à la première image, voir `Ear::tick`).
+        assert_eq!(beats_at.len(), 14, "{beats_at:?}");
         for w in beats_at.windows(2) {
             assert!((11..=14).contains(&(w[1] - w[0])), "{beats_at:?}");
         }
         let s = ear.sound().unwrap();
         assert!((s.bpm - 120.0).abs() < 12.0, "{}", s.bpm);
+    }
+
+    /// (v443) « Les machines qui font de la lumière, ça arrive qu'elles arrêtent de bouger /
+    /// changer d'état […] ça ne doit pas arriver » : une musique dont les graves ne bondissent
+    /// plus (basse tenue, plafonnée par la page) ne fige plus rien. Le tempo entendu avant
+    /// continue seul, et tout ce qui avance avec les temps forts avance : la Grille du laser,
+    /// le programme Auto, les Saccades de la lyre, le stroboscope « Au rythme ».
+    #[test]
+    fn a_music_without_heard_beats_never_freezes_the_machines() {
+        // Quatre secondes de coups à 150 par minute (un toutes les dix images de 40 ms).
+        let mut ear = Ear::default();
+        for i in 0..100usize {
+            ear.tick(0.04);
+            let since = (i % 10).min(8) as u8;
+            ear.hear([250 - 12 * since, 120, 80], 0.04);
+        }
+        let s = ear.sound().expect("on entend");
+        assert!((s.bpm - 150.0).abs() < 10.0, "{}", s.bpm);
+        // Puis la basse tenue, au plafond de la page : plus aucun bond. Vingt secondes, à 144
+        // images par seconde, un niveau toutes les 40 ms.
+        let grid = found(MachineKind::Laser, 4, 0, 0).machine;
+        let auto = found(MachineKind::Laser, 0, 0, 0).machine;
+        let jerks = found(MachineKind::Lyre, 4, 0, 0).machine;
+        let strobe = found(MachineKind::Strobe, 0, 0, 0).machine;
+        let (mut beats_at, mut last) = (Vec::new(), s.beats);
+        let mut grids = std::collections::HashSet::new();
+        let mut programs = std::collections::HashSet::new();
+        let mut aims = std::collections::HashSet::new();
+        let (mut flashes, mut lit, mut longest_still) = (0, false, 0.0f32);
+        let (mut still, mut heard_in) = (0.0f32, 0.0f32);
+        let dt = 1.0 / 144.0;
+        for i in 0..(20 * 144) {
+            ear.tick(dt);
+            heard_in -= dt;
+            if heard_in <= 0.0 {
+                heard_in += 0.04;
+                ear.hear([255, 200, 150], 0.04);
+            }
+            let s = ear.sound().expect("on entend toujours");
+            still += dt;
+            if s.beats != last {
+                last = s.beats;
+                beats_at.push(i);
+                longest_still = longest_still.max(still);
+                still = 0.0;
+            }
+            let on: Vec<(i32, i32)> = laser_rays(grid, 0.0, &s, 7)
+                .iter()
+                .map(|(d, ..)| ((d.x * 100.0) as i32, (d.y * 100.0) as i32))
+                .collect();
+            grids.insert(on);
+            programs.insert(program(auto, &s, 7));
+            let (pan, tilt, _) = lyre_aim(jerks, 0.0, &s, 7);
+            aims.insert(((pan * 100.0) as i32, (tilt * 100.0) as i32));
+            let flash = strobe_flash(strobe, 0.0, &s) > 0.0;
+            if flash && !lit {
+                flashes += 1;
+            }
+            lit = flash;
+        }
+        // Vingt secondes à 150 par minute : cinquante temps. Le premier est entendu (la basse
+        // monte d'un coup) ; le suivant, attendu 0,4 s après, est compté avec un quart de temps
+        // de retard ; puis tous à leur heure, sur la grille du premier (0,4 s : 57 ou 58
+        // images). Jamais plus d'un temps et quart sans rien.
+        assert!((48..=51).contains(&beats_at.len()), "{beats_at:?}");
+        assert_eq!(beats_at[0], 0, "{beats_at:?}");
+        assert!((71..=73).contains(&beats_at[1]), "{beats_at:?}");
+        for (k, at) in beats_at.iter().enumerate().skip(2) {
+            let due = k as f32 * 0.4 * 144.0;
+            assert!(
+                (*at as f32 - due).abs() <= 2.0,
+                "temps {k} : image {at}, attendu {due} ; {beats_at:?}"
+            );
+        }
+        assert!(longest_still <= 0.4 * 1.25 + 0.05, "{longest_still}");
+        assert!(
+            grids.len() >= 8,
+            "la Grille ne change pas : {}",
+            grids.len()
+        );
+        assert!(
+            programs.len() >= 3,
+            "le programme Auto ne change pas : {programs:?}"
+        );
+        assert!(
+            aims.len() >= 20,
+            "les Saccades restent au même endroit : {}",
+            aims.len()
+        );
+        assert!(
+            flashes >= 45,
+            "le stroboscope « Au rythme » reste éteint : {flashes}"
+        );
+        // Un temps fort entendu de nouveau recale le tempo sans compter deux fois : le coup qui
+        // arrive juste après un temps compté à vide est le même temps.
+        let mut ear = Ear::default();
+        for i in 0..100usize {
+            ear.tick(0.04);
+            let since = (i % 10).min(8) as u8;
+            ear.hear([250 - 12 * since, 120, 80], 0.04);
+        }
+        // Un coup manque (la basse reste basse), le suivant revient à son heure.
+        let before = ear.sound().unwrap().beats;
+        for i in 0..20usize {
+            ear.tick(0.04);
+            let x = if i < 10 {
+                154
+            } else {
+                250 - 12 * ((i % 10).min(8) as u8)
+            };
+            ear.hear([x, 120, 80], 0.04);
+        }
+        assert_eq!(
+            ear.sound().unwrap().beats,
+            before + 2,
+            "un temps compté à vide, puis le coup entendu"
+        );
+        assert!((ear.sound().unwrap().bpm - 150.0).abs() < 10.0);
     }
 
     fn image(w: u32, h: u32, color: impl Fn(u32, u32) -> [u8; 3]) -> Vec<u8> {
@@ -3019,15 +3381,52 @@ mod tests {
                 let cam = Vec3::new(4.5, 12.0, 0.0);
                 for i in 0..90 {
                     rig.update(&w, cam, 1.0 / 60.0, 3.0 + i as f64 / 30.0, &seen, &day, true);
-                    let rays: Vec<&BoltSeg> =
+                    // (v443) Un rayon : son trait parti de la fenêtre et, s'il va plus loin que
+                    // `LASER_FADE_FROM`, un deuxième dans son prolongement, qui s'efface.
+                    let at_window = |b: &BoltSeg| (Vec3::from_slice(&b.a[..3]) - f.center()).abs().max_element() < 0.5;
+                    let traits: Vec<&BoltSeg> =
                         rig.show.beams.iter().filter(|b| b.a[3] == minelib_render::BOLT_BEAM).collect();
+                    let rays: Vec<&BoltSeg> = traits.iter().copied().filter(|b| at_window(b)).collect();
+                    let tails: Vec<&BoltSeg> = traits.iter().copied().filter(|b| !at_window(b)).collect();
                     most = most.max(rays.len());
                     let mut spots = 0;
+                    let mut tails_seen = 0;
                     for r in &rays {
-                        let (a, b) = (Vec3::from_slice(&r.a[..3]), Vec3::from_slice(&r.b[..3]));
+                        let (a, mut b) = (Vec3::from_slice(&r.a[..3]), Vec3::from_slice(&r.b[..3]));
                         // De sa fenêtre, dans son bloc ; vers son devant ; fin.
                         assert!((a - f.center()).abs().max_element() < 0.5);
                         let d = (b - a).normalize();
+                        // (v443) Sa suite, de la même force au raccord, dans le même sens, puis
+                        // de plus en plus faible : plus rien au bout de sa portée.
+                        if let Some(t) = tails
+                            .iter()
+                            .find(|t| Vec3::from_slice(&t.a[..3]).distance(b) < 1e-3)
+                        {
+                            tails_seen += 1;
+                            assert!(
+                                (a.distance(b) - LASER_FADE_FROM).abs() < 1e-2,
+                                "{}",
+                                a.distance(b)
+                            );
+                            let end = Vec3::from_slice(&t.b[..3]);
+                            assert!((end - b).normalize().dot(d) > 0.9999);
+                            assert!(
+                                t.force_a == r.force_a
+                                    && t.force_b < t.force_a
+                                    && t.width_a == r.width_a
+                            );
+                            let whole = a.distance(end);
+                            assert_eq!(
+                                t.force_b == 0.0,
+                                whole > LASER_REACH - 0.01,
+                                "{whole} : {}",
+                                t.force_b
+                            );
+                            assert!(t.color == r.color);
+                            b = end;
+                        } else {
+                            assert!(a.distance(b) <= LASER_FADE_FROM + 1e-2, "{}", a.distance(b));
+                        }
                         assert!(d.dot(front) > 0.5, "programme {preset}, sens {yaw} : {d}");
                         // (v412) Léger, de la même force jusqu'au point touché. (v418) Un trait
                         // fin d'un vingtième de bloc au plus (0,03 de demi-largeur), pas un tube.
@@ -3035,8 +3434,14 @@ mod tests {
                         // (v423) À 20 % par défaut.
                         let k = LASER_INTENSITY_DEFAULT;
                         assert!(r.force_a >= 0.6 * LASER_LIGHT * k - 1e-6 && r.force_a <= LASER_LIGHT * k + 1e-6);
-                        // Jamais sous le sol (plein, à y = 11), ni plus long que sa portée.
-                        assert!(b.y > 10.95 && a.distance(b) <= LASER_REACH + 0.01, "{b}");
+                        // Jamais sous le sol (plein, à y = 11, sur 96 blocs de chaque côté : (v443)
+                        // un rayon va maintenant plus loin que le monde de l'essai), ni plus long
+                        // que sa portée.
+                        let on_floor = b.x.abs().max(b.z.abs()) < 96.0;
+                        assert!(
+                            (b.y > 10.95 || !on_floor) && a.distance(b) <= LASER_REACH + 0.01,
+                            "{b}"
+                        );
                         // Rouge ou cyan (linéaire).
                         let red = r.color[0] > 0.9 && r.color[1] < 0.02;
                         let cyan = r.color[0] < 0.02 && r.color[1] > 0.9;
@@ -3051,6 +3456,9 @@ mod tests {
                             });
                             let dot = dot.unwrap_or_else(|| panic!("pas de tache en {b}"));
                             assert!(dot.kind == DynKind::Spot && !dot.shadows && dot.beam == 0.0);
+                            // (v443) Sur le sol plat et nu de l'essai, rien ne peut lui faire
+                            // d'ombre : pas de carte.
+                            assert!(dot.no_map, "tache en {b}");
                             assert!(Vec3::from(dot.dir).dot(d) > 0.999 && dot.color == r.color);
                             let back = Vec3::from(dot.pos).distance(b);
                             let radius = back * (dot.outer_deg * 0.5).to_radians().tan();
@@ -3060,6 +3468,7 @@ mod tests {
                         }
                     }
                     assert_eq!(rig.show.lights.len(), spots, "rien d'autre que ses taches");
+                    assert_eq!(tails_seen, tails.len(), "une suite sans rayon");
                     all_spots += spots;
                     assert!(!rig.show.beams.iter().any(|b| b.a[3] == minelib_render::BOLT_BALL));
                 }
@@ -3070,11 +3479,265 @@ mod tests {
         // De loin (150 blocs) : ses rayons sont toujours là.
         let f = found(MachineKind::Laser, 1, 3, 0);
         let mut rig = Rig { found: vec![f], ..Default::default() };
+        let from_window = |rig: &Rig| -> Vec<BoltSeg> {
+            rig.show
+                .beams
+                .iter()
+                .filter(|b| b.a[3] == minelib_render::BOLT_BEAM)
+                .filter(|b| {
+                    (Vec3::from_slice(&b.a[..3]) - f.center())
+                        .abs()
+                        .max_element()
+                        < 0.5
+                })
+                .copied()
+                .collect()
+        };
         rig.update(&w, Vec3::new(150.0, 12.0, 4.0), 1.0 / 60.0, 3.0, &seen, &day, true);
-        assert_eq!(rig.show.beams.iter().filter(|b| b.a[3] == minelib_render::BOLT_BEAM).count(), 9);
+        let far = from_window(&rig);
+        assert_eq!(far.len(), 9);
         assert!(rig.show.model.is_empty());
         // (v387) Ses taches, si loin : non (`LIGHT_FAR`).
         assert!(rig.show.lights.is_empty());
+        // (v443) « Si on s'éloigne assez ils disparaissent » : entiers jusqu'à `LASER_DIM_FROM`,
+        // puis de plus en plus faibles, plus rien à `SEEN_FAR` (ni d'un coup, ni avant).
+        rig.update(
+            &w,
+            Vec3::new(100.0, 12.0, 4.0),
+            1.0 / 60.0,
+            3.0,
+            &seen,
+            &day,
+            true,
+        );
+        let full = from_window(&rig);
+        assert_eq!(full.len(), 9);
+        rig.update(
+            &w,
+            Vec3::new(185.0, 12.0, 4.0),
+            1.0 / 60.0,
+            3.0,
+            &seen,
+            &day,
+            true,
+        );
+        let faint = from_window(&rig);
+        assert_eq!(faint.len(), 9);
+        for ((a, b), c) in full.iter().zip(&far).zip(&faint) {
+            assert!(
+                b.force_a < 0.95 * a.force_a && b.force_a > 0.4 * a.force_a,
+                "{} {}",
+                a.force_a,
+                b.force_a
+            );
+            assert!(
+                c.force_a < 0.1 * a.force_a && c.force_a > 0.0,
+                "{} {}",
+                a.force_a,
+                c.force_a
+            );
+        }
+        rig.update(
+            &w,
+            Vec3::new(200.0, 12.0, 4.0),
+            1.0 / 60.0,
+            3.0,
+            &seen,
+            &day,
+            true,
+        );
+        assert!(rig.show.beams.is_empty());
+        // (v443) Réglage vidéo « Rayons de lumière » coupé : plus aucun trait ; ses taches (la
+        // lumière sur ce qu'il touche) restent.
+        let near = Vec3::new(4.5, 12.0, 0.0);
+        let mut rig = Rig {
+            found: vec![found(MachineKind::Laser, 1, 0, 0)],
+            ..Default::default()
+        };
+        let mut spots = (0, 0);
+        for i in 0..90 {
+            rig.no_beams = false;
+            rig.update(
+                &w,
+                near,
+                1.0 / 60.0,
+                3.0 + i as f64 / 30.0,
+                &seen,
+                &day,
+                true,
+            );
+            assert!(rig
+                .show
+                .beams
+                .iter()
+                .any(|b| b.a[3] == minelib_render::BOLT_BEAM));
+            spots.0 += rig.show.lights.len();
+            rig.no_beams = true;
+            rig.update(&w, near, 0.0, 3.0 + i as f64 / 30.0, &seen, &day, true);
+            assert!(!rig
+                .show
+                .beams
+                .iter()
+                .any(|b| b.a[3] == minelib_render::BOLT_BEAM));
+            spots.1 += rig.show.lights.len();
+        }
+        assert!(spots.0 > 0 && spots.0 == spots.1, "{spots:?}");
+    }
+
+    /// (v443) Une tache de laser se passe de carte d'ombre seulement quand rien ne peut lui
+    /// faire d'ombre : posée sur une face pleine, de l'air devant elle. Près d'un mur qui
+    /// entre dans son cône, c'est encore vrai (il est plein : rien derrière lui n'est à
+    /// portée) ; près d'une vitre, d'une poutre de scène ou de tout bloc pas plein, non.
+    #[test]
+    fn a_laser_dot_needs_no_shadow_map_when_nothing_can_shade_it() {
+        let reg = registry::registry();
+        let down = Vec3::new(0.3, -1.0, 0.1).normalize();
+        let dot = |w: &World, hit: Vec3| laser_dot(w, 1, hit, down, 8.0, [1.0; 3], 1.0);
+        let w = world();
+        let hit = Vec3::new(4.3, 11.0, 4.6);
+        let d = dot(&w, hit);
+        assert!(d.no_map && !d.shadows && d.range <= DOT_BACK + 0.5 + 1e-6);
+        // Au pied d'un bloc plein posé sur le sol (un angle rentrant) : toujours sans carte.
+        let mut walled = world();
+        walled.set(4, 11, 5, BlockId::STONE);
+        assert!(dot(&walled, Vec3::new(4.3, 11.0, 4.95)).no_map);
+        // Sur le dessus de ce bloc : sans carte au milieu, avec sa carte près de l'arête par
+        // où ses rayons vont (ils couperaient le coin du bloc).
+        let top = |x: f32, z: f32| dot(&walled, Vec3::new(x, 12.0, z));
+        assert!(top(4.4, 5.4).no_map);
+        assert!(!top(4.9, 5.4).no_map);
+        assert!(!top(4.4, 5.95).no_map);
+        // Un trou dans le sol devant elle : avec sa carte.
+        let mut hole = world();
+        hole.set(5, 10, 4, BlockId::AIR);
+        assert!(!dot(&hole, Vec3::new(4.9, 11.0, 4.6)).no_map);
+        assert!(dot(&hole, Vec3::new(3.3, 11.0, 4.6)).no_map);
+        // Deux blocs pleins en diagonale, le creux entre eux : un rayon entré par le dessus
+        // de l'un, près du coin, ressort dans le creux et toucherait le flanc de l'autre, qui
+        // est dans l'ombre du premier. Avec sa carte.
+        let mut corner = world();
+        corner.set(4, 11, 4, BlockId::STONE);
+        corner.set(5, 11, 5, BlockId::STONE);
+        let across = Vec3::new(0.3, -1.0, 0.3).normalize();
+        let d = laser_dot(&corner, 1, Vec3::new(4.95, 12.0, 4.95), across, 8.0, [1.0; 3], 1.0);
+        assert!(!d.no_map);
+        // Un rayon très court (laser tout contre une surface) : son cône est large, la règle
+        // tient pareil.
+        let short = |w: &World, hit: Vec3| laser_dot(w, 1, hit, down, 0.2, [1.0; 3], 1.0);
+        assert!(short(&w, hit).no_map);
+        assert!(!short(&hole, Vec3::new(4.9, 11.0, 4.6)).no_map);
+        // Une vitre, une poutre de scène ou une torche dans son cône : avec sa carte.
+        for key in ["glass", "truss"] {
+            let mut near = world();
+            near.set(4, 11, 4, reg.by_key(key).unwrap());
+            assert!(!dot(&near, hit).no_map, "{key}");
+        }
+        let mut torch = world();
+        torch.set(4, 11, 4, BlockId::TORCH);
+        assert!(!dot(&torch, hit).no_map);
+        // Le sommet du cône dans un bloc que la lumière traverse (le rayon est passé par une
+        // vitre) : avec sa carte.
+        let mut through = world();
+        let apex = hit - down * DOT_BACK;
+        through.set(
+            apex.x.floor() as i32,
+            apex.y.floor() as i32,
+            apex.z.floor() as i32,
+            reg.by_key("glass").unwrap(),
+        );
+        assert!(!dot(&through, hit).no_map);
+    }
+
+    /// (v443) Les longs rayons des lasers (`long_ray_len`, chunk par chunk) s'arrêtent au même
+    /// endroit que cherchés bloc par bloc (`ray_len`) : sol, murs, colonnes, blocs seuls, à
+    /// travers les bords de chunks et le monde pas chargé ; les blocs que la lumière traverse
+    /// (verre, poutre) ne les arrêtent pas.
+    #[test]
+    fn long_laser_rays_stop_where_block_by_block_rays_do() {
+        let mut w = World::new(1);
+        for cx in -3..=3 {
+            for cz in -3..=3 {
+                w.insert_empty(ChunkPos { x: cx, z: cz });
+            }
+        }
+        // Un sol, un mur au loin, une colonne, des blocs seuls en l'air, du verre.
+        for x in -48..64 {
+            for z in -48..64 {
+                w.set(x, 10, z, BlockId::STONE);
+            }
+        }
+        for y in 11..40 {
+            for z in -20..20 {
+                w.set(40, y, z, BlockId::STONE);
+            }
+            w.set(-17, y, 3, BlockId::STONE);
+        }
+        let mut rng = 0x1234_5678u32;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            rng as f32 / u32::MAX as f32
+        };
+        for _ in 0..40 {
+            let p = [
+                (next() * 90.0 - 45.0) as i32,
+                12 + (next() * 40.0) as i32,
+                (next() * 90.0 - 45.0) as i32,
+            ];
+            w.set(p[0], p[1], p[2], BlockId::STONE);
+        }
+        let reg = registry::registry();
+        let through = [reg.by_key("glass").unwrap(), reg.by_key("truss").unwrap()];
+        assert!(through.iter().all(|id| !stops_light(*id)));
+        for i in 0..40 {
+            let p = [
+                (next() * 90.0 - 45.0) as i32,
+                12 + (next() * 40.0) as i32,
+                (next() * 90.0 - 45.0) as i32,
+            ];
+            if w.get(p[0], p[1], p[2]) == BlockId::AIR {
+                w.set(p[0], p[1], p[2], through[i % 2]);
+            }
+        }
+        let mut hits = 0;
+        for i in 0..4000 {
+            let from = Vec3::new(
+                next() * 40.0 - 20.0,
+                11.2 + next() * 20.0,
+                next() * 40.0 - 20.0,
+            );
+            if stops_light(w.get(
+                from.x.floor() as i32,
+                from.y.floor() as i32,
+                from.z.floor() as i32,
+            )) {
+                continue;
+            }
+            // Dans tous les sens, dont droit le long des axes et à la verticale.
+            let dir = match i % 16 {
+                0 => Vec3::X,
+                1 => Vec3::NEG_Z,
+                2 => Vec3::Y,
+                3 => Vec3::NEG_Y,
+                _ => Vec3::new(next() * 2.0 - 1.0, next() * 1.2 - 0.6, next() * 2.0 - 1.0)
+                    .normalize(),
+            };
+            for reach in [30.0, LASER_REACH] {
+                let (a, b) = (
+                    ray_len(&w, from, dir, reach),
+                    long_ray_len(&w, from, dir, reach),
+                );
+                assert!(
+                    (a - b).abs() < 2e-2,
+                    "de {from} vers {dir}, portée {reach} : {a} et {b}"
+                );
+                if a < reach {
+                    hits += 1;
+                }
+            }
+        }
+        assert!(hits > 2000, "{hits}");
     }
 
     /// « Se synchronisent avec le son des télés » : une machine qui entend de la musique fait

@@ -35,6 +35,10 @@
 /// Rien quand la vidéo est en pause, finie ou absente (un seul « 0,0,0 » pour le dire). La
 /// piste suivie est refaite quand la vidéo change (une autre vidéo dans le même lecteur). Pas
 /// sur la page du lecteur (la vidéo y est dans un cadre).
+/// (v443) Les niveaux vont de −80 à −10 dB (de −100 à −30 avant, le réglage de départ d'un
+/// analyseur : une basse forte y plafonnait à 255, ses coups n'en sortaient plus et l'oreille
+/// des machines n'entendait plus de temps fort, voir `machines::Ear`). Même nombre d'unités par
+/// décibel qu'avant : l'oreille, qui compte depuis le plus fort entendu, n'a pas à changer.
 /// (v398) L'état dit aussi où est la vidéo dans la page (`vr` : gauche, haut, droite, bas, de 0
 /// à 1, sa part visible ; `null` sans vidéo) : les machines de soirée ne prennent leurs couleurs
 /// que dans son image, pas dans les miniatures ni le bandeau autour.
@@ -129,7 +133,7 @@ if(!v||v.paused||v.ended||v.readyState<3||!v.captureStream){tait();return;}
 try{if(v!==AV){AV=v;ST=v.captureStream();AT=null;}
 const tr=ST.getAudioTracks().find(t=>t.readyState==='live');if(!tr){tait();return;}
 if(tr!==AT){if(!AC)AC=new (window.AudioContext||window.webkitAudioContext)();
-AN=AC.createAnalyser();AN.fftSize=1024;AN.smoothingTimeConstant=0.35;
+AN=AC.createAnalyser();AN.fftSize=1024;AN.smoothingTimeConstant=0.35;AN.minDecibels=-80;AN.maxDecibels=-10;
 AC.createMediaStreamSource(new MediaStream([tr])).connect(AN);AB=new Uint8Array(AN.frequencyBinCount);AT=tr;}
 if(AC.state==='suspended')AC.resume();
 AN.getByteFrequencyData(AB);const hz=AC.sampleRate/AN.fftSize;

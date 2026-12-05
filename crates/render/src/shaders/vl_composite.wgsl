@@ -31,6 +31,8 @@ struct VlFrame {
     jitter: vec4<f32>,
     // (v251) x = lumières posées à rayons dans `lights` (au plus 16 ; 8 avant la v406), y =
     // demi-longueur la plus grande du lissage le long des droites épipolaires (pixels des rayons).
+    // (v443) w = part du pré-lissage (`fs_prebox`) déjà faite sur l'image lue par la reprise
+    // (0 : aucune, l'image de la marche telle quelle).
     epi: vec4<f32>,
     // (v251) Deux vec4 par lumière : position depuis la caméra et portée ; force (x), et (v406)
     // pour un projecteur son axe plié (yz, `vl_oct_decode`) et le cosinus du demi-angle de son
@@ -488,6 +490,30 @@ struct VlLine {
     f_var: vec3<f32>,
 };
 
+/// (v443) La couche proche d'un objet fin (une poutre de scène, un grillage, une branche devant
+/// le ciel), lissée chez des voisins dont presque aucun n'a cette surface (`wn` petit devant
+/// `wf`, les poids de la couche proche et de la lointaine) : il n'en restait que deux ou trois,
+/// et le grain de la marche y passait tel quel. « Quand je bouge ma souris ou que je me déplace
+/// il y a du bruit sur la scène derrière » (Viendax, 5 décembre) : des points sombres ou clairs
+/// sur la poutre, dès que l'image d'avant ne se reprend plus (un objet fin change de pixel des
+/// rayons à chaque image qui bouge).
+///
+/// La lumière jusqu'à la surface proche est une part de la lumière jusqu'à la lointaine, le
+/// long du même regard. Cette part se lit chez les rares voisins qui ont la surface (`n` sur
+/// `far_n` : leur couche proche sur leur couche lointaine, les mêmes pas de la même marche, dont
+/// le grain s'annule en grande partie) ; la couche lointaine, elle, est lissée chez tous
+/// (`f`). Une lumière devant la poutre : la part vaut 1, la poutre reçoit exactement les rayons
+/// du fond ; derrière : 0. Là où la couche proche a autant de voisins que la lointaine (un mur,
+/// un sol, le bord d'un gros objet), rien ne change.
+fn vl_thin(n: vec3<f32>, far_n: vec3<f32>, f: vec3<f32>, wn: f32, wf: f32) -> vec3<f32> {
+    let thin = 1.0 - smoothstep(0.3, 0.6, wn / max(wf, 1e-6));
+    if thin <= 0.0 {
+        return n;
+    }
+    let share = clamp(n / max(far_n, vec3<f32>(1e-6)), vec3<f32>(0.0), vec3<f32>(1.0));
+    return mix(n, f * share, thin);
+}
+
 /// (v251) Lissage le long de la droite épipolaire `ep` (direction, demi-longueur) du pixel `c`
 /// de l'image des rayons qu'on vient de marcher : pas d'un pixel, gaussien, chaque couche
 /// pondérée par l'accord de sa profondeur avec celle du pixel (pas de mélange d'un objet proche
@@ -502,6 +528,8 @@ fn vl_line(c: vec2<i32>, s: VlTap, ep: vec3<f32>, margin_now: bool) -> VlLine {
     var sf = vec3<f32>(0.0);
     var qn = vec3<f32>(0.0);
     var qf = vec3<f32>(0.0);
+    // (v443) La couche lointaine des voisins de la couche proche (`vl_thin`).
+    var sfn = vec3<f32>(0.0);
     for (var j = -8; j <= 8; j++) {
         if abs(j) > taps {
             continue;
@@ -521,12 +549,13 @@ fn vl_line(c: vec2<i32>, s: VlTap, ep: vec3<f32>, margin_now: bool) -> VlLine {
         sf += q.f * af;
         qn += q.n * q.n * an;
         qf += q.f * q.f * af;
+        sfn += q.f * an;
     }
-    let mn = sn / max(wn, 1e-6);
     let mf = sf / max(wf, 1e-6);
+    let mn = vl_thin(sn / max(wn, 1e-6), sfn / max(wn, 1e-6), mf, wn, wf);
     return VlLine(
         mn,
-        max(qn / max(wn, 1e-6) - mn * mn, vec3<f32>(0.0)),
+        max(qn / max(wn, 1e-6) - (sn / max(wn, 1e-6)) * (sn / max(wn, 1e-6)), vec3<f32>(0.0)),
         mf,
         max(qf / max(wf, 1e-6) - mf * mf, vec3<f32>(0.0)),
     );
@@ -586,6 +615,8 @@ fn fs_temporal(@builtin(position) frag: vec4<f32>) -> TemporalOut {
     // (v371) Les neuf voisins à parts égales (voir `fresh_n`, plus bas).
     var box_n = vec4<f32>(0.0);
     var box_f = vec4<f32>(0.0);
+    // (v443) La couche lointaine des voisins de la couche proche (`vl_thin`).
+    var near_far = vec3<f32>(0.0);
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
             let qi = clamp(c + vec2<i32>(x, y), vec2<i32>(0), hd - 1);
@@ -600,6 +631,7 @@ fn fs_temporal(@builtin(position) frag: vec4<f32>) -> TemporalOut {
             let af = exp(-abs(q.df - s.df) / max(max(q.df, s.df), 1e-6) * 24.0);
             near += vec4<f32>(q.n * b * an, b * an);
             far += vec4<f32>(q.f * b * af, b * af);
+            near_far += q.f * b * an;
             box_n += vec4<f32>(q.n * an, an);
             box_f += vec4<f32>(q.f * af, af);
             near_d += vec4<f32>(qd.n * b * an, b * an);
@@ -614,8 +646,8 @@ fn fs_temporal(@builtin(position) frag: vec4<f32>) -> TemporalOut {
             }
         }
     }
-    let sn = near.rgb / max(near.w, 1e-6);
     let sf = far.rgb / max(far.w, 1e-6);
+    let sn = vl_thin(near.rgb / max(near.w, 1e-6), near_far / max(near.w, 1e-6), sf, near.w, far.w);
     let sn_d = near_d.rgb / max(near_d.w, 1e-6);
     let sf_d = far_d.rgb / max(far_d.w, 1e-6);
     // Image précédente, ramenée à cette caméra.
@@ -695,8 +727,19 @@ fn fs_temporal(@builtin(position) frag: vec4<f32>) -> TemporalOut {
     // `light_share` : il les faisait traîner) : ils doivent être propres en sortant d'ici.
     let bn = box_n.rgb / max(box_n.w, 1e-6);
     let bf = box_f.rgb / max(box_f.w, 1e-6);
-    let fresh_n = mix(cur_n, 0.5 * (cur_n + bn), moving);
-    let fresh_f = mix(cur_f, 0.5 * (cur_f + bf), moving);
+    // (v443) « Quand je bouge ma souris ou que je me déplace il y a du bruit […] ; la lumière
+    // doit être lisse jusqu'à au moins la vitesse maximale de course + saut » : la part nouvelle
+    // mêlait pour moitié la moyenne le long de la droite (sept voisins utiles) et pour moitié
+    // celle des neuf voisins, l'une ou l'autre trop courte pour le grain de la marche (un rayon
+    // qui traverse un feuillage ou une poutre touche ses faisceaux fins ou les manque : tout ou
+    // rien, à 16 pas). Sa trame restait à l'écran dès que l'image d'avant ne comptait plus.
+    // Maintenant les deux se suivent : l'image de la marche est d'abord moyennée sur neuf
+    // voisins (`fs_prebox`, d'autant plus que la caméra va vite : `vf.epi.w`), puis lissée ici le
+    // long de la droite, soit une soixantaine de voisins au lieu de sept ou neuf. La caméra
+    // immobile et l'image d'avant bonne : rien ne change (pas de pré-lissage, `vf.epi.w` nul).
+    let pre = vf.epi.w > 0.0;
+    let fresh_n = select(mix(cur_n, 0.5 * (cur_n + bn), moving), cur_n, pre);
+    let fresh_f = select(mix(cur_f, 0.5 * (cur_f + bf), moving), cur_f, pre);
     // Historique bon : la nouvelle valeur (son échantillon bouge à chaque image) ; sinon
     // lissée.
     let out_n = mix(smooth_n, mix(fresh_n, cn, 1.0 - a), kn);
@@ -704,6 +747,49 @@ fn fs_temporal(@builtin(position) frag: vec4<f32>) -> TemporalOut {
     o.hist = vl_pack(out_n, s.dn, out_f, s.df);
     o.combined = vl_pack(out_n + sn_d, s.dn, out_f + sf_d, s.df);
     return o;
+}
+
+/// (v443) Pré-lissage de l'image de la marche (lumières posées), avant la reprise, quand celle-ci
+/// ne peut pas compter sur l'image d'avant (la caméra se déplace, une lumière à rayons vient de
+/// changer, premier coup d'œil) : chaque couche moyennée à parts égales sur ses neuf voisins,
+/// pondérés par l'accord des profondeurs comme partout ici (pas de mélange d'un objet proche et
+/// du fond), pour la part `vf.epi.w` (toute dans la marge hors de l'écran, comme avant). Le
+/// tramage des pas met neuf décalages bien répartis dans tout carré de 3 × 3 : leur moyenne vaut
+/// neuf marches. La reprise lisse ensuite cette image le long des droites des lumières
+/// (`fs_temporal`). Les profondeurs sont gardées telles quelles.
+@fragment
+fn fs_prebox(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<u32> {
+    let hd = vec2<i32>(textureDimensions(vl_tex));
+    let c = vec2<i32>(floor(frag.xy));
+    let raw = textureLoad(vl_tex, c, 0);
+    let margin_now = vf.margin.w > 0.5;
+    let on = vl_on_screen(c);
+    // Marge pas marchée à cette image : rien à lisser (la reprise garde son image d'avant).
+    if !margin_now && !on {
+        return raw;
+    }
+    let s = vl_unpack(raw);
+    var box_n = vec4<f32>(0.0);
+    var box_f = vec4<f32>(0.0);
+    var near_far = vec3<f32>(0.0);
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let qi = clamp(c + vec2<i32>(x, y), vec2<i32>(0), hd - 1);
+            if !margin_now && !vl_on_screen(qi) {
+                continue;
+            }
+            let q = vl_tap(qi);
+            let an = exp(-abs(q.dn - s.dn) / max(max(q.dn, s.dn), 1e-6) * 24.0);
+            let af = exp(-abs(q.df - s.df) / max(max(q.df, s.df), 1e-6) * 24.0);
+            box_n += vec4<f32>(q.n * an, an);
+            box_f += vec4<f32>(q.f * af, af);
+            near_far += q.f * an;
+        }
+    }
+    let bf = box_f.rgb / max(box_f.w, 1e-6);
+    let bn = vl_thin(box_n.rgb / max(box_n.w, 1e-6), near_far / max(box_n.w, 1e-6), bf, box_n.w, box_f.w);
+    let part = select(clamp(vf.epi.w, 0.0, 1.0), 1.0, !on);
+    return vl_pack(mix(s.n, bn, part), s.dn, mix(s.f, bf, part), s.df);
 }
 
 @fragment

@@ -3971,6 +3971,12 @@ impl Session {
             // 192 blocs selon la qualité). La marche ne coûte que là où passent les lumières.
             let mut st = self.lights.settings.render;
             st.vl_max_dist = st.vl_max_dist.max((self.view_distance + 1) as f32 * 16.0);
+            // (v443) Réglage vidéo « Rayons de lumière » coupé : plus de rayons dans l'air, pour
+            // toutes les lumières (ni leur marche, ni leur reprise, ni leur recomposition) ; ce
+            // qu'elles éclairent, leurs ombres et leurs boules ne changent pas.
+            if !self.lights.rays_on {
+                st.volumetric = false;
+            }
             renderer.set_dyn_lights(&list, &st);
             self.shadow_lights.clear();
             self.shadow_lights.extend(
@@ -14888,7 +14894,10 @@ impl Session {
         let daylight = self.daylight_shown;
         let ambient = |p: Vec3| sky_light(world, p, daylight);
         // (v401) Les rayons des lyres : s'ils sont dessinés (le réglage général des lumières).
-        self.machines.rays = self.lights.settings.render.volumetric;
+        self.machines.rays = self.lights.settings.render.volumetric && self.lights.rays_on;
+        // (v443) Réglage vidéo « Rayons de lumière » coupé : pas de traits non plus (lasers,
+        // lyres sans rayons).
+        self.machines.no_beams = !self.lights.rays_on;
         self.machines.update(world, cam, dt, clock, &heard, &ambient, lights);
     }
 

@@ -6203,7 +6203,7 @@ impl Game {
         // ligne. Dans une fenêtre trop étroite pour deux réglages de 300, ils rétrécissent
         // (leur texte aussi) ; une seule colonne seulement sous 150 chacun.
         let several = gpu_report::several_cards();
-        let n = 7 + usize::from(several) + usize::from(low_latency.is_some());
+        let n = 9 + usize::from(several) + usize::from(low_latency.is_some());
         let notes = 1 + usize::from(self.options.point_torches) + usize::from(self.optimus.is_some());
         let top = c.h * 0.21;
         let bottom = c.h * 0.78 - 14.0 * s - notes as f32 * ds * 10.0 - 4.0 * s;
@@ -6324,6 +6324,19 @@ impl Game {
                 self.options.point_torches = !self.options.point_torches;
             }
         }
+        // (v443) « Mets une option dans les paramètres graphiques pour activer / désactiver les
+        // rayons de la lumière pour tout le jeu ; ça ne doit pas toucher à l'éclairage au sol
+        // (ni les ombres et tout autre effet), juste les rayons » (Viendax, 5 décembre).
+        if let Some((x, y)) = next() {
+            let rays_label = if self.options.light_rays {
+                "Rayons de lumière : activé"
+            } else {
+                "Rayons de lumière : désactivé"
+            };
+            if c.button(rays_label, x, y, bw, true) {
+                self.options.light_rays = !self.options.light_rays;
+            }
+        }
         if let Some((x, y)) = next() {
             let fs_label = if self.options.fullscreen {
                 "Plein écran : oui (F11)"
@@ -6332,6 +6345,18 @@ impl Game {
             };
             if c.button(fs_label, x, y, bw, true) {
                 self.options.fullscreen = !self.options.fullscreen;
+            }
+        }
+        // (v443) Image sans déchirure (oui par défaut) : chaque image montrée entière, sans
+        // plafonner les images par seconde ; coupé : montrée tout de suite (`Immediate`).
+        if let Some((x, y)) = next() {
+            let tear_label = if self.options.tear_free {
+                "Image sans déchirure : activé"
+            } else {
+                "Image sans déchirure : désactivé"
+            };
+            if c.button(tear_label, x, y, bw, true) {
+                self.options.tear_free = !self.options.tear_free;
             }
         }
         // (v228) Carte graphique : la plus puissante ou la partie intégrée au processeur (moins
@@ -6423,6 +6448,7 @@ impl Game {
         if raytracing != renderer.raytracing() {
             renderer.set_raytracing(raytracing);
         }
+        renderer.set_tear_free(self.options.tear_free);
         if (scale - renderer.render_scale()).abs() > 1e-3 {
             renderer.set_render_scale(scale);
         }
@@ -6509,6 +6535,8 @@ impl GameLoop for Game {
             .unwrap_or_else(|| ResourcePack::builtin().expect("pack intégré"));
         // (v228) La carte choisie dans les paramètres graphiques.
         minelib_render::prefer_integrated(self.options.igpu);
+        // (v443) Image sans déchirure, ou montrée tout de suite (paramètres graphiques).
+        minelib_render::prefer_tear_free(self.options.tear_free);
         self.igpu_at_start = self.options.igpu;
         log::info!("démarrage : fenêtre créée à {:.2} s", boot_s());
         // (v420) DXC, prêt sur le disque depuis le début du jeu (`dxc::start`) : essayé d'abord
@@ -6914,6 +6942,8 @@ impl GameLoop for Game {
         // (v201) Réglage vidéo des torches en lumières ponctuelles.
         if let Some(s) = &mut self.session {
             s.lights.point_torches = self.options.point_torches;
+            // (v443) Réglage vidéo des rayons de lumière.
+            s.lights.rays_on = self.options.light_rays;
         }
         if let Some(s) = &mut self.session {
             let mute =
