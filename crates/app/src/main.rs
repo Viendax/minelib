@@ -4227,6 +4227,10 @@ impl Game {
         // une liaison directe ami par ami.
         if let Some(n) = self.session.as_mut().and_then(|s| s.net.as_mut()) {
             n.set_direct_guests(self.accounts.direct_guests());
+            // (v452) La vraie limite des serveurs relais d'iroh : ce que ce PC envoie par eux,
+            // et à qui (rien si la partie n'est pas servie par ce PC).
+            let (stamp, load) = self.accounts.iroh_load();
+            n.set_iroh_load(stamp, load);
         }
         // (v320) Au menu, sans partie : le lien avec le relais peut changer de connexion
         // (par des passeurs). Changé, ce qu'on avait dit à l'ancienne est redit.

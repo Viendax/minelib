@@ -470,7 +470,8 @@ fn is_public_v4(ip: std::net::Ipv4Addr) -> bool {
 static TUNNELS: std::sync::Mutex<Vec<([u8; 32], iroh::endpoint::Connection)>> =
     std::sync::Mutex::new(Vec::new());
 
-fn remember_tunnel(remote: [u8; 32], conn: &iroh::endpoint::Connection) {
+fn remember_tunnel(local: [u8; 32], remote: [u8; 32], conn: &iroh::endpoint::Connection) {
+    watch_sent(local, remote, conn);
     let mut t = TUNNELS.lock().unwrap();
     t.retain(|(_, c)| c.close_reason().is_none());
     t.push((remote, conn.clone()));
@@ -528,6 +529,55 @@ pub fn link_open(addr: &str) -> bool {
         .unwrap()
         .iter()
         .any(|(x, c, _)| *x == a && c.close_reason().is_none())
+}
+
+/// (v452) Ce que les serveurs relais de l'équipe d'iroh laissent passer à ce programme, pour
+/// tous ses liens ensemble (octets par seconde, enveloppes comprises) : la limite mesurée, et
+/// ce qu'il peut y envoyer sans y arriver (la limite moins une marge).
+pub const IROH_LIMIT: f64 = debit::LIMIT;
+pub const IROH_USABLE: f64 = debit::USABLE;
+
+/// (v452) Les connexions iroh de ce programme (tunnels ouverts ou reçus, cartes), suivies
+/// pour savoir ce qu'elles envoient vraiment par les serveurs relais d'iroh.
+type SentWatch = debit::Sent<iroh::endpoint::WeakConnectionHandle, iroh::endpoint::PathId>;
+static SENT: std::sync::Mutex<SentWatch> = std::sync::Mutex::new(debit::Sent::new());
+
+pub use debit::Load as IrohLoad;
+pub use debit::{Plan as IrohPlan, PlanGuest as IrohGuest, SLOWEST as IROH_SLOWEST};
+
+/// (v452) Une connexion iroh de plus à suivre (`iroh_load`), du nœud d'ici `local` ; `node` :
+/// le nœud de l'autre bout, tel que le relais d'ici le connaît. (Une poignée faible : la
+/// suivre ne la garde pas ouverte.)
+pub(crate) fn watch_sent(local: [u8; 32], node: [u8; 32], conn: &iroh::endpoint::Connection) {
+    SENT.lock()
+        .unwrap()
+        .watch(local, node, conn.weak_handle(), |c| c.upgrade().is_some());
+}
+
+/// (v452) Ce que chaque nœud de ce programme envoie en ce moment par les serveurs relais de
+/// l'équipe d'iroh (octets par seconde) : son total, et la part de chaque nœud distant dont
+/// le lien passe par eux. Chaque nœud d'ici a sa propre connexion au serveur, donc sa propre
+/// limite (`IROH_LIMIT`). C'est le vrai compte : tous les paquets que chaque connexion a
+/// envoyés par ces serveurs d'après iroh lui-même (accusés de réception et entretien
+/// compris), plus les 34 octets que le serveur compte en plus par paquet. Relevé à la
+/// demande, deux fois par seconde au plus : à appeler régulièrement (une fois par seconde).
+pub fn iroh_load() -> Vec<IrohLoad> {
+    SENT.lock().unwrap().rates(std::time::Instant::now(), |weak| {
+        let conn = weak.upgrade()?;
+        if conn.close_reason().is_some() {
+            return None;
+        }
+        let paths = conn.paths();
+        let counted = paths
+            .iter()
+            .filter(|p| iroh_server(p.remote_addr()))
+            .map(|p| {
+                let sent = p.stats().udp_tx;
+                (p.id(), sent.bytes, sent.datagrams)
+            })
+            .collect();
+        Some((counted, on_iroh_servers(&conn)))
+    })
 }
 
 /// (v341) Le tunnel de ce jeu vers le nœud `remote` passe-t-il en ce moment par TURN (le
@@ -693,6 +743,7 @@ async fn accept_all(
     maps: Arc<OnceLock<Arc<cartes::Cartes>>>,
     friends: Option<Friends>,
 ) {
+    let here = *ep.id().as_bytes();
     while let Some(incoming) = ep.accept().await {
         let (local, maps, friends) = (local.clone(), maps.clone(), friends.clone());
         tokio::spawn(async move {
@@ -711,6 +762,9 @@ async fn accept_all(
                     return;
                 }
             }
+            // (v452) Suivie pour le vrai compte de ce qui part par les serveurs relais d'iroh,
+            // sous le nœud que le relais d'ici lui connaît (le même que plus bas).
+            watch_sent(here, told.unwrap_or(*conn.remote_id().as_bytes()), &conn);
             if conn.alpn() == cartes::ALPN {
                 match maps.get().cloned() {
                     Some(c) => c.accept(conn).await,
@@ -828,6 +882,15 @@ where
 /// (v347) La connexion passe-t-elle en ce moment par un serveur relais de l'équipe d'iroh
 /// (pas par l'un des nôtres, `relais_iroh.txt`) ?
 fn on_iroh_servers(conn: &iroh::endpoint::Connection) -> bool {
+    let paths = conn.paths();
+    match paths.iter().find(|p| p.is_selected()) {
+        Some(p) => iroh_server(p.remote_addr()),
+        None => !paths.is_empty() && paths.iter().all(|p| iroh_server(p.remote_addr())),
+    }
+}
+
+/// Cette adresse est-elle un serveur relais de l'équipe d'iroh (pas l'un des nôtres) ?
+fn iroh_server(a: &iroh::TransportAddr) -> bool {
     static OURS: std::sync::OnceLock<Vec<iroh::RelayUrl>> = std::sync::OnceLock::new();
     let ours = OURS.get_or_init(|| {
         own_relay_urls()
@@ -835,14 +898,9 @@ fn on_iroh_servers(conn: &iroh::endpoint::Connection) -> bool {
             .filter_map(|u| u.parse().ok())
             .collect()
     });
-    let theirs = |a: &iroh::TransportAddr| match a {
+    match a {
         iroh::TransportAddr::Relay(u) => !ours.contains(u),
         _ => false,
-    };
-    let paths = conn.paths();
-    match paths.iter().find(|p| p.is_selected()) {
-        Some(p) => theirs(p.remote_addr()),
-        None => !paths.is_empty() && paths.iter().all(|p| theirs(p.remote_addr())),
     }
 }
 
@@ -1071,7 +1129,7 @@ impl Node {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             anyhow::Ok((conn, listener))
         })?;
-        remember_tunnel(remote, &conn);
+        remember_tunnel(self.id(), remote, &conn);
         let local = listener.local_addr()?;
         remember_link(local, &conn, &self.passeurs);
         self.rt.spawn(async move {
@@ -1188,7 +1246,7 @@ impl Node {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             anyhow::Ok((conn, listener, route))
         })?;
-        remember_tunnel(remote, &conn);
+        remember_tunnel(self.id(), remote, &conn);
         log::info!("tunnel : lien vers le relais ouvert par des passeurs");
         let local = listener.local_addr()?;
         remember_link(local, &conn, &self.passeurs);
@@ -1243,7 +1301,7 @@ impl Node {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             anyhow::Ok((conn, listener))
         })?;
-        remember_tunnel(remote, &conn);
+        remember_tunnel(self.id(), remote, &conn);
         log::info!("tunnel : liaison directe ouverte avec un ami");
         let local = listener.local_addr()?;
         remember_link(local, &conn, &self.passeurs);
@@ -1297,7 +1355,7 @@ impl Node {
                         return;
                     }
                 };
-            remember_tunnel(remote, &conn);
+            remember_tunnel(*ep.id().as_bytes(), remote, &conn);
             remember_link(addr, &conn, &passeurs);
             // (Journal : ni adresse ni nœud, seulement par où passe le tunnel.)
             match route {
@@ -2336,6 +2394,488 @@ mod tests {
         );
     }
 
+    /// (v452) Sur le vrai réseau : ce que l'hôte d'une partie envoie vraiment par les serveurs
+    /// relais d'iroh, comparé à ce que le jeu en estimait. Un hôte anonyme pousse à chaque
+    /// invité des messages à sa cadence (`MINELIB_ESSAI_CADENCES`, une par invité, 9 au plus :
+    /// « 128,128,64 »), de `MINELIB_ESSAI_OCTETS` octets (62 sans la variable : une mise à
+    /// jour moyenne d'une partie à 10) ; chaque invité lui envoie ses entrées
+    /// (`MINELIB_ESSAI_ENTREES`, « 64x40 » sans la variable : 64 messages de 40 octets par
+    /// seconde). `MINELIB_ESSAI_SECONDES` : 12 sans la variable, 20 au plus (ces serveurs sont
+    /// partagés par tout le monde). Chaque seconde : le vrai compte (`iroh_load`) de l'hôte
+    /// et des invités ; à la fin : le retard des messages au début et à la fin (un retard qui
+    /// grandit : le serveur retient, la limite est passée), et ce que l'hôte a envoyé, par
+    /// genre de paquet.
+    #[test]
+    #[ignore = "réseau"]
+    fn on_the_real_network_what_a_host_really_sends_through_iroh_servers() {
+        use std::io::{Read, Write};
+        static T0: OnceLock<std::time::Instant> = OnceLock::new();
+        let t0 = *T0.get_or_init(std::time::Instant::now);
+        let var = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_string());
+        let rates: Vec<u32> = var("MINELIB_ESSAI_CADENCES", "128")
+            .split(',')
+            .filter_map(|r| r.trim().parse().ok())
+            .map(|r: u32| r.clamp(1, 512))
+            .take(9)
+            .collect();
+        let size: usize = var("MINELIB_ESSAI_OCTETS", "62").parse().unwrap_or(62).clamp(12, 1200);
+        let secs: u32 = var("MINELIB_ESSAI_SECONDES", "12").parse().unwrap_or(12).clamp(4, 20);
+        let (up_rate, up_size) = {
+            let v = var("MINELIB_ESSAI_ENTREES", "64x40");
+            let (r, s) = v.split_once('x').unwrap_or(("64", "40"));
+            (
+                r.parse::<u32>().unwrap_or(64).clamp(1, 512),
+                s.parse::<usize>().unwrap_or(40).clamp(8, 1200),
+            )
+        };
+        // L'hôte : à chaque connexion, ce que l'invité demande (cadence), poussé à l'heure.
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let local = server.local_addr().unwrap();
+        std::thread::spawn(move || {
+            while let Ok((mut s, _)) = server.accept() {
+                std::thread::spawn(move || {
+                    let mut head = [0u8; 5];
+                    if s.read_exact(&mut head).is_err() {
+                        return;
+                    }
+                    let mut who = vec![0u8; head[4] as usize];
+                    let _ = s.read_exact(&mut who);
+                    let mut ask = [0u8; 4];
+                    if s.read_exact(&mut ask).is_err() {
+                        return;
+                    }
+                    let rate = u32::from_le_bytes(ask);
+                    let _ = s.set_nodelay(true);
+                    let mut back = s.try_clone().unwrap();
+                    // Ses entrées : lues et jetées.
+                    std::thread::spawn(move || {
+                        let mut b = [0u8; 4096];
+                        while back.read(&mut b).is_ok_and(|n| n > 0) {}
+                    });
+                    let started = std::time::Instant::now();
+                    for n in 0..rate * secs {
+                        let due = Duration::from_secs_f64(f64::from(n) / f64::from(rate));
+                        if let Some(wait) = due.checked_sub(started.elapsed()) {
+                            std::thread::sleep(wait);
+                        }
+                        // Chaque message porte l'heure où il devait partir.
+                        let at = (started + due).saturating_duration_since(t0).as_micros() as u64;
+                        let mut m = vec![0u8; size];
+                        m[..8].copy_from_slice(&at.to_le_bytes());
+                        m[8..12].copy_from_slice(&n.to_le_bytes());
+                        if s.write_all(&m).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        let host = Node::start_private().unwrap();
+        host.serve(local);
+        std::thread::sleep(Duration::from_secs(4));
+        let remote = host.id();
+        let guests: Vec<Node> = rates.iter().map(|_| Node::start_private().unwrap()).collect();
+        let tunnels: Vec<SocketAddr> = guests.iter().map(|g| g.tunnel(remote).unwrap()).collect();
+        // Tous les liens ouverts avant de commencer (un octet de rien ne part : on attend le
+        // chemin).
+        let t = std::time::Instant::now();
+        while TUNNELS.lock().unwrap().iter().filter(|(n, _)| *n == remote).count() < rates.len() {
+            assert!(t.elapsed() < Duration::from_secs(40), "les liens ne s'ouvrent pas");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let runs: Vec<_> = rates
+            .iter()
+            .zip(&tunnels)
+            .map(|(&rate, &t)| {
+                std::thread::spawn(move || {
+                    let mut c = std::net::TcpStream::connect(t).unwrap();
+                    c.set_nodelay(true).unwrap();
+                    c.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+                    c.write_all(&rate.to_le_bytes()).unwrap();
+                    let mut back = c.try_clone().unwrap();
+                    let reader = std::thread::spawn(move || {
+                        // (Numéro, retard) de chaque message reçu.
+                        let mut late = Vec::with_capacity((rate * secs) as usize);
+                        let mut b = vec![0u8; size];
+                        for _ in 0..rate * secs {
+                            if back.read_exact(&mut b).is_err() {
+                                break;
+                            }
+                            let at = u64::from_le_bytes(b[..8].try_into().unwrap());
+                            let n = u32::from_le_bytes(b[8..12].try_into().unwrap());
+                            let now = t0.elapsed().as_micros() as u64;
+                            late.push((n, Duration::from_micros(now.saturating_sub(at))));
+                        }
+                        late
+                    });
+                    let started = std::time::Instant::now();
+                    for n in 0..up_rate * secs {
+                        let due = Duration::from_secs_f64(f64::from(n) / f64::from(up_rate));
+                        if let Some(wait) = due.checked_sub(started.elapsed()) {
+                            std::thread::sleep(wait);
+                        }
+                        if c.write_all(&vec![7u8; up_size]).is_err() {
+                            break;
+                        }
+                    }
+                    reader.join().unwrap()
+                })
+            })
+            .collect();
+        // Chaque seconde : le vrai compte, côté hôte (ses liens vers les invités) et côté
+        // invités (leurs liens vers l'hôte).
+        let msgs: u32 = rates.iter().sum();
+        let estimate = f64::from(msgs) * debit::cost(size);
+        let mut seen = Vec::new();
+        for s in 0..secs + 2 {
+            std::thread::sleep(Duration::from_secs(1));
+            // (Un compte par nœud d'ici : celui de l'hôte, et un par invité.)
+            let loads = iroh_load();
+            let down = loads.iter().find(|l| l.local == remote).map_or(0.0, |l| l.total);
+            let up: f64 = loads.iter().filter(|l| l.local != remote).map(|l| l.total).sum();
+            eprintln!(
+                "RESEAU seconde {s} : l'hôte envoie {:.1} Ko/s par les serveurs d'iroh (estimé \
+                 avant : {:.1}), les invités {:.1} en tout ; {} nœuds, {} liens de l'hôte par \
+                 ces serveurs",
+                down / 1000.0,
+                estimate / 1000.0,
+                up / 1000.0,
+                loads.len(),
+                loads.iter().find(|l| l.local == remote).map_or(0, |l| l.nodes.len()),
+            );
+            if s >= 2 && s < secs {
+                seen.push(down);
+            }
+        }
+        let mut late: Vec<(u32, u32, Duration)> = Vec::new();
+        for (r, &rate) in runs.into_iter().zip(&rates) {
+            late.extend(r.join().unwrap().into_iter().map(|(n, d)| (rate, n, d)));
+        }
+        // Le retard au début (2e et 3e secondes) et à la fin (les deux dernières).
+        let part = |from: u32, to: u32| {
+            let mut v: Vec<Duration> = late
+                .iter()
+                .filter(|(rate, n, _)| (from * rate..to * rate).contains(n))
+                .map(|x| x.2)
+                .collect();
+            v.sort();
+            let at = |q: f64| v.get(((v.len() as f64 - 1.0) * q) as usize).copied().unwrap_or_default();
+            (v.len(), at(0.5), at(0.95), at(1.0))
+        };
+        let (early, end) = (part(1, 3), part(secs - 2, secs));
+        seen.sort_by(f64::total_cmp);
+        let median = seen.get(seen.len() / 2).copied().unwrap_or_default();
+        eprintln!(
+            "RESEAU {rates:?} messages de {size} o par seconde vers {} invité(s), entrées \
+             {up_rate}x{up_size} o, {secs} s : reçus {} sur {} ; l'hôte envoie {:.1} Ko/s \
+             (médiane ; estimé avant {:.1}) ; retard au début (médian, 95 %, pire) {:?} {:?} \
+             {:?} sur {} messages ; à la fin {:?} {:?} {:?} sur {}",
+            rates.len(),
+            late.len(),
+            msgs * secs,
+            median / 1000.0,
+            estimate / 1000.0,
+            early.1,
+            early.2,
+            early.3,
+            early.0,
+            end.1,
+            end.2,
+            end.3,
+            end.0,
+        );
+        // Ce que les liens ont envoyé par ces serveurs, par genre : côté hôte, côté invités.
+        let mut sums = [[0u64; 7]; 2];
+        for (node, weak) in SENT.lock().unwrap().conns() {
+            let Some(conn) = weak.upgrade() else { continue };
+            let side = usize::from(node == remote);
+            for p in conn.paths().iter().filter(|p| iroh_server(p.remote_addr())) {
+                let st = p.stats();
+                let f = st.frame_tx;
+                for (k, v) in [
+                    st.udp_tx.datagrams,
+                    st.udp_tx.bytes,
+                    st.sent_packets,
+                    f.stream,
+                    f.acks + f.path_acks,
+                    f.ping,
+                    st.udp_rx.datagrams,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    sums[side][k] += v;
+                }
+            }
+        }
+        for (side, s) in ["l'hôte", "les invités"].iter().zip(sums) {
+            eprintln!(
+                "RESEAU {side} : {} paquets partis ({} octets, {:.0} en moyenne), {} paquets \
+                 QUIC, {} trames de flux, {} d'accusés, {} pings ; {} paquets reçus",
+                s[0],
+                s[1],
+                s[1] as f64 / s[0].max(1) as f64,
+                s[2],
+                s[3],
+                s[4],
+                s[5],
+                s[6],
+            );
+        }
+        let (relay, paths) = paths_of(remote, 0);
+        eprintln!("RESEAU : chemins {paths:?}");
+        assert_eq!(relay, Some(true));
+        drop(guests);
+    }
+
+    /// (v452) Sur le vrai réseau : le plan de l'hôte (`IrohPlan`) tient-il ce PC sous ce que
+    /// les serveurs relais d'iroh laissent passer, sans retard ? Un hôte anonyme pousse à
+    /// `MINELIB_ESSAI_INVITES` invités (9 sans la variable, 9 au plus) des mises à jour de
+    /// `MINELIB_ESSAI_OCTETS` octets (62 sans la variable), 256 pas par seconde, chacun à la
+    /// cadence que le plan lui donne ; le plan est refait chaque seconde avec le vrai compte
+    /// (`iroh_load`), comme dans le jeu. Chaque invité envoie ses entrées comme le jeu : image
+    /// par image (144 par seconde) si l'hôte lui envoie tout, regroupées (64 par seconde)
+    /// sinon. `MINELIB_ESSAI_AUTRE` : à mi-parcours, l'hôte se met à envoyer autre chose à
+    /// ses invités pendant 6 secondes (tant d'octets par seconde en tout : quelqu'un parle).
+    /// `MINELIB_ESSAI_SECONDES` : 20 sans la variable, 30 au plus (ces serveurs sont partagés
+    /// par tout le monde). Chaque seconde : les cadences, le vrai compte, le retard des mises
+    /// à jour parties pendant cette seconde.
+    #[test]
+    #[ignore = "réseau"]
+    fn on_the_real_network_the_plan_keeps_a_host_under_what_iroh_servers_carry() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+        static T0: OnceLock<std::time::Instant> = OnceLock::new();
+        let t0 = *T0.get_or_init(std::time::Instant::now);
+        let var = |k: &str, d: usize, lo: usize, hi: usize| {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(d)
+                .clamp(lo, hi)
+        };
+        let n = var("MINELIB_ESSAI_INVITES", 9, 1, 9);
+        let size = var("MINELIB_ESSAI_OCTETS", 62, 12, 1200);
+        let secs = var("MINELIB_ESSAI_SECONDES", 20, 6, 30) as u32;
+        let extra = var("MINELIB_ESSAI_AUTRE", 0, 0, 60_000) as u32;
+        // La cadence de chaque invité (une mise à jour tous les tant de pas), et ce que
+        // l'hôte envoie d'autre à chacun (octets par seconde).
+        let every: Arc<Vec<AtomicU8>> = Arc::new((0..n).map(|_| AtomicU8::new(1)).collect());
+        let other = Arc::new(AtomicU32::new(0));
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let local = server.local_addr().unwrap();
+        {
+            let (every, other) = (every.clone(), other.clone());
+            std::thread::spawn(move || {
+                while let Ok((mut s, _)) = server.accept() {
+                    let (every, other) = (every.clone(), other.clone());
+                    std::thread::spawn(move || {
+                        let mut head = [0u8; 5];
+                        if s.read_exact(&mut head).is_err() {
+                            return;
+                        }
+                        let mut who = vec![0u8; head[4] as usize];
+                        let _ = s.read_exact(&mut who);
+                        let mut ask = [0u8; 4];
+                        if s.read_exact(&mut ask).is_err() {
+                            return;
+                        }
+                        let i = u32::from_le_bytes(ask) as usize;
+                        let _ = s.set_nodelay(true);
+                        let mut back = s.try_clone().unwrap();
+                        // Ses entrées : lues et jetées.
+                        std::thread::spawn(move || {
+                            let mut b = [0u8; 4096];
+                            while back.read(&mut b).is_ok_and(|n| n > 0) {}
+                        });
+                        let started = std::time::Instant::now();
+                        for tick in 0..256 * secs {
+                            let due = Duration::from_secs_f64(f64::from(tick) / 256.0);
+                            if let Some(wait) = due.checked_sub(started.elapsed()) {
+                                std::thread::sleep(wait);
+                            }
+                            // Autre chose (la voix) : 50 messages par seconde, marqués d'un
+                            // pas impossible pour que l'invité ne les compte pas.
+                            let o = other.load(Ordering::Relaxed) as usize;
+                            if o > 0 && tick % 5 == 0 {
+                                let len = (o / 50).max(size).max(16);
+                                let mut m = vec![0u8; len];
+                                m[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+                                m[12..16].copy_from_slice(&(len as u32).to_le_bytes());
+                                if s.write_all(&m).is_err() {
+                                    break;
+                                }
+                            }
+                            let e = u32::from(every[i].load(Ordering::Relaxed).max(1));
+                            if tick % e != 0 {
+                                continue;
+                            }
+                            // Chaque mise à jour porte l'heure où elle devait partir.
+                            let at =
+                                (started + due).saturating_duration_since(t0).as_micros() as u64;
+                            let len = size.max(16);
+                            let mut m = vec![0u8; len];
+                            m[..8].copy_from_slice(&at.to_le_bytes());
+                            m[8..12].copy_from_slice(&tick.to_le_bytes());
+                            m[12..16].copy_from_slice(&(len as u32).to_le_bytes());
+                            if s.write_all(&m).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+        }
+        let host = Node::start_private().unwrap();
+        host.serve(local);
+        std::thread::sleep(Duration::from_secs(4));
+        let remote = host.id();
+        let guests: Vec<Node> = (0..n).map(|_| Node::start_private().unwrap()).collect();
+        let ids: Vec<[u8; 32]> = guests.iter().map(|g| g.id()).collect();
+        let tunnels: Vec<SocketAddr> = guests.iter().map(|g| g.tunnel(remote).unwrap()).collect();
+        let t = std::time::Instant::now();
+        while TUNNELS.lock().unwrap().iter().filter(|(x, _)| *x == remote).count() < n {
+            assert!(t.elapsed() < Duration::from_secs(40), "les liens ne s'ouvrent pas");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // Le plan, comme dans le jeu : les invités ont leur cadence avant leur première mise
+        // à jour.
+        let mut plan = IrohPlan::default();
+        let entering: Vec<IrohGuest> = (0..n)
+            .map(|i| IrohGuest {
+                id: i as u64 + 1,
+                rate: 0.0,
+                asked: 1,
+                served: 1,
+            })
+            .collect();
+        plan.step(0.0, &entering, true);
+        for (i, e) in every.iter().enumerate() {
+            e.store(plan.every(i as u64 + 1), Ordering::Relaxed);
+        }
+        let tiers = |every: &[AtomicU8]| -> Vec<u32> {
+            every.iter().map(|e| 256 / u32::from(e.load(Ordering::Relaxed))).collect()
+        };
+        eprintln!("RESEAU départ : cadences {:?}", tiers(&every));
+        let runs: Vec<_> = tunnels
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| {
+                let every = every.clone();
+                std::thread::spawn(move || {
+                    let mut c = std::net::TcpStream::connect(t).unwrap();
+                    c.set_nodelay(true).unwrap();
+                    c.set_read_timeout(Some(Duration::from_secs(40))).unwrap();
+                    c.write_all(&(i as u32).to_le_bytes()).unwrap();
+                    let mut back = c.try_clone().unwrap();
+                    let reader = std::thread::spawn(move || {
+                        // (Pas, retard) de chaque mise à jour reçue.
+                        let mut late = Vec::new();
+                        let mut head = [0u8; 16];
+                        let mut rest = vec![0u8; 2048];
+                        while back.read_exact(&mut head).is_ok() {
+                            let at = u64::from_le_bytes(head[..8].try_into().unwrap());
+                            let tick = u32::from_le_bytes(head[8..12].try_into().unwrap());
+                            let len = u32::from_le_bytes(head[12..16].try_into().unwrap()) as usize;
+                            if back.read_exact(&mut rest[..len.saturating_sub(16).min(2048)]).is_err() {
+                                break;
+                            }
+                            if tick == u32::MAX {
+                                continue;
+                            }
+                            let now = t0.elapsed().as_micros() as u64;
+                            late.push((tick, Duration::from_micros(now.saturating_sub(at))));
+                            if tick + 16 >= 256 * secs {
+                                break;
+                            }
+                        }
+                        late
+                    });
+                    // Ses entrées : image par image (144 par seconde) si l'hôte envoie tout,
+                    // regroupées (64 par seconde) sinon.
+                    let started = std::time::Instant::now();
+                    let mut last = Duration::ZERO;
+                    for frame in 0..144 * secs {
+                        let due = Duration::from_secs_f64(f64::from(frame) / 144.0);
+                        if let Some(wait) = due.checked_sub(started.elapsed()) {
+                            std::thread::sleep(wait);
+                        }
+                        let grouped = every[i].load(Ordering::Relaxed) > 1;
+                        if grouped && due.saturating_sub(last) < Duration::from_micros(15_625) {
+                            continue;
+                        }
+                        last = due;
+                        if c.write_all(&[7u8; 40]).is_err() {
+                            break;
+                        }
+                    }
+                    reader.join().unwrap()
+                })
+            })
+            .collect();
+        // Chaque seconde, comme le jeu : le vrai compte, puis le plan.
+        let mut seen: Vec<(Vec<u32>, f64, f64)> = Vec::new();
+        for s in 0..secs {
+            std::thread::sleep(Duration::from_secs(1));
+            if extra > 0 {
+                let on = (secs / 2..secs / 2 + 6).contains(&(s + 1));
+                other.store(if on { extra / n as u32 } else { 0 }, Ordering::Relaxed);
+            }
+            let loads = iroh_load();
+            let Some(l) = loads.iter().find(|l| l.local == remote) else {
+                continue;
+            };
+            let measured: Vec<IrohGuest> = ids
+                .iter()
+                .enumerate()
+                .filter_map(|(i, id)| {
+                    let rate = l.nodes.iter().find(|(x, _)| x == id)?.1;
+                    Some(IrohGuest {
+                        id: i as u64 + 1,
+                        rate,
+                        asked: 1,
+                        served: every[i].load(Ordering::Relaxed),
+                    })
+                })
+                .collect();
+            let before = tiers(&every);
+            plan.step(l.total, &measured, true);
+            for (i, e) in every.iter().enumerate() {
+                e.store(plan.every(i as u64 + 1), Ordering::Relaxed);
+            }
+            seen.push((before, l.total, plan.other()));
+        }
+        let mut late: Vec<(u32, Duration)> = Vec::new();
+        for r in runs {
+            late.extend(r.join().unwrap());
+        }
+        for (s, (tiers, total, other)) in seen.iter().enumerate() {
+            let s = s as u32;
+            let mut v: Vec<Duration> = late
+                .iter()
+                .filter(|(tick, _)| (s * 256..(s + 1) * 256).contains(tick))
+                .map(|x| x.1)
+                .collect();
+            v.sort();
+            let at = |q: f64| v.get(((v.len() as f64 - 1.0) * q) as usize).copied().unwrap_or_default();
+            eprintln!(
+                "RESEAU seconde {s} : cadences {tiers:?} ; l'hôte envoie {:.1} Ko/s par les \
+                 serveurs d'iroh (dont {:.1} d'autre chose) ; {} mises à jour reçues, retard \
+                 médian {:?}, 95 % sous {:?}, pire {:?}",
+                total / 1000.0,
+                other / 1000.0,
+                v.len(),
+                at(0.5),
+                at(0.95),
+                at(1.0),
+            );
+        }
+        let (relay, paths) = paths_of(remote, 0);
+        eprintln!("RESEAU : chemins {paths:?}");
+        assert_eq!(relay, Some(true));
+        drop(guests);
+    }
+
     /// Deux nœuds iroh sur cette machine : un relais TCP local joint par le tunnel.
     #[test]
     #[ignore = "réseau"]
@@ -2429,6 +2969,14 @@ mod tests {
         // (v450) Le jeu de l'ami sait si son lien est encore ouvert, par son adresse locale.
         assert!(link_open(&addr.to_string()));
         assert!(!link_open("127.0.0.1:9") && !link_open("pas une adresse"));
+        // (v452) Le lien est suivi aux deux bouts pour le vrai compte de ce qui part par les
+        // serveurs relais d'iroh (`iroh_load`), chaque nœud d'ici ayant le sien. Ici rien ne
+        // passe par eux (le lien est direct) : un total nul, aucun nœud distant donné.
+        let loads = iroh_load();
+        for me in [host.id(), guest.id()] {
+            let l = loads.iter().find(|l| l.local == me).expect("lien suivi");
+            assert!(l.total == 0.0 && l.nodes.is_empty(), "{l:?}");
+        }
         // Coupé : la connexion est fermée, et il n'est plus attendu.
         friends.forget(guest.id());
         assert_eq!(friends.live(), 0);
@@ -2460,11 +3008,18 @@ mod tests {
         assert_eq!(friends.live(), 1, "le lien, lui, reste ouvert");
         // (v450) Dans l'autre sens : l'ami ferme son nœud proprement (`Node::close`), et le
         // PC d'en face l'apprend tout de suite lui aussi.
+        let (hid, gid) = (host.id(), guest.id());
         guest.close();
         let t = std::time::Instant::now();
         while friends.live() != 0 {
             assert!(t.elapsed() < Duration::from_secs(2), "fermeture pas dite au PC d'en face");
             std::thread::sleep(Duration::from_millis(5));
+        }
+        // (v452) Les liens fermés ne sont plus suivis.
+        let t = std::time::Instant::now();
+        while iroh_load().iter().any(|l| l.local == hid || l.local == gid) {
+            assert!(t.elapsed() < Duration::from_secs(5), "des liens fermés encore suivis");
+            std::thread::sleep(Duration::from_millis(100));
         }
     }
 

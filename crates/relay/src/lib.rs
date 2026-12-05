@@ -209,6 +209,21 @@ impl Handle {
         self.state.lock().unwrap().liens.linked()
     }
 
+    /// (v452) Ce que ce PC envoie en ce moment par les serveurs relais de l'équipe d'iroh
+    /// (octets par seconde, tout compris : `minelib_p2p::iroh_load`) : le total, et la part
+    /// de chaque joueur connecté à ce relais par ce chemin (pseudos en minuscules ; pas les
+    /// connexions de garant). Ces serveurs limitent le total (`minelib_p2p::IROH_LIMIT`) :
+    /// l'hôte d'une partie servie par ce PC s'en sert pour régler d'avance la cadence de ses
+    /// invités. À appeler une fois par seconde.
+    pub fn iroh_players(&self) -> IrohPlayers {
+        let loads = minelib_p2p::iroh_load();
+        if loads.iter().all(|l| l.nodes.is_empty()) {
+            return (0.0, Vec::new());
+        }
+        let st = self.state.lock().unwrap();
+        players_of(&loads, || st.conns.values())
+    }
+
     /// (Essais) La version du jeu à partir de laquelle une partie FPS entre dans la file
     /// commune, à la place de `proto::COMMON_QUEUE_SINCE`.
     #[doc(hidden)]
@@ -1606,6 +1621,48 @@ impl Conn {
             skin: None,
         }
     }
+}
+
+/// (v452) Ce que ce PC envoie par les serveurs relais d'iroh (octets par seconde) : le total,
+/// et la part de chaque joueur de ce relais joint par ce chemin (pseudo en minuscules).
+pub type IrohPlayers = (f64, Vec<(String, f64)>);
+
+/// (v452) La part de chaque joueur de ce relais dans ce qui part par les serveurs relais
+/// d'iroh. `loads` : le compte de chaque nœud de ce programme (`minelib_p2p::iroh_load`) ;
+/// celui qui sert ce relais est celui dont les nœuds distants sont ses joueurs (le plus
+/// grand nombre). Rend son total, et la part de chaque joueur (pseudo en minuscules). Un
+/// nœud ne compte qu'une fois pour un pseudo (ses connexions passent toutes par le même
+/// lien) ; les connexions de garant, ou sans compte, ne désignent personne.
+fn players_of<'a, I: Iterator<Item = &'a Conn>>(
+    loads: &[minelib_p2p::IrohLoad],
+    conns: impl Fn() -> I,
+) -> IrohPlayers {
+    let mut best: IrohPlayers = (0.0, Vec::new());
+    for l in loads {
+        let mut players: Vec<(String, f64)> = Vec::new();
+        let mut seen: Vec<(String, [u8; 32])> = Vec::new();
+        for c in conns().filter(|c| !c.garant_only) {
+            let (Some(n), Some(p)) = (c.tunnel_node, c.pseudo.as_ref()) else {
+                continue;
+            };
+            let Some(rate) = l.nodes.iter().find(|(x, _)| *x == n).map(|(_, r)| *r) else {
+                continue;
+            };
+            let low = p.to_ascii_lowercase();
+            if seen.contains(&(low.clone(), n)) {
+                continue;
+            }
+            seen.push((low.clone(), n));
+            match players.iter_mut().find(|(q, _)| *q == low) {
+                Some((_, r)) => *r += rate,
+                None => players.push((low, rate)),
+            }
+        }
+        if players.len() > best.1.len() {
+            best = (l.total, players);
+        }
+    }
+    best
 }
 
 /// Relais de secours d'un monde, vu du relais du monde : l'hôte qui le tient (connexion
@@ -24733,5 +24790,52 @@ mod tests {
         }));
         drop((alice, eve));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (v452) La part de chaque joueur dans ce qui part par les serveurs relais d'iroh : le
+    /// compte du nœud qui sert ce relais (celui dont les nœuds distants sont ses joueurs),
+    /// rapporté aux pseudos ; un nœud compte une fois par pseudo, les connexions de garant et
+    /// celles sans compte ne désignent personne, un joueur venu par un autre chemin n'y est
+    /// pas.
+    #[test]
+    fn the_share_of_each_player_through_iroh_servers_comes_from_the_node_serving_this_relay() {
+        let conn = |pseudo: Option<&str>, node: Option<u8>, garant: bool| {
+            let (tx, _rx) = std::sync::mpsc::channel::<Inbound>();
+            let mut c = Conn::new(tx);
+            c.pseudo = pseudo.map(str::to_string);
+            c.tunnel_node = node.map(|n| [n; 32]);
+            c.garant_only = garant;
+            c
+        };
+        let conns = [
+            conn(Some("Alice"), Some(1), false),
+            // Deux connexions du même joueur par le même nœud : une fois.
+            conn(Some("alice"), Some(1), false),
+            conn(Some("Bob"), Some(2), false),
+            // La connexion de garant de Bob, une connexion sans compte, un joueur venu en
+            // direct (son nœud n'est pas dans le compte), l'hôte lui-même (pas de tunnel).
+            conn(Some("Bob"), Some(2), true),
+            conn(None, Some(3), false),
+            conn(Some("Carol"), Some(4), false),
+            conn(Some("Hote"), None, false),
+        ];
+        let load = |local: u8, total: f64, nodes: &[(u8, f64)]| minelib_p2p::IrohLoad {
+            local: [local; 32],
+            total,
+            nodes: nodes.iter().map(|(n, r)| ([*n; 32], *r)).collect(),
+        };
+        let loads = [
+            // Un autre nœud de ce programme (le jeu chez un autre relais) : pas celui-ci.
+            load(8, 90_000.0, &[(7, 90_000.0), (2, 100.0)]),
+            // Le nœud du relais : ses joueurs, et un autre lien (3 : sans compte).
+            load(9, 40_000.0, &[(1, 18_700.0), (2, 10_300.0), (3, 5_000.0)]),
+        ];
+        assert_eq!(
+            players_of(&loads, || conns.iter()),
+            (40_000.0, vec![("alice".to_string(), 18_700.0), ("bob".to_string(), 10_300.0)])
+        );
+        // Personne de ce relais par ces serveurs : rien.
+        assert_eq!(players_of(&loads[..1], || conns[5..].iter()), (0.0, Vec::new()));
+        assert_eq!(players_of(&[], || conns.iter()), (0.0, Vec::new()));
     }
 }

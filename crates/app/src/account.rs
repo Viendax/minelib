@@ -1722,6 +1722,13 @@ pub struct Accounts {
     /// rejoindre de la même façon si le lien d'avant ne tient plus (`direct_route`).
     direct_link: Option<DirectLink>,
     elsewhere: Option<(String, [u8; 32], [u8; 32])>,
+    /// (v452) Hôte d'une partie servie par ce PC : ce que ce PC envoie par les serveurs
+    /// relais d'iroh (le total, et la part de chaque joueur joint par ce chemin), relu une
+    /// fois par seconde au relais de ce PC (`tend_iroh`) ; quand ; et un numéro qui change à
+    /// chaque mesure.
+    iroh: Option<minelib_relay::IrohPlayers>,
+    iroh_at: Option<std::time::Instant>,
+    iroh_stamp: u32,
 }
 
 /// (v146) Retour au relais du monde après la veille : nouvel essai au bout de… ; au-delà de
@@ -1873,6 +1880,9 @@ impl Accounts {
             direct_open: Vec::new(),
             direct_link: None,
             elsewhere: None,
+            iroh: None,
+            iroh_at: None,
+            iroh_stamp: 0,
             link_auto: false,
             idle: false,
             link_moved: false,
@@ -2304,6 +2314,7 @@ impl Accounts {
         // (v320) Lien par des passeurs : la seconde connexion entre ; entrée, elle remplace la
         // première, et ce qu'elle a dit est lu comme ce que dit la connexion.
         // (v449) Liaison directe ami par ami : le nœud à part, les essais.
+        self.tend_iroh(now);
         // (v450) Le lien direct par où passait la connexion du compte vient de se fermer : une
         // connexion neuve a pris sa place, et la perte est lue ici comme si l'ancienne l'avait
         // dite (elle peut mettre dix secondes à le faire, retenue par une demande en cours).
@@ -3627,18 +3638,29 @@ impl Accounts {
         self.probe_next = None;
     }
 
-    /// Le jeu se ferme : si ce PC tient un relais (relais intégré), les mondes qui ont un
-    /// relais de secours lui sont confiés tout de suite (sans attendre que les gardiens
-    /// remarquent son silence).
+    /// Le jeu se ferme : si ce PC tient un relais, les mondes qui ont un relais de secours
+    /// lui sont confiés tout de suite (sans attendre que les gardiens remarquent son
+    /// silence).
+    ///
+    /// (v452) Aussi pour le relais que ce jeu a lancé en mode « auto » (le réglage de tout
+    /// le monde), décision de Viendax du 5 décembre : avant, seul le relais « intégré »
+    /// (adresse du relais réglée à la main) confiait ses mondes ; en « auto », ça ne s'était
+    /// jamais fait.
     pub fn release_relay(&self) {
-        if let Some(h) = &self.embedded {
-            let n = h.release();
-            if n > 0 {
-                log::info!("relais intégré : {n} monde(s) confié(s) à leur relais de secours");
-                // Le temps que les messages partent.
-                std::thread::sleep(Duration::from_millis(300));
-            }
+        let handed = self.with_launched_relay(|h| h.release());
+        if let Some(n) = handed.filter(|n| *n > 0) {
+            log::info!("relais de ce PC : {n} monde(s) confié(s) à leur relais de secours");
+            // Le temps que les messages partent.
+            std::thread::sleep(Duration::from_millis(300));
         }
+    }
+
+    /// (v452) Le relais que ce jeu a lancé, intégré ou devenu le relais en mode « auto »,
+    /// que le compte y soit connecté ou non (`relay_handle` ne le connaît qu'une fois le
+    /// compte passé par lui).
+    fn with_launched_relay<R>(&self, f: impl FnOnce(&minelib_relay::Handle) -> R) -> Option<R> {
+        let became = BECAME_RELAY.lock().unwrap().clone();
+        self.embedded.as_ref().or(became.as_deref()).map(f)
     }
 
     pub fn relay_dir(&self) -> PathBuf {
@@ -4385,6 +4407,34 @@ impl Accounts {
             }
         }
         false
+    }
+
+    /// (v452) La vraie limite des serveurs relais d'iroh : quand le compte joue sur le relais
+    /// de ce PC et que le jeu n'est pas au menu (une partie, une recherche), ce que ce PC
+    /// envoie par ces serveurs est relu une fois par seconde à son relais. L'hôte d'une
+    /// partie s'en sert pour régler d'avance la cadence de ses invités
+    /// (`NetGame::set_iroh_load`). Sinon : rien à savoir.
+    fn tend_iroh(&mut self, now: std::time::Instant) {
+        if self.idle || !self.on_own_relay() {
+            if self.iroh.take().is_some() {
+                self.iroh_stamp = self.iroh_stamp.wrapping_add(1);
+            }
+            return;
+        }
+        if self
+            .iroh_at
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(1))
+        {
+            return;
+        }
+        self.iroh_at = Some(now);
+        self.iroh = self.relay_handle().map(|h| h.iroh_players());
+        self.iroh_stamp = self.iroh_stamp.wrapping_add(1);
+    }
+
+    /// (v452) La dernière mesure (`tend_iroh`), et son numéro (il change à chaque mesure).
+    pub fn iroh_load(&self) -> (u32, Option<&minelib_relay::IrohPlayers>) {
+        (self.iroh_stamp, self.iroh.as_ref())
     }
 
     /// (v450) Invité : le lien direct ouvert avec un ami, à chaque passage. Son nœud à part
@@ -6137,8 +6187,26 @@ mod relay_tests {
                 && !h.direct_linked("AmiAuto")
         });
         acc.dozing = None;
+        // (v452) L'hôte joue sur le relais de son PC : le vrai compte de ce que ce PC envoie
+        // par les serveurs relais d'iroh lui est relevé une fois par seconde (ici rien ne
+        // passe par eux : tout est local). L'ami, lui, n'est pas chez lui : rien. Au menu :
+        // plus de relevé.
+        hote.set_idle(false);
+        let before = hote.iroh_load().0;
+        both(&mut hote, &mut acc, "le compte des serveurs d'iroh, relevé", &|h, _| {
+            let (stamp, load) = h.iroh_load();
+            stamp != before && load == Some(&(0.0, Vec::new()))
+        });
+        assert_eq!(acc.iroh_load().1, None, "l'ami n'est pas sur le relais de son PC");
+        hote.set_idle(true);
+        both(&mut hote, &mut acc, "au menu, plus de relevé", &|h, _| h.iroh_load().1.is_none());
+        // (v452) À la fermeture du jeu, c'est bien ce relais-là (lancé comme en « auto »,
+        // pas « intégré ») qui confie ses mondes ; un jeu qui n'en a lancé aucun : rien.
+        assert_eq!(hote.with_launched_relay(|r| r.public), Some(h.public));
+        hote.release_relay();
         *TEST_NET.lock().unwrap() = None;
         *BECAME_RELAY.lock().unwrap() = None;
+        assert_eq!(hote.with_launched_relay(|r| r.public), None);
         drop(acc);
         drop(hote);
         let _ = std::fs::remove_dir_all(root);

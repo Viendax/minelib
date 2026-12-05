@@ -757,6 +757,8 @@ async fn source(
             return;
         }
     };
+    // (v452) Suivie pour le vrai compte de ce qui part par les serveurs relais d'iroh.
+    crate::watch_sent(*ep.id().as_bytes(), *id.as_bytes(), &conn);
     loop {
         let take = plan.lock().unwrap().take(Instant::now());
         let i = match take {
