@@ -53,6 +53,18 @@ pub const MONDE: u8 = 7;
 pub const MORCEAU: u8 = 8;
 /// (v432) Bail d'un monde ouvert : « ce monde est ouvert sur ce relais jusqu'à telle heure ».
 pub const PRIS: u8 = 9;
+/// (v442) Les cartes FPS certifiées par un compte qui en a le droit (leur signature et leur
+/// nom), signées par la clé de ce compte : tout relais les retrouve, même quand le PC de
+/// celui qui certifie est éteint. Lisible par qui connaît sa clé publique.
+pub const CERTIFS: u8 = 10;
+/// (v442) Tête de la copie d'une carte FPS certifiée : ses morceaux (`MORCEAU`). Lisible par
+/// qui connaît la signature de la carte ; la carte ne compte que si ses octets ont cette
+/// signature, quel que soit le relais qui l'a posée.
+pub const CARTE: u8 = 11;
+/// (v442) Les mondes publics d'un relais (leur clé, leur nom, leur créateur), signés par ce
+/// relais : ils restent dans la liste des autres joueurs quand il est éteint, même si leurs
+/// PC n'ont jamais été allumés en même temps. Lisible par qui connaît la clé du relais.
+pub const ANNUAIRE: u8 = 12;
 
 /// Ce genre touche une personne : il doit pouvoir s'effacer.
 pub fn personnel(genre: u8) -> bool {
@@ -187,6 +199,55 @@ pub fn colis(ev: &nostr::Event) -> Option<Colis> {
         return None;
     }
     Some(Colis { adresse, scelle, serie: ev.created_at, expire })
+}
+
+/// (v442) Au plus tant de cartes dans la liste d'un compte qui certifie (`CERTIFS`).
+pub const CERTIFS_MAX: usize = 64;
+
+/// (v442) Une liste signée lue : sa série, et ses lignes (une clé ou une signature, et un nom).
+pub type ListeSignee = (u64, Vec<([u8; 32], String)>);
+
+/// (v442) La liste (des clés ou des signatures, chacune avec un nom) que `qui` a signée et
+/// rangée à son adresse publique de ce genre (`DROITS` : les comptes à qui il donne le droit de
+/// certifier ; `CERTIFS` : les cartes qu'il certifie), parmi ces événements : la plus récente
+/// (la série la plus haute) qui s'ouvre, signée par lui, pas périmée à `now`. Rend sa série et
+/// la liste.
+pub fn liste_signee<'a>(
+    genre: u8,
+    qui: &[u8; 32],
+    now: u64,
+    evenements: impl Iterator<Item = &'a nostr::Event>,
+) -> Option<ListeSignee> {
+    let (adresse, cle) = (adresse(genre, qui), cle(genre, qui));
+    evenements
+        .filter_map(|ev| {
+            let c = colis(ev)?;
+            if c.adresse != adresse || c.expire <= now {
+                return None;
+            }
+            let f = ouvrir(&cle, &c.scelle).ok()?;
+            if f.auteur != *qui || f.genre != genre || f.serie != c.serie || f.expire != c.expire {
+                return None;
+            }
+            let mut l: Vec<([u8; 32], String)> = postcard::from_bytes(&f.corps).ok()?;
+            l.truncate(CERTIFS_MAX);
+            for (_, nom) in &mut l {
+                *nom = nom.chars().filter(|c| !c.is_control()).take(48).collect();
+            }
+            Some((f.serie, l))
+        })
+        .max_by_key(|(serie, _)| *serie)
+}
+
+/// (v442) La liste des cartes certifiées par `qui` (signature et nom de chacune) parmi ces
+/// événements (JSON, tels que les rend `Response::Depot`) : voir `liste_signee`.
+pub fn certifs_lues<'a>(
+    qui: &[u8; 32],
+    now: u64,
+    evenements: impl Iterator<Item = &'a str>,
+) -> Option<ListeSignee> {
+    let evs: Vec<nostr::Event> = evenements.filter_map(|e| serde_json::from_str(e).ok()).collect();
+    liste_signee(CERTIFS, qui, now, evs.iter())
 }
 
 // ───────────────────────────── Mesurer : tenue d'un gardien ─────────────────────────────

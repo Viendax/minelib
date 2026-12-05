@@ -247,7 +247,7 @@ pub fn recoller(tete: &Tete, morceaux: &HashMap<[u8; 32], Vec<u8>>) -> Option<Pa
 /// Un objet du dépôt prêt à poser : (adresse, identifiant de l'événement, JSON).
 pub type Objet = ([u8; 32], String, String);
 
-fn objet(genre: u8, cle_sujet: &[u8; 32], adresse: [u8; 32], signer: &SigningKey, seed: &[u8; 32], corps: Vec<u8>, now: u64) -> Option<Objet> {
+pub(crate) fn objet(genre: u8, cle_sujet: &[u8; 32], adresse: [u8; 32], signer: &SigningKey, seed: &[u8; 32], corps: Vec<u8>, now: u64) -> Option<Objet> {
     let expire = now + VIE_S;
     let scelle = d::sceller(&d::cle(genre, cle_sujet), signer, genre, now, expire, corps)?;
     let ev = d::evenement(&d::cle_nostr(genre, seed), &adresse, &scelle, now, expire);
@@ -601,29 +601,34 @@ pub fn lire(urls: &[String], home: &[u8; 32], world: &str, now: u64) -> Lecture 
 
 /// Les morceaux de cette tête, par lots ; `progres` est appelé à chaque lot (reçus, total).
 pub fn lire_morceaux(urls: &[String], tete: &Tete, now: u64, progres: &mut dyn FnMut(u32, u32)) -> Option<HashMap<[u8; 32], Vec<u8>>> {
-    let s = sujet(&tete.home, &tete.world);
+    lire_morceaux_de(urls, &sujet(&tete.home, &tete.world), &tete.pieces, now, progres)
+}
+
+/// (v442) Les morceaux de ces empreintes rangés au sujet `s` (la copie d'un monde, ou celle
+/// d'une carte certifiée), par lots ; `progres` est appelé à chaque lot (reçus, total).
+pub fn lire_morceaux_de(urls: &[String], s: &[u8; 32], pieces: &[[u8; 32]], now: u64, progres: &mut dyn FnMut(u32, u32)) -> Option<HashMap<[u8; 32], Vec<u8>>> {
     let mut got: HashMap<[u8; 32], Vec<u8>> = HashMap::new();
-    let total = tete.pieces.len() as u32;
-    let mut manque: Vec<[u8; 32]> = tete.pieces.clone();
+    let total = pieces.len() as u32;
+    let mut manque: Vec<[u8; 32]> = pieces.to_vec();
     manque.dedup();
     // Un gardien à la fois, sur une connexion (pas les mêmes octets demandés à tous) : ce qui
     // manque chez l'un est demandé au suivant.
     for _essai in 0..2 {
         for url in urls {
-            let par_adresse: HashMap<[u8; 32], [u8; 32]> = manque.iter().map(|h| (adresse_morceau(&s, h), *h)).collect();
-            let adresses: Vec<[u8; 32]> = manque.iter().map(|h| adresse_morceau(&s, h)).collect();
+            let par_adresse: HashMap<[u8; 32], [u8; 32]> = manque.iter().map(|h| (adresse_morceau(s, h), *h)).collect();
+            let adresses: Vec<[u8; 32]> = manque.iter().map(|h| adresse_morceau(s, h)).collect();
             crate::depot::lire_lots_chez(url, &adresses, &mut |evs| {
                 for e in evs {
                     let Some(h) = d::colis(e).and_then(|c| par_adresse.get(&c.adresse).copied()) else {
                         continue;
                     };
                     if let std::collections::hash_map::Entry::Vacant(v) = got.entry(h) {
-                        if let Some(m) = ouvrir_morceau(&s, &h, e, now) {
+                        if let Some(m) = ouvrir_morceau(s, &h, e, now) {
                             v.insert(m);
                         }
                     }
                 }
-                progres(tete.pieces.iter().filter(|h| got.contains_key(*h)).count() as u32, total);
+                progres(pieces.iter().filter(|h| got.contains_key(*h)).count() as u32, total);
             });
             manque.retain(|h| !got.contains_key(h));
             if manque.is_empty() {

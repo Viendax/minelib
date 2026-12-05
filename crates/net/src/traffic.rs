@@ -176,7 +176,20 @@ mod tests {
             name_of(q, &req(Request::SkinGet { pseudo: "x".into() })),
             "SkinGet"
         );
-        assert_eq!(q.last(), Some(&"PeerGuestServers"));
+        assert_eq!(q.last(), Some(&"StoredServers"), "(v442) la dernière demande");
+        assert_eq!(name_of(q, &req(Request::WorldStates)), "WorldStates");
+        assert_eq!(
+            name_of(
+                q,
+                &req(Request::PeerGuestServers {
+                    kind: 1,
+                    pseudo: "x".into(),
+                    at: 0,
+                    sig: vec![],
+                })
+            ),
+            "PeerGuestServers"
+        );
         // (v434) Les mondes à liste d'invités des autres relais.
         assert_eq!(
             name_of(
@@ -256,7 +269,9 @@ mod tests {
             ),
             "Skin"
         );
-        assert_eq!(s.last(), Some(&"GuestServers"), "(v434) la dernière réponse");
+        assert_eq!(s.last(), Some(&"StoredServers"), "(v442) la dernière réponse");
+        assert_eq!(name_of(s, &resp(Response::WorldStates { list: Vec::new() })), "WorldStates");
+        assert_eq!(name_of(s, &resp(Response::GuestServers { list: Vec::new() })), "GuestServers");
         assert_eq!(name_of(s, &resp(Response::RelaySign { key: [0; 32] })), "RelaySign");
         assert_eq!(name_of(s, &resp(Response::Recovery { before: None })), "Recovery");
         assert_eq!(

@@ -89,6 +89,10 @@ pub struct Store {
     /// (v340) Cartes certifiées par le compte `proto::CERTIFIER` : en tête de la liste
     /// (fichier `certifiees.bin`).
     certified: std::collections::HashSet<[u8; 32]>,
+    /// (v442) Cartes certifiées ailleurs : celles des listes signées par les comptes qui en
+    /// ont le droit, lues au dépôt (`crate::certifs`). Pas gardé ici : redonné par `certifs` à
+    /// chaque lancement (`set_certified_far`).
+    certified_far: std::collections::HashSet<[u8; 32]>,
     /// Cartes gardées aussi en écriture compacte (`packed_file`) : taille de ce fichier.
     packed: HashMap<[u8; 32], u64>,
     /// (Place) Dernière fois qu'une carte de la liste FPS a été lancée ou jouée en ligne
@@ -220,6 +224,7 @@ impl Store {
             fps,
             notes,
             certified,
+            certified_far: Default::default(),
             packed,
             last,
         };
@@ -267,7 +272,7 @@ impl Store {
         let gone: Vec<[u8; 32]> = self
             .fps
             .iter()
-            .filter(|s| !self.certified.contains(*s) && !keep.contains(*s))
+            .filter(|s| !self.is_certified(s) && !keep.contains(*s))
             .filter(|s| !self.uploads.contains_key(*s) && idle(s))
             .copied()
             .collect();
@@ -299,7 +304,22 @@ impl Store {
 
     /// (v340) Carte certifiée (`proto::CERTIFIER`) : en tête de la liste.
     pub fn is_certified(&self, sig: &[u8; 32]) -> bool {
-        self.certified.contains(sig)
+        self.certified.contains(sig) || self.certified_far.contains(sig)
+    }
+
+    /// (v442) Certifiée sur ce relais même (par un compte qui en avait le droit ici).
+    pub fn certified_here(&self) -> impl Iterator<Item = &[u8; 32]> {
+        self.certified.iter()
+    }
+
+    /// (v442) Les cartes certifiées ailleurs (listes signées lues au dépôt). Vrai si cela
+    /// change.
+    pub fn set_certified_far(&mut self, far: std::collections::HashSet<[u8; 32]>) -> bool {
+        if self.certified_far == far {
+            return false;
+        }
+        self.certified_far = far;
+        true
     }
 
     /// (v340) Certifie une carte, ou lui retire sa certification. Vrai si cela change.
@@ -578,6 +598,37 @@ impl Store {
         self.has(&sig)
     }
 
+    /// (v442) Une carte déjà vérifiée (`check`, sans tenir l'état du relais), rangée d'un coup :
+    /// une carte certifiée prise au dépôt. Vrai si elle est ici (déjà, ou rangée).
+    pub fn put_checked(&mut self, author: &str, name: &str, c: Checked) -> bool {
+        let sig = c.sig;
+        if self.has(&sig) {
+            return true;
+        }
+        let bytes = c.packed.clone().unwrap_or_else(|| c.map.clone());
+        let total = bytes.len() as u64;
+        if total == 0 || total > MAP_MAX {
+            return false;
+        }
+        let parts = bytes.chunks(MAP_PART).count();
+        let mut c = Some(c);
+        let mut offset = 0u64;
+        for (i, part) in bytes.chunks(MAP_PART).enumerate() {
+            let checked = if i + 1 == parts { c.take() } else { None };
+            match self.put(0, author, sig, name, offset, total, part, checked) {
+                Put::Complete => return true,
+                Put::Partial(_) => offset += part.len() as u64,
+                Put::Refused(_) => return false,
+            }
+        }
+        self.has(&sig)
+    }
+
+    /// (v442) Le nom et l'auteur de cette carte, tels que ce relais les garde.
+    pub fn name_of(&self, sig: &[u8; 32]) -> Option<(&str, &str)> {
+        self.index.get(sig).map(|m| (m.name.as_str(), m.author.as_str()))
+    }
+
     /// Le fichier de cette carte à servir par le nœud du relais : le compact s'il est là.
     pub fn served_file(&self, sig: &[u8; 32]) -> PathBuf {
         if self.packed.contains_key(sig) {
@@ -639,7 +690,7 @@ impl Store {
                 waiting: 0,
                 stored: true,
                 players: m.players,
-                certified: self.certified.contains(&m.sig),
+                certified: self.is_certified(&m.sig),
             })
             .collect()
     }

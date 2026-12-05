@@ -180,6 +180,13 @@ pub enum Cmd {
     /// (v434) Les parties ou mondes à liste d'invités des autres relais où ce compte peut
     /// entrer (`Request::GuestServers`, signé par la clé du compte) : `Event::GuestServers`.
     GuestServers(u8),
+    /// (v442) L'état de ses propres mondes sur ce relais (`Request::WorldStates` : fermé ou
+    /// public, gardé au dépôt ou non) : `Event::WorldStates`. Seulement à un relais de niveau
+    /// `proto::WORLD_LISTS_LEVEL`.
+    WorldStates,
+    /// (v442) Les mondes publics des relais éteints que ce relais connaît, lus au dépôt
+    /// (`Request::StoredServers`) : `Event::StoredServers`. Même niveau.
+    StoredServers,
     Logout,
     /// Ouvre une partie hébergée par ce jeu.
     Host {
@@ -374,6 +381,12 @@ pub enum Cmd {
     },
     /// (Dépôt) Ce compte a-t-il reçu ce droit ? Réponse : `Event::CertifRight`.
     CertifRight,
+    /// (v442) Les cartes que ce relais dit certifiées et que la liste signée de ce compte n'a
+    /// pas (certifiées avant que cette liste existe) y sont ajoutées, puis la liste est rangée
+    /// au dépôt (`depot::CERTIFS`) : tous les relais la retrouvent. À n'envoyer qu'au relais de
+    /// ce PC, par un compte qui a le droit de certifier. Réponse : `Event::CertifsPosted` si la
+    /// liste a changé, sinon rien.
+    CertifSync,
     /// (Propriétaire) Un acte du propriétaire du jeu, signé par sa clé `key`
     /// (`proto::OWNER_KEYS`) et envoyé par une connexion à part, où aucun compte ne se
     /// connecte : le relais ne sait pas quel compte l'envoie. Réponse : l'événement de ce
@@ -474,6 +487,11 @@ pub enum Event {
         kind: u8,
         list: Vec<ServerEntry>,
     },
+    /// (v442) Réponse à `Cmd::WorldStates` : la clé de chacun de ses mondes sur ce relais et
+    /// son état (`proto::WORLD_CLOSED`…).
+    WorldStates(Vec<(String, u8)>),
+    /// (v442) Réponse à `Cmd::StoredServers`.
+    StoredServers(Vec<ServerEntry>),
     LoggedOut,
     Error(String),
     /// Relais injoignable (réseau, relais éteint) : pas une erreur du joueur, on peut
@@ -696,6 +714,9 @@ pub enum Event {
     },
     /// (Dépôt) Ce compte a (ou non) reçu le droit de certifier les cartes.
     CertifRight(bool),
+    /// (v442) La liste signée des cartes que ce compte certifie vient d'être rangée au dépôt :
+    /// combien elle en a.
+    CertifsPosted(usize),
     /// (Secours) La nouvelle clé de secours du compte : à montrer une fois, jamais gardée.
     RecoveryKey(Secret),
     /// (Secours) Compte retrouvé par sa clé de secours sur ce relais. `reset` : il y était
@@ -1068,7 +1089,44 @@ fn owner_act(addr: &str, relay: [u8; 32], key: &ed25519_dalek::SigningKey, act: 
     let acte = postcard::to_allocvec(&proto::OwnerAct { relay, when: now, nonce, what })?;
     let sig = key.sign(&proto::owner_signed(&acte)).to_bytes().to_vec();
     match (act, ask(&Request::Owner { key: me, acte, sig })?) {
-        (OwnerCmd::Certify { sig, on }, Response::Done) => Ok(Event::MapCertified { sig, on }),
+        (OwnerCmd::Certify { sig, on }, Response::Done) => {
+            // (v442) Et dans la liste des cartes certifiées signée par cette clé, au dépôt
+            // (`depot::CERTIFS`) : tous les relais la lisent. Un second acte, à sa place à
+            // elle ; s'il échoue, la carte reste certifiée sur ce relais.
+            let (adresse, cle) = (d::adresse(d::CERTIFS, &me), d::cle(d::CERTIFS, &me));
+            let avant = match ask(&Request::DepotGet { adresse }) {
+                Ok(Response::Depot { evenements }) => d::certifs_lues(&me, now, evenements.iter().map(String::as_str)),
+                _ => None,
+            };
+            let (serie, mut liste) = avant.unwrap_or_default();
+            liste.retain(|(s, _)| *s != sig);
+            if on {
+                liste.push((sig, String::new()));
+            }
+            if liste.len() > d::CERTIFS_MAX {
+                let trop = liste.len() - d::CERTIFS_MAX;
+                liste.drain(..trop);
+            }
+            let serie = now.max(serie + 1);
+            let expire = serie + d::VIE_MAX_S;
+            let pose = (|| -> Result<Response> {
+                let scelle = d::sceller(&cle, key, d::CERTIFS, serie, expire, postcard::to_allocvec(&liste)?)
+                    .ok_or_else(|| anyhow!("liste trop grande pour le dépôt"))?;
+                let ev = d::evenement(&d::cle_nostr(d::CERTIFS, &key.to_bytes()), &adresse, &scelle, serie, expire);
+                let mut nonce = [0u8; 16];
+                rand::rngs::OsRng.fill_bytes(&mut nonce);
+                let what = proto::OwnerWhat::Depot { evenement: serde_json::to_string(&ev)? };
+                let acte = postcard::to_allocvec(&proto::OwnerAct { relay, when: now, nonce, what })?;
+                let sig = key.sign(&proto::owner_signed(&acte)).to_bytes().to_vec();
+                ask(&Request::Owner { key: me, acte, sig })
+            })();
+            match pose {
+                Ok(Response::Done) => {}
+                Ok(r) => log::warn!("cartes certifiées : liste signée du propriétaire pas rangée au dépôt ({r:?})"),
+                Err(e) => log::warn!("cartes certifiées : liste signée du propriétaire pas rangée au dépôt ({e:#})"),
+            }
+            Ok(Event::MapCertified { sig, on })
+        }
         (OwnerCmd::Delegate { pseudo, on }, Response::Done) => Ok(Event::CertifPlayer { pseudo, on, total }),
         (_, Response::ServerAdmin { text }) => Ok(Event::ServerAdmin(text)),
         (_, Response::Error { code, message }) => Err(anyhow!(error_text(code, &message))),
@@ -1310,7 +1368,7 @@ struct Worker {
     /// (Dépôt) Clé du compte connecté : elle signe ce qu'il range au dépôt. Et la dernière
     /// série donnée, par genre (toujours plus grande que la précédente).
     identity: Option<ed25519_dalek::SigningKey>,
-    depot_serie: [u64; 8],
+    depot_serie: [u64; 16],
     /// (Dépôt) Un compte est connecté sur cette connexion.
     logged: bool,
     /// (v352) Retour des cartes prises en tâche de fond (`Cmd::MapFetched`), et les cartes
@@ -1395,7 +1453,7 @@ impl Worker {
             relay_logs: false,
             relay_level: 0,
             identity: None,
-            depot_serie: [0; 8],
+            depot_serie: [0; 16],
             logged: false,
             maps_back: channel(),
             map_jobs: std::collections::HashSet::new(),
@@ -2927,6 +2985,34 @@ impl Worker {
                     r => self.unexpected(r),
                 }
             }
+            // (v442) Un relais d'avant ne connaît pas ces demandes (il fermerait la connexion) :
+            // elles ne partent qu'à un relais de ce niveau.
+            Cmd::WorldStates => {
+                if self.relay_level < proto::WORLD_LISTS_LEVEL || !self.logged {
+                    return Ok(());
+                }
+                match self.request(&Request::WorldStates)? {
+                    Response::WorldStates { list } => {
+                        self.emit(Event::WorldStates(list));
+                        Ok(())
+                    }
+                    Response::Error { .. } => Ok(()),
+                    r => self.unexpected(r),
+                }
+            }
+            Cmd::StoredServers => {
+                if self.relay_level < proto::WORLD_LISTS_LEVEL || !self.logged {
+                    return Ok(());
+                }
+                match self.request(&Request::StoredServers)? {
+                    Response::StoredServers { list } => {
+                        self.emit(Event::StoredServers(list));
+                        Ok(())
+                    }
+                    Response::Error { .. } => Ok(()),
+                    r => self.unexpected(r),
+                }
+            }
             Cmd::Host {
                 kind,
                 name,
@@ -3532,9 +3618,24 @@ impl Worker {
                 self.emit(Event::CertifRight(ok));
                 Ok(())
             }
+            Cmd::CertifSync => {
+                match self.certifs_sync(None, true) {
+                    Ok(Some(n)) => self.emit(Event::CertifsPosted(n)),
+                    Ok(None) => {}
+                    Err(e) => log::warn!("cartes certifiées : liste signée pas rangée au dépôt ({e:#})"),
+                }
+                Ok(())
+            }
             Cmd::MapCertify { sig, on } => match self.request(&Request::MapCertify { sig, on })? {
                 Response::Done => {
                     self.emit(Event::MapCertified { sig, on });
+                    // (v442) Et dans la liste signée de ce compte, au dépôt : les autres relais
+                    // la lisent (la certification n'est plus gardée par ce seul relais).
+                    match self.certifs_sync(Some((sig, on)), false) {
+                        Ok(Some(n)) => self.emit(Event::CertifsPosted(n)),
+                        Ok(None) => {}
+                        Err(e) => log::warn!("cartes certifiées : liste signée pas rangée au dépôt ({e:#})"),
+                    }
                     Ok(())
                 }
                 r => self.unexpected(r),
@@ -3977,6 +4078,75 @@ impl Worker {
                     .flatten()
             })
             .unwrap_or_default()
+    }
+
+    /// (v442) La liste des cartes FPS que `qui` certifie (signature et nom), telle qu'il l'a
+    /// signée et rangée au dépôt (`depot::CERTIFS`) ; `None` : le relais n'en garde aucune.
+    fn depot_certifs(&mut self, qui: &[u8; 32]) -> Option<Vec<([u8; 32], String)>> {
+        use crate::depot as d;
+        let adresse = d::adresse(d::CERTIFS, qui);
+        let Ok(Response::Depot { evenements }) = self.request(&Request::DepotGet { adresse }) else {
+            return None;
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        d::certifs_lues(qui, now, evenements.iter().map(String::as_str)).map(|(_, l)| l)
+    }
+
+    /// (v442) Met à jour la liste signée des cartes que ce compte certifie, et la range au dépôt
+    /// (`depot::CERTIFS`) si elle change : `change`, la carte qu'il vient de certifier (ou de ne
+    /// plus certifier) ; `adopte`, les cartes que ce relais dit certifiées y entrent aussi
+    /// (celles d'avant cette liste ; seulement sur le relais de son PC). Rend combien elle en a
+    /// si elle a été rangée.
+    fn certifs_sync(&mut self, change: Option<([u8; 32], bool)>, adopte: bool) -> Result<Option<usize>> {
+        use crate::depot as d;
+        let Some(id) = self.identity.clone().filter(|_| self.logged) else {
+            return Ok(None);
+        };
+        if self.relay_level < proto::DEPOT_LEVEL {
+            return Ok(None);
+        }
+        let me = id.verifying_key().to_bytes();
+        let avant = self.depot_certifs(&me);
+        let mut liste = avant.clone().unwrap_or_default();
+        // Les noms, et ce que ce relais dit certifié.
+        let cartes = match self.request(&Request::Maps)? {
+            Response::Maps { list } => list,
+            _ => Vec::new(),
+        };
+        if adopte {
+            for m in cartes.iter().filter(|m| m.certified && m.stored) {
+                if !liste.iter().any(|(s, _)| *s == m.sig) {
+                    liste.push((m.sig, m.name.clone()));
+                }
+            }
+        }
+        if let Some((sig, on)) = change {
+            liste.retain(|(s, _)| *s != sig);
+            if on {
+                let nom = cartes.iter().find(|m| m.sig == sig).map_or_else(String::new, |m| m.name.clone());
+                liste.push((sig, nom));
+            }
+        }
+        // Au plus tant de cartes (les dernières certifiées restent).
+        if liste.len() > d::CERTIFS_MAX {
+            let trop = liste.len() - d::CERTIFS_MAX;
+            liste.drain(..trop);
+        }
+        if avant.as_ref() == Some(&liste) || (avant.is_none() && liste.is_empty()) {
+            return Ok(None);
+        }
+        let n = liste.len();
+        self.depot_range(
+            d::CERTIFS,
+            d::adresse(d::CERTIFS, &me),
+            d::cle(d::CERTIFS, &me),
+            &id.to_bytes(),
+            postcard::to_allocvec(&liste)?,
+        )?;
+        log::info!("cartes certifiées : liste signée rangée au dépôt ({n} carte(s))");
+        Ok(Some(n))
     }
 
     /// (Dépôt) Le skin du compte (vide : il n'en a plus), lisible par qui connaît sa clé

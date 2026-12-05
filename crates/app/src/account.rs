@@ -5,7 +5,7 @@
 //! Si le relais configuré est sur ce PC (127.0.0.1) et ne répond pas, le jeu en lance un
 //! lui-même, avec ses données dans `.minelib/relay`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -1048,6 +1048,10 @@ pub(crate) struct FarRelay {
     /// sur ce relais, jamais depuis le dépôt.
     #[serde(default)]
     guests: Vec<String>,
+    /// (v442) L'heure de la liste de ses mondes publics lue au dépôt et déjà prise en compte
+    /// (`merge_stored` ; 0 : aucune).
+    #[serde(default)]
+    listed: u64,
 }
 
 /// (v427) Les relais dont ce PC a déjà vu les mondes (`FarRelay`, par le réseau) : le relais
@@ -1127,6 +1131,7 @@ fn note_far(
                     seen: now,
                     worlds,
                     guests: theirs,
+                    listed: 0,
                 });
                 changed = true;
             }
@@ -1159,6 +1164,78 @@ fn note_far(
         }
     }
     (changed, off)
+}
+
+/// (v442) Les mondes publics des relais qui ne répondent pas, tels que notre relais les a lus
+/// au dépôt (`Cmd::StoredServers` : la liste que chaque relais y pose, signée par lui), entrent
+/// dans ce que ce PC sait des autres relais : ils se montrent même si ce PC n'a jamais vu ce
+/// relais allumé (« même si Foxy est plus connecté je dois pouvoir voir son monde »). Dans
+/// `stored`, `id` est l'heure de la liste de ce relais ; une fiche sans monde dit une liste
+/// vide. Pour un relais déjà connu, sa liste remplace ses mondes publics, sauf ceux que ce PC
+/// a vus de ses yeux depuis qu'elle a été faite ; ses mondes à liste d'invités restent. Un
+/// relais qui répond en ce moment (`live`) ou celui où l'on est (`here`) : rien à prendre.
+/// Rend s'il faut réécrire le fichier.
+fn merge_stored(far: &mut Vec<FarRelay>, stored: &[ServerEntry], live: &[[u8; 32]], here: Option<[u8; 32]>) -> bool {
+    let mut keys: Vec<[u8; 32]> = Vec::new();
+    for e in stored.iter().filter(|e| e.elsewhere()) {
+        if !keys.contains(&e.relay_key) {
+            keys.push(e.relay_key);
+        }
+    }
+    let mut changed = false;
+    for key in keys {
+        if live.contains(&key) || Some(key) == here {
+            continue;
+        }
+        let of_key = || stored.iter().filter(move |e| e.relay_key == key);
+        let saved = of_key().map(|e| e.id).max().unwrap_or(0);
+        let mut theirs: Vec<ServerEntry> = of_key()
+            .filter(|e| !e.world.is_empty())
+            .cloned()
+            .map(|mut e| {
+                e.id = 0;
+                e.players = 0;
+                e.asleep = true;
+                e
+            })
+            .collect();
+        match far.iter_mut().find(|f| f.key == key) {
+            Some(f) => {
+                if saved <= f.listed {
+                    continue;
+                }
+                // Le nœud du relais, si sa liste ne le dit pas.
+                let node = f.worlds.iter().map(|w| w.relay_node).find(|n| *n != [0; 32]);
+                for t in theirs.iter_mut().filter(|t| t.relay_node == [0; 32]) {
+                    t.relay_node = node.unwrap_or([0; 32]);
+                }
+                let keep: Vec<ServerEntry> = f
+                    .worlds
+                    .iter()
+                    .filter(|w| !theirs.iter().any(|t| t.world == w.world))
+                    .filter(|w| f.guests.contains(&w.world) || f.seen > saved)
+                    .cloned()
+                    .collect();
+                theirs.extend(keep);
+                f.worlds = theirs;
+                f.listed = saved;
+                f.seen = f.seen.max(saved);
+                changed = true;
+            }
+            None if !theirs.is_empty() => {
+                far.push(FarRelay {
+                    key,
+                    seen: saved,
+                    worlds: theirs,
+                    guests: Vec::new(),
+                    listed: saved,
+                });
+                changed = true;
+            }
+            None => {}
+        }
+    }
+    changed
 }
 
 /// (v432) Un réveil par le dépôt en cours : le monde, son relais, son nom, jusqu'à quand on
@@ -1270,6 +1347,15 @@ pub struct Accounts {
     /// (relais, monde), venus de là ou de ce que ce PC en a déjà vu.
     guest_found: (u8, Vec<ServerEntry>),
     guest_keys: HashSet<([u8; 32], String)>,
+    /// (v442) L'état de ses propres mondes sur ce relais (`Cmd::WorldStates` : fermé ou public,
+    /// gardé au dépôt ou non), les mondes publics des relais éteints lus au dépôt par notre
+    /// relais (`Cmd::StoredServers`), et si les cartes certifiées sur le relais de ce PC ont
+    /// déjà été portées dans la liste signée de ce compte depuis sa connexion (`Cmd::CertifSync`).
+    world_states: HashMap<String, u8>,
+    stored_found: Vec<ServerEntry>,
+    certifs_synced: bool,
+    /// (v442) Ce compte a reçu le droit de certifier les cartes (`Event::CertifRight`).
+    certif_right: bool,
     /// (v427) La liste telle que le relais l'a donnée (`servers` y ajoute celles du réseau
     /// local et celles des relais injoignables), les mondes des autres relais déjà vus
     /// (`FarRelay`, gardés sur ce PC, lus au premier besoin), et les relais injoignables de
@@ -1426,6 +1512,10 @@ impl Accounts {
             lan_list: None,
             lan_found: (1, Vec::new()),
             guest_found: (1, Vec::new()),
+            world_states: HashMap::new(),
+            stored_found: Vec::new(),
+            certifs_synced: false,
+            certif_right: false,
             guest_keys: HashSet::new(),
             servers_base: Vec::new(),
             far: None,
@@ -1994,6 +2084,18 @@ impl Accounts {
                     // (Dépôt) Ce compte a-t-il reçu le droit de certifier les cartes
                     // (`/fps certifplayer`) ? La réponse règle ce que montre l'aide de /fps.
                     self.client().send(Cmd::CertifRight);
+                    // (v442) Un autre compte, ou un autre relais : rien de ce qu'on savait de
+                    // ses mondes ne vaut plus.
+                    self.world_states.clear();
+                    self.certifs_synced = false;
+                    self.certif_right = false;
+                    // (v442) Sur le relais de ce PC, les cartes sont demandées dès la
+                    // connexion : celles qui y sont certifiées par ce compte partent alors
+                    // dans sa liste signée (`sync_certifs`), sans attendre qu'il ouvre le menu
+                    // des cartes FPS.
+                    if self.on_own_relay() {
+                        self.client().send(Cmd::Maps);
+                    }
                     // (v344) Ce PC retient qui a la double authentification : copié sur un
                     // relais qui ne l'avait pas, le compte l'y perd (`AccountCopied`).
                     if totp {
@@ -2130,6 +2232,33 @@ impl Accounts {
                     self.guest_found = (kind, list);
                     if kind == self.servers_kind {
                         self.compose_servers();
+                    }
+                }
+                // (v442) L'état de ses mondes sur ce relais, et les mondes publics des relais
+                // éteints lus au dépôt.
+                Event::WorldStates(list) => {
+                    let states: HashMap<String, u8> = list.into_iter().collect();
+                    if states != self.world_states {
+                        self.world_states = states;
+                        self.servers_rev += 1;
+                    }
+                }
+                Event::StoredServers(list) => {
+                    self.stored_found = list;
+                    if self.servers_kind == 1 {
+                        self.compose_servers();
+                    }
+                }
+                Event::CertifsPosted(n) => {
+                    log::info!("cartes certifiées : la liste signée de ce compte est au dépôt ({n} carte(s)), lue par tous les relais");
+                }
+                // (v442) Le droit de certifier, retenu ici aussi (le jeu règle son aide avec) :
+                // un compte qui l'a reçu porte ses cartes dans sa liste signée.
+                Event::CertifRight(ok) => {
+                    self.certif_right = ok;
+                    self.game_events.push(Event::CertifRight(ok));
+                    if ok {
+                        self.sync_certifs();
                     }
                 }
                 // (v240) Clés d'accès : défi reçu (connexion), clé vérifiée par le relais
@@ -2377,6 +2506,10 @@ impl Accounts {
                     self.busy = None;
                     self.maps = list;
                     self.maps_rev += 1;
+                    // (v442) Les cartes certifiées sur le relais de ce PC avant que les listes
+                    // signées existent : portées une fois dans celle de ce compte, s'il a le
+                    // droit de certifier, pour que les autres relais les voient certifiées.
+                    self.sync_certifs();
                 }
                 Event::Party { id, members } => {
                     // Dans un lobby : ses invitations deviennent sans objet.
@@ -2420,7 +2553,6 @@ impl Accounts {
                 | Event::MapUploaded(_)
                 | Event::MapCertified { .. }
                 | Event::CertifPlayer { .. }
-                | Event::CertifRight(_)
                 | Event::MapDownloaded { .. }
                 | Event::MapFailed(..)
                 | Event::Zones { .. }
@@ -3194,6 +3326,12 @@ impl Accounts {
             if kind == 1 && self.relay_level >= minelib_net::proto::GUEST_LISTS_LEVEL {
                 self.client().send(Cmd::GuestServers(kind));
             }
+            // (v442) L'état de ses propres mondes (fermé ou public), et les mondes publics des
+            // relais éteints, lus au dépôt par notre relais.
+            if kind == 1 && self.relay_level >= minelib_net::proto::WORLD_LISTS_LEVEL {
+                self.client().send(Cmd::WorldStates);
+                self.client().send(Cmd::StoredServers);
+            }
             self.look_on_lan(kind);
         }
     }
@@ -3262,8 +3400,11 @@ impl Accounts {
                     .unwrap_or_default()
             });
             let here = self.relay_at.as_ref().map(|r| r.1).or(self.relay_key);
+            // (v442) Ce que notre relais a lu au dépôt des relais qui ne répondent pas.
+            let live: Vec<[u8; 32]> = list.iter().filter(|e| e.elsewhere()).map(|e| e.relay_key).collect();
+            let merged = merge_stored(far, &self.stored_found, &live, here);
             let (changed, off) = note_far(far, &mut list, here, crate::save::now(), &self.guest_keys);
-            if changed {
+            if changed || merged {
                 if let Ok(b) = serde_json::to_vec(far) {
                     let _ = std::fs::write(&path, b);
                 }
@@ -3291,6 +3432,38 @@ impl Accounts {
     /// créateur) ? Il ne s'ouvre que sur son relais, jamais depuis le dépôt.
     pub fn is_guest(&self, e: &ServerEntry) -> bool {
         e.elsewhere() && self.guest_keys.contains(&(e.relay_key, e.world.clone()))
+    }
+
+    /// (v442) L'état de ce monde s'il est à ce joueur sur le relais où il est (créateur ou OP) :
+    /// fermé ou public, gardé au dépôt ou non (`proto::WORLD_CLOSED`…).
+    pub fn world_state(&self, e: &ServerEntry) -> Option<u8> {
+        (!e.elsewhere() && !e.world.is_empty())
+            .then(|| self.world_states.get(&e.world).copied())
+            .flatten()
+    }
+
+    /// (v442) Le relais où l'on est connecté est-il celui de ce PC ?
+    fn on_own_relay(&self) -> bool {
+        let here = self.relay_at.as_ref().map(|r| r.1).or(self.relay_key);
+        self.embedded.is_some() && here.is_some() && here == minelib_relay::public_key(&self.relay_dir)
+    }
+
+    /// (v442) Une fois par connexion, sur le relais de ce PC seulement, pour un compte qui a le
+    /// droit de certifier : les cartes que ce relais dit certifiées entrent dans la liste
+    /// signée de ce compte, rangée au dépôt (`Cmd::CertifSync`). Sur le relais d'un autre, rien :
+    /// ce compte ne signe que ce qu'il a certifié lui-même.
+    fn sync_certifs(&mut self) {
+        let droit = proto::can_certify(&self.pseudo()) || self.certif_right;
+        if self.certifs_synced
+            || !droit
+            || self.relay_level < proto::WORLD_LISTS_LEVEL
+            || !self.maps.iter().any(|m| m.certified && m.stored)
+            || !self.on_own_relay()
+        {
+            return;
+        }
+        self.certifs_synced = true;
+        self.client().send(Cmd::CertifSync);
     }
 
     /// (v427) La lecture des relais du réseau local est finie : ajoutée à la liste affichée.
@@ -4395,6 +4568,72 @@ mod list_tests {
         let mut list = Vec::new();
         let (changed, off) = note_far(&mut far, &mut list, None, now + 31 * 86_400, &none);
         assert!(changed && off.is_empty() && list.is_empty() && far.is_empty());
+    }
+
+    /// (v442) Les mondes publics d'un relais éteint, lus au dépôt par notre relais, se montrent
+    /// même si ce PC n'a jamais vu ce relais allumé ; pour un relais déjà vu, sa liste au dépôt
+    /// remplace ses mondes publics (ceux qu'elle n'a plus s'en vont, ceux à liste d'invités
+    /// restent, ceux vus de nos yeux depuis aussi) ; rien pour un relais qui répond.
+    #[test]
+    fn the_public_worlds_of_a_relay_never_seen_show_from_the_list_it_left_at_the_depot() {
+        let now = 1_000_000;
+        // Ce que rend `Cmd::StoredServers` : `id` est l'heure de la liste du relais.
+        let stored = |name: &str, relay: u8, saved: u64| {
+            let mut e = far_entry(name, relay);
+            e.id = saved;
+            e.asleep = true;
+            e
+        };
+        let none = HashSet::new();
+        // Jamais vu : il entre dans ce que ce PC sait, et dans la liste, injoignable.
+        let mut far = Vec::new();
+        let lus = vec![stored("ile", 7, now - 500)];
+        assert!(merge_stored(&mut far, &lus, &[], None));
+        assert!(!merge_stored(&mut far, &lus, &[], None), "la même liste : rien à refaire");
+        let mut list = vec![entry("ici", "Fox", 50)];
+        let (_, off) = note_far(&mut far, &mut list, None, now, &none);
+        assert_eq!(off.into_iter().collect::<Vec<_>>(), vec![[7; 32]]);
+        let ile = list.iter().find(|e| e.name == "ile").expect("dans la liste");
+        assert!(ile.asleep && ile.id == 0 && ile.relay_key == [7; 32] && ile.relay_node == [107; 32]);
+        // Un relais déjà vu (8), avec un monde public « mer », un monde à liste d'invités
+        // « cave », vus il y a une heure. Sa liste au dépôt, plus récente, n'a plus que « lac ».
+        let cave = far_entry("cave", 8).world;
+        far.push(FarRelay {
+            key: [8; 32],
+            seen: now - 3600,
+            worlds: vec![far_entry("mer", 8), far_entry("cave", 8)],
+            guests: vec![cave],
+            listed: 0,
+        });
+        let mut lac = stored("lac", 8, now - 60);
+        lac.relay_node = [0; 32];
+        assert!(merge_stored(&mut far, &[lac], &[], None));
+        let f = far.iter().find(|f| f.key == [8; 32]).unwrap();
+        let mut noms: Vec<&str> = f.worlds.iter().map(|w| w.name.as_str()).collect();
+        noms.sort();
+        assert_eq!(noms, ["cave", "lac"], "« mer » n'est plus public : parti");
+        assert!(f.worlds.iter().all(|w| w.relay_node == [108; 32]), "son nœud est gardé");
+        // Une liste plus ancienne que ce que ce PC a vu de ses yeux : ses mondes vus restent.
+        let mut far2 = vec![FarRelay {
+            key: [9; 32],
+            seen: now,
+            worlds: vec![far_entry("mer", 9)],
+            guests: Vec::new(),
+            listed: 0,
+        }];
+        assert!(merge_stored(&mut far2, &[stored("lac", 9, now - 600)], &[], None));
+        assert_eq!(far2[0].worlds.len(), 2);
+        // Une liste vide (une fiche sans monde) : ses mondes publics s'en vont.
+        let mut vide = stored("", 8, now);
+        vide.world = String::new();
+        assert!(merge_stored(&mut far, &[vide], &[], None));
+        let f = far.iter().find(|f| f.key == [8; 32]).unwrap();
+        assert_eq!(f.worlds.iter().map(|w| w.name.as_str()).collect::<Vec<_>>(), ["cave"]);
+        // Un relais qui répond en ce moment, ou celui où l'on est : rien à prendre du dépôt.
+        let mut far3 = Vec::new();
+        assert!(!merge_stored(&mut far3, &lus, &[[7; 32]], None));
+        assert!(!merge_stored(&mut far3, &lus, &[], Some([7; 32])));
+        assert!(far3.is_empty());
     }
 }
 

@@ -379,7 +379,8 @@ impl Store {
         if self.efface_deja(&c.adresse, &ev.pubkey, c.serie) {
             return Err("Dépôt refusé : cet objet a été effacé par son déposant.");
         }
-        for genre in [depot::SKIN, depot::FICHE, depot::DROITS] {
+        // (v442) Et la liste des cartes qu'il certifie (`CERTIFS`).
+        for genre in [depot::SKIN, depot::FICHE, depot::DROITS, depot::CERTIFS] {
             if c.adresse == depot::adresse(genre, cle_compte) {
                 let f = depot::ouvrir(&depot::cle(genre, cle_compte), &c.scelle)
                     .map_err(|_| "Dépôt refusé : cet objet ne s'ouvre pas avec la clé de ce compte.")?;
@@ -460,6 +461,25 @@ impl Store {
             let f = depot::ouvrir(&cle, &depot::colis(&ev)?.scelle).ok()?;
             (f.auteur == *cle_compte && f.genre == genre && f.expire > now).then_some(f.corps)
         })
+    }
+
+    /// (v442) L'objet de ce genre que `auteur` a signé et rangé à son adresse publique, tel que
+    /// ce relais le garde (sans le chercher dehors) : sa série et son contenu, le plus récent.
+    pub fn lire_ici(&self, genre: u8, auteur: &[u8; 32], now: u64) -> Option<(u64, Vec<u8>)> {
+        let adresse = depot::adresse(genre, auteur);
+        let cle = depot::cle(genre, auteur);
+        self.objets
+            .get(&adresse)
+            .into_iter()
+            .flatten()
+            .filter(|m| m.expire > now)
+            .filter_map(|m| {
+                let g = self.lit(&adresse, &m.auteur)?;
+                let ev: nostr::Event = serde_json::from_str(&g.evenement).ok()?;
+                let f = depot::ouvrir(&cle, &depot::colis(&ev)?.scelle).ok()?;
+                (f.auteur == *auteur && f.genre == genre && f.expire > now).then_some((f.serie, f.corps))
+            })
+            .max_by_key(|(serie, _)| *serie)
     }
 
     /// Le relais range un objet à lui (le temps de jeu qu'il a compté à un compte), signé par

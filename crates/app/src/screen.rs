@@ -184,6 +184,24 @@ pub fn load(dir: &Path, origin: [i32; 3]) -> Vec<Placed> {
         .collect()
 }
 
+/// (v442) Les écrans d'un joueur le suivent d'un dossier à l'autre du même monde : ceux de
+/// `src` (sa copie en ligne) sont recopiés dans `dst` (la carte où il rejoue ce monde, réveillé
+/// par le relais) si `dst` n'en a jamais eu (pas de fichier : un fichier, même sans écran, dit
+/// qu'il les y a déjà posés ou cassés). Rend combien d'écrans ont été repris.
+pub fn carry_over(src: &Path, dst: &Path) -> Option<usize> {
+    if src == dst || dst.join(FILE).exists() {
+        return None;
+    }
+    let text = std::fs::read_to_string(src.join(FILE)).ok()?;
+    let n = text.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')).count();
+    if n == 0 {
+        return None;
+    }
+    std::fs::create_dir_all(dst).ok()?;
+    std::fs::write(dst.join(FILE), text).ok()?;
+    Some(n)
+}
+
 /// Enregistre les écrans dans le dossier du monde. (v309) `origin` : celle de la partie, les
 /// blocs sont écrits à leur place absolue.
 pub fn save(dir: &Path, screens: &[Placed], origin: [i32; 3]) {
@@ -3582,6 +3600,38 @@ fn read_records(mut out: impl std::io::Read, inbox: std::sync::Arc<std::sync::Mu
 
 #[cfg(test)]
 mod tests {
+
+    /// (v442) Les écrans d'un joueur le suivent de sa copie en ligne à la carte où il rejoue son
+    /// monde (réveillé par le relais), une seule fois : jamais par-dessus des écrans déjà posés
+    /// ou cassés là, jamais depuis un dossier sans écran.
+    #[test]
+    fn a_players_screens_follow_him_once_to_the_folder_he_now_plays_in() {
+        use super::{carry_over, load, save, Placed, FILE};
+        let root = std::env::temp_dir().join(format!("minelib-ecrans-{}", rand::random::<u32>()));
+        let (src, dst, vide) = (root.join("en_ligne"), root.join("maps"), root.join("vide"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&vide).unwrap();
+        let ecran = Placed {
+            block: [3, 70, -4],
+            normal: [0, 0, 1],
+            facing: [0, 0, 1],
+            size: 2,
+        };
+        save(&src, &[ecran], [0; 3]);
+        assert_eq!(carry_over(&src, &src), None, "le même dossier");
+        assert_eq!(carry_over(&vide, &dst), None, "rien à reprendre");
+        assert_eq!(carry_over(&src, &dst), Some(1));
+        assert_eq!(load(&dst, [0; 3]), vec![ecran]);
+        // Cassé là-bas depuis (le fichier reste, sans écran) : jamais repris de nouveau.
+        save(&dst, &[], [0; 3]);
+        assert!(dst.join(FILE).exists());
+        assert_eq!(carry_over(&src, &dst), None);
+        assert!(load(&dst, [0; 3]).is_empty());
+        // Un fichier d'écrans sans écran : rien à reprendre non plus.
+        save(&vide, &[], [0; 3]);
+        assert_eq!(carry_over(&vide, &root.join("autre")), None);
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     /// (v389) « La télé n'a pas le droit de dépasser le volume qu'elle a au maximum » : la
     /// distance ne règle qu'un gain (Web Audio), jamais le volume du lecteur, et ce gain ne

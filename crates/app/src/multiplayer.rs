@@ -57,6 +57,26 @@ pub struct ServerInfo {
     /// (v434) Un monde à liste d'invités d'un autre relais où ce joueur peut entrer (invité,
     /// OP ou créateur) : il ne va pas au dépôt, il ne s'ouvre que sur son relais.
     pub guest: bool,
+    /// (v442) Un de ses mondes sur ce relais (il en est le créateur ou un OP) : son état
+    /// (`proto::WORLD_CLOSED`, `WORLD_STORED`, `WORLD_TOO_BIG`). `None` : pas à lui, ou le relais
+    /// ne le dit pas.
+    pub state: Option<u8>,
+}
+
+/// (v442) Ce que la fiche d'un de ses mondes dit de son état : fermé (les autres ne le voient
+/// pas, il n'est pas au dépôt), ou public (gardé au dépôt, donc vu et rouvert ailleurs même ce
+/// PC éteint ; pas encore : il y part quand il s'endort ; trop gros : jamais).
+fn state_text(bits: u8) -> &'static str {
+    use minelib_net::proto::{WORLD_CLOSED, WORLD_STORED, WORLD_TOO_BIG};
+    if bits & WORLD_CLOSED != 0 {
+        " - fermé (toi et tes invités)"
+    } else if bits & WORLD_TOO_BIG != 0 {
+        " - public, trop gros pour le stockage"
+    } else if bits & WORLD_STORED != 0 {
+        " - public, gardé sur le stockage"
+    } else {
+        " - public"
+    }
 }
 
 /// Le bouton pour entrer dans la partie ou le monde choisi (`None` : rien de choisi) : son
@@ -112,6 +132,9 @@ pub fn detail(sv: &ServerInfo, now: u64) -> String {
         if sv.guest {
             d += " - sur invitation";
         }
+        if let Some(bits) = sv.state {
+            d += state_text(bits);
+        }
         return d;
     }
     let mut d = format!("{} - {}", sv.map, sv.region);
@@ -120,6 +143,9 @@ pub fn detail(sv: &ServerInfo, now: u64) -> String {
     }
     if sv.guest {
         d += " - sur invitation";
+    }
+    if let Some(bits) = sv.state {
+        d += state_text(bits);
     }
     if sv.peak > sv.players {
         d += &format!(" - record {}", sv.peak);
@@ -1763,6 +1789,7 @@ mod tests {
             other_relay: false,
             relay_off: false,
             guest: false,
+            state: None,
         };
         assert_eq!(
             detail(&sv, 10_030),
@@ -1801,6 +1828,18 @@ mod tests {
         sv.guest = false;
         sv.asleep = false;
         assert_eq!(detail(&sv, 5), "ile - Relais (autre relais)");
+        // (v442) Un de ses mondes : fermé ou public, gardé sur le stockage ou non.
+        sv.other_relay = false;
+        sv.state = Some(minelib_net::proto::WORLD_CLOSED);
+        assert_eq!(detail(&sv, 5), "ile - Relais - fermé (toi et tes invités)");
+        sv.asleep = true;
+        assert_eq!(detail(&sv, 5), "ile - endormi - fermé (toi et tes invités)");
+        sv.state = Some(minelib_net::proto::WORLD_STORED);
+        assert_eq!(detail(&sv, 5), "ile - endormi - public, gardé sur le stockage");
+        sv.state = Some(0);
+        assert_eq!(detail(&sv, 5), "ile - endormi - public");
+        sv.state = Some(minelib_net::proto::WORLD_TOO_BIG);
+        assert_eq!(detail(&sv, 5), "ile - endormi - public, trop gros pour le stockage");
     }
 
     /// (v381) Le bouton pour entrer garde son texte, « Rejoindre », avant d'avoir choisi, pour
@@ -1823,6 +1862,7 @@ mod tests {
             other_relay: false,
             relay_off: false,
             guest: false,
+            state: None,
         };
         assert_eq!(join_button(None), ("Rejoindre", false));
         assert_eq!(join_button(Some(&sv)), ("Rejoindre", true));

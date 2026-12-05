@@ -3865,6 +3865,19 @@ impl Game {
                 }
             }
         };
+        // (v442) Ses écrans vidéo sont à lui, pas dans la copie du relais : ceux de la copie en
+        // ligne de ce monde sur ce PC (`en_ligne/…`) le suivent dans la carte où il le rejoue
+        // maintenant, réveillé par le relais (depuis la v432), la première fois.
+        if let Some((relay, key)) = &self.world_key {
+            if let Some(src) = online_copies::find(&self.paths.root, relay, key) {
+                if let Some(n) = screen::carry_over(&src, &dir) {
+                    log::info!(
+                        "écrans vidéo : {n} repris de la copie en ligne de ce monde ({})",
+                        src.display()
+                    );
+                }
+            }
+        }
         // (v330) La clé de terrain que le relais vient de donner (pas dans la carte).
         self.play_with_terrain(dir, true, self.world_terrain);
         let pseudo = self.accounts.pseudo();
@@ -4009,6 +4022,7 @@ impl Game {
                 other_relay: e.elsewhere(),
                 relay_off: self.accounts.relay_off(e),
                 guest: self.accounts.is_guest(e),
+                state: self.accounts.world_state(e),
             })
             .collect();
         let time = self.time;

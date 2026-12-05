@@ -114,10 +114,12 @@ pub const PROTOCOL: u32 = 75;
 /// en écriture compacte (`MAP_PACKED_LEVEL`) ; 371, il tient un dépôt (`DEPOT_LEVEL`), lit les
 /// actes du propriétaire et les clés de secours ; (v432) 432, il garde ses mondes publics
 /// chez les gardiens du dépôt (`WORLDS_STORED_LEVEL`) ; (v434) 434, il montre les mondes à
-/// liste d'invités des autres relais à qui y est invité (`GUEST_LISTS_LEVEL`). Un relais qui
+/// liste d'invités des autres relais à qui y est invité (`GUEST_LISTS_LEVEL`) ; (v442) 442, il
+/// dit à chacun l'état de ses mondes et montre les mondes publics des relais éteints lus au
+/// dépôt (`WORLD_LISTS_LEVEL`). Un relais qui
 /// ne dit rien est d'avant. (Un seuil, pas un numéro de version : les versions 371 à 377 sont
 /// parues sans ce niveau, et leurs relais disent 352.)
-pub const RELAY_LEVEL: u32 = 434;
+pub const RELAY_LEVEL: u32 = 442;
 /// Relais qui tient un dépôt (`minelib_net::depot`) : il garde les objets scellés des comptes
 /// (dernier skin, sauvegarde de secours, droit de certifier) et va les poser pour eux chez
 /// des gardiens du dehors. Il lit aussi les actes du propriétaire (`Request::Owner`) et les
@@ -135,6 +137,18 @@ pub const WORLDS_STORED_LEVEL: u32 = 432;
 /// peuvent entrer (`Request::GuestServers`), et les siens à qui le prouve
 /// (`Request::PeerGuestServers`), au protocole 75 : seulement avec un relais de ce niveau.
 pub const GUEST_LISTS_LEVEL: u32 = 434;
+/// (v442) Relais qui dit à un joueur l'état de ses propres mondes (`Request::WorldStates` :
+/// fermé ou public, gardé au dépôt ou non) et lui montre les mondes publics des relais qu'il
+/// connaît et qui ne répondent pas, lus dans la liste que chacun pose au dépôt
+/// (`Request::StoredServers`, `depot::ANNUAIRE`), au protocole 75 : seulement avec un relais de
+/// ce niveau. Il lit aussi les certifications signées des cartes FPS (`depot::CERTIFS`).
+pub const WORLD_LISTS_LEVEL: u32 = 442;
+/// (v442) État d'un monde dans `Response::WorldStates` : fermé (liste d'invités : seuls son
+/// créateur, ses OP et ses invités le voient et y entrent) ; une copie en est gardée chez les
+/// gardiens du dépôt ; trop gros pour y être gardé.
+pub const WORLD_CLOSED: u8 = 1;
+pub const WORLD_STORED: u8 = 2;
+pub const WORLD_TOO_BIG: u8 = 4;
 /// (v352) Relais qui dit où prendre une carte (`Request::MapWhere`, `Request::MapHave`).
 pub const MAP_SOURCES_LEVEL: u32 = 352;
 /// Relais qui prend une carte en écriture compacte (`Request::MapPut` dont les octets
@@ -1306,6 +1320,14 @@ pub enum Request {
         at: u64,
         sig: Vec<u8>,
     },
+    /// (v442) L'état des mondes de ce relais dont ce compte est le créateur ou un OP : fermé
+    /// (liste d'invités) ou public, gardé au dépôt ou non. Réponse : `WorldStates`. Connecté
+    /// seulement, à un relais de niveau `WORLD_LISTS_LEVEL`.
+    WorldStates,
+    /// (v442) Les mondes publics des relais que ce relais connaît et qui ne répondent pas, lus
+    /// dans la liste que chacun pose au dépôt (`depot::ANNUAIRE`, signée par lui). Réponse :
+    /// `StoredServers`. Connecté seulement, à un relais de niveau `WORLD_LISTS_LEVEL`.
+    StoredServers,
 }
 
 /// (v434) Ce que signe la clé d'un compte pour voir les mondes à liste d'invités des autres
@@ -2529,6 +2551,18 @@ pub enum Response {
     /// mondes à liste d'invités où ce compte peut entrer (de quoi joindre leur relais, comme
     /// dans `Servers`).
     GuestServers {
+        list: Vec<ServerEntry>,
+    },
+    /// (v442) Réponse à `Request::WorldStates` : pour chaque monde de ce relais dont ce compte
+    /// est le créateur ou un OP, sa clé et son état (`WORLD_CLOSED`, `WORLD_STORED`,
+    /// `WORLD_TOO_BIG`).
+    WorldStates {
+        list: Vec<(String, u8)>,
+    },
+    /// (v442) Réponse à `Request::StoredServers` : les mondes publics des relais éteints, tels
+    /// que leur relais les a posés au dépôt (endormis ; `relay_key` : leur relais, `relay_node` :
+    /// son nœud, pour le joindre quand il reviendra).
+    StoredServers {
         list: Vec<ServerEntry>,
     },
 }

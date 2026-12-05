@@ -7,7 +7,9 @@
 //! (preuve de mot de passe, coffre chiffré, secret 2FA chiffré).
 
 mod accounts;
+mod annuaire;
 mod bags;
+mod certifs;
 mod confiance;
 mod contacts;
 mod depot;
@@ -974,6 +976,9 @@ pub fn federated_servers_with(
             let tunnels: Arc<Mutex<HashMap<[u8; 32], std::net::SocketAddr>>> = Arc::default();
             let mut down: HashMap<[u8; 32], Instant> = HashMap::new();
             let mut last_tour: Option<Instant> = None;
+            // (v442) Ce que chaque autre relais a répondu au dernier tour (rien : il ne répond
+            // pas), pour ne le dire au journal que quand ça change.
+            let mut told: HashMap<[u8; 32], Option<(usize, usize)>> = HashMap::new();
             loop {
                 std::thread::sleep(Duration::from_secs(1));
                 // Personne ne regarde la liste des serveurs : rien à demander. (v432) Sauf un
@@ -1005,6 +1010,7 @@ pub fn federated_servers_with(
                 let asks = Arc::new(invite_asks(me));
                 let (tx, rx) = std::sync::mpsc::channel();
                 let n = peers.len();
+                let names: HashMap<[u8; 32], String> = peers.iter().map(|a| (a.node, a.name.clone())).collect();
                 for ad in peers {
                     let (tx, tunnels, asks) = (tx.clone(), tunnels.clone(), asks.clone());
                     std::thread::spawn(move || {
@@ -1026,6 +1032,25 @@ pub fn federated_servers_with(
                     let Ok((peer, got, guests)) = rx.recv_timeout(left) else {
                         break;
                     };
+                    // (v442) Dit au journal quand ça change : de quoi savoir, d'un lancement à
+                    // l'autre, si l'autre PC répondait et ce qu'il montrait.
+                    let now_says = got.as_ref().map(|g| {
+                        let count = |k: u8| g.iter().filter(|(kind, _)| *kind == k).map(|(_, l)| l.len()).sum::<usize>();
+                        (count(0), count(1))
+                    });
+                    if told.insert(peer, now_says) != Some(now_says) {
+                        let name = names.get(&peer).map_or("", String::as_str);
+                        match now_says {
+                            Some((parties, mondes)) => log::info!(
+                                "autre relais « {name} » ({}) : il répond, {parties} partie(s) FPS et {mondes} monde(s) public(s)",
+                                crypto::hex(&peer[..4])
+                            ),
+                            None => log::info!(
+                                "autre relais « {name} » ({}) : il ne répond pas (PC éteint, jeu fermé ou hors ligne) ; ses mondes publics restent visibles par leur copie au dépôt",
+                                crypto::hex(&peer[..4])
+                            ),
+                        }
+                    }
                     match got {
                         Some(got) => {
                             for (kind, list) in got {
@@ -1897,6 +1922,11 @@ struct State {
     peer_guests: Option<GuestFn>,
     invite_keys: HashMap<String, (Instant, Option<[u8; 32]>)>,
     invite_budget: (u64, u32),
+    /// (v442) Les cartes FPS certifiées par les comptes qui en ont le droit, lues dans leurs
+    /// listes signées au dépôt (`certifs`), et les listes des mondes publics des autres relais
+    /// (`annuaire`).
+    certifs: certifs::Certifs,
+    annuaires: annuaire::Annuaires,
     /// (v352) Les cartes servies par le nœud du relais (`Handle::share_maps`).
     cartes: Option<Arc<minelib_p2p::cartes::Cartes>>,
     servers: servers::Store,
@@ -2072,6 +2102,8 @@ pub fn start(cfg: Config) -> Result<Handle> {
         peer_guests: None,
         invite_keys: HashMap::new(),
         invite_budget: (0, 0),
+        certifs: certifs::Certifs::open(cfg_dir.join("certifs.bin")),
+        annuaires: annuaire::Annuaires::open(cfg_dir.join("annuaires.bin")),
         cartes: None,
         // (Regardée une première fois une minute après le démarrage.)
         place_checked: Instant::now()
@@ -2120,6 +2152,13 @@ pub fn start(cfg: Config) -> Result<Handle> {
         // un monde se réveille depuis le dépôt aussitôt le relais lancé.
         st.depot
             .set_dehors(DEPOT_DEHORS.load(std::sync::atomic::Ordering::Relaxed));
+        // (v442) Les cartes certifiées ailleurs, telles que lues la dernière fois : certifiées
+        // ici aussi dès le départ, avant la première lecture chez les gardiens.
+        let far = st.certifs.cartes();
+        st.maps.set_certified_far(far);
+        // (v442) Ce que ce relais garde, dit au lancement : de quoi savoir d'un coup d'œil au
+        // journal pourquoi un monde ou une carte ne se voit pas ailleurs.
+        worlds_report(&st);
     }
     let state_for_handle = state.clone();
     let state_for_guards = state.clone();
@@ -2151,6 +2190,13 @@ pub fn start(cfg: Config) -> Result<Handle> {
     let _ = std::thread::Builder::new()
         .name("relais : mondes au dépôt".into())
         .spawn(move || stockes_thread(state_for_stockes, killed_stockes));
+    // (v442) Les cartes certifiées et les listes des mondes publics, d'un relais à l'autre par
+    // le dépôt : lues, prises et posées sur un fil à part, jamais verrou tenu.
+    let state_for_certifs = Arc::downgrade(&state);
+    let killed_certifs = killed.clone();
+    let _ = std::thread::Builder::new()
+        .name("relais : cartes certifiées".into())
+        .spawn(move || certifs::fil(state_for_certifs, killed_certifs));
     let killed_accept = killed.clone();
     let killed_guards = killed.clone();
     let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2539,6 +2585,95 @@ fn peer_guests_answer(req: &Request, state: &Mutex<State>) -> Option<Response> {
 const WORLD_CLOSED_NOTE: &str = "Ton monde est fermé : seuls toi, tes OP, les joueurs de ta liste \
      blanche et les amis que tu invites peuvent le rejoindre, et il n'est pas dans la liste des \
      serveurs. /whitelist off pour que tout le monde puisse le rejoindre.";
+
+/// (v442) Redit à son créateur chaque fois qu'il entre dans son monde fermé : « je ne vois
+/// toujours pas les mondes censés être enregistrés sur serveur » (Viendax, 5 décembre) — un
+/// monde fermé n'est ni dans la liste des autres joueurs, ni gardé au dépôt, et rien ne le
+/// disait après sa première ouverture.
+const WORLD_STILL_CLOSED_NOTE: &str = "Ce monde est fermé : toi, tes OP et tes invités seulement. \
+     Les autres joueurs ne le voient pas et il n'est pas gardé sur les serveurs de stockage. \
+     /whitelist off pour l'ouvrir à tous, /whitelist add <pseudo> pour inviter un joueur.";
+
+/// (v442) Ce que le créateur du monde `server` réapprend en y entrant : rien s'il est public,
+/// si ce n'est pas lui, ou si c'est le monde d'un autre relais rouvert ici (sa liste est chez
+/// lui).
+fn still_closed_note(st: &State, server: &str, creator: &str, pseudo: &str) -> String {
+    let ici = st.stockes.home_of(server).is_none_or(|h| h == st.id.noise_public);
+    if pseudo.eq_ignore_ascii_case(creator) && ici && st.servers.whitelist_on(server) {
+        WORLD_STILL_CLOSED_NOTE.to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// (v442) L'état d'un monde de ce relais, pour son créateur et ses OP (`Response::WorldStates`).
+fn world_state(st: &State, key: &str) -> u8 {
+    let mut bits = 0;
+    if st.servers.whitelist_on(key) {
+        bits |= proto::WORLD_CLOSED;
+    }
+    if st.stockes.au_depot(key) && !st.stockes.retire(key) {
+        bits |= proto::WORLD_STORED;
+    }
+    if st.stockes.mondes.get(key).and_then(|m| m.tete.as_ref()).is_some_and(|t| t.gros) {
+        bits |= proto::WORLD_TOO_BIG;
+    }
+    bits
+}
+
+/// (v442) Les mondes de ce relais dont `pseudo` est le créateur ou un OP, et l'état de chacun.
+fn world_states(st: &State, pseudo: &str) -> Vec<(String, u8)> {
+    let mut v: Vec<(String, u8)> = st
+        .worlds
+        .all()
+        .filter(|w| w.creator.eq_ignore_ascii_case(pseudo) || st.servers.is_op(&w.key, &w.creator, pseudo))
+        .map(|w| (w.key.clone(), world_state(st, &w.key)))
+        .collect();
+    v.sort();
+    v.truncate(200);
+    v
+}
+
+/// (v442) Au lancement, dit au journal chaque monde que ce relais garde : fermé ou public, et
+/// s'il a une copie au dépôt ; et combien de cartes y sont certifiées.
+fn worlds_report(st: &State) {
+    let mut n = 0;
+    for w in st.worlds.all() {
+        n += 1;
+        if n > 20 {
+            continue;
+        }
+        let bits = world_state(st, &w.key);
+        let ailleurs = st.stockes.home_of(&w.key).is_some_and(|h| h != st.id.noise_public);
+        log::info!(
+            "monde « {} » de {} : {}{}",
+            w.name,
+            w.creator,
+            if bits & proto::WORLD_CLOSED != 0 {
+                "fermé (liste d'invités) : les autres joueurs ne le voient pas, pas de copie au dépôt"
+            } else if bits & proto::WORLD_TOO_BIG != 0 {
+                "public, mais trop gros pour le dépôt : visible seulement quand ce PC est allumé"
+            } else if bits & proto::WORLD_STORED != 0 {
+                "public, une copie au dépôt : visible et rouvert ailleurs même ce PC éteint"
+            } else {
+                "public, pas encore de copie au dépôt (posée quand il s'endort)"
+            },
+            if ailleurs { " ; monde d'un autre relais, pris au dépôt" } else { "" }
+        );
+    }
+    if n > 20 {
+        log::info!("… et {} autres mondes", n - 20);
+    }
+    let ici = st.maps.certified_here().count();
+    let far = st.certifs.cartes();
+    if ici > 0 || !far.is_empty() {
+        log::info!(
+            "cartes certifiées : {ici} certifiée(s) sur ce relais, {} dans les listes signées lues au dépôt (dont {} déjà ici)",
+            far.len(),
+            far.iter().filter(|s| st.maps.has(s)).count()
+        );
+    }
+}
 
 /// (v243) Le joueur `id` quitte la partie FPS du serveur de construction `room_id` (il part, ou
 /// change de mode de jeu) : son hôte le sait ; si c'est lui, elle se ferme pour tous.
@@ -9742,7 +9877,18 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
                 return Some(err(ErrorCode::Refused, "Compte inconnu du registre."));
             };
             match st.depot.put(pseudo, &cle, &evenement, marque, unix_now()) {
-                Ok(_) => Response::Done,
+                Ok(_) => {
+                    // (v442) Sa liste de cartes certifiées : ce relais la relit tout de suite.
+                    use minelib_net::depot as d;
+                    let certifs = serde_json::from_str::<minelib_net::nostr::Event>(&evenement)
+                        .ok()
+                        .and_then(|ev| d::colis(&ev))
+                        .is_some_and(|c| c.adresse == d::adresse(d::CERTIFS, &cle));
+                    if certifs {
+                        st.certifs.relire();
+                    }
+                    Response::Done
+                }
                 Err(e) => err(ErrorCode::Refused, e),
             }
         }
@@ -9766,6 +9912,18 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
             list.retain(|e| e.elsewhere() && e.relay_key != st.id.noise_public);
             list.truncate(100);
             Response::GuestServers { list }
+        }
+        // (v442) L'état de ses propres mondes : fermé ou public, gardé au dépôt ou non.
+        Request::WorldStates => Response::WorldStates {
+            list: world_states(st, pseudo),
+        },
+        // (v442) Les mondes publics des relais éteints, lus dans la liste que chacun pose au
+        // dépôt. Demandés : relus bientôt.
+        Request::StoredServers => {
+            st.annuaires.regarde();
+            Response::StoredServers {
+                list: st.annuaires.entrees(&st.id.noise_public),
+            }
         }
         Request::Report { pseudo: target } => {
             let Some(room) = my_room.and_then(|r| st.rooms.get(&r)) else {
@@ -9909,8 +10067,10 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
                         );
                     }
                 }
+                // (v442) Son créateur, entré par le relais (réveil depuis sa copie) : il
+                // réapprend que son monde est fermé, s'il l'est.
                 return Some(Response::ServerAdmin {
-                    text: String::new(),
+                    text: still_closed_note(st, &server, &creator, pseudo),
                 });
             }
             // (v344) Réapparition après une mort : au point d'apparition du serveur
@@ -9963,7 +10123,8 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
                     text: if first {
                         WORLD_CLOSED_NOTE.to_string()
                     } else {
-                        String::new()
+                        // (v442) Et il le réapprend à chaque fois qu'il y entre.
+                        still_closed_note(st, &server, &creator, pseudo)
                     },
                 });
             }
@@ -10545,6 +10706,9 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
             Response::Done
         }
         Request::Maps => {
+            // (v442) Un joueur regarde les cartes : les listes signées des cartes certifiées
+            // sont relues bientôt (au plus toutes les cinq minutes).
+            st.certifs.regarde();
             let mut list = st.maps.entries();
             for r in st.rooms.values().filter(|r| r.kind == 0) {
                 let n = r.player_count() as u32;
@@ -12043,6 +12207,8 @@ fn handle_locked(
             | Request::WakeKept { .. }
             | Request::WakeStored { .. }
             | Request::GuestServers { .. }
+            | Request::WorldStates
+            | Request::StoredServers
             | Request::Maps
             | Request::MapPut { .. }
             | Request::MapGet { .. }
@@ -13607,6 +13773,331 @@ mod tests {
         drop(foxy);
         hb2.stop();
         drop(ha);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// (v442) Diagnostic, lecture seule, chez les vrais gardiens du dépôt (à lancer à la main :
+    /// `MINELIB_DIAG_HOME=<clé du relais du monde> MINELIB_DIAG_WORLD=<clé du monde>` et
+    /// `--ignored --nocapture`) : ce monde a-t-il une copie au dépôt ? Dit ses têtes (version,
+    /// taille, morceaux, retirée ou non) et ses baux, sans rien poser.
+    #[test]
+    #[ignore]
+    fn real_network_diagnostic_is_this_world_at_the_guardians() {
+        let (Ok(home), Ok(world)) = (std::env::var("MINELIB_DIAG_HOME"), std::env::var("MINELIB_DIAG_WORLD")) else {
+            println!("MINELIB_DIAG_HOME et MINELIB_DIAG_WORLD ne sont pas donnés : rien à lire");
+            return;
+        };
+        let home: [u8; 32] = crypto::unhex(home.trim()).and_then(|v| v.try_into().ok()).expect("clé du relais (64 signes)");
+        let dir = std::env::temp_dir().join(format!("minelib-diag-{}", rand::random::<u32>()));
+        let h = start(Config {
+            dir: dir.clone(),
+            bind: "127.0.0.1:0".into(),
+            pow_bits: 4,
+            name: "Relais de diagnostic".into(),
+        })
+        .unwrap();
+        let urls = h.state.lock().unwrap().depot.tous();
+        println!("{} gardiens interrogés", urls.len());
+        let now = unix_now();
+        let lu = stockes::lire(&urls, &home, &world, now);
+        println!("gardiens qui ont répondu : {} ; têtes lues : {} ; baux lus : {}", lu.par.len(), lu.tetes.len(), lu.baux.len());
+        for t in &lu.tetes {
+            println!(
+                "tête : version {}, posée par le relais {}, enregistrée il y a {} h, {} octets, {} morceaux, supprimé={} privé={} gros={}",
+                t.tete.version,
+                crypto::hex(&t.tete.relay[..4]),
+                now.saturating_sub(t.tete.saved) / 3600,
+                t.tete.size,
+                t.tete.pieces.len(),
+                t.tete.supprime,
+                t.tete.prive,
+                t.tete.gros
+            );
+        }
+        for (b, _) in &lu.baux {
+            println!(
+                "bail : relais {}, depuis {} h, rendu={}, fini il y a {} s",
+                crypto::hex(&b.relay[..4]),
+                now.saturating_sub(b.since) / 3600,
+                b.rendu,
+                now as i64 - b.until as i64
+            );
+        }
+        if lu.tetes.is_empty() {
+            println!("=> aucune copie de ce monde chez les gardiens");
+        }
+        h.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (v442) Diagnostic, lecture seule, sur le vrai réseau (à lancer à la main avec
+    /// `--ignored --nocapture`) : les relais inscrits dans la liste publique, et pour chacun
+    /// qui répond par un vrai tunnel, ses parties et ses mondes publics, tels que les voit le
+    /// jeu de n'importe quel joueur. Rien n'est inscrit ni posé. Avec
+    /// `MINELIB_DIAG_WORLDS=<clé de monde>;<clé de monde>` : ces mondes sont aussi cherchés chez
+    /// les gardiens du dépôt, sous la clé de chaque relais de la liste.
+    #[test]
+    #[ignore]
+    fn real_network_diagnostic_listed_relays_and_their_public_worlds() {
+        let ads = minelib_p2p::find_relays().expect("liste des relais");
+        let now = minelib_p2p::now();
+        println!("{} relais inscrits dans la liste", ads.len());
+        let node: &'static minelib_p2p::Node =
+            Box::leak(Box::new(minelib_p2p::Node::start_game(rand::random()).expect("nœud du jeu")));
+        let tunnels: Mutex<HashMap<[u8; 32], std::net::SocketAddr>> = Mutex::default();
+        let worlds: Vec<String> = std::env::var("MINELIB_DIAG_WORLDS")
+            .map(|w| w.split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default();
+        let dir = std::env::temp_dir().join(format!("minelib-diag-{}", rand::random::<u32>()));
+        let h = start(Config {
+            dir: dir.clone(),
+            bind: "127.0.0.1:0".into(),
+            pow_bits: 4,
+            name: "Relais de diagnostic".into(),
+        })
+        .unwrap();
+        let urls = h.state.lock().unwrap().depot.tous();
+        for ad in &ads {
+            println!(
+                "relais « {} » : clé {}, nœud {}, inscrit depuis {} h, vu il y a {} s",
+                ad.name,
+                crypto::hex(&ad.noise),
+                crypto::hex(&ad.node[..8]),
+                now.saturating_sub(ad.since) / 3600,
+                now.saturating_sub(ad.seen)
+            );
+            let t = Instant::now();
+            match peer_lists(node, &tunnels, ad) {
+                None => println!("    ne répond pas par son tunnel ({:.1} s)", t.elapsed().as_secs_f32()),
+                Some(lists) => {
+                    println!("    répond par son tunnel en {:.1} s", t.elapsed().as_secs_f32());
+                    for (kind, list) in lists {
+                        println!("    {} : {}", if kind == 0 { "parties FPS" } else { "mondes publics" }, list.len());
+                        for e in list {
+                            println!(
+                                "      « {} » de {} (clé « {} »), {} joueur(s), {}",
+                                e.name,
+                                if e.creator.is_empty() { &e.host } else { &e.creator },
+                                e.world,
+                                e.players,
+                                if e.asleep { "endormi" } else { "ouvert" }
+                            );
+                        }
+                    }
+                }
+            }
+            for w in &worlds {
+                let lu = stockes::lire(&urls, &ad.noise, w, unix_now());
+                println!(
+                    "    au dépôt, « {w} » sous la clé de ce relais : {} gardiens ont répondu, {} tête(s){}",
+                    lu.par.len(),
+                    lu.tetes.len(),
+                    lu.tetes
+                        .iter()
+                        .map(|t| format!(
+                            " [version {}, {} octets, retirée : {}]",
+                            t.tete.version,
+                            t.tete.size,
+                            t.tete.retire()
+                        ))
+                        .collect::<String>()
+                );
+            }
+        }
+        h.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (v442) Sur le vrai réseau, chez les vrais gardiens du dépôt (à lancer à la main avec
+    /// `--ignored --nocapture`) : sur le relais A, le propriétaire (une clé d'essai, reconnue par
+    /// ce programme seulement) certifie une carte FPS, et un monde public s'endort. A pose la
+    /// liste signée, la copie de la carte, la copie du monde et la liste de ses mondes publics,
+    /// puis s'éteint. Le relais B, qui n'a jamais eu cette carte ni vu la liste de A, lit tout
+    /// chez les gardiens : la carte entre dans sa liste FPS, certifiée, et le monde de A dans
+    /// ce qu'il montre des relais éteints. Puis tout ce qui a été posé est effacé (demandes
+    /// d'effacement signées par les mêmes clés). Peu d'objets, petits : les gardiens sont des
+    /// bénévoles.
+    #[test]
+    #[ignore]
+    fn real_network_certified_maps_and_the_world_list_reach_another_relay_through_the_real_guardians() {
+        use minelib_net::depot as d;
+        let t0 = Instant::now();
+        let say = |m: &str| println!("[{:6.1} s] {m}", t0.elapsed().as_secs_f32());
+        let n: u16 = rand::random();
+        let (a_name, b_name) = (format!("EssaiA{n:04x}"), format!("EssaiB{n:04x}"));
+        let root = std::env::temp_dir().join(format!("minelib-vrai-certifs-{}", rand::random::<u32>()));
+        let relay = |name: &str| {
+            let h = start(Config {
+                dir: root.join(name),
+                bind: "127.0.0.1:0".into(),
+                pow_bits: 4,
+                name: format!("Relais d'essai {name}"),
+            })
+            .unwrap();
+            h.depot_outside_here(true);
+            h
+        };
+        let until = |what: &str, secs: u64, f: &dyn Fn() -> bool| {
+            let t = Instant::now();
+            while !f() {
+                assert!(t.elapsed() < Duration::from_secs(secs), "{what} : délai dépassé");
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        };
+        let login = |h: &Handle, pseudo: &str| {
+            let c = Client::spawn(h.addr.to_string(), Some(h.public));
+            c.send(Cmd::Register {
+                pseudo: pseudo.into(),
+                password: "motdepasse".into(),
+            });
+            wait(&c, |e| matches!(e, Event::LoggedIn { .. }));
+            c
+        };
+        let seed_proprio: [u8; 32] = rand::random();
+        let proprio = SigningKey::from_bytes(&seed_proprio);
+        let k_proprio = proprio.verifying_key().to_bytes();
+        proto::add_owner_key_for_tests(k_proprio);
+        // A : un joueur, une carte FPS, certifiée par un acte du propriétaire.
+        let ha = relay("A");
+        let urls = ha.state.lock().unwrap().depot.tous();
+        let lus_a = |adresse: [u8; 32]| depot::lire_chez_par(&urls, &[adresse]).iter().filter(|(_, e, _)| !e.is_empty()).count();
+        let ja = login(&ha, &a_name);
+        let carte = game::MapPackage {
+            seed: u32::from(n),
+            generator: "flat".into(),
+            ..Default::default()
+        }
+        .to_bytes();
+        let sig = game::signature(&carte);
+        ja.send(Cmd::UploadMap {
+            sig,
+            name: format!("Carte d'essai {n:04x}"),
+            bytes: carte,
+            fps: true,
+        });
+        wait(&ja, |e| matches!(e, Event::MapUploaded(_)));
+        let t = Instant::now();
+        ja.send(Cmd::Owner {
+            key: proprio.clone(),
+            act: minelib_net::client::OwnerCmd::Certify { sig, on: true },
+        });
+        wait(&ja, |e| matches!(e, Event::MapCertified { on: true, .. }));
+        until("copie de la carte posée par A", 120, &|| ha.state.lock().unwrap().certifs.posees.contains_key(&sig));
+        say(&format!("A : carte certifiée, sa copie posée chez les gardiens en {:.1} s", t.elapsed().as_secs_f32()));
+        until("liste signée chez les gardiens", 120, &|| lus_a(d::adresse(d::CERTIFS, &k_proprio)) > 0);
+        say(&format!(
+            "A : liste signée des cartes certifiées chez {} gardien(s), {:.1} s après la certification",
+            lus_a(d::adresse(d::CERTIFS, &k_proprio)),
+            t.elapsed().as_secs_f32()
+        ));
+        // A : un monde public, qui s'endort.
+        let monde = game::MapPackage {
+            seed: u32::from(n) + 1,
+            generator: "flat".into(),
+            ..Default::default()
+        }
+        .to_bytes();
+        let sig_monde = game::signature(&monde);
+        ja.send(Cmd::UploadMap {
+            sig: sig_monde,
+            name: "monde".into(),
+            bytes: monde,
+            fps: false,
+        });
+        wait(&ja, |e| matches!(e, Event::MapUploaded(_)));
+        ja.send(Cmd::Host {
+            kind: 1,
+            name: format!("Monde d'essai {n:04x}"),
+            map: "monde".into(),
+            map_sig: sig_monde,
+            max_players: 0,
+            seed: 5,
+            terrain: 0,
+        });
+        wait(&ja, |e| matches!(e, Event::Hosted(_)));
+        let key = {
+            let st = ha.state.lock().unwrap();
+            st.rooms.values().find(|r| r.kind == 1).unwrap().server.clone()
+        };
+        let t = Instant::now();
+        ja.send(Cmd::Leave);
+        until("copie du monde posée par A", 120, &|| ha.state.lock().unwrap().stockes.mondes.get(&key).is_some_and(|m| m.posee > 0));
+        until("liste des mondes publics de A chez les gardiens", 120, &|| lus_a(annuaire::adresse(&ha.public)) > 0);
+        say(&format!(
+            "A : monde endormi, sa copie et la liste des mondes publics posées en {:.1} s (liste chez {} gardien(s))",
+            t.elapsed().as_secs_f32(),
+            lus_a(annuaire::adresse(&ha.public))
+        ));
+        // Ce qu'il faudra effacer : (graine de la clé qui a posé, genre, adresse).
+        let mut poses: Vec<([u8; 32], u8, [u8; 32])> = vec![(seed_proprio, d::CERTIFS, d::adresse(d::CERTIFS, &k_proprio))];
+        let (seed_a, a_public) = {
+            let st = ha.state.lock().unwrap();
+            let seed = st.id.sign_seed;
+            let s = certifs::sujet(&sig);
+            poses.push((seed, d::CARTE, certifs::adresse_tete(&s)));
+            if let Some((_, pieces, _)) = st.maps.bytes(&sig).and_then(|b| certifs::decouper(&b)) {
+                poses.extend(pieces.iter().map(|h| (seed, d::MORCEAU, stockes::adresse_morceau(&s, h))));
+            }
+            poses.push((seed, d::ANNUAIRE, annuaire::adresse(&st.id.noise_public)));
+            if let Some(m) = st.stockes.mondes.get(&key) {
+                let s = stockes::sujet(&m.home, &key);
+                poses.push((seed, d::MONDE, stockes::adresse_tete(&s)));
+                poses.push((seed, d::PRIS, stockes::adresse_bail(&s)));
+                poses.extend(m.pieces.iter().map(|h| (seed, d::MORCEAU, stockes::adresse_morceau(&s, h))));
+            }
+            (seed, st.id.noise_public)
+        };
+        // B connaît la clé de signature de A (ils se sont parlé un jour). A s'éteint.
+        let sign_a = minelib_net::client::relay_sign(&ha.addr.to_string(), ha.public).unwrap();
+        SIGNES.lock().unwrap().insert(ha.public, sign_a);
+        drop(ja);
+        ha.stop();
+        say("A s'éteint");
+        // B : il n'a ni la carte, ni rien vu de A.
+        let t = Instant::now();
+        let hb = relay("B");
+        let jb = login(&hb, &b_name);
+        until("B a pris la carte au dépôt, certifiée", 180, &|| {
+            let st = hb.state.lock().unwrap();
+            st.maps.listed(&sig) && st.maps.is_certified(&sig)
+        });
+        say(&format!("B : carte lue dans la liste signée, prise au dépôt et certifiée {:.1} s après son lancement", t.elapsed().as_secs_f32()));
+        jb.send(Cmd::Maps);
+        match wait(&jb, |e| matches!(e, Event::Maps(_))) {
+            Event::Maps(l) => assert!(l.iter().any(|m| m.sig == sig && m.certified && m.stored)),
+            _ => unreachable!(),
+        }
+        let stored = |c: &Client| -> Vec<proto::ServerEntry> {
+            c.send(Cmd::StoredServers);
+            match wait(c, |e| matches!(e, Event::StoredServers(_))) {
+                Event::StoredServers(l) => l.into_iter().filter(|e| !e.world.is_empty()).collect(),
+                _ => unreachable!(),
+            }
+        };
+        until("B lit la liste des mondes publics de A", 180, &|| !stored(&jb).is_empty());
+        let l = stored(&jb);
+        assert!(l.len() == 1 && l[0].world == key && l[0].relay_key == a_public && l[0].asleep);
+        say(&format!("B : le monde public de A est dans sa liste (relais éteint), {:.1} s après son lancement", t.elapsed().as_secs_f32()));
+        // Tout effacer chez les gardiens.
+        let mut par: HashMap<([u8; 32], u8), Vec<String>> = HashMap::new();
+        for (seed, genre, adresse) in &poses {
+            let v = par.entry((*seed, *genre)).or_default();
+            let h = crypto::hex(adresse);
+            if !v.contains(&h) {
+                v.push(h);
+            }
+        }
+        let _ = seed_a;
+        let mut faits = 0;
+        for ((seed, genre), ds) in &par {
+            let ev = minelib_net::nostr::deletion(&d::cle_nostr(*genre, seed), unix_now(), ds);
+            let json = serde_json::to_string(&ev).unwrap();
+            let adresse: [u8; 32] = ds.first().and_then(|h| crypto::unhex(h)).and_then(|v| v.try_into().ok()).unwrap_or([0; 32]);
+            faits += depot::poser_chez(&urls, &[(adresse, ev.id.clone(), json)]);
+        }
+        say(&format!("effacé : {faits} demandes d'effacement prises par les gardiens ({} genres d'objets, {} adresses)", par.len(), poses.len()));
+        drop(jb);
+        hb.stop();
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -20409,8 +20900,12 @@ mod tests {
                 r => panic!("{r:?}"),
             };
             assert_eq!(ask_weather(&crowd, st, owner), WORLD_CLOSED_NOTE);
-            assert_eq!(ask_weather(&crowd, st, owner), "", "une seule fois");
+            // (v442) Ensuite, à chaque entrée tant qu'il est fermé : comment l'ouvrir ou inviter.
+            assert_eq!(ask_weather(&crowd, st, owner), WORLD_STILL_CLOSED_NOTE);
             let server = st.rooms[&room].server.clone();
+            // Son état, pour lui : fermé, pas de copie au dépôt.
+            assert_eq!(world_states(st, "Proprio"), vec![(server.clone(), proto::WORLD_CLOSED)]);
+            assert!(world_states(st, "Passant").is_empty(), "pas ceux des autres");
             assert!(st.servers.whitelist_on(&server));
             assert!(st.servers.whitelisted_out(&server, "Proprio", "Passant"));
             let other = crowd.conn(st, "Passant", false);
@@ -20443,7 +20938,33 @@ mod tests {
                 },
             );
             assert!(!st.servers.whitelisted_out(&server, "Proprio", "Passant"));
-            assert_eq!(ask_weather(&crowd, st, owner), "", "réglé : plus rien à dire");
+            assert_eq!(ask_weather(&crowd, st, owner), "", "public : plus rien à dire");
+            assert_eq!(world_states(st, "Proprio"), vec![(server.clone(), 0)]);
+            // (v442) Refermé : redit à son créateur aussi quand il y entre par le relais (réveil
+            // depuis sa copie, comme un invité), jamais à un autre.
+            crowd.ask(
+                st,
+                owner,
+                Request::ServerAdmin {
+                    action: proto::SERVER_WL_ON,
+                    pseudo: String::new(),
+                    reason: String::new(),
+                },
+            );
+            let arrive = |crowd: &Crowd, st: &mut State, id: u64| match crowd.ask(
+                st,
+                id,
+                Request::ServerAdmin {
+                    action: proto::SERVER_GAMEMODE_QUERY,
+                    pseudo: String::new(),
+                    reason: String::new(),
+                },
+            ) {
+                Some(Response::ServerAdmin { text }) => text,
+                r => panic!("{r:?}"),
+            };
+            assert_eq!(arrive(&crowd, st, owner), WORLD_STILL_CLOSED_NOTE);
+            assert_eq!(still_closed_note(st, &server, "Proprio", "Ami"), "");
         }
         drop(h);
         let _ = std::fs::remove_dir_all(dir);
@@ -22448,5 +22969,448 @@ mod tests {
             drop(h);
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    /// (v442) De faux gardiens du dépôt pour deux relais d'essai (leurs adresses).
+    fn faux_gardiens(n: usize) -> (Vec<ws::faux::Faux>, Vec<minelib_net::depot::Point>) {
+        let gardiens: Vec<ws::faux::Faux> = (0..n).map(|_| ws::faux::lance()).collect();
+        let points = gardiens
+            .iter()
+            .enumerate()
+            .map(|(i, g)| minelib_net::depot::Point {
+                url: Box::leak(g.url.clone().into_boxed_str()),
+                pays: "",
+                groupe: Box::leak(format!("g{i}").into_boxed_str()),
+            })
+            .collect();
+        (gardiens, points)
+    }
+
+    /// (v442) De bout en bout, avec de faux gardiens du dépôt : « sur mon compte Foxy je ne vois
+    /// pas les cartes certifiées ». Fox certifie une carte sur le relais de son PC (A) : sa
+    /// liste signée et la carte partent au dépôt. Son PC s'éteint. Le relais du PC de Foxy (B),
+    /// qui n'a jamais eu cette carte, lit la liste, prend la carte au dépôt et la montre
+    /// certifiée ; Foxy la télécharge. Un compte à qui Fox a donné le droit de certifier compte
+    /// aussi ; la liste d'un compte qui n'a pas ce droit ne compte pas. Fox retire sa
+    /// certification : B l'apprend.
+    #[test]
+    fn certified_maps_reach_every_relay_through_the_depot_even_with_the_certifiers_pc_off() {
+        use minelib_net::depot as d;
+        let (gardiens, points) = faux_gardiens(3);
+        let root = std::env::temp_dir().join(format!("minelib-certifs-{}", rand::random::<u32>()));
+        let relay = |name: &str| {
+            let h = start(Config {
+                dir: root.join(name),
+                bind: "127.0.0.1:0".into(),
+                pow_bits: 4,
+                name: name.into(),
+            })
+            .unwrap();
+            h.depot_points(points.clone());
+            h.depot_outside_here(true);
+            h
+        };
+        let until = |what: &str, secs: u64, f: &dyn Fn() -> bool| {
+            let t = Instant::now();
+            while !f() {
+                assert!(t.elapsed() < Duration::from_secs(secs), "{what} : délai dépassé");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        let login = |h: &Handle, pseudo: &str, register: bool| {
+            let c = Client::spawn(h.addr.to_string(), Some(h.public));
+            if register {
+                c.send(Cmd::Register {
+                    pseudo: pseudo.into(),
+                    password: "motdepasse".into(),
+                });
+            } else {
+                c.send(Cmd::Login {
+                    pseudo: pseudo.into(),
+                    password: "motdepasse".into(),
+                    totp: None,
+                    backup: None,
+                    device: None,
+                });
+            }
+            wait(&c, |e| matches!(e, Event::LoggedIn { .. }));
+            c
+        };
+        let carte = |seed: u32| {
+            let b = game::MapPackage {
+                seed,
+                generator: "flat".into(),
+                ..Default::default()
+            }
+            .to_bytes();
+            (game::signature(&b), b)
+        };
+        let au_depot = |adresse: [u8; 32]| {
+            let hex = crypto::hex(&adresse);
+            gardiens.iter().any(|g| g.etat.lock().unwrap().gardes.keys().any(|(_, a)| *a == hex))
+        };
+        // Sur A, le PC de Fox : deux cartes FPS, et trois comptes.
+        let ha = relay("A");
+        let fox = login(&ha, "Fox", true);
+        let ami = login(&ha, "Ami", true);
+        let autre = login(&ha, "Autre", true);
+        let ((sig1, map1), (sig2, map2), (sig3, map3)) = (carte(11), carte(12), carte(13));
+        for (c, sig, bytes, name) in [(&fox, sig1, map1.clone(), "Dust"), (&ami, sig2, map2, "Nuke"), (&autre, sig3, map3, "Train")] {
+            c.send(Cmd::UploadMap {
+                sig,
+                name: name.into(),
+                bytes,
+                fps: true,
+            });
+            wait(c, |e| matches!(e, Event::MapUploaded(_)));
+        }
+        // Un compte sans le droit : refusé par le relais. Fox, lui, certifie la première.
+        autre.send(Cmd::MapCertify { sig: sig1, on: true });
+        assert!(wait_error(&autre).contains("réservée"));
+        fox.send(Cmd::MapCertify { sig: sig1, on: true });
+        wait(&fox, |e| matches!(e, Event::CertifsPosted(1)));
+        // Il donne à Ami le droit de certifier ; Ami certifie la seconde.
+        fox.send(Cmd::CertifPlayer {
+            pseudo: "Ami".into(),
+            on: true,
+        });
+        wait(&fox, |e| matches!(e, Event::CertifPlayer { on: true, .. }));
+        ami.send(Cmd::MapCertify { sig: sig2, on: true });
+        wait(&ami, |e| matches!(e, Event::CertifsPosted(1)));
+        // « Autre » signe sa propre liste avec ce que le relais dit certifié : elle est rangée
+        // (c'est sa place à lui), mais personne ne la croira.
+        autre.send(Cmd::CertifSync);
+        wait(&autre, |e| matches!(e, Event::CertifsPosted(2)));
+        // Le propriétaire (sa clé, reconnue par ce programme) certifie la troisième par un
+        // acte : sa liste signée part au dépôt par un second acte.
+        let proprio = SigningKey::from_bytes(&[71; 32]);
+        let k_proprio = proprio.verifying_key().to_bytes();
+        proto::add_owner_key_for_tests(k_proprio);
+        autre.send(Cmd::Owner {
+            key: proprio.clone(),
+            act: minelib_net::client::OwnerCmd::Certify { sig: sig3, on: true },
+        });
+        wait(&autre, |e| matches!(e, Event::MapCertified { on: true, .. }));
+        let cle = |pseudo: &str| ha.state.lock().unwrap().registry.lookup(pseudo).unwrap().1;
+        let (k_fox, k_ami, k_autre) = (cle("Fox"), cle("Ami"), cle("Autre"));
+        until("les listes signées et les droits chez les gardiens", 60, &|| {
+            au_depot(d::adresse(d::CERTIFS, &k_fox))
+                && au_depot(d::adresse(d::CERTIFS, &k_ami))
+                && au_depot(d::adresse(d::CERTIFS, &k_autre))
+                && au_depot(d::adresse(d::CERTIFS, &k_proprio))
+                && au_depot(d::adresse(d::DROITS, &k_fox))
+        });
+        until("les trois cartes posées au dépôt par A", 60, &|| {
+            let st = ha.state.lock().unwrap();
+            [sig1, sig2, sig3].iter().all(|s| st.certifs.posees.contains_key(s))
+        });
+        assert!(au_depot(certifs::adresse_tete(&certifs::sujet(&sig1))));
+        // Les gardiens ne voient ni le nom des cartes ni les pseudos (tout est scellé).
+        for g in &gardiens {
+            for ev in g.etat.lock().unwrap().gardes.values() {
+                let texte = serde_json::to_string(ev).unwrap();
+                assert!(!texte.contains("Dust") && !texte.contains("Nuke") && !texte.contains("Fox"));
+            }
+        }
+        // Le PC de Fox s'éteint.
+        drop((fox, ami, autre));
+        ha.stop();
+        // B, le PC de Foxy : il n'a ni ces cartes ni le compte de Fox ; les relais fédérés lui
+        // donnent sa clé (ici : celle du registre de A).
+        let hb = relay("B");
+        hb.set_whois(Arc::new(move |p: &str| {
+            if p.eq_ignore_ascii_case("Fox") {
+                vec![k_fox]
+            } else {
+                Vec::new()
+            }
+        }));
+        let foxy = login(&hb, "Foxy", true);
+        until("B a pris les trois cartes au dépôt, certifiées", 60, &|| {
+            let st = hb.state.lock().unwrap();
+            [sig1, sig2, sig3].iter().all(|s| st.maps.listed(s) && st.maps.is_certified(s))
+        });
+        {
+            let st = hb.state.lock().unwrap();
+            assert_eq!(st.certifs.listes.len(), 3, "Fox, Ami et le propriétaire, pas « Autre »");
+            assert!(!st.certifs.listes.contains_key(&k_autre));
+            assert_eq!(st.certifs.certifieur, Some(k_fox));
+            assert_eq!(st.maps.certified_here().count(), 0, "certifiées ailleurs, pas ici");
+        }
+        // Foxy les voit certifiées dans la liste des cartes, et télécharge la première.
+        foxy.send(Cmd::Maps);
+        let l = match wait(&foxy, |e| matches!(e, Event::Maps(_))) {
+            Event::Maps(l) => l,
+            _ => unreachable!(),
+        };
+        let mut vues: Vec<(String, bool, bool)> = l.iter().map(|m| (m.name.clone(), m.certified, m.stored)).collect();
+        vues.sort();
+        assert_eq!(
+            vues,
+            vec![("Dust".to_string(), true, true), ("Nuke".to_string(), true, true), ("Train".to_string(), true, true)]
+        );
+        foxy.send(Cmd::DownloadMap(sig1));
+        match wait(&foxy, |e| matches!(e, Event::MapDownloaded { .. })) {
+            Event::MapDownloaded { sig, bytes } => {
+                assert_eq!(sig, sig1);
+                let brut = if minelib_net::compact::is_packed(&bytes) {
+                    minelib_net::compact::unpack_map(&bytes, proto::MAP_MAX).unwrap()
+                } else {
+                    bytes
+                };
+                assert_eq!(brut, map1);
+            }
+            _ => unreachable!(),
+        }
+        // B redémarre : ce qu'il a lu est gardé (certifiées dès le lancement, sans gardien).
+        drop(foxy);
+        hb.stop();
+        let hb = relay("B");
+        hb.depot_outside_here(false);
+        assert!(hb.state.lock().unwrap().maps.is_certified(&sig1));
+        hb.depot_outside_here(true);
+        // Le PC de Fox revient ; il retire sa certification à la première : B l'apprend à sa
+        // lecture suivante. Celle d'Ami reste.
+        let ha = relay("A");
+        let fox = login(&ha, "Fox", false);
+        fox.send(Cmd::MapCertify { sig: sig1, on: false });
+        wait(&fox, |e| matches!(e, Event::CertifsPosted(0)));
+        until("B apprend que la première n'est plus certifiée", 90, &|| {
+            let st = hb.state.lock().unwrap();
+            !st.maps.is_certified(&sig1) && st.maps.is_certified(&sig2)
+        });
+        // Elle reste une carte FPS de B comme les autres.
+        assert!(hb.state.lock().unwrap().maps.listed(&sig1));
+        // Fox retire son droit à Ami : sa liste ne compte plus.
+        fox.send(Cmd::CertifPlayer {
+            pseudo: "Ami".into(),
+            on: false,
+        });
+        wait(&fox, |e| matches!(e, Event::CertifPlayer { on: false, .. }));
+        until("B apprend qu'Ami ne certifie plus", 90, &|| {
+            let st = hb.state.lock().unwrap();
+            !st.maps.is_certified(&sig2) && !st.certifs.listes.contains_key(&k_ami)
+        });
+        // Celle du propriétaire reste certifiée.
+        assert!(hb.state.lock().unwrap().maps.is_certified(&sig3));
+        drop(fox);
+        ha.stop();
+        hb.stop();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// (v442) De bout en bout, avec de faux gardiens : « je ne vois toujours pas les mondes
+    /// censés être enregistrés sur serveur, comme celui de Fox sur mon compte Foxy ». Le monde
+    /// de Foxy est fermé par défaut : il n'est ni au dépôt ni dans une liste, et son état le lui
+    /// dit. Il l'ouvre à tous : le monde s'endort, part au dépôt, et le relais de Foxy (B) y
+    /// pose la liste de ses mondes publics. B s'éteint. Le relais de Fox (A), qui connaît la clé
+    /// de B mais n'a jamais vu sa liste de mondes, la lit au dépôt : Fox voit le monde, et le
+    /// réveille depuis sa copie. Refermé par Foxy, il sort de la liste.
+    #[test]
+    fn a_public_world_shows_on_a_relay_that_never_saw_its_list_through_the_depot() {
+        let (gardiens, points) = faux_gardiens(3);
+        let root = std::env::temp_dir().join(format!("minelib-annuaire-{}", rand::random::<u32>()));
+        let relay = |name: &str| {
+            let h = start(Config {
+                dir: root.join(name),
+                bind: "127.0.0.1:0".into(),
+                pow_bits: 4,
+                name: name.into(),
+            })
+            .unwrap();
+            h.depot_points(points.clone());
+            h.depot_outside_here(true);
+            h
+        };
+        let until = |what: &str, secs: u64, f: &dyn Fn() -> bool| {
+            let t = Instant::now();
+            while !f() {
+                assert!(t.elapsed() < Duration::from_secs(secs), "{what} : délai dépassé");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        let login = |h: &Handle, pseudo: &str, register: bool| {
+            let c = Client::spawn(h.addr.to_string(), Some(h.public));
+            if register {
+                c.send(Cmd::Register {
+                    pseudo: pseudo.into(),
+                    password: "motdepasse".into(),
+                });
+            } else {
+                c.send(Cmd::Login {
+                    pseudo: pseudo.into(),
+                    password: "motdepasse".into(),
+                    totp: None,
+                    backup: None,
+                    device: None,
+                });
+            }
+            wait(&c, |e| matches!(e, Event::LoggedIn { .. }));
+            c
+        };
+        let wake = |c: &Client, home: [u8; 32], world: &str| -> Result<String, String> {
+            let t = Instant::now();
+            loop {
+                c.send(Cmd::WakeStored {
+                    home,
+                    world: world.to_string(),
+                });
+                loop {
+                    match c.poll() {
+                        Some(Event::Joined { host, .. }) => return Ok(host),
+                        Some(Event::Error(m)) => return Err(m),
+                        Some(Event::Fetching { .. }) => break,
+                        Some(_) => {}
+                        None => std::thread::sleep(Duration::from_millis(5)),
+                    }
+                    assert!(t.elapsed() < Duration::from_secs(60), "réveil : délai dépassé");
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        };
+        let admin = |c: &Client, action: u8| -> String {
+            c.send(Cmd::ServerAdmin {
+                action,
+                pseudo: String::new(),
+                reason: String::new(),
+            });
+            match wait(c, |e| matches!(e, Event::ServerAdmin(_))) {
+                Event::ServerAdmin(t) => t,
+                _ => unreachable!(),
+            }
+        };
+        let states = |c: &Client| -> Vec<(String, u8)> {
+            c.send(Cmd::WorldStates);
+            match wait(c, |e| matches!(e, Event::WorldStates(_))) {
+                Event::WorldStates(l) => l,
+                _ => unreachable!(),
+            }
+        };
+        let stored = |c: &Client| -> Vec<proto::ServerEntry> {
+            c.send(Cmd::StoredServers);
+            match wait(c, |e| matches!(e, Event::StoredServers(_))) {
+                Event::StoredServers(l) => l,
+                _ => unreachable!(),
+            }
+        };
+        let annuaire_au_depot = |home: &[u8; 32]| {
+            let hex = crypto::hex(&annuaire::adresse(home));
+            gardiens.iter().any(|g| g.etat.lock().unwrap().gardes.keys().any(|(_, a)| *a == hex))
+        };
+        // Foxy, sur le relais de son PC (B) : un monde, fermé à sa première ouverture.
+        let hb = relay("B");
+        let foxy = login(&hb, "Foxy", true);
+        let map = game::MapPackage {
+            seed: 4,
+            generator: "flat".into(),
+            ..Default::default()
+        }
+        .to_bytes();
+        let sig = game::signature(&map);
+        foxy.send(Cmd::UploadMap {
+            sig,
+            name: "monde".into(),
+            bytes: map,
+            fps: false,
+        });
+        wait(&foxy, |e| matches!(e, Event::MapUploaded(_)));
+        foxy.send(Cmd::Host {
+            kind: 1,
+            name: "Île".into(),
+            map: "monde".into(),
+            map_sig: sig,
+            max_players: 0,
+            seed: 4,
+            terrain: 0,
+        });
+        wait(&foxy, |e| matches!(e, Event::Hosted(_)));
+        assert_eq!(admin(&foxy, proto::SERVER_WEATHER), WORLD_CLOSED_NOTE);
+        let key = {
+            let st = hb.state.lock().unwrap();
+            st.rooms.values().find(|r| r.kind == 1).unwrap().server.clone()
+        };
+        foxy.send(Cmd::Leave);
+        wait(&foxy, |e| matches!(e, Event::Left));
+        assert_eq!(states(&foxy), vec![(key.clone(), proto::WORLD_CLOSED)]);
+        // Fermé : rien au dépôt (ni copie, ni liste), même après plusieurs tours des fils.
+        std::thread::sleep(Duration::from_secs(4));
+        assert!(!hb.state.lock().unwrap().stockes.au_depot(&key));
+        assert!(!annuaire_au_depot(&hb.public));
+        // Il y revient par le relais (comme depuis la liste) : on lui redit qu'il est fermé. Il
+        // l'ouvre à tous, puis s'en va.
+        assert_eq!(wake(&foxy, [0; 32], &key).as_deref(), Ok("Foxy"));
+        assert_eq!(admin(&foxy, proto::SERVER_GAMEMODE_QUERY), WORLD_STILL_CLOSED_NOTE);
+        admin(&foxy, proto::SERVER_WL_OFF);
+        assert_eq!(admin(&foxy, proto::SERVER_GAMEMODE_QUERY), "");
+        foxy.send(Cmd::Leave);
+        wait(&foxy, |e| matches!(e, Event::Left));
+        until("copie du monde et liste des mondes publics posées par B", 60, &|| {
+            hb.state.lock().unwrap().stockes.mondes.get(&key).is_some_and(|m| m.posee > 0) && annuaire_au_depot(&hb.public)
+        });
+        assert_eq!(states(&foxy), vec![(key.clone(), proto::WORLD_STORED)]);
+        // Les gardiens ne voient ni le nom du monde ni le pseudo.
+        for g in &gardiens {
+            for ev in g.etat.lock().unwrap().gardes.values() {
+                let texte = serde_json::to_string(ev).unwrap();
+                assert!(!texte.contains("Île") && !texte.contains("Foxy") && !texte.contains("foxy"));
+            }
+        }
+        // A connaît la clé de signature de B (ils se sont parlé un jour), mais n'a jamais vu
+        // sa liste de mondes. B s'éteint.
+        let sign_b = minelib_net::client::relay_sign(&hb.addr.to_string(), hb.public).unwrap();
+        SIGNES.lock().unwrap().insert(hb.public, sign_b);
+        drop(foxy);
+        hb.stop();
+        let ha = relay("A");
+        let fox = login(&ha, "Fox", true);
+        // (Une liste vide donne une fiche sans monde : ne comptent que celles qui en ont un.)
+        let stored = |c: &Client| -> Vec<proto::ServerEntry> { stored(c).into_iter().filter(|e| !e.world.is_empty()).collect() };
+        until("A lit la liste de B au dépôt", 60, &|| !stored(&fox).is_empty());
+        let l = stored(&fox);
+        assert_eq!(l.len(), 1);
+        assert!(l[0].asleep && l[0].world == key && l[0].name == "Île" && l[0].relay_key == hb.public && l[0].creator == "Foxy");
+        // Une liste signée par un autre que B, à la place de B : pas lue.
+        {
+            let faux = annuaire::Annuaire {
+                home: hb.public,
+                node: [0; 32],
+                name: "Faux".into(),
+                saved: unix_now() + 60,
+                mondes: Vec::new(),
+            };
+            let seed = [42u8; 32];
+            let (_, _, json) = annuaire::sceller(&SigningKey::from_bytes(&seed), &seed, &faux, unix_now() + 60).unwrap();
+            let ev: minelib_net::nostr::Event = serde_json::from_str(&json).unwrap();
+            for g in &gardiens {
+                let d = minelib_net::nostr::tag(&ev, "d").unwrap().to_string();
+                g.etat.lock().unwrap().gardes.insert((ev.pubkey.clone(), d), ev.clone());
+            }
+            std::thread::sleep(Duration::from_secs(5));
+            assert_eq!(stored(&fox).len(), 1, "la fausse liste vide ne retire rien");
+        }
+        // Fox le réveille depuis sa copie au dépôt, sur son relais, puis s'en va.
+        assert_eq!(wake(&fox, hb.public, &key).as_deref(), Ok("Fox"));
+        fox.send(Cmd::Leave);
+        wait(&fox, |e| matches!(e, Event::Left));
+        until("version 2 posée par A, bail rendu", 60, &|| {
+            let st = ha.state.lock().unwrap();
+            st.stockes.mondes.get(&key).is_some_and(|m| m.version >= 2 && m.posee > 0) && !st.stockes.baux.contains_key(&key)
+        });
+        // A ne pose pas ce monde dans sa propre liste : il est à B.
+        assert!(!annuaire_au_depot(&ha.public));
+        // B revient ; Foxy rouvre son monde et le referme : il sort de la liste de B, et A
+        // l'apprend.
+        let hb = relay("B");
+        let foxy = login(&hb, "Foxy", false);
+        assert_eq!(wake(&foxy, [0; 32], &key).as_deref(), Ok("Foxy"));
+        admin(&foxy, proto::SERVER_WL_ON);
+        foxy.send(Cmd::Leave);
+        wait(&foxy, |e| matches!(e, Event::Left));
+        until("A apprend que B n'a plus de monde public", 90, &|| stored(&fox).is_empty());
+        assert_eq!(states(&foxy), vec![(key.clone(), proto::WORLD_CLOSED)]);
+        drop((fox, foxy));
+        ha.stop();
+        hb.stop();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
