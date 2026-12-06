@@ -65,7 +65,7 @@ pub fn clear_match_lock(root: &std::path::Path) {
 }
 
 /// Numéro de cette version (l'étiquette GitHub est `v` suivi de ce nombre).
-pub const VERSION: u32 = 459;
+pub const VERSION: u32 = 460;
 const REPO: &str = "https://api.github.com/repos/Viendax/minelib/releases";
 const EVERY: Duration = Duration::from_secs(120);
 
@@ -395,6 +395,52 @@ pub fn hold_instance_lock(root: &std::path::Path) -> bool {
 /// (v344) Rend le verrou du jeu (juste avant de lancer la version qui le remplace).
 pub fn release_instance_lock() {
     INSTANCE_LOCK.lock().unwrap().take();
+}
+
+/// (v460) Le jeu se ferme et ses mondes partent au dépôt (`Closing`, dans `main.rs`), fenêtre
+/// ouverte ou déjà cachée : un jeu lancé pendant ce temps l'attend au lieu de dire « Minelib
+/// est déjà ouvert » (`hold_instance_lock_waiting`). Un fichier à côté du verrou (le verrou,
+/// lui, ne se lit pas sous Windows tant qu'il est tenu).
+const CLOSING_MARK: &str = "jeu.fermeture";
+
+/// (v460) Ce jeu commence à se fermer.
+pub fn note_closing(root: &std::path::Path) {
+    let _ = std::fs::write(root.join(CLOSING_MARK), b"fermeture en cours\n");
+}
+
+/// (v460) Ce jeu a fini de se fermer.
+pub fn closing_done(root: &std::path::Path) {
+    let _ = std::fs::remove_file(root.join(CLOSING_MARK));
+}
+
+/// (v460) Prend le verrou du jeu (`hold_instance_lock`). Tenu par un jeu qui se ferme (il finit
+/// de poser ses mondes au dépôt) : l'attend, `max` au plus. Rend faux si un autre jeu le tient
+/// encore (ouvert pour de bon, ou trop long à se fermer).
+pub fn hold_instance_lock_waiting(root: &std::path::Path, max: Duration) -> bool {
+    let mark = root.join(CLOSING_MARK);
+    if hold_instance_lock(root) {
+        // (Celui d'un jeu arrêté net pendant sa fermeture : plus rien à attendre.)
+        let _ = std::fs::remove_file(&mark);
+        return true;
+    }
+    if !mark.exists() {
+        return false;
+    }
+    log::info!(
+        "le jeu d'avant finit de se fermer (ses mondes partent au dépôt) : ce lancement l'attend \
+         ({} s au plus)",
+        max.as_secs()
+    );
+    let t = Instant::now();
+    while t.elapsed() < max {
+        std::thread::sleep(Duration::from_millis(200));
+        if hold_instance_lock(root) {
+            log::info!("le jeu d'avant s'est fermé : attendu {:.1} s", t.elapsed().as_secs_f32());
+            let _ = std::fs::remove_file(&mark);
+            return true;
+        }
+    }
+    false
 }
 
 /// Efface l'ancienne version laissée par une mise à jour (`….old`, `….old1`… : voir
@@ -762,6 +808,25 @@ mod tests {
         assert!(!hold_instance_lock(&dir), "déjà lancé");
         release_instance_lock();
         assert!(hold_instance_lock(&dir), "après le redémarrage");
+        // (v460) Tenu par un jeu ouvert : pas d'attente. Tenu par un jeu qui se ferme : le
+        // suivant l'attend, puis le prend (et efface la marque).
+        let t = Instant::now();
+        assert!(!hold_instance_lock_waiting(&dir, Duration::from_secs(5)), "ouvert pour de bon");
+        assert!(t.elapsed() < Duration::from_secs(1));
+        note_closing(&dir);
+        let rend = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(400));
+            release_instance_lock();
+        });
+        assert!(hold_instance_lock_waiting(&dir, Duration::from_secs(5)), "attendu");
+        assert!(t.elapsed() >= Duration::from_millis(400));
+        assert!(!dir.join(CLOSING_MARK).exists());
+        rend.join().unwrap();
+        release_instance_lock();
+        // Une marque laissée par un jeu arrêté net : le verrou est libre, elle s'efface.
+        note_closing(&dir);
+        assert!(hold_instance_lock_waiting(&dir, Duration::from_secs(5)));
+        assert!(!dir.join(CLOSING_MARK).exists());
         release_instance_lock();
         let note = restart_note(345);
         assert!(note.contains("345") && note.contains("ne le relance pas"));

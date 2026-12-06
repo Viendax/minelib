@@ -22,6 +22,28 @@ pub struct Legend {
     pub seed: Option<u32>,
 }
 
+/// (v460) Ce que le relais tient d'un monde en plus de ses réglages (`ProvinceSettings`) : son
+/// heure, sa météo imposée, son point d'apparition, la dernière place de chaque joueur et sa
+/// Foudre. Part avec sa copie au dépôt (`stockes::Suite`) et revient quand un autre relais le
+/// réveille depuis elle. « Quand je suis arrivé avec Foxy sur le monde de Fox, la météo
+/// n'était pas figée comme je l'avais figée avec Fox, et j'avais mis minuit : c'était le
+/// jour » (Viendax, 6 décembre) : avant, rien de tout ça ne partait au dépôt.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct WorldState {
+    /// Heure : (heure à l'instant `since`, `since` en secondes Unix, arrêtée) ; rien : jamais
+    /// réglée (`START_HOUR` à l'ouverture).
+    pub time: Option<(f32, u64, bool)>,
+    /// Météo imposée : (temps `proto::WEATHER_…`, jusqu'à (s ; `u64::MAX` : sans fin),
+    /// figée) ; rien : celle des horloges du monde.
+    pub weather: Option<(u8, u64, bool)>,
+    pub spawn: Option<[f64; 5]>,
+    /// Dernière place de chaque joueur : (pseudo en minuscules, [x, y, z, lacet, tangage]),
+    /// rangées par pseudo (les mêmes octets pour le même état).
+    pub positions: Vec<(String, [f64; 5])>,
+    /// Foudre de Zeus ; rien : personne ne l'a jamais prise.
+    pub legend: Option<Legend>,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Admin {
     /// OP nommés (sans le créateur), en minuscules.
@@ -301,9 +323,91 @@ impl Store {
     /// (v244) Elle change : gardée dans le fichier.
     pub fn set_legend(&mut self, server: &str, legend: Legend) {
         self.legends.insert(server.to_string(), legend);
+        self.save_legends();
+    }
+
+    fn save_legends(&self) {
         if let Ok(b) = postcard::to_allocvec(&self.legends) {
             let _ = crate::accounts::write_atomic(&self.path.with_extension("foudre"), &b);
         }
+    }
+
+    fn save_times(&self) {
+        if let Ok(b) = postcard::to_allocvec(&self.times) {
+            let _ = crate::accounts::write_atomic(&self.path.with_extension("times"), &b);
+        }
+    }
+
+    fn save_weathers(&self) {
+        if let Ok(b) = postcard::to_allocvec(&self.weathers) {
+            let _ = crate::accounts::write_atomic(&self.path.with_extension("weather"), &b);
+        }
+    }
+
+    /// (v460) Ce que ce relais tient du monde `server` (heure, météo imposée, point
+    /// d'apparition, places des joueurs, Foudre), pour sa copie au dépôt.
+    pub fn world_state(&self, server: &str) -> WorldState {
+        let mut positions: Vec<(String, [f64; 5])> = self
+            .positions
+            .get(server)
+            .map(|m| m.iter().map(|(k, v)| (k.clone(), *v)).collect())
+            .unwrap_or_default();
+        positions.sort_by(|a, b| a.0.cmp(&b.0));
+        WorldState {
+            time: self.times.get(server).copied(),
+            weather: self.weathers.get(server).copied().filter(|w| w.1 > unix_now()),
+            spawn: self.spawns.get(server).copied(),
+            positions,
+            legend: self.legends.get(server).cloned(),
+        }
+    }
+
+    /// (v460) L'état du monde `server` venu de sa copie au dépôt (la dernière version jouée,
+    /// ici ou ailleurs) : il remplace celui de ce relais (heure, météo, point d'apparition,
+    /// Foudre : celles de la copie, ou rien) ; les places des joueurs s'y ajoutent (celles de
+    /// la copie passent devant). Gardé dans les fichiers.
+    pub fn adopt_state(&mut self, server: &str, s: &WorldState) {
+        let key = server.to_string();
+        match s.time {
+            Some(t) if t.0.is_finite() => {
+                self.times.insert(key.clone(), t);
+            }
+            _ => {
+                self.times.remove(server);
+            }
+        }
+        self.save_times();
+        match s.weather.filter(|w| w.1 > unix_now()) {
+            Some(w) => {
+                self.weathers.insert(key.clone(), w);
+            }
+            None => {
+                self.weathers.remove(server);
+            }
+        }
+        self.save_weathers();
+        match s.spawn.filter(|p| p.iter().all(|v| v.is_finite())) {
+            Some(p) => {
+                self.spawns.insert(key.clone(), p);
+            }
+            None => {
+                self.spawns.remove(server);
+            }
+        }
+        match &s.legend {
+            Some(l) => {
+                self.legends.insert(key.clone(), l.clone());
+            }
+            None => {
+                self.legends.remove(server);
+            }
+        }
+        self.save_legends();
+        for (pseudo, p) in &s.positions {
+            self.set_position(server, pseudo, *p);
+        }
+        self.save_positions_now();
+        self.save();
     }
 
     /// (v238) Secondes (arrondies au-dessus) avant que l'OP nommé `who` puisse nommer un OP ;
@@ -343,9 +447,7 @@ impl Store {
                 fixed,
             ),
         );
-        if let Ok(b) = postcard::to_allocvec(&self.times) {
-            let _ = crate::accounts::write_atomic(&self.path.with_extension("times"), &b);
-        }
+        self.save_times();
     }
 
     /// (v229) Météo du serveur, comme dans `Response::SetWeather` : (temps, secondes qu'il
@@ -416,9 +518,7 @@ impl Store {
         // (Les météos passées ne restent pas dans le fichier.)
         let now = unix_now();
         self.weathers.retain(|_, w| w.1 > now);
-        if let Ok(b) = postcard::to_allocvec(&self.weathers) {
-            let _ = crate::accounts::write_atomic(&self.path.with_extension("weather"), &b);
-        }
+        self.save_weathers();
         Ok(text)
     }
 

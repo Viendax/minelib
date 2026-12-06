@@ -686,8 +686,14 @@ struct Game {
 /// monde ; son relais n'avait encore ni posé sa nouvelle version au dépôt, ni rendu son bail.
 /// Maintenant, le jeu qui se ferme (croix de la fenêtre, « Quitter », redémarrage d'une mise à
 /// jour) laisse d'abord son relais les ranger (`minelib_relay::Handle::put_away_worlds`), en
-/// montrant un écran « Fermeture du jeu… », `CLOSING_MAX` au plus. La croix, de nouveau, ferme
-/// tout de suite.
+/// montrant un écran « Fermeture du jeu… ».
+///
+/// (v460) « Même s'il clique sur la croix qui ferme tout de suite, que ça ne dérange jamais
+/// les sauvegardes » (Viendax, 6 décembre, 21 h 47). La croix, de nouveau, ferme la fenêtre
+/// tout de suite, mais plus le jeu : il finit de ranger ses mondes sans elle, son caché,
+/// puis s'arrête. De même au bout de `CLOSING_SHOWN` sans avoir fini. Il ne s'arrête sans
+/// avoir fini qu'au bout de `CLOSING_MAX`. Un jeu lancé pendant ce temps l'attend
+/// (`update::hold_instance_lock_waiting`).
 struct Closing {
     since: Instant,
     /// Une mise à jour attend de redémarrer le jeu (sinon, il se ferme).
@@ -699,10 +705,20 @@ struct Closing {
     min: Duration,
     /// Fini (rangé, ou `CLOSING_MAX` passé).
     done: bool,
+    /// (v460) La croix, de nouveau : la fenêtre se cache à l'image suivante.
+    hide_asked: bool,
+    /// (v460) Fenêtre cachée : le joueur ne voit plus rien ; le jeu finit sans elle.
+    hidden: bool,
 }
 
-/// (v459) La fermeture du jeu attend au plus ce temps que les mondes partent au dépôt.
-const CLOSING_MAX: Duration = Duration::from_secs(20);
+/// (v460) L'écran « Fermeture du jeu… » reste au plus ce temps ; ensuite, la fenêtre se cache
+/// et le jeu finit sans elle.
+const CLOSING_SHOWN: Duration = Duration::from_secs(20);
+
+/// (v459) La fermeture du jeu attend au plus ce temps que les mondes partent au dépôt : 20 s,
+/// fenêtre ouverte. (v460) Une minute, dont tout ce qui dépasse `CLOSING_SHOWN` fenêtre
+/// cachée (un jeu lancé pendant ce temps attend un peu plus : 70 s).
+const CLOSING_MAX: Duration = Duration::from_secs(60);
 
 /// (v427) Liste des serveurs à l'écran : relue toutes les 5 s (voir `servers_screen`).
 const SERVERS_EVERY: f32 = 5.0;
@@ -1556,17 +1572,25 @@ impl Game {
             // (v243) La partie FPS d'un serveur de construction non plus : son monde à soi
             // s'enregistre.
             let online = s.ranked_match();
-            let guest_build = s.build.as_ref().is_some_and(|b| !b.is_owner());
+            let owner = s.build.as_ref().is_some_and(|b| b.is_owner());
             if online || s.build.is_some() {
                 self.accounts.room(minelib_net::client::Cmd::Leave);
             }
             self.accounts.forget_standby();
             s.flush_reports();
-            if !online && !guest_build {
+            // (v460) L'invité d'un monde de construction aussi : son inventaire, sa place, ses
+            // écrans, dans sa copie du monde (`maps/…`), comme le fait déjà la sauvegarde
+            // automatique toutes les 5 minutes, et la fermeture de la fenêtre. « Mon inventaire
+            // n'a pas été sauvegardé avec la map quand j'ai déco reco » (Viendax, 6 décembre) :
+            // Foxy, qui avait réveillé le monde de Fox (le jeu qui réveille un monde le
+            // rejoint : invité), avait quitté le monde 4 min 48 s après la dernière sauvegarde
+            // automatique ; il retrouvait l'inventaire d'avant. Les objets au sol et les
+            // coffres restent au seul propriétaire (`Session::save`).
+            if !online {
                 if let Err(e) = s.save() {
                     log::error!("sauvegarde impossible : {e:#}");
                 }
-                if s.build.is_some() {
+                if owner {
                     // (Fermé d'abord : sa copie peut changer de dossier.)
                     let dir = s.dir.clone();
                     drop(s);
@@ -1860,6 +1884,8 @@ impl Game {
         if self.closing.is_some() {
             return;
         }
+        // (v460) Un jeu lancé pendant la fermeture l'attendra.
+        update::note_closing(&self.paths.root);
         self.save_for_exit();
         let away = self.accounts.put_away_relay();
         let min = if away.handed > 0 {
@@ -1880,6 +1906,8 @@ impl Game {
             left: away.left,
             min,
             done: false,
+            hide_asked: false,
+            hidden: false,
         });
         self.closing_tick();
     }
@@ -1905,7 +1933,11 @@ impl Game {
                     t.as_secs()
                 );
             } else if t >= Duration::from_millis(500) {
-                log::info!("fermeture du jeu : mondes rangés en {:.1} s", t.as_secs_f32());
+                log::info!(
+                    "fermeture du jeu : mondes rangés en {:.1} s{}",
+                    t.as_secs_f32(),
+                    if c.hidden { " (fenêtre déjà fermée)" } else { "" }
+                );
             }
             if !c.update {
                 self.quit = true;
@@ -1940,7 +1972,8 @@ impl Game {
             c.text_center(&what, c.h * 0.42 + 22.0 * s, s, GREY);
             if !update {
                 c.text_center(
-                    "Clique encore sur la croix pour fermer tout de suite.",
+                    "Clique encore sur la croix pour fermer tout de suite : le monde finit de \
+                     partir sans la fenêtre.",
                     c.h * 0.42 + 36.0 * s,
                     s,
                     GREY,
@@ -7156,6 +7189,31 @@ impl GameLoop for Game {
         self.frame_no += 1;
         self.frame_dt = dt;
         self.closing_tick();
+        // (v460) La croix, de nouveau, ou l'écran de fermeture resté trop longtemps : la
+        // fenêtre se cache et le son se coupe ; le jeu finit de ranger ses mondes sans elle,
+        // puis s'arrête (`closing_tick`). (Pas pour une mise à jour qui attend de redémarrer :
+        // son écran reste, jusqu'au redémarrage.)
+        if let Some(c) = &mut self.closing {
+            if !c.hidden && (c.hide_asked || (!c.update && c.since.elapsed() >= CLOSING_SHOWN)) {
+                c.hidden = true;
+                c.update = false;
+                window.set_visible(false);
+                crate::audio::set_master(0.0);
+                log::info!(
+                    "fermeture du jeu : fenêtre fermée à {:.1} s ; {} monde(s) finissent de partir \
+                     au dépôt sans elle",
+                    c.since.elapsed().as_secs_f32(),
+                    c.left
+                );
+            }
+            if c.hidden {
+                if c.done {
+                    self.quit = true;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+                return !self.quit;
+            }
+        }
         // (v409) Moment où la connexion automatique au compte s'est finie.
         if self.boot.account.is_none() && self.accounts.auto_settled() {
             self.boot.account = Some(boot_s());
@@ -7791,13 +7849,21 @@ impl GameLoop for Game {
         }
         self.accounts.release_relay();
         self.renderer = None; // libère le GPU avant la fermeture de la fenêtre
+        update::closing_done(&self.paths.root);
     }
 
     fn close_requested(&mut self) -> bool {
-        // (v459) Une seconde fois pendant qu'il range : fermé tout de suite.
-        if self.closing.is_some() {
-            log::info!("fermeture du jeu : sans attendre la fin du rangement (croix)");
-            return true;
+        // (v460) Une seconde fois pendant qu'il range : la fenêtre se ferme tout de suite, le
+        // jeu finit sans elle (avant, v459 : il s'arrêtait là, ses mondes pas toujours posés).
+        // Une mise à jour qui attendait ne redémarre plus le jeu : il se ferme (elle reviendra
+        // au prochain lancement).
+        if let Some(c) = &mut self.closing {
+            if !c.hide_asked {
+                log::info!("fermeture du jeu : croix, de nouveau : la fenêtre se ferme");
+            }
+            c.hide_asked = true;
+            c.update = false;
+            return false;
         }
         self.request_quit(false);
         self.quit
@@ -8205,7 +8271,9 @@ fn main() -> anyhow::Result<()> {
     // (v344) Un seul jeu à la fois sur ce dossier : un second lancement (pendant qu'une
     // mise à jour redémarre le jeu, dont la fenêtre met jusqu'à une minute à s'ouvrir) le dit
     // et s'arrête.
-    if !update::hold_instance_lock(&dir) {
+    // (v460) Un jeu qui se ferme encore (ses mondes partent au dépôt, sa fenêtre peut être déjà
+    // fermée) : ce lancement l'attend, une minute et un peu plus au plus.
+    if !update::hold_instance_lock_waiting(&dir, Duration::from_secs(70)) {
         log::warn!(
             "Minelib est déjà lancé sur ce PC (dossier {}) : ce lancement s'arrête",
             dir.display()
@@ -8398,12 +8466,15 @@ mod joining_tests {
             let rest = &src[at..];
             &rest[..rest.find("\n    }\n").unwrap()]
         };
+        // (v460) La croix, de nouveau : la fenêtre se cache, le jeu ne s'arrête pas avant
+        // d'avoir rangé ses mondes (jamais `true` pendant la fermeture).
         let close = body("fn close_requested(&mut self) -> bool {");
-        assert!(close.contains("if self.closing.is_some() {") && close.contains("return true;"));
+        assert!(close.contains("c.hide_asked = true;") && !close.contains("return true;"));
         assert!(close.contains("self.request_quit(false);"));
         let quit = body("fn request_quit(&mut self, update: bool) {");
         assert!(quit.contains("self.save_for_exit();"));
         assert!(quit.contains("self.accounts.put_away_relay();"));
+        assert!(quit.contains("update::note_closing(&self.paths.root);"));
         let tick = body("fn closing_tick(&mut self) {");
         assert!(tick.contains("self.accounts.relay_worlds_out();"));
         assert!(tick.contains("t >= CLOSING_MAX"));
@@ -8413,11 +8484,14 @@ mod joining_tests {
         assert!(title.contains("self.request_quit(false);") && !title.contains(&fin));
         let frame = body("fn on_frame(&mut self");
         assert!(frame.contains("self.closing_tick();"));
+        assert!(frame.contains("window.set_visible(false);"));
+        assert!(frame.contains("c.since.elapsed() >= CLOSING_SHOWN"));
+        assert!(src.contains("update::hold_instance_lock_waiting(&dir, Duration::from_secs(70))"));
         assert!(frame.contains("self.updater.poll(!self.played, may_restart);"));
         assert!(frame.contains("self.request_quit(true);"));
-        // Une seule fin du jeu : celle de la fermeture.
-        assert_eq!(src.matches(&fin).count(), 1);
-        assert!(tick.contains(&fin));
+        // Une seule fin du jeu : celle de la fermeture, finie fenêtre ouverte ou cachée.
+        assert_eq!(src.matches(&fin).count(), 2);
+        assert!(tick.contains(&fin) && frame.contains(&fin));
         let platform = include_str!("../../platform/src/lib.rs");
         assert!(platform.contains("if self.game.close_requested() {"));
     }

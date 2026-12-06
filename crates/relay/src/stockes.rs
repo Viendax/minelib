@@ -108,6 +108,42 @@ pub struct Paquet {
     pub peak: u32,
     pub opened: u64,
     pub active: u64,
+    /// (v460) Ce que le relais tient du monde en plus : écrit après le paquet, dans les mêmes
+    /// octets (`decouper`, `recoller`), pas dans le paquet lui-même : un relais d'avant lit le
+    /// paquet et s'arrête là (`postcard::from_bytes` ne regarde pas plus loin) ; une copie
+    /// d'avant n'a pas de suite (vide).
+    #[serde(skip)]
+    pub suite: Suite,
+}
+
+/// (v460) La suite d'une copie au dépôt : des sections numérotées (`SECTION_…`), chacune ses
+/// octets. Un relais saute celles qu'il ne connaît pas : on peut en ajouter sans que les
+/// relais d'avant se trompent.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Suite {
+    pub sections: Vec<(u16, Vec<u8>)>,
+}
+
+/// (v460) L'état du monde que tient son relais : heure, météo imposée, point d'apparition,
+/// places des joueurs, Foudre (`servers::WorldState`).
+pub const SECTION_ETAT: u16 = 1;
+
+impl Suite {
+    /// Met la section `tag` (remplace celle qui y était).
+    pub fn put<T: Serialize>(&mut self, tag: u16, v: &T) {
+        let Ok(b) = postcard::to_allocvec(v) else {
+            return;
+        };
+        self.sections.retain(|(t, _)| *t != tag);
+        self.sections.push((tag, b));
+        self.sections.sort_by_key(|(t, _)| *t);
+    }
+
+    /// La section `tag`, si elle y est et se lit.
+    pub fn get<T: serde::de::DeserializeOwned>(&self, tag: u16) -> Option<T> {
+        let (_, b) = self.sections.iter().find(|(t, _)| *t == tag)?;
+        postcard::from_bytes(b).ok()
+    }
 }
 
 /// La tête d'une version.
@@ -212,7 +248,11 @@ pub type Decoupe = (Vec<Vec<u8>>, Vec<[u8; 32]>, u64);
 /// Un paquet en octets, comprimé, coupé en morceaux, avec leurs empreintes.
 pub fn decouper(p: &Paquet) -> Option<Decoupe> {
     use std::io::Write;
-    let brut = postcard::to_allocvec(p).ok()?;
+    let mut brut = postcard::to_allocvec(p).ok()?;
+    // (v460) Sa suite, juste après (rien pour une suite vide : les mêmes octets qu'avant).
+    if !p.suite.sections.is_empty() {
+        brut.extend(postcard::to_allocvec(&p.suite).ok()?);
+    }
     if brut.len() > BRUT_MAX {
         return None;
     }
@@ -245,7 +285,13 @@ pub fn recoller(tete: &Tete, morceaux: &HashMap<[u8; 32], Vec<u8>>) -> Option<Pa
     if brut.len() > BRUT_MAX {
         return None;
     }
-    postcard::from_bytes(&brut).ok()
+    let (mut p, reste): (Paquet, &[u8]) = postcard::take_from_bytes(&brut).ok()?;
+    // (v460) Sa suite, s'il y en a une (une copie d'avant n'en a pas ; une suite illisible
+    // compte pour rien, le paquet reste bon).
+    if !reste.is_empty() {
+        p.suite = postcard::from_bytes(reste).unwrap_or_default();
+    }
+    Some(p)
 }
 
 /// Un objet du dépôt prêt à poser : (adresse, identifiant de l'événement, JSON).
@@ -685,6 +731,7 @@ mod tests {
             peak: 2,
             opened: 10,
             active: 20,
+            suite: Suite::default(),
         }
     }
 
@@ -713,6 +760,48 @@ mod tests {
 
     fn evs(objets: &[Objet]) -> Vec<nostr::Event> {
         objets.iter().map(|o| serde_json::from_str(&o.2).unwrap()).collect()
+    }
+
+    /// (v460) La suite d'une copie (l'état du monde que tient son relais) est relue avec le
+    /// paquet. Un relais d'avant lit le même paquet, sans elle ; une copie d'avant (sans suite)
+    /// se relit avec une suite vide, et donne les mêmes morceaux qu'avant.
+    #[test]
+    fn a_package_carries_its_suite_and_older_relays_skip_it() {
+        use crate::servers::WorldState;
+        let etat = WorldState {
+            time: Some((0.0, 1_000, true)),
+            weather: Some((2, u64::MAX, true)),
+            spawn: Some([1.0, 64.0, 2.0, 0.0, 0.0]),
+            positions: vec![("fox".into(), [3.5, 65.0, -4.25, 90.0, 0.0])],
+            legend: None,
+        };
+        let sans = paquet(20);
+        let mut p = sans.clone();
+        p.suite.put(SECTION_ETAT, &etat);
+        let relire = |p: &Paquet| {
+            let (t, morceaux) = tete(p, [1; 32], 1, 1, 100);
+            let m: HashMap<[u8; 32], Vec<u8>> = t.pieces.iter().copied().zip(morceaux.iter().cloned()).collect();
+            let mut b = Vec::new();
+            for h in &t.pieces {
+                b.extend_from_slice(&m[h]);
+            }
+            use std::io::Read;
+            let mut brut = Vec::new();
+            flate2::read::DeflateDecoder::new(&b[..]).read_to_end(&mut brut).unwrap();
+            (recoller(&t, &m).unwrap(), brut, t.pieces)
+        };
+        let (relu, brut, pieces) = relire(&p);
+        assert_eq!(relu, p);
+        assert_eq!(relu.suite.get::<WorldState>(SECTION_ETAT), Some(etat));
+        assert_eq!(relu.suite.get::<WorldState>(99), None, "une section inconnue : rien");
+        // Un relais d'avant : `from_bytes` lit le paquet et s'arrête là.
+        let ancien: Paquet = postcard::from_bytes(&brut).unwrap();
+        assert_eq!(ancien, sans);
+        // Une copie sans suite : relue avec une suite vide, des morceaux à elle.
+        let (relu, brut_sans, pieces_sans) = relire(&sans);
+        assert_eq!(relu, sans);
+        assert_eq!(brut_sans, postcard::to_allocvec(&sans).unwrap(), "les octets d'avant");
+        assert_ne!(pieces, pieces_sans);
     }
 
     /// Un paquet coupé en morceaux, scellé, puis relu morceau par morceau : le même paquet ;

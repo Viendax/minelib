@@ -806,6 +806,12 @@ impl Handle {
         for rid in &open {
             close_room(st, *rid);
         }
+        // (v460) Ce que ce relais n'écrit qu'un peu plus tard : les places des joueurs (toutes
+        // les 10 s), les sacs, l'état du dépôt. Écrits tout de suite : le jeu va s'arrêter sans
+        // que le relais soit fermé (il ne l'est jamais : le jeu le tient jusqu'au bout).
+        st.servers.save_positions_now();
+        st.bags.save_if_dirty();
+        st.depot.sauve();
         st.stockes.fermeture = true;
         if !st.depot.va_dehors() {
             st.stockes.a_poser.clear();
@@ -8768,6 +8774,13 @@ fn stockes_publish(st: &mut State, key: &str, now: u64) {
                 peak: w.peak,
                 opened: w.opened,
                 active: w.active,
+                // (v460) Et ce que ce relais tient du monde : heure, météo, point
+                // d'apparition, places des joueurs, Foudre.
+                suite: {
+                    let mut suite = s::Suite::default();
+                    suite.put(s::SECTION_ETAT, &st.servers.world_state(key));
+                    suite
+                },
             },
         ))
     })();
@@ -9293,6 +9306,11 @@ fn stockes_install(st: &mut State, j: &StockesJob, t: &stockes::Lue, p: stockes:
         return false;
     }
     st.servers.adopt(&key, &p.settings, servers::WorldSeed { seed: p.seed, terrain: p.terrain });
+    // (v460) L'heure, la météo, le point d'apparition, les places des joueurs et la Foudre de
+    // la copie (une copie d'avant n'en a pas : celles d'ici restent).
+    if let Some(etat) = p.suite.get::<servers::WorldState>(stockes::SECTION_ETAT) {
+        st.servers.adopt_state(&key, &etat);
+    }
     for (pseudo, bag) in &p.bags {
         st.bags.put(&key, pseudo, bag.clone());
     }
@@ -14805,6 +14823,186 @@ mod tests {
         let fox = login(&ha, "Fox", false);
         assert_eq!(wake(&fox, [0; 32], &key).as_deref(), Ok("Fox"));
         assert_eq!(version(&ha, &key), Some((4, b_key)));
+        drop(fox);
+        ha.stop();
+        drop(gardiens);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// (v460) « Quand je suis arrivé avec Foxy sur le monde de Fox, la météo n'était pas figée
+    /// comme je l'avais figée avec Fox, et j'avais mis minuit : c'était le jour » (Viendax,
+    /// 6 décembre). L'heure, la météo et le point d'apparition qu'un OP règle sur le relais du
+    /// monde partent avec sa copie au dépôt ; le relais qui le rouvre depuis elle les reprend.
+    /// Et dans l'autre sens : le relais du monde, rallumé, reprend ceux de la version jouée
+    /// ailleurs.
+    #[test]
+    fn a_world_woken_elsewhere_keeps_its_time_weather_and_spawn() {
+        let gardiens: Vec<ws::faux::Faux> = (0..3).map(|_| ws::faux::lance()).collect();
+        let points: Vec<minelib_net::depot::Point> = gardiens
+            .iter()
+            .enumerate()
+            .map(|(i, g)| minelib_net::depot::Point {
+                url: Box::leak(g.url.clone().into_boxed_str()),
+                pays: "",
+                groupe: Box::leak(format!("g{i}").into_boxed_str()),
+            })
+            .collect();
+        let root = std::env::temp_dir().join(format!("minelib-depot-etat-{}", rand::random::<u32>()));
+        let relay = |name: &str| {
+            let h = start(Config {
+                dir: root.join(name),
+                bind: "127.0.0.1:0".into(),
+                pow_bits: 4,
+                name: name.into(),
+            })
+            .unwrap();
+            h.depot_points(points.clone());
+            h.depot_outside_here(true);
+            h
+        };
+        let until = |what: &str, secs: u64, f: &dyn Fn() -> bool| {
+            let t = Instant::now();
+            while !f() {
+                assert!(t.elapsed() < Duration::from_secs(secs), "{what} : délai dépassé");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        let login = |h: &Handle, pseudo: &str, register: bool| {
+            let c = Client::spawn(h.addr.to_string(), Some(h.public));
+            if register {
+                c.send(Cmd::Register {
+                    pseudo: pseudo.into(),
+                    password: "motdepasse".into(),
+                });
+            } else {
+                c.send(Cmd::Login {
+                    pseudo: pseudo.into(),
+                    password: "motdepasse".into(),
+                    totp: None,
+                    backup: None,
+                    device: None,
+                });
+            }
+            wait(&c, |e| matches!(e, Event::LoggedIn { .. }));
+            c
+        };
+        let wake = |c: &Client, home: [u8; 32], world: &str| -> Result<String, String> {
+            let t = Instant::now();
+            loop {
+                c.send(Cmd::WakeStored {
+                    home,
+                    world: world.to_string(),
+                });
+                loop {
+                    match c.poll() {
+                        Some(Event::Joined { host, .. }) => return Ok(host),
+                        Some(Event::Error(m)) => return Err(m),
+                        Some(Event::Fetching { .. }) => break,
+                        Some(_) => {}
+                        None => std::thread::sleep(Duration::from_millis(5)),
+                    }
+                    assert!(t.elapsed() < Duration::from_secs(60), "réveil : délai dépassé");
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        };
+        let admin = |c: &Client, action: u8, reason: &str| {
+            c.send(Cmd::ServerAdmin {
+                action,
+                pseudo: String::new(),
+                reason: reason.into(),
+            });
+        };
+        let etat = |h: &Handle, key: &str| {
+            let st = h.state.lock().unwrap();
+            let (hour, fixed) = st.servers.time(key);
+            (((hour * 10.0).round() / 10.0, fixed), st.servers.weather(key), st.servers.spawn(key))
+        };
+        let posee = |h: &Handle, key: &str, v: u64| {
+            let st = h.state.lock().unwrap();
+            st.stockes.mondes.get(key).is_some_and(|m| m.version == v && m.posee > 0)
+                && !st.stockes.baux.contains_key(key)
+                && !st.stockes.en_pose.contains(key)
+        };
+        let ha = relay("A");
+        let hb = relay("B");
+        let (a_key, b_key) = (ha.public, hb.public);
+        let sign_a = minelib_net::client::relay_sign(&ha.addr.to_string(), a_key).unwrap();
+        let sign_b = minelib_net::client::relay_sign(&hb.addr.to_string(), b_key).unwrap();
+        SIGNES.lock().unwrap().insert(a_key, sign_a);
+        SIGNES.lock().unwrap().insert(b_key, sign_b);
+        until("les relais apprennent les clés", 10, &|| {
+            ha.state.lock().unwrap().stockes.signes.contains_key(&b_key)
+                && hb.state.lock().unwrap().stockes.signes.contains_key(&a_key)
+        });
+        // Fox, sur A : son monde public ; minuit, l'heure arrêtée, la pluie figée, un point
+        // d'apparition.
+        let fox = login(&ha, "Fox", true);
+        let map = game::MapPackage {
+            seed: 4,
+            generator: "flat".into(),
+            ..Default::default()
+        }
+        .to_bytes();
+        let sig = game::signature(&map);
+        fox.send(Cmd::UploadMap {
+            sig,
+            name: "monde".into(),
+            bytes: map,
+            fps: false,
+        });
+        wait(&fox, |e| matches!(e, Event::MapUploaded(_)));
+        fox.send(Cmd::Host {
+            kind: 1,
+            name: "Nouveau monde 18".into(),
+            map: "monde".into(),
+            map_sig: sig,
+            max_players: 0,
+            seed: 4,
+            terrain: 0,
+        });
+        wait(&fox, |e| matches!(e, Event::Hosted(_)));
+        let key = {
+            let st = ha.state.lock().unwrap();
+            st.rooms.values().find(|r| r.kind == 1).unwrap().server.clone()
+        };
+        admin(&fox, proto::SERVER_TIMESET, "0");
+        admin(&fox, proto::SERVER_TIMEFIX, "1");
+        admin(&fox, proto::SERVER_WEATHER, "fix rain");
+        admin(&fox, proto::SERVER_SETSPAWN, "12.5 70 -3.5 90 0");
+        let voulu = ((0.0, true), (proto::WEATHER_RAIN, -1.0, true), Some([12.5, 70.0, -3.5, 90.0, 0.0]));
+        until("réglé sur A", 10, &|| etat(&ha, &key) == voulu);
+        fox.send(Cmd::Leave);
+        until("version 1 posée par A", 30, &|| posee(&ha, &key, 1));
+        drop(fox);
+        ha.stop();
+        drop(ha);
+        // Foxy le rouvre sur B depuis le dépôt : minuit, l'heure arrêtée, la pluie figée.
+        let foxy = login(&hb, "Foxy", true);
+        assert_eq!(wake(&foxy, a_key, &key).as_deref(), Ok("Foxy"));
+        assert_eq!(etat(&hb, &key), voulu);
+        // Le relais le redit à qui y est (comme à toute arrivée).
+        admin(&foxy, proto::SERVER_WEATHER, "");
+        match wait(&foxy, |e| matches!(e, Event::SetWeather { .. })) {
+            Event::SetWeather { kind, left, fixed } => assert_eq!((kind, left, fixed), voulu.1),
+            _ => unreachable!(),
+        }
+        // Sur B, le monde passe à midi (comme l'y aurait mis un OP), puis s'endort.
+        let midi = servers::WorldState {
+            time: Some((12.0, unix_now(), true)),
+            ..hb.state.lock().unwrap().servers.world_state(&key)
+        };
+        hb.state.lock().unwrap().servers.adopt_state(&key, &midi);
+        foxy.send(Cmd::Leave);
+        until("version 2 posée par B", 30, &|| posee(&hb, &key, 2));
+        drop(foxy);
+        hb.stop();
+        drop(hb);
+        // A rallumé : Fox le rouvre ; A reprend la version de B, avec midi.
+        let ha = relay("A");
+        let fox = login(&ha, "Fox", false);
+        assert_eq!(wake(&fox, [0; 32], &key).as_deref(), Ok("Fox"));
+        assert_eq!(etat(&ha, &key), ((12.0, true), voulu.1, voulu.2));
         drop(fox);
         ha.stop();
         drop(gardiens);
