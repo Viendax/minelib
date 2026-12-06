@@ -755,7 +755,109 @@ impl Handle {
     /// tout de suite (il est en pause ici pour toujours). Renvoie le nombre de mondes
     /// confiés. Laisser ensuite partir les messages (quelques centaines de ms).
     pub fn release(&self) -> usize {
-        guards::release_all(&mut self.state.lock().unwrap())
+        let mut st = self.state.lock().unwrap();
+        // (v459 : déjà fait par `put_away_worlds`.)
+        if st.stockes.fermeture {
+            return 0;
+        }
+        guards::release_all(&mut st, &[]).len()
+    }
+
+    /// (v459) Le jeu qui tient ce relais se ferme : « ça ne doit pas arriver » (Viendax,
+    /// 6 décembre, devant un monde que son portable ne rouvrait plus). Le jeu du PC fixe avait
+    /// été fermé une seconde après que Foxy eut quitté le monde : la nouvelle version n'était
+    /// pas encore posée au dépôt, ni le bail rendu ; le portable attendait que ce relais
+    /// revienne. Maintenant, avant que le jeu ne se ferme :
+    ///
+    /// - chaque monde qui a un relais de secours lui est confié (`release`), sauf les mondes
+    ///   publics au dépôt (voir plus bas) ;
+    /// - les autres mondes ouverts ici s'endorment (leurs joueurs l'apprennent, et rouvrent
+    ///   chez eux ceux qui sont au dépôt) ;
+    /// - la nouvelle version de chaque monde endormi qui attend d'être posée part tout de
+    ///   suite, au-delà du débit de l'heure, et son bail est rendu ensuite.
+    ///
+    /// Le jeu attend ensuite que `worlds_out` tombe à zéro (quelques secondes au plus), et, si
+    /// des mondes ont été confiés, que leurs messages partent (quelques centaines de ms).
+    /// Appelée une fois ; une seconde fois, elle ne fait que recompter.
+    pub fn put_away_worlds(&self) -> PutAway {
+        let mut st = self.state.lock().unwrap();
+        let st = &mut *st;
+        if st.stockes.fermeture {
+            return PutAway { handed: 0, left: worlds_out(st) };
+        }
+        // Les mondes publics au dépôt ne sont pas confiés : le relais de secours est lancé par
+        // le jeu d'un joueur, avec une clé neuve ; ce qu'il poserait au dépôt ne compterait
+        // pour personne, et le bail de ce relais-ci resterait sans version qui le couvre (le
+        // monde bloqué jusqu'à ce que ce PC revienne, sans ce qui y aurait été fait). Ils
+        // s'endorment et partent au dépôt ; leurs joueurs les rouvrent chez eux.
+        let au_depot: Vec<u64> = st
+            .rooms
+            .iter()
+            .filter(|(_, r)| goes_to_depot(st, r))
+            .map(|(&rid, _)| rid)
+            .collect();
+        let handed = guards::release_all(st, &au_depot);
+        let open: Vec<u64> = st
+            .rooms
+            .iter()
+            .filter(|(rid, r)| r.kind == 1 && r.province.is_none() && !handed.contains(rid))
+            .map(|(&rid, _)| rid)
+            .collect();
+        for rid in &open {
+            close_room(st, *rid);
+        }
+        st.stockes.fermeture = true;
+        if !st.depot.va_dehors() {
+            st.stockes.a_poser.clear();
+            return PutAway { handed: handed.len(), left: 0 };
+        }
+        // À poser : ce qui vient de s'endormir, et chaque monde endormi ici dont ce relais
+        // tient le bail (sa version attendait : débit de l'heure, gardiens injoignables).
+        // Attendus aussi : ceux qui partent déjà.
+        let now = unix_now();
+        let mut keys: Vec<String> = st.stockes.a_poser.drain().collect();
+        keys.extend(
+            st.stockes
+                .baux
+                .keys()
+                .filter(|k| {
+                    open_world_room(st, k).is_none()
+                        && !st.stockes.en_pose.contains(*k)
+                        && st.worlds.get(k).is_some_and(|w| w.asleep.is_some())
+                })
+                .cloned(),
+        );
+        keys.sort();
+        keys.dedup();
+        for key in &keys {
+            stockes_publish(st, key, now);
+        }
+        let mut finir: HashSet<String> = keys.into_iter().collect();
+        finir.extend(st.stockes.en_pose.iter().cloned());
+        st.stockes.a_finir = finir;
+        let left = worlds_out(st);
+        log::info!(
+            "relais de ce PC, fermeture : {} monde(s) confié(s) à leur relais de secours, {} \
+             endormi(s), {left} monde(s) à poser au dépôt avant de partir",
+            handed.len(),
+            open.len()
+        );
+        PutAway { handed: handed.len(), left }
+    }
+
+    /// (v459) La fermeture du jeu n'a pas lieu (une mise à jour qui ne redémarre pas) : ce
+    /// relais repart comme avant (débit de l'heure, baux des mondes en attente refaits). Les
+    /// mondes endormis par `put_away_worlds` le restent.
+    pub fn cancel_put_away(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.stockes.fermeture = false;
+        st.stockes.a_finir.clear();
+    }
+
+    /// (v459) Mondes dont la nouvelle version n'est pas encore posée au dépôt, ou dont le bail
+    /// n'est pas encore rendu, depuis `put_away_worlds`.
+    pub fn worlds_out(&self) -> usize {
+        worlds_out(&self.state.lock().unwrap())
     }
 
     /// Essais : le réseau entre ce relais et ces gardiens est coupé (ni battements, ni
@@ -3031,6 +3133,55 @@ fn build_match(
     }
 }
 
+/// Ferme la partie `room_id` : un monde de construction s'endort (sa copie gardée close, sa
+/// nouvelle version à poser au dépôt) ; ses joueurs l'apprennent (`RoomClosed`). Son hôte
+/// aussi, s'il y est encore (la fermeture du jeu qui tient ce relais, v459 ; quand c'est lui
+/// qui s'en va, il le sait déjà).
+fn close_room(st: &mut State, room_id: u64) {
+    let Some(mut room) = st.rooms.remove(&room_id) else {
+        return;
+    };
+    passeurs::room_gone(st, room_id);
+    // (v311) Un monde de construction s'endort : son dernier propriétaire, dont le
+    // jeu l'enregistre en partant, en garde le dernier état. (v325) Pas pour une
+    // province : son monde ne dort pas, il vit au relais de son pays.
+    if room.kind == 1 && room.province.is_none() {
+        let depot = goes_to_depot(st, &room);
+        st.worlds.asleep(&room.server, &room.host_pseudo);
+        // (v350) Sa copie gardée par le relais (sa carte est ici depuis son ouverture, et
+        // tout ce qui y a été fait, écrit au fil de l'eau) : close. Sans sa carte ici, elle
+        // ne servirait à rien.
+        let last = room.build.take_journal();
+        st.kept.append(&room.server, &last);
+        if st.maps.has(&room.map_sig) {
+            st.kept.close(&room.server, mondes::now());
+            log::info!("monde endormi gardé par le relais");
+            // (v432) Public : sa nouvelle version part chez les gardiens du dépôt (le
+            // fil des mondes au dépôt la pose, puis rend le bail). Devenu privé : il en est
+            // retiré (même fil). Son prochain réveil revérifie le dépôt.
+            st.stockes.verifies.remove(&room.server);
+            if depot {
+                st.stockes.a_poser.insert(room.server.clone());
+            }
+        } else {
+            st.kept.drop(&room.server);
+        }
+    }
+    settle_absences(st, &mut room, &[]);
+    let host_here = st.conns.get(&room.host).is_some_and(|c| c.room == Some(room_id));
+    let mut tell = room.members.clone();
+    if host_here && !tell.contains(&room.host) {
+        tell.push(room.host);
+    }
+    for m in tell {
+        if let Some(c) = st.conns.get_mut(&m) {
+            c.room = None;
+            transport::push(&c.tx, &Response::RoomClosed);
+        }
+    }
+    log::info!("partie {room_id} fermée");
+}
+
 /// Le jeu `id` quitte sa partie : ferme celle qu'il héberge, prévient l'hôte sinon.
 fn leave_room(st: &mut State, id: u64) {
     let Some(room_id) = st.conns.get_mut(&id).and_then(|c| c.room.take()) else {
@@ -3148,43 +3299,7 @@ fn leave_room(st: &mut State, id: u64) {
         return;
     }
     if room.host == id {
-        let mut room = st.rooms.remove(&room_id).expect("partie");
-        passeurs::room_gone(st, room_id);
-        // (v311) Un monde de construction s'endort : son dernier propriétaire, dont le
-        // jeu l'enregistre en partant, en garde le dernier état. (v325) Pas pour une
-        // province : son monde ne dort pas, il vit au relais de son pays.
-        if room.kind == 1 && room.province.is_none() {
-            st.worlds.asleep(&room.server, &room.host_pseudo);
-            // (v350) Sa copie gardée par le relais (sa carte est ici depuis son ouverture, et
-            // tout ce qui y a été fait, écrit au fil de l'eau) : close. Sans sa carte ici, elle
-            // ne servirait à rien.
-            let last = room.build.take_journal();
-            st.kept.append(&room.server, &last);
-            if st.maps.has(&room.map_sig) {
-                st.kept.close(&room.server, mondes::now());
-                log::info!("monde endormi gardé par le relais");
-                // (v432) Public : sa nouvelle version part chez les gardiens du dépôt (le
-                // fil des mondes au dépôt la pose, puis rend le bail). Devenu privé : il en est
-                // retiré (même fil). Son prochain réveil revérifie le dépôt.
-                st.stockes.verifies.remove(&room.server);
-                if !st.servers.whitelist_on(&room.server)
-                    || st.stockes.au_depot(&room.server)
-                    || st.stockes.baux.contains_key(&room.server)
-                {
-                    st.stockes.a_poser.insert(room.server.clone());
-                }
-            } else {
-                st.kept.drop(&room.server);
-            }
-        }
-        settle_absences(st, &mut room, &[]);
-        for m in room.members {
-            if let Some(c) = st.conns.get_mut(&m) {
-                c.room = None;
-                transport::push(&c.tx, &Response::RoomClosed);
-            }
-        }
-        log::info!("partie {room_id} fermée");
+        close_room(st, room_id);
     } else {
         room.members.retain(|&m| m != id);
         let host = room.host;
@@ -8261,6 +8376,23 @@ fn own_sign(st: &State) -> [u8; 32] {
 }
 
 /// (v432) Un monde de construction ouvert ici (hors province) : sa partie.
+/// (v459) La partie `r`, en s'endormant, part-elle au dépôt (sa nouvelle version, ou son
+/// retrait s'il n'est plus public) ? Un monde de construction (pas une province) dont la carte
+/// est ici, sur un relais qui va dehors et qui n'est pas un relais de secours : les relais de
+/// secours sont lancés pour un monde, dans un dossier à part, avec une clé neuve ; ce qu'ils
+/// poseraient ne compterait pour personne (avant, ils le posaient quand même, au nom d'un
+/// monde à eux).
+fn goes_to_depot(st: &State, r: &Room) -> bool {
+    r.kind == 1
+        && r.province.is_none()
+        && st.depot.va_dehors()
+        && st.standby.is_none()
+        && st.maps.has(&r.map_sig)
+        && (!st.servers.whitelist_on(&r.server)
+            || st.stockes.au_depot(&r.server)
+            || st.stockes.baux.contains_key(&r.server))
+}
+
 fn open_world_room(st: &State, key: &str) -> Option<u64> {
     st.rooms
         .iter()
@@ -8272,10 +8404,19 @@ fn open_world_room(st: &State, key: &str) -> Option<u64> {
 /// copie au dépôt sont refaits, les versions des mondes publics qui viennent de s'endormir
 /// sont posées (et, chaque minute, celles qui ont vieilli ou qui manquent), les clés de
 /// signature apprises par les relais fédérés sont retenues.
+///
+/// (v459) Les baux des mondes endormis dont la nouvelle version n'est pas encore posée (débit
+/// de l'heure atteint, gardiens injoignables) sont refaits aussi : tant que ce relais vit, sa
+/// dernière version n'est pas perdue, et les autres relais le disent (« ouvert sur le relais
+/// d'un autre PC, ou vient d'y être fermé… réessaie dans un moment ») au lieu de la croire
+/// perdue. Pendant la fermeture du jeu (`Stockes::fermeture`), un tour tous les quarts de
+/// seconde.
 fn stockes_thread(state: std::sync::Weak<Mutex<State>>, coupe: Arc<std::sync::atomic::AtomicBool>) {
     let mut tour = 0u64;
+    let mut attente = Duration::ZERO;
     loop {
-        std::thread::sleep(Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(250));
+        attente += Duration::from_millis(250);
         // (Un relais coupé — arrêté, ou tombé, dans les essais — ne pose plus rien : ses baux
         // restent tels quels chez les gardiens, comme ceux d'un PC éteint.)
         if coupe.load(std::sync::atomic::Ordering::Relaxed) {
@@ -8285,6 +8426,10 @@ fn stockes_thread(state: std::sync::Weak<Mutex<State>>, coupe: Arc<std::sync::at
             return;
         };
         let mut st = state.lock().unwrap();
+        if !st.stockes.fermeture && attente < Duration::from_secs(2) {
+            continue;
+        }
+        attente = Duration::ZERO;
         if st.stockes.apprendre() {
             st.stockes.save();
         }
@@ -8296,13 +8441,36 @@ fn stockes_thread(state: std::sync::Weak<Mutex<State>>, coupe: Arc<std::sync::at
                 .filter(|r| r.kind == 1 && r.province.is_none())
                 .map(|r| r.server.clone())
                 .collect();
-            for key in ouverts {
-                if st.stockes.baux.contains_key(&key) || (st.stockes.au_depot(&key) && !st.stockes.retire(&key)) {
+            for key in &ouverts {
+                if st.stockes.baux.contains_key(key) || (st.stockes.au_depot(key) && !st.stockes.retire(key)) {
+                    stockes_bail(&mut st, key, now, false);
+                }
+            }
+            // (v459) Endormis ici, leur version pas encore posée : leur bail tient tant que ce
+            // relais vit (pas pendant la fermeture du jeu : il est rendu avec la version). Pas
+            // ceux dont la version part (`a_poser`, `en_pose`) : leur bail est rendu juste
+            // après, et un bail refait au même moment pourrait passer après lui.
+            if !st.stockes.fermeture {
+                let en_attente: Vec<String> = st
+                    .stockes
+                    .baux
+                    .keys()
+                    .filter(|k| {
+                        !ouverts.contains(k)
+                            && !st.stockes.a_poser.contains(*k)
+                            && !st.stockes.en_pose.contains(*k)
+                            && st.worlds.get(k).is_some_and(|w| w.asleep.is_some())
+                    })
+                    .cloned()
+                    .collect();
+                for key in en_attente {
                     stockes_bail(&mut st, &key, now, false);
                 }
             }
             let mut keys: Vec<String> = st.stockes.a_poser.drain().collect();
-            if tour.is_multiple_of(30) {
+            // (Pas pendant la fermeture du jeu : on n'y pose, au-delà du débit, que ce qui
+            // vient de s'endormir et ce qui tient un bail.)
+            if tour.is_multiple_of(30) && !st.stockes.fermeture {
                 keys.extend(stockes_pending(&st, now));
             }
             keys.sort();
@@ -8318,6 +8486,13 @@ fn stockes_thread(state: std::sync::Weak<Mutex<State>>, coupe: Arc<std::sync::at
 /// (v432) Le bail de ce relais pour le monde `key`, scellé : refait (jusqu'à dans `BAIL_S`),
 /// ou rendu (`rendre` : il s'est endormi ici, sa nouvelle version est posée).
 fn bail_objet(st: &State, key: &str, now: u64, rendre: bool) -> Option<stockes::Objet> {
+    // (v459) Rendu : daté au moins une seconde après son dernier renouvellement. Chez les
+    // gardiens, chaque relais n'a qu'un bail par monde, le plus récent ; un bail refait et
+    // rendu dans la même seconde pouvait rester refait (jamais rendu).
+    let now = match st.stockes.baux.get(key) {
+        Some(&(_, last)) if rendre => now.max(last + 1),
+        _ => now,
+    };
     let b = stockes::Bail {
         home: st.stockes.home_of(key).unwrap_or(st.id.noise_public),
         world: key.to_string(),
@@ -8363,6 +8538,32 @@ fn stockes_bail(st: &mut State, key: &str, now: u64, rendre: bool) {
             state.lock().unwrap().stockes.en_bail.remove(&key);
         }
     });
+}
+
+/// (v459) Ce que `Handle::put_away_worlds` a fait.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PutAway {
+    /// Mondes confiés à leur relais de secours (leurs messages partent).
+    pub handed: usize,
+    /// Mondes à poser au dépôt, ou dont le bail part, avant que le jeu ne se ferme
+    /// (`Handle::worlds_out`).
+    pub left: usize,
+}
+
+/// (v459) Pendant la fermeture du jeu : les mondes de `a_finir` dont la version est encore à
+/// poser (en attente ou en cours) ou dont le bail part en ce moment. (Une version qui n'a pas
+/// pu partir, gardiens injoignables, n'est pas attendue : son bail reste, et elle part au
+/// prochain lancement du jeu, comme avant.)
+fn worlds_out(st: &State) -> usize {
+    st.stockes
+        .a_finir
+        .iter()
+        .filter(|k| {
+            st.stockes.a_poser.contains(*k)
+                || st.stockes.en_pose.contains(*k)
+                || st.stockes.en_bail.contains(*k)
+        })
+        .count()
 }
 
 /// (v432) Les mondes publics endormis dont la copie au dépôt manque, est plus vieille que leur
@@ -8619,8 +8820,17 @@ fn stockes_publish(st: &mut State, key: &str, now: u64) {
         return;
     };
     // Chez qui : les mieux prouvés qui peuvent encore en prendre autant cette heure-ci.
+    // (v459) Pendant la fermeture du jeu : les mieux prouvés, au-delà du débit de l'heure (une
+    // fois, à la fermeture : sinon la version attendrait le prochain lancement du jeu, et
+    // personne ne rouvrirait le monde ailleurs d'ici là).
     let candidats = st.depot.meilleurs(s::LECTEURS);
-    let urls = st.depot.debit_pour(&candidats, objets.len() as u32, s::COPIES, now);
+    let urls = if st.stockes.fermeture {
+        let urls: Vec<String> = candidats.iter().take(s::COPIES).cloned().collect();
+        st.depot.compte_debit(&urls, objets.len() as u32, now);
+        urls
+    } else {
+        st.depot.debit_pour(&candidats, objets.len() as u32, s::COPIES, now)
+    };
     if urls.is_empty() {
         log::info!(
             "monde « {} » : les gardiens du dépôt en ont assez reçu cette heure-ci, posé plus tard",
@@ -8705,8 +8915,14 @@ fn stockes_publish(st: &mut State, key: &str, now: u64) {
                         );
                         if let Some(b) = rendre {
                             let ou = st.depot.meilleurs(stockes::LECTEURS);
+                            // (v459 : suivi jusqu'à ce qu'il soit parti, pour la fermeture du jeu.)
+                            st.stockes.en_bail.insert(key.clone());
+                            let (me, k) = (me.clone(), key.clone());
                             std::thread::spawn(move || {
                                 depot::poser_chez(&ou, &[b]);
+                                if let Some(state) = me.upgrade() {
+                                    state.lock().unwrap().stockes.en_bail.remove(&k);
+                                }
                             });
                             st.stockes.baux.remove(&key);
                         }
@@ -8888,8 +9104,10 @@ fn stockes_job(j: StockesJob) {
         }
     };
     let refus = |m: &str, j: &StockesJob| fin(Travail::Refus(m.to_string()), j);
-    let ailleurs = "Ce monde est ouvert sur un autre relais : rejoins-le depuis la liste (il y \
-                    est marqué « autre relais »).";
+    // (v459 : aussi quand il vient d'y être fermé, sa dernière version en route pour le dépôt.)
+    let ailleurs = "Ce monde est ouvert sur le relais d'un autre PC, ou vient d'y être fermé et \
+                    sa dernière version part au dépôt : rejoins-le depuis la liste s'il y est \
+                    (marqué « autre relais »), sinon réessaie dans un moment.";
     let now = unix_now();
     let lu = stockes::lire(&j.lecteurs, &j.home, &j.world, now);
     // (La copie d'un monde d'un autre relais ne se rouvre que vérifiée au dépôt.)
@@ -8938,20 +9156,32 @@ fn stockes_job(j: StockesJob) {
     }
     // Un relais s'est éteint en le servant, sans poser sa dernière version : elle n'est que
     // chez lui. Ailleurs, on attend qu'il revienne ; son relais à lui attend un jour, puis le
-    // reprend sans elle.
+    // reprend sans elle. (v459 : un jeu qui se ferme normalement pose d'abord ses versions ;
+    // il reste le PC arrêté net, plantage ou coupure. Le message le dit, et dans combien de
+    // temps son relais à lui le rouvre sans elle.)
     if let Some(b) = stockes::bail_perdu(&lu.baux, &lu.tetes, c, &j.own, now) {
-        if autre || now.saturating_sub(b.until) < stockes::PERDU_ATTENTE_S {
-            refus(
-                if autre {
-                    "Ce monde était ouvert sur un relais qui s'est éteint avant d'en poser la \
-                     dernière version au dépôt : il revient quand ce relais se rallume."
+        let passe = now.saturating_sub(b.until);
+        if autre || passe < stockes::PERDU_ATTENTE_S {
+            let m = if autre {
+                "Ce monde était ouvert sur le relais d'un autre PC, qui s'est arrêté net (plantage, \
+                 coupure) avant d'en envoyer la dernière version au dépôt : il se rouvre dès que ce \
+                 PC relance le jeu."
+                    .to_string()
+            } else {
+                let reste = stockes::PERDU_ATTENTE_S - passe;
+                let dans = if reste >= 3600 {
+                    format!("{} h", reste.div_ceil(3600))
                 } else {
-                    "Ce monde a été ouvert ailleurs pendant que ce PC était éteint, et ce relais-là \
-                     s'est éteint avant d'en poser la dernière version : réessaie quand il revient \
-                     (au bout d'un jour, ce PC le rouvre sans elle)."
-                },
-                &j,
-            );
+                    format!("{} min", reste.div_ceil(60).max(1))
+                };
+                format!(
+                    "Ce monde a été ouvert sur le relais d'un autre PC pendant que celui-ci était \
+                     éteint, et ce PC-là s'est arrêté net (plantage, coupure) avant d'en envoyer la \
+                     dernière version au dépôt. Il se rouvre dès que ce PC relance le jeu ; sinon, \
+                     ici, dans {dans}, sans ce qui y a été fait là-bas."
+                )
+            };
+            refus(&m, &j);
             return;
         }
     }
@@ -14102,7 +14332,7 @@ mod tests {
         until("B apprend les clés", 10, &|| hb2.state.lock().unwrap().stockes.signes.contains_key(&ha.public));
         let foxy = login(&hb2, "Foxy", false);
         let refus = wake(&foxy, [0; 32], &key).unwrap_err();
-        assert!(refus.contains("ouvert sur un autre relais"), "{refus}");
+        assert!(refus.contains("ouvert sur le relais d'un autre PC"), "{refus}");
         // Fox et l'ami s'en vont : A pose la version 2, puis rend son bail.
         {
             let mut st = ha.state.lock().unwrap();
@@ -14325,10 +14555,10 @@ mod tests {
         // Sur A, Fox ne le rouvre pas depuis la version 1 : ouvert ailleurs, puis bail perdu.
         let fox = login(&ha, "Fox", true);
         let refus = wake(&fox, b_key, &key).unwrap_err();
-        assert!(refus.contains("ouvert sur un autre relais"), "{refus}");
+        assert!(refus.contains("ouvert sur le relais d'un autre PC"), "{refus}");
         std::thread::sleep(Duration::from_secs(stockes::BAIL_S + 1));
         let refus = wake(&fox, b_key, &key).unwrap_err();
-        assert!(refus.contains("s'est éteint avant"), "{refus}");
+        assert!(refus.contains("arrêté net") && refus.contains("dès que ce PC relance le jeu."), "{refus}");
         assert!(ha.state.lock().unwrap().worlds.get(&key).is_none(), "rien pris par A");
         // B revient : Foxy le rouvre chez lui (son propre bail perdu ne le gêne pas), le quitte ;
         // la version 2 posée par B le libère.
@@ -14358,10 +14588,10 @@ mod tests {
         drop(fox);
         ha.stop();
         let refus = wake(&foxy, [0; 32], &key).unwrap_err();
-        assert!(refus.contains("ouvert sur un autre relais"), "{refus}");
+        assert!(refus.contains("ouvert sur le relais d'un autre PC"), "{refus}");
         std::thread::sleep(Duration::from_secs(stockes::BAIL_S + 1));
         let refus = wake(&foxy, [0; 32], &key).unwrap_err();
-        assert!(refus.contains("au bout d'un jour"), "{refus}");
+        assert!(refus.contains("arrêté net") && refus.contains("ici, dans 1 min,"), "{refus}");
         std::thread::sleep(Duration::from_secs(stockes::PERDU_ATTENTE_S + 1));
         assert_eq!(wake(&foxy, [0; 32], &key).as_deref(), Ok("Foxy"));
         assert_eq!(hb2.state.lock().unwrap().stockes.mondes.get(&key).map(|m| m.version), v_b);
@@ -14369,6 +14599,248 @@ mod tests {
         hb2.stop();
         drop(ha);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// (v459) « Ça ne doit pas arriver » (Viendax, 6 décembre) : le jeu du PC fixe, fermé une
+    /// seconde après que Foxy eut quitté le monde de Fox (rouvert sur ce PC depuis le dépôt),
+    /// n'avait encore ni posé sa nouvelle version, ni rendu son bail ; le portable de Fox ne le
+    /// rouvrait plus. Maintenant, le jeu qui se ferme range d'abord ses mondes
+    /// (`put_away_worlds`), au-delà du débit de l'heure s'il le faut : le relais du monde le
+    /// rouvre aussitôt, depuis la version posée en partant. Un monde encore ouvert à la
+    /// fermeture (Foxy dedans) s'endort et part au dépôt de même (Foxy l'apprend).
+    #[test]
+    fn a_game_closing_right_after_a_world_falls_asleep_puts_it_away_before_leaving() {
+        let gardiens: Vec<ws::faux::Faux> = (0..3).map(|_| ws::faux::lance()).collect();
+        let points: Vec<minelib_net::depot::Point> = gardiens
+            .iter()
+            .enumerate()
+            .map(|(i, g)| minelib_net::depot::Point {
+                url: Box::leak(g.url.clone().into_boxed_str()),
+                pays: "",
+                groupe: Box::leak(format!("g{i}").into_boxed_str()),
+            })
+            .collect();
+        let root = std::env::temp_dir().join(format!("minelib-depot-range-{}", rand::random::<u32>()));
+        let relay = |name: &str| {
+            let h = start(Config {
+                dir: root.join(name),
+                bind: "127.0.0.1:0".into(),
+                pow_bits: 4,
+                name: name.into(),
+            })
+            .unwrap();
+            h.depot_points(points.clone());
+            h.depot_outside_here(true);
+            h
+        };
+        let until = |what: &str, secs: u64, f: &dyn Fn() -> bool| {
+            let t = Instant::now();
+            while !f() {
+                assert!(t.elapsed() < Duration::from_secs(secs), "{what} : délai dépassé");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        let login = |h: &Handle, pseudo: &str, register: bool| {
+            let c = Client::spawn(h.addr.to_string(), Some(h.public));
+            if register {
+                c.send(Cmd::Register {
+                    pseudo: pseudo.into(),
+                    password: "motdepasse".into(),
+                });
+            } else {
+                c.send(Cmd::Login {
+                    pseudo: pseudo.into(),
+                    password: "motdepasse".into(),
+                    totp: None,
+                    backup: None,
+                    device: None,
+                });
+            }
+            wait(&c, |e| matches!(e, Event::LoggedIn { .. }));
+            c
+        };
+        let wake = |c: &Client, home: [u8; 32], world: &str| -> Result<String, String> {
+            let t = Instant::now();
+            loop {
+                c.send(Cmd::WakeStored {
+                    home,
+                    world: world.to_string(),
+                });
+                loop {
+                    match c.poll() {
+                        Some(Event::Joined { host, .. }) => return Ok(host),
+                        Some(Event::Error(m)) => return Err(m),
+                        Some(Event::Fetching { .. }) => break,
+                        Some(_) => {}
+                        None => std::thread::sleep(Duration::from_millis(5)),
+                    }
+                    assert!(t.elapsed() < Duration::from_secs(60), "réveil : délai dépassé");
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        };
+        let version =
+            |h: &Handle, key: &str| h.state.lock().unwrap().stockes.mondes.get(key).map(|m| (m.version, m.relay));
+        let leased = |h: &Handle, key: &str| {
+            let st = h.state.lock().unwrap();
+            st.stockes.baux.get(key).is_some_and(|b| b.1 > 0) && !st.stockes.en_bail.contains(key)
+        };
+        // A, le portable de Fox ; B, le PC fixe de Foxy. Ils se sont parlé une fois.
+        let ha = relay("A");
+        let hb = relay("B");
+        let (a_key, b_key) = (ha.public, hb.public);
+        let sign_a = minelib_net::client::relay_sign(&ha.addr.to_string(), a_key).unwrap();
+        let sign_b = minelib_net::client::relay_sign(&hb.addr.to_string(), b_key).unwrap();
+        SIGNES.lock().unwrap().insert(a_key, sign_a);
+        SIGNES.lock().unwrap().insert(b_key, sign_b);
+        until("les relais apprennent les clés", 10, &|| {
+            ha.state.lock().unwrap().stockes.signes.contains_key(&b_key)
+                && hb.state.lock().unwrap().stockes.signes.contains_key(&a_key)
+        });
+        // Fox, sur A : un monde public, endormi (version 1 au dépôt). Puis le portable s'éteint.
+        let fox = login(&ha, "Fox", true);
+        let map = game::MapPackage {
+            seed: 4,
+            generator: "flat".into(),
+            ..Default::default()
+        }
+        .to_bytes();
+        let sig = game::signature(&map);
+        fox.send(Cmd::UploadMap {
+            sig,
+            name: "monde".into(),
+            bytes: map,
+            fps: false,
+        });
+        wait(&fox, |e| matches!(e, Event::MapUploaded(_)));
+        fox.send(Cmd::Host {
+            kind: 1,
+            name: "Nouveau monde 18".into(),
+            map: "monde".into(),
+            map_sig: sig,
+            max_players: 0,
+            seed: 4,
+            terrain: 0,
+        });
+        wait(&fox, |e| matches!(e, Event::Hosted(_)));
+        let key = {
+            let st = ha.state.lock().unwrap();
+            st.rooms.values().find(|r| r.kind == 1).unwrap().server.clone()
+        };
+        fox.send(Cmd::Leave);
+        until("version 1 posée par A, bail rendu", 30, &|| {
+            let st = ha.state.lock().unwrap();
+            st.stockes.mondes.get(&key).is_some_and(|m| m.version == 1 && m.posee > 0)
+                && !st.stockes.baux.contains_key(&key)
+                && !st.stockes.en_pose.contains(&key)
+        });
+        drop(fox);
+        ha.stop();
+        drop(ha);
+        // Foxy le rouvre sur B, puis le quitte.
+        let foxy = login(&hb, "Foxy", true);
+        assert_eq!(wake(&foxy, a_key, &key).as_deref(), Ok("Foxy"));
+        until("bail de B posé", 20, &|| leased(&hb, &key));
+        // Les gardiens en ont assez reçu de B cette heure-ci : sans la fermeture, sa version
+        // attendrait l'heure d'après (et, le jeu fermé, son prochain lancement).
+        {
+            let mut st = hb.state.lock().unwrap();
+            let urls = st.depot.tous();
+            st.depot.compte_debit(&urls, 100_000, unix_now());
+        }
+        foxy.send(Cmd::Leave);
+        until("endormi sur B, sa version retenue", 10, &|| {
+            let st = hb.state.lock().unwrap();
+            open_world_room(&st, &key).is_none()
+                && st.worlds.get(&key).is_some_and(|w| w.asleep.is_some())
+                && st.stockes.a_poser.is_empty()
+                && !st.stockes.en_pose.contains(&key)
+        });
+        assert_eq!(version(&hb, &key).map(|v| v.0), Some(1), "débit atteint : pas posée");
+        // (Son bail tient tant que B vit : refait pendant que sa version attend.)
+        std::thread::sleep(Duration::from_secs(stockes::BAIL_S + 1));
+        assert!(leased(&hb, &key) || hb.state.lock().unwrap().stockes.en_bail.contains(&key));
+        // Le jeu du PC fixe se ferme une seconde après : il range ses mondes d'abord.
+        assert_eq!(hb.put_away_worlds().left, 1);
+        until("rangé avant de partir", 20, &|| hb.worlds_out() == 0);
+        assert_eq!(version(&hb, &key), Some((2, b_key)));
+        assert!(!hb.state.lock().unwrap().stockes.baux.contains_key(&key), "bail rendu");
+        // (Une seconde fois : rien de plus.)
+        assert_eq!(hb.put_away_worlds().left, 0);
+        hb.kill();
+        drop(foxy);
+        hb.stop();
+        drop(hb);
+        // Le portable rallumé : Fox le rouvre tout de suite, depuis la version de B.
+        let ha = relay("A");
+        let fox = login(&ha, "Fox", false);
+        assert_eq!(wake(&fox, [0; 32], &key).as_deref(), Ok("Fox"));
+        assert_eq!(version(&ha, &key), Some((2, b_key)));
+        fox.send(Cmd::Leave);
+        until("version 3 posée par A, bail rendu", 30, &|| {
+            let st = ha.state.lock().unwrap();
+            st.stockes.mondes.get(&key).is_some_and(|m| m.version == 3 && m.posee > 0)
+                && !st.stockes.baux.contains_key(&key)
+                && !st.stockes.en_pose.contains(&key)
+        });
+        drop(fox);
+        ha.stop();
+        drop(ha);
+        // Foxy y revient par B, et le jeu du PC fixe se ferme pendant qu'il y joue : le monde
+        // s'endort (Foxy l'apprend), sa version part, son bail est rendu.
+        let hb = relay("B");
+        let foxy = login(&hb, "Foxy", false);
+        assert_eq!(wake(&foxy, a_key, &key).as_deref(), Ok("Foxy"));
+        until("bail de B posé", 20, &|| leased(&hb, &key));
+        assert_eq!(hb.put_away_worlds().left, 1);
+        wait(&foxy, |e| matches!(e, Event::RoomClosed));
+        until("rangé avant de partir", 20, &|| hb.worlds_out() == 0);
+        assert_eq!(version(&hb, &key), Some((4, b_key)));
+        assert!(!hb.state.lock().unwrap().stockes.baux.contains_key(&key), "bail rendu");
+        hb.kill();
+        drop(foxy);
+        hb.stop();
+        drop(hb);
+        let ha = relay("A");
+        let fox = login(&ha, "Fox", false);
+        assert_eq!(wake(&fox, [0; 32], &key).as_deref(), Ok("Fox"));
+        assert_eq!(version(&ha, &key), Some((4, b_key)));
+        drop(fox);
+        ha.stop();
+        drop(gardiens);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// (v459) Un bail rendu dans la seconde où il a été refait : daté une seconde plus tard.
+    /// Les gardiens gardent, par relais et par monde, le plus récent ; à la même seconde, le
+    /// premier arrivé. Le bail refait pouvait donc rester, jamais rendu.
+    #[test]
+    fn a_lease_given_back_in_the_second_it_was_renewed_is_dated_after_it() {
+        let dir = std::env::temp_dir().join(format!("minelib-bail-rendu-{}", rand::random::<u32>()));
+        let h = start(Config {
+            dir: dir.clone(),
+            bind: "127.0.0.1:0".into(),
+            pow_bits: 4,
+            name: "A".into(),
+        })
+        .unwrap();
+        let serie = |o: &stockes::Objet| -> u64 {
+            let ev: serde_json::Value = serde_json::from_str(&o.2).unwrap();
+            ev["created_at"].as_u64().unwrap()
+        };
+        {
+            let mut st = h.state.lock().unwrap();
+            let now = unix_now();
+            st.stockes.baux.insert("monde".into(), (now - 50, now));
+            let refait = bail_objet(&st, "monde", now, false).unwrap();
+            let rendu = bail_objet(&st, "monde", now, true).unwrap();
+            assert_eq!(serie(&refait), now);
+            assert_eq!(serie(&rendu), now + 1);
+            // Plus tard : à son heure.
+            assert_eq!(serie(&bail_objet(&st, "monde", now + 5, true).unwrap()), now + 5);
+        }
+        h.stop();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// (v442) Diagnostic, lecture seule, chez les vrais gardiens du dépôt (à lancer à la main :

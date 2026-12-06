@@ -425,12 +425,15 @@ pub fn list_screen(
         let sv = &servers[i];
         let y = top + row as f32 * row_h;
         let detail = detail(sv, now);
+        // (v459) Le nom coupé avant la colonne « Joueurs » : il passait dessous (« Nouveau monde
+        // 18 (Foxyendormi », capture de Viendax du 6 décembre).
+        let name = crate::menu::fit(&sv.name, list_w * 0.68 - 14.0 * s, s);
         if c.list_row(
             list_x + 2.0 * s,
             y,
             list_w - 4.0 * s,
             row_h - s,
-            &sv.name,
+            &name,
             &detail,
             *selected == Some(i),
         ) {

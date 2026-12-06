@@ -3655,6 +3655,25 @@ impl Accounts {
         }
     }
 
+    /// (v459) Le jeu se ferme : le relais de ce PC range ses mondes (`Handle::put_away_worlds`) :
+    /// ceux qui ont un relais de secours lui sont confiés, les autres s'endorment, et la
+    /// nouvelle version de chaque monde public part au dépôt, son bail rendu ensuite. Le jeu
+    /// attend que `relay_worlds_out` tombe à zéro. Sans relais lancé par ce jeu : rien.
+    pub fn put_away_relay(&self) -> minelib_relay::PutAway {
+        self.with_launched_relay(|h| h.put_away_worlds()).unwrap_or_default()
+    }
+
+    /// (v459) Mondes que le relais de ce PC doit encore poser au dépôt avant que le jeu ne se
+    /// ferme (voir `put_away_relay`).
+    pub fn relay_worlds_out(&self) -> usize {
+        self.with_launched_relay(|h| h.worlds_out()).unwrap_or(0)
+    }
+
+    /// (v459) Le jeu ne se ferme plus (mise à jour impossible) : son relais repart comme avant.
+    pub fn cancel_put_away(&self) {
+        self.with_launched_relay(|h| h.cancel_put_away());
+    }
+
     /// (v452) Le relais que ce jeu a lancé, intégré ou devenu le relais en mode « auto »,
     /// que le compte y soit connecté ou non (`relay_handle` ne le connaît qu'une fois le
     /// compte passé par lui).
@@ -6204,6 +6223,10 @@ mod relay_tests {
         // pas « intégré ») qui confie ses mondes ; un jeu qui n'en a lancé aucun : rien.
         assert_eq!(hote.with_launched_relay(|r| r.public), Some(h.public));
         hote.release_relay();
+        // (v459) Et il range ses mondes avant que le jeu ne se ferme (ici, rien ne va au dépôt :
+        // rien à attendre).
+        assert_eq!(hote.put_away_relay().left, 0);
+        assert_eq!(hote.relay_worlds_out(), 0);
         *TEST_NET.lock().unwrap() = None;
         *BECAME_RELAY.lock().unwrap() = None;
         assert_eq!(hote.with_launched_relay(|r| r.public), None);

@@ -65,7 +65,7 @@ pub fn clear_match_lock(root: &std::path::Path) {
 }
 
 /// Numéro de cette version (l'étiquette GitHub est `v` suivi de ce nombre).
-pub const VERSION: u32 = 458;
+pub const VERSION: u32 = 459;
 const REPO: &str = "https://api.github.com/repos/Viendax/minelib/releases";
 const EVERY: Duration = Duration::from_secs(120);
 
@@ -567,16 +567,24 @@ impl Updater {
             });
     }
 
+    /// (v459) Une version téléchargée attend de redémarrer le jeu (le message du redémarrage a
+    /// eu le temps d'être vu) : le jeu range d'abord les mondes du relais de ce PC, puis laisse
+    /// `poll` redémarrer (`may_restart`).
+    pub fn restart_due(&self) -> bool {
+        self.enabled
+            && self
+                .installing
+                .as_ref()
+                .is_some_and(|(_, _, t)| t.elapsed().as_secs_f32() >= RESTART_SAY_S)
+    }
+
     /// À chaque image. `fresh` : le joueur n'a encore rien lancé (mise à jour immédiate).
-    pub fn poll(&mut self, fresh: bool) {
+    /// `may_restart` (v459) : le jeu peut redémarrer maintenant (voir `restart_due`).
+    pub fn poll(&mut self, fresh: bool, may_restart: bool) {
         if !self.enabled {
             return;
         }
-        if self
-            .installing
-            .as_ref()
-            .is_some_and(|(_, _, t)| t.elapsed().as_secs_f32() >= RESTART_SAY_S)
-        {
+        if may_restart && self.restart_due() {
             if let Some((bytes, version, _)) = self.installing.take() {
                 let done = if bytes.is_empty() {
                     restart()

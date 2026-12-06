@@ -24,12 +24,16 @@
 //! **Jamais deux relais à la fois : les baux.** Avant de rouvrir un monde qui a une copie au
 //! dépôt, un relais lit les baux (`PRIS`) : si un autre relais le sert, il ne l'ouvre pas.
 //! Sinon il pose le sien, attend quelques secondes, relit : le bail le plus ancien gagne (puis
-//! la plus petite clé). Le bail est refait toutes les 30 s tant que le monde est ouvert, et
-//! rendu quand il s'endort, après la nouvelle version. Le relais du monde lui-même fait de
-//! même avant de rouvrir ses propres mondes : revenu, il prend la version la plus récente,
-//! jouée ailleurs pendant son absence, au lieu de repartir de la sienne. Sans gardien
-//! joignable, il les rouvre quand même (rien ne l'en empêche, et personne d'autre n'aurait pu
-//! la lire non plus).
+//! la plus petite clé). Le bail est refait toutes les 200 s tant que le monde est ouvert, et
+//! rendu quand il s'endort, après la nouvelle version. (v459) Il est aussi refait tant que la
+//! nouvelle version attend d'être posée (débit de l'heure, gardiens injoignables) : ce relais
+//! vit, il a la dernière version, personne ne la croit perdue. Et le jeu qui tient le relais
+//! ne se ferme plus avant d'avoir posé ses versions et rendu ses baux
+//! (`Handle::put_away_worlds`) ; un bail perdu, maintenant, c'est un PC arrêté net. Le relais
+//! du monde lui-même fait de même avant de rouvrir ses propres mondes : revenu, il prend la
+//! version la plus récente, jouée ailleurs pendant son absence, au lieu de repartir de la
+//! sienne. Sans gardien joignable, il les rouvre quand même (rien ne l'en empêche, et
+//! personne d'autre n'aurait pu la lire non plus).
 //!
 //! **Retiré du dépôt.** Un monde supprimé par son créateur, ou qui n'est plus public (liste
 //! blanche), a une dernière tête sans morceaux qui le dit (`supprime`, `prive`) : personne ne
@@ -467,6 +471,12 @@ pub struct Stockes {
     pub en_pose: HashSet<String>,
     /// Baux en cours d'envoi (un à la fois par monde).
     pub en_bail: HashSet<String>,
+    /// (v459) Le jeu qui tient ce relais se ferme (`Handle::put_away_worlds`) : les versions
+    /// sont posées tout de suite, au-delà du débit de l'heure (une fois, à la fermeture), et les
+    /// baux des mondes endormis ne sont plus refaits mais rendus. `a_finir` : les mondes à
+    /// poser et à rendre avant que le jeu ne se ferme.
+    pub fermeture: bool,
+    pub a_finir: HashSet<String>,
 }
 
 #[derive(Serialize, Deserialize, Default)]

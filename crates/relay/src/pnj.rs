@@ -433,10 +433,17 @@ fn drop_bot(st: &mut State, rid: u64, owner: u64, npc: u16) {
     }
     if let Some(l) = &st.pnj.links {
         let _ = l.tx.try_send(ToLinks::Gone(bot));
-        let _ = l
-            .counts
-            .bots
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+        // (v459) Un de moins, sans passer sous zéro. Avant : `fetch_update`, que les Rust
+        // récents disent remplacée (`try_update`) à chaque compilation (Docker, 6 décembre).
+        // Une boucle simple fait pareil avec tous les Rust.
+        let bots = &l.counts.bots;
+        let mut n = bots.load(Ordering::Relaxed);
+        while n > 0 {
+            match bots.compare_exchange_weak(n, n - 1, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(v) => n = v,
+            }
+        }
     }
 }
 

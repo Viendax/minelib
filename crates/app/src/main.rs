@@ -676,7 +676,33 @@ struct Game {
     /// Vider tous les maillages GPU (changement de monde) en fin d'image.
     clear_meshes: bool,
     quit: bool,
+    /// (v459) Le jeu se ferme, ou redémarre pour une mise à jour : les mondes du relais de ce
+    /// PC partent d'abord au dépôt (`request_quit`).
+    closing: Option<Closing>,
 }
+
+/// (v459) « Ça ne doit pas arriver » (Viendax, 6 décembre, devant un monde que son portable ne
+/// rouvrait plus) : le jeu du PC fixe avait été fermé une seconde après que Foxy eut quitté le
+/// monde ; son relais n'avait encore ni posé sa nouvelle version au dépôt, ni rendu son bail.
+/// Maintenant, le jeu qui se ferme (croix de la fenêtre, « Quitter », redémarrage d'une mise à
+/// jour) laisse d'abord son relais les ranger (`minelib_relay::Handle::put_away_worlds`), en
+/// montrant un écran « Fermeture du jeu… », `CLOSING_MAX` au plus. La croix, de nouveau, ferme
+/// tout de suite.
+struct Closing {
+    since: Instant,
+    /// Une mise à jour attend de redémarrer le jeu (sinon, il se ferme).
+    update: bool,
+    /// Mondes encore à poser au dépôt (dernier compte).
+    left: usize,
+    /// Au moins ce temps (des mondes confiés à leur relais de secours : que leurs messages
+    /// partent).
+    min: Duration,
+    /// Fini (rangé, ou `CLOSING_MAX` passé).
+    done: bool,
+}
+
+/// (v459) La fermeture du jeu attend au plus ce temps que les mondes partent au dépôt.
+const CLOSING_MAX: Duration = Duration::from_secs(20);
 
 /// (v427) Liste des serveurs à l'écran : relue toutes les 5 s (voir `servers_screen`).
 const SERVERS_EVERY: f32 = 5.0;
@@ -968,6 +994,7 @@ impl Game {
             next_origin: None,
             clear_meshes: false,
             quit: false,
+            closing: None,
             optimus: None,
             igpu_at_start: false,
             warm_lights: false,
@@ -1820,11 +1847,107 @@ impl Game {
             self.updater.start();
         }
         if quit {
-            self.quit = true;
+            self.request_quit(false);
         }
     }
 
-    /// Choix de la carte (un monde de `saves`) pour héberger une partie FPS.
+    /// (v459) Le jeu se ferme (`update` : pour redémarrer sur une mise à jour). La partie en
+    /// cours est enregistrée comme avant (`save_for_exit`), puis le relais de ce PC range ses
+    /// mondes : ceux qui ont un relais de secours lui sont confiés, les autres s'endorment, et
+    /// leur nouvelle version part au dépôt avec le bail rendu (`Closing`). Sans rien à
+    /// attendre, le jeu se ferme tout de suite, comme avant.
+    fn request_quit(&mut self, update: bool) {
+        if self.closing.is_some() {
+            return;
+        }
+        self.save_for_exit();
+        let away = self.accounts.put_away_relay();
+        let min = if away.handed > 0 {
+            Duration::from_millis(300)
+        } else {
+            Duration::ZERO
+        };
+        if away.left > 0 {
+            log::info!(
+                "fermeture du jeu : {} monde(s) à poser au dépôt d'abord ({} s au plus)",
+                away.left,
+                CLOSING_MAX.as_secs()
+            );
+        }
+        self.closing = Some(Closing {
+            since: Instant::now(),
+            update,
+            left: away.left,
+            min,
+            done: false,
+        });
+        self.closing_tick();
+    }
+
+    /// (v459) À chaque image pendant la fermeture : fini quand le relais a tout rangé (ou au
+    /// bout de `CLOSING_MAX`) ; le jeu se ferme alors (une mise à jour, elle, redémarre).
+    fn closing_tick(&mut self) {
+        let Some(c) = &mut self.closing else {
+            return;
+        };
+        if c.done {
+            return;
+        }
+        c.left = self.accounts.relay_worlds_out();
+        let t = c.since.elapsed();
+        if (c.left == 0 && t >= c.min) || t >= CLOSING_MAX {
+            c.done = true;
+            if c.left > 0 {
+                log::warn!(
+                    "fermeture du jeu : {} monde(s) pas encore posé(s) au dépôt après {} s ; ils le \
+                     seront au prochain lancement",
+                    c.left,
+                    t.as_secs()
+                );
+            } else if t >= Duration::from_millis(500) {
+                log::info!("fermeture du jeu : mondes rangés en {:.1} s", t.as_secs_f32());
+            }
+            if !c.update {
+                self.quit = true;
+            }
+        }
+    }
+
+    /// (v459) L'écran de la fermeture du jeu, pendant que les mondes partent au dépôt.
+    fn closing_screen(&mut self, input: &Input, size: (u32, u32)) {
+        let Some(cl) = &self.closing else {
+            return;
+        };
+        let (update, left) = (cl.update, cl.left);
+        let mut c = Ctx::new(&mut self.ui, input, size);
+        c.background();
+        let s = c.s;
+        let title = if update {
+            "Mise à jour : redémarrage…"
+        } else {
+            "Fermeture du jeu…"
+        };
+        c.text_center(title, c.h * 0.42, s * 2.0, WHITE);
+        if left > 0 {
+            let what = if left == 1 {
+                "Le monde part au dépôt, pour se rouvrir ailleurs avec ce qui y a été fait."
+                    .to_string()
+            } else {
+                format!(
+                    "{left} mondes partent au dépôt, pour se rouvrir ailleurs avec ce qui y a été fait."
+                )
+            };
+            c.text_center(&what, c.h * 0.42 + 22.0 * s, s, GREY);
+            if !update {
+                c.text_center(
+                    "Clique encore sur la croix pour fermer tout de suite.",
+                    c.h * 0.42 + 36.0 * s,
+                    s,
+                    GREY,
+                );
+            }
+        }
+    }
     fn host_pick_screen(&mut self, input: &Input, size: (u32, u32)) {
         let mut c = Ctx::new(&mut self.ui, input, size);
         c.background();
@@ -7032,6 +7155,7 @@ impl GameLoop for Game {
         self.time += dt;
         self.frame_no += 1;
         self.frame_dt = dt;
+        self.closing_tick();
         // (v409) Moment où la connexion automatique au compte s'est finie.
         if self.boot.account.is_none() && self.accounts.auto_settled() {
             self.boot.account = Some(boot_s());
@@ -7255,7 +7379,19 @@ impl GameLoop for Game {
         self.bt_poll();
         self.skin_upkeep();
         self.maps_upkeep();
-        self.updater.poll(!self.played);
+        // (v459) Une mise à jour prête à redémarrer le jeu : les mondes du relais de ce PC
+        // partent d'abord au dépôt, comme à la fermeture.
+        if self.updater.restart_due() && self.closing.is_none() {
+            self.request_quit(true);
+        }
+        let may_restart = self.closing.as_ref().is_none_or(|c| c.update && c.done);
+        self.updater.poll(!self.played, may_restart);
+        // (Le redémarrage n'a pas eu lieu, l'installation impossible : le jeu reste ouvert, son
+        // relais repart comme avant.)
+        if self.closing.as_ref().is_some_and(|c| c.update && c.done) && !self.updater.restart_due() {
+            self.closing = None;
+            self.accounts.cancel_put_away();
+        }
         // (v314) Une version est sortie pendant qu'on joue : dit une fois dans le tchat.
         // Le joueur dont le PC sert de relais ne passe pas par l'accueil, où est le bouton ;
         // or les joueurs déjà à jour ne peuvent plus le rejoindre si le protocole a changé.
@@ -7505,11 +7641,15 @@ impl GameLoop for Game {
             // (v445) Un monde qu'on rejoint, avant que sa partie n'existe : son écran de
             // chargement, à la place du menu d'où on l'a rejoint.
             let joining = self.session.is_none() && self.joining.is_some();
-            if joining {
+            // (v459) La fermeture du jeu : son écran, à la place de tout autre.
+            let closing = self.closing.is_some();
+            if closing {
+                self.closing_screen(input, size);
+            } else if joining {
                 self.joining_screen(input, size);
             }
             match self.screen {
-                _ if joining => {}
+                _ if joining || closing => {}
                 Screen::Title => self.title_screen(input, size),
                 Screen::Solo => self.solo_screen(input, size),
                 Screen::NewWorld => self.new_world_screen(input, size),
@@ -7620,6 +7760,10 @@ impl GameLoop for Game {
     }
 
     fn ui_open(&self) -> bool {
+        // (v459) Pendant la fermeture du jeu : souris libre (la croix, de nouveau).
+        if self.closing.is_some() {
+            return true;
+        }
         match self.screen {
             Screen::Playing => self.session.as_ref().is_some_and(|s| {
                 s.inventory.open
@@ -7638,7 +7782,32 @@ impl GameLoop for Game {
     }
 
     fn on_exit(&mut self) {
-        // Fermeture de la fenêtre en pleine partie : on enregistre quand même.
+        self.save_for_exit();
+        // Relais intégré, ou monde repris tenu par la connexion de garant : ses mondes
+        // passent tout de suite à leur relais de secours. (v459 : déjà fait, avec ceux qui
+        // partent au dépôt, si le jeu a attendu son relais : `request_quit`.)
+        if let Some(w) = self.garant_worker.take() {
+            w.finish();
+        }
+        self.accounts.release_relay();
+        self.renderer = None; // libère le GPU avant la fermeture de la fenêtre
+    }
+
+    fn close_requested(&mut self) -> bool {
+        // (v459) Une seconde fois pendant qu'il range : fermé tout de suite.
+        if self.closing.is_some() {
+            log::info!("fermeture du jeu : sans attendre la fin du rangement (croix)");
+            return true;
+        }
+        self.request_quit(false);
+        self.quit
+    }
+}
+
+impl Game {
+    /// Fermeture du jeu en pleine partie : on enregistre quand même. (v459 : sorti de `on_exit`,
+    /// pour être fait avant que le relais de ce PC ne range ses mondes, `request_quit`.)
+    fn save_for_exit(&mut self) {
         if let Some(mut s) = self.session.take() {
             s.flush_reports();
             if let Err(e) = s.save() {
@@ -7652,13 +7821,6 @@ impl GameLoop for Game {
                 self.keep_online_copy(&dir);
             }
         }
-        // Relais intégré, ou monde repris tenu par la connexion de garant : ses mondes
-        // passent tout de suite à leur relais de secours.
-        if let Some(w) = self.garant_worker.take() {
-            w.finish();
-        }
-        self.accounts.release_relay();
-        self.renderer = None; // libère le GPU avant la fermeture de la fenêtre
     }
 }
 
@@ -8220,8 +8382,44 @@ mod joining_tests {
         // affichées pendant le chargement du monde.
         let frame = body("fn on_frame(&mut self");
         assert!(frame.contains("self.joining_screen(input, size);"));
-        assert!(frame.contains("_ if joining => {}"));
+        assert!(frame.contains("_ if joining || closing => {}"));
         assert!(frame.contains("self.joining.as_ref(),"));
+    }
+
+    /// (v459) Le jeu qui se ferme, par la croix, par « Quitter » ou pour redémarrer sur une mise
+    /// à jour, laisse d'abord le relais de ce PC ranger ses mondes ; la croix, de nouveau, ferme
+    /// tout de suite. (Le relais lui-même : `minelib_relay`, essai
+    /// `a_game_closing_right_after_a_world_falls_asleep_puts_it_away_before_leaving`.)
+    #[test]
+    fn closing_the_game_waits_for_the_relay_to_put_its_worlds_away() {
+        let src = include_str!("main.rs");
+        let body = |head: &str| {
+            let at = src.find(head).unwrap_or_else(|| panic!("{head}"));
+            let rest = &src[at..];
+            &rest[..rest.find("\n    }\n").unwrap()]
+        };
+        let close = body("fn close_requested(&mut self) -> bool {");
+        assert!(close.contains("if self.closing.is_some() {") && close.contains("return true;"));
+        assert!(close.contains("self.request_quit(false);"));
+        let quit = body("fn request_quit(&mut self, update: bool) {");
+        assert!(quit.contains("self.save_for_exit();"));
+        assert!(quit.contains("self.accounts.put_away_relay();"));
+        let tick = body("fn closing_tick(&mut self) {");
+        assert!(tick.contains("self.accounts.relay_worlds_out();"));
+        assert!(tick.contains("t >= CLOSING_MAX"));
+        // (Écrit en deux morceaux : cet essai ne compte pas lui-même.)
+        let fin = ["self.quit", " = true;"].concat();
+        let title = body("fn title_screen(&mut self");
+        assert!(title.contains("self.request_quit(false);") && !title.contains(&fin));
+        let frame = body("fn on_frame(&mut self");
+        assert!(frame.contains("self.closing_tick();"));
+        assert!(frame.contains("self.updater.poll(!self.played, may_restart);"));
+        assert!(frame.contains("self.request_quit(true);"));
+        // Une seule fin du jeu : celle de la fermeture.
+        assert_eq!(src.matches(&fin).count(), 1);
+        assert!(tick.contains(&fin));
+        let platform = include_str!("../../platform/src/lib.rs");
+        assert!(platform.contains("if self.game.close_requested() {"));
     }
 }
 

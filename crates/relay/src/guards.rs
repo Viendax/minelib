@@ -539,15 +539,17 @@ pub(crate) fn resign(st: &mut State, rid: u64, id: u64, pseudo: &str) {
 }
 
 /// Arrêt propre de ce relais : chaque monde gardé se met en pause pour toujours, et son
-/// relais de secours le reprend aussitôt. Renvoie le nombre de mondes confiés.
-pub(crate) fn release_all(st: &mut State) -> usize {
+/// relais de secours le reprend aussitôt. Renvoie les parties confiées (v459 : leurs numéros ;
+/// avant, leur nombre). Pas celles de `skip` (v459 : les mondes publics au dépôt, voir
+/// `Handle::put_away_worlds`).
+pub(crate) fn release_all(st: &mut State, skip: &[u64]) -> Vec<u64> {
     let rooms: Vec<u64> = st
         .rooms
         .iter()
-        .filter(|(_, r)| r.kind == 1)
+        .filter(|(id, r)| r.kind == 1 && !skip.contains(id))
         .map(|(&id, _)| id)
         .collect();
-    let mut handed = 0;
+    let mut handed = Vec::new();
     for rid in rooms {
         // (Relais de secours prêt depuis moins de 50 ms : ses premiers gardiens.)
         if st.rooms[&rid].guards.is_none() && ready_standby(st, rid).is_some() {
@@ -569,7 +571,7 @@ pub(crate) fn release_all(st: &mut State) -> usize {
                     sig: guard::sign_release(&st.cert_key, rid),
                 },
             );
-            handed += 1;
+            handed.push(rid);
             log::info!("monde {rid} : arrêt propre, confié à son relais de secours");
         }
         refresh_pause(st, rid, now);

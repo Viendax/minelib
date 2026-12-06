@@ -439,6 +439,12 @@ pub trait GameLoop {
     }
     /// La fenêtre vient d'apparaître.
     fn on_shown(&mut self) {}
+    /// (v459) La croix de la fenêtre (ou Alt+F4) : `true` pour fermer tout de suite (`on_exit`,
+    /// puis la fin), `false` si le jeu finit d'abord quelque chose ; il se fermera ensuite en
+    /// renvoyant `false` de `on_frame`.
+    fn close_requested(&mut self) -> bool {
+        true
+    }
 }
 
 /// Au plus ce temps avant de montrer la fenêtre, prête ou non.
@@ -578,9 +584,11 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => {
-                self.input.report_presses(true);
-                self.game.on_exit();
-                event_loop.exit();
+                if self.game.close_requested() {
+                    self.input.report_presses(true);
+                    self.game.on_exit();
+                    event_loop.exit();
+                }
             }
             WindowEvent::Resized(size) => self.game.on_resize(size.width, size.height),
             WindowEvent::Focused(true) => {
