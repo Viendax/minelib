@@ -4619,6 +4619,76 @@ pub(crate) fn machine_request(st: &mut State, rid: u64, id: u64, chunk: [i32; 2]
     );
 }
 
+/// (v461) Écrans vidéo posés par un même joueur dans une zone (4 × 4 chunks), au plus (un jeu
+/// en garde 64 en tout : `screen::MAX_SCREENS`).
+const SCREENS_PER_ZONE: usize = 64;
+
+/// (v461) Un écran vidéo posé ou retiré (`BuildMsg::ScreenPut`), à l'arbitre du chunk de son
+/// bloc : vérifié comme les réglages d'une machine (bien formé, à portée de vue de son auteur,
+/// dans son budget de modifications), il est publié comme l'état d'un objet (gardé dans
+/// l'historique de la zone : le dernier de chaque place d'écran), avec le pseudo de son
+/// auteur. Il part donc avec la copie du monde (au relais, au dépôt), et chacun le reçoit en
+/// approchant, que celui qui l'a posé soit là ou non.
+///
+/// Les écrans restent à qui les pose, comme avant : une place prise par l'écran d'un autre ne
+/// se reprend pas ; un écran ne se retire que par celui qui l'a posé ou par un OP du monde
+/// (son ami le fait retirer par son jeu à lui, quand il est là : `watch::Party::casse`).
+/// `again` (un écran que le jeu avait déjà chez lui) : publié seulement si la zone n'en sait
+/// rien, posé ou retiré.
+pub(crate) fn screen_request(st: &mut State, rid: u64, id: u64, chunk: [i32; 2], m: &game::BuildMsg) {
+    let game::BuildMsg::ScreenPut { screen, on, again } = m else {
+        return;
+    };
+    let Some(pseudo) = st.conns.get(&id).and_then(|c| c.pseudo.clone()) else {
+        return;
+    };
+    let (block, normal) = ([screen[0], screen[1], screen[2]], [screen[3], screen[4], screen[5]]);
+    let well_formed = [block[0].div_euclid(16), block[2].div_euclid(16)] == chunk && game::screen_sane(screen);
+    let near = st
+        .rooms
+        .get(&rid)
+        .and_then(|r| r.build.positions.get(&id))
+        .is_some_and(|h| proto::chunks_within(*h, chunk, zones::NEAR));
+    let calm = st
+        .conns
+        .get_mut(&id)
+        .is_some_and(|c| within_rate(&mut c.edit_rate, EDIT_RATE));
+    if !(well_formed && near && calm) {
+        log::debug!("écran vidéo refusé en {block:?}");
+        return;
+    }
+    let Some(room) = st.rooms.get_mut(&rid) else {
+        return;
+    };
+    let last = room.build.screen_at(block, normal);
+    // (Un écran de plus à cette place : pas plus de `SCREENS_PER_ZONE` par joueur dans une
+    // zone, comme les 64 écrans d'un jeu.)
+    let one_more = *on && !last.as_ref().is_some_and(|(was_on, by)| *was_on && by.eq_ignore_ascii_case(&pseudo));
+    if one_more && room.build.screens_of(block, &pseudo) >= SCREENS_PER_ZONE {
+        log::info!("écran vidéo de {pseudo} en {block:?} refusé : déjà {SCREENS_PER_ZONE} dans cette zone");
+        return;
+    }
+    let (server, creator) = (room.server.clone(), room.creator.clone());
+    let mine = |by: &str| by.eq_ignore_ascii_case(&pseudo);
+    let allowed = match (&last, *on, *again) {
+        // Un écran qu'on avait déjà : seulement si personne n'en a jamais rien dit.
+        (Some(_), true, true) => false,
+        (None, true, _) => true,
+        // Posé : sur une place libre, ou à soi (une autre taille, une autre direction).
+        (Some((was_on, by)), true, false) => !was_on || mine(by),
+        // Retiré : par celui qui l'a posé, ou par un OP (aussi un écran que le relais ne
+        // connaissait pas encore : il ne revient plus d'une copie d'avant).
+        (Some((true, by)), false, _) => mine(by) || st.servers.is_op(&server, &creator, &pseudo),
+        (None, false, _) => st.servers.is_op(&server, &creator, &pseudo),
+        (Some((false, _)), false, _) => false,
+    };
+    if !allowed {
+        log::debug!("écran vidéo de {pseudo} en {block:?} : pas à lui, ou déjà connu");
+        return;
+    }
+    publish_items(st, rid, id, vec![game::BuildMsg::Screen { screen: *screen, on: *on, by: pseudo }]);
+}
+
 /// (v229) Demande de foudre (`BuildMsg::ThorAsk` : `/thor`, Foudre de Zeus), à l'arbitre de
 /// son chunk (le relais du monde, ou le relais de sa province) : seulement d'un OP du
 /// serveur, pas plus de `THOR_RATE` par seconde, rien d'absurde (`game::thor_sane`), pas plus
@@ -11610,6 +11680,14 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
                 let at = minelib_net::items::chunk_of_msg(m).unwrap_or(chunk);
                 if !provinces::delegated(st, rid, proto::region_of(at)) {
                     machine_request(st, rid, id, chunk, m);
+                }
+                return None;
+            }
+            // (v461) Un écran vidéo posé ou retiré : de même.
+            if let Some(m @ game::BuildMsg::ScreenPut { .. }) = &msg {
+                let at = minelib_net::items::chunk_of_msg(m).unwrap_or(chunk);
+                if !provinces::delegated(st, rid, proto::region_of(at)) {
+                    screen_request(st, rid, id, chunk, m);
                 }
                 return None;
             }
@@ -20030,6 +20108,145 @@ mod tests {
                 pos: [20, 64, 3],
                 data: b"{\"i\":3}".to_vec(),
             }
+        );
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (v461) « La télé n'est pas enregistrée correctement dans le monde » (Viendax, 6 décembre).
+    /// Un écran vidéo posé en ligne est gardé par le monde (l'historique de sa zone), au nom de
+    /// qui l'a posé : les joueurs proches le reçoivent, qui arrive aussi, même sans lui. Une place
+    /// prise par l'écran d'un autre ne se reprend pas ; un écran ne se retire que par qui l'a
+    /// posé ou par un OP ; un écran qu'un jeu avait déjà chez lui (`again`) n'est gardé que si
+    /// le monde n'en savait rien : un écran retiré ne revient pas ainsi.
+    #[test]
+    fn video_screens_are_kept_by_the_world_in_the_name_of_who_put_them() {
+        let dir = std::env::temp_dir().join(format!("minelib-ecrans-{}", rand::random::<u32>()));
+        ONE_FPS_PER_MACHINE.store(false, std::sync::atomic::Ordering::Relaxed);
+        let h = start(Config {
+            dir: dir.clone(),
+            bind: "127.0.0.1:0".into(),
+            pow_bits: 4,
+            name: "essai".into(),
+        })
+        .unwrap();
+        let addr = h.addr.to_string();
+        let login = |pseudo: &str| {
+            let c = Client::spawn(addr.clone(), Some(h.public));
+            c.send(Cmd::Register {
+                pseudo: pseudo.into(),
+                password: "motdepasse".into(),
+            });
+            let link = match wait(&c, |e| matches!(e, Event::Link(_))) {
+                Event::Link(l) => l,
+                _ => unreachable!(),
+            };
+            wait(&c, |e| matches!(e, Event::LoggedIn { .. }));
+            (c, link)
+        };
+        let next_screen = |c: &Client| loop {
+            if let Event::FromZone { peer, data, .. } = wait(c, |e| matches!(e, Event::FromZone { .. })) {
+                assert_eq!(peer, 0, "publié par le relais");
+                if let Some(game::BuildMsg::Screen { screen, on, by }) = game::decode(&data) {
+                    return (screen[0], on, by);
+                }
+            }
+        };
+        // (Rien de nouveau ne vient avant un moment : le relais peut redire ce qu'on a déjà
+        // reçu, en rattrapant l'historique de la zone.)
+        let silent = |c: &Client, deja: &[(i32, bool, &str)]| {
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_millis(400) {
+                match c.poll() {
+                    Some(Event::FromZone { data, .. }) => {
+                        if let Some(game::BuildMsg::Screen { screen, on, by }) = game::decode(&data) {
+                            assert!(deja.contains(&(screen[0], on, by.as_str())), "rien de publié : {screen:?} {on} {by}");
+                        }
+                    }
+                    Some(_) => {}
+                    None => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        };
+        let ecran = |x: i32| [x, 64, 3, 0, 0, 1, 0, 0, 1, 1];
+        let put = |link: &std::sync::mpsc::Sender<minelib_net::transport::Inbound>, x: i32, on: bool, again: bool| {
+            transport::push(
+                link,
+                &Request::ToZone {
+                    chunk: [1, 0],
+                    data: game::encode(&game::BuildMsg::ScreenPut { screen: ecran(x), on, again }),
+                },
+            );
+        };
+        let (createur, clink) = login("Createur");
+        createur.send(Cmd::Host {
+            kind: 1,
+            name: "Monde".into(),
+            map: "monde".into(),
+            map_sig: [6; 32],
+            max_players: 0,
+            seed: 0,
+            terrain: 0,
+        });
+        let room = match wait(&createur, |e| matches!(e, Event::Hosted(_))) {
+            Event::Hosted(r) => r,
+            _ => unreachable!(),
+        };
+        transport::push(&clink, &Request::Position { chunk: [0, 0] });
+        let (eve, elink) = login("Eve");
+        eve.send(Cmd::Join(room));
+        wait(&eve, |e| matches!(e, Event::Joined { .. }));
+        transport::push(&elink, &Request::Position { chunk: [1, 0] });
+        std::thread::sleep(Duration::from_millis(100));
+        // Eve pose un écran : le créateur le reçoit, au nom d'Eve.
+        put(&elink, 20, true, false);
+        assert_eq!(next_screen(&createur), (20, true, "Eve".to_string()));
+        // Un écran mal fait (taille 5) : rien.
+        transport::push(
+            &elink,
+            &Request::ToZone {
+                chunk: [1, 0],
+                data: game::encode(&game::BuildMsg::ScreenPut {
+                    screen: [21, 64, 3, 0, 0, 1, 0, 0, 1, 5],
+                    on: true,
+                    again: false,
+                }),
+            },
+        );
+        silent(&createur, &[(20, true, "Eve")]);
+        // Le créateur a le même écran chez lui (`again`) : le monde le connaît, rien.
+        put(&clink, 20, true, true);
+        silent(&eve, &[(20, true, "Eve")]);
+        // Un écran que le monde ne connaît pas, redit par le créateur : gardé, à son nom.
+        put(&clink, 24, true, true);
+        assert_eq!(next_screen(&eve), (24, true, "Createur".to_string()));
+        // Eve ne retire pas l'écran du créateur ; le créateur (OP) retire celui d'Eve.
+        put(&elink, 24, false, false);
+        silent(&createur, &[(20, true, "Eve"), (24, true, "Createur")]);
+        put(&clink, 20, false, false);
+        let retire = loop {
+            let m = next_screen(&eve);
+            if m != (20, true, "Eve".to_string()) && m != (24, true, "Createur".to_string()) {
+                break m;
+            }
+        };
+        assert_eq!(retire, (20, false, "Createur".to_string()));
+        // Retiré : redit par un jeu qui l'avait encore chez lui, il ne revient pas.
+        put(&elink, 20, true, true);
+        silent(&createur, &[(20, true, "Eve"), (24, true, "Createur"), (20, false, "Createur")]);
+        // Bob arrive (Eve est partie) : il reçoit ce que garde le monde.
+        drop(eve);
+        let (bob, blink) = login("Bob");
+        bob.send(Cmd::Join(room));
+        wait(&bob, |e| matches!(e, Event::Joined { .. }));
+        transport::push(&blink, &Request::Position { chunk: [0, 1] });
+        let mut vus = std::collections::BTreeSet::new();
+        while vus.len() < 2 {
+            vus.insert(next_screen(&bob));
+        }
+        assert_eq!(
+            vus.into_iter().collect::<Vec<_>>(),
+            vec![(20, false, "Createur".to_string()), (24, true, "Createur".to_string())]
         );
         drop(h);
         let _ = std::fs::remove_dir_all(&dir);

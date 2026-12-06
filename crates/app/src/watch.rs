@@ -506,6 +506,10 @@ pub struct Party {
     /// (v353) Écrans d'un autre dont on a demandé le retrait : cachés ici le temps qu'il
     /// réponde (il les retire de son annonce), et revenus s'il ne le fait pas.
     cachees: HashMap<u32, f32>,
+    /// (v461) Écrans des autres que garde le monde (son relais), avec qui les a posés, à leur
+    /// place ici (`set_monde`) : montrés et partagés comme ceux des joueurs proches, même
+    /// quand celui qui les a posés n'est pas là.
+    monde: Vec<(Placed, String)>,
 }
 
 /// (v353) Un écran dont on a demandé le retrait reste caché tant de secondes au plus.
@@ -557,7 +561,22 @@ impl Party {
             horloge_ms: None,
             casses: Vec::new(),
             cachees: HashMap::new(),
+            monde: Vec::new(),
         }
+    }
+
+    /// (v461) Les écrans des autres que garde le monde (`Session::sync_world_screens`), à leur
+    /// place ici, avec qui les a posés.
+    pub fn set_monde(&mut self, monde: &[(Placed, String)]) {
+        if self.monde != monde {
+            self.monde = monde.to_vec();
+        }
+    }
+
+    /// (v461) L'écran `id` est annoncé par un joueur présent (pas seulement gardé par le
+    /// monde) : c'est à lui qu'on demande de le retirer (`casse`).
+    pub fn annonce(&self, id: u32) -> bool {
+        self.remote.values().any(|r| r.screens.iter().any(|s| s.id() == id))
     }
 
     /// (v318) La partie compte depuis `origin` (`World::origin_blocks`).
@@ -606,19 +625,25 @@ impl Party {
         local
             .iter()
             .chain(self.remote.values().flat_map(|r| r.screens.iter()))
+            .chain(self.monde.iter().map(|(s, _)| s))
             .find(|s| abs_placed(s, o).id() == wire)
             .map(Placed::id)
     }
 
     /// Hors ligne : on oublie tout.
     pub fn clear(&mut self) {
-        if !self.tracks.is_empty() || !self.remote.is_empty() || !self.told.is_empty() {
+        if !self.tracks.is_empty()
+            || !self.remote.is_empty()
+            || !self.told.is_empty()
+            || !self.monde.is_empty()
+        {
             *self = Self::new();
         }
     }
 
     /// Écrans des autres joueurs à montrer, avec leur propriétaire (sans ceux qui sont à la
-    /// place d'un des siens ; au plus 64).
+    /// place d'un des siens ; au plus 64), puis (v461) ceux que garde le monde (au plus 64 de
+    /// plus).
     pub fn screens(&self, local: &[Placed]) -> Vec<(Placed, String)> {
         let mut ids: HashSet<u32> = local.iter().map(Placed::id).collect();
         let mut owners: Vec<&Remote> = self.remote.values().collect();
@@ -633,6 +658,16 @@ impl Party {
                 if out.len() < MAX_REMOTE && ids.insert(s.id()) {
                     out.push((*s, r.owner.clone()));
                 }
+            }
+        }
+        // (v461) Ceux que garde le monde, de joueurs absents (ou pas encore annoncés).
+        let max = out.len() + MAX_REMOTE;
+        for (s, owner) in &self.monde {
+            if self.cachees.contains_key(&s.id()) {
+                continue;
+            }
+            if out.len() < max && ids.insert(s.id()) {
+                out.push((*s, owner.clone()));
             }
         }
         out
@@ -1359,6 +1394,8 @@ impl Party {
                     if local_ids.contains(&p.id()) {
                         if let Some(v) = s.video {
                             self.offer_annoncee(p.id(), v, from);
+                        } else if from_pos.is_some_and(|pos| (center(&p) - pos).length() <= RANGE) {
+                            self.sans_video(p.id(), from);
                         }
                         continue;
                     }
@@ -1378,6 +1415,8 @@ impl Party {
                     }
                     if let Some(v) = video {
                         self.offer(p.id(), v, from);
+                    } else if (center(&p) - pos).length() <= RANGE {
+                        self.sans_video(p.id(), from);
                     }
                     screens.push(p);
                 }
@@ -1454,6 +1493,19 @@ impl Party {
                         format!("vidéo {} à {:.1} s", t.video.id, t.now())
                     }
                 );
+            }
+        }
+    }
+
+    /// (v461) `from`, près de l'écran `id`, l'annonce sans vidéo alors qu'on en a une : on lui
+    /// répond avec la nôtre, comme à qui en a une plus ancienne. Celui qui a posé un écran que
+    /// garde le monde y revient pendant que d'autres le regardent (eux ne l'annoncent pas : il
+    /// n'est pas à eux) ; il arrive ainsi sur la vidéo, pas sur l'accueil.
+    fn sans_video(&mut self, id: u32, from: &str) {
+        if let Some(t) = self.tracks.get_mut(&id) {
+            if !t.video.arretee() && !t.guess && t.corrected >= CORRECT_S {
+                t.corrected = 0.0;
+                self.corrections.push((from.to_string(), id));
             }
         }
     }
@@ -4092,5 +4144,41 @@ mod tests {
         // Déjà annoncé : la suivante attend son tour.
         p.update(0.05, &[s], &pres);
         assert!(p.take_out().is_empty());
+    }
+
+    /// (v461) « La télé n'est pas enregistrée correctement dans le monde » (Viendax,
+    /// 6 décembre) : un écran que garde le monde, posé par un joueur qui n'est pas là, est
+    /// montré à son nom et se partage comme les autres (une vidéo lancée par l'un va chez
+    /// l'autre) ; quand celui qui l'a posé arrive et l'annonce, il n'est jamais doublé.
+    #[test]
+    fn un_ecran_garde_par_le_monde_se_partage_sans_celui_qui_l_a_pose() {
+        const C: &str = "Carole";
+        let s = screen_at(0);
+        let id = s.id();
+        let mut ps = vec![
+            Player::new(A, Vec3::new(0.0, 65.0, 6.0)),
+            Player::new(B, Vec3::new(3.0, 65.0, 8.0)),
+        ];
+        for p in ps.iter_mut() {
+            p.party.set_monde(&[(s, C.to_string())]);
+        }
+        run(&mut ps, 0.5);
+        assert_eq!(ps[0].party.screens(&[]), vec![(s, C.to_string())], "montré, au nom de Carole");
+        assert!(!ps[0].party.annonce(id), "personne ne l'annonce");
+        ps[0].page(id).act(&Act::Open(id, watch_url(X, 0.0)));
+        run(&mut ps, 4.0);
+        assert_eq!(ps[1].page(id).video().as_deref(), Some(X), "la vidéo d'Alice va chez Bob");
+        assert!(close(ps[0].page(id).t, ps[1].page(id).t, 1.0));
+        // Carole arrive : son écran est annoncé par elle, une seule fois, à son nom.
+        let mut c = Player::new(C, Vec3::new(1.0, 65.0, 7.0));
+        c.local.push(s);
+        ps.push(c);
+        run(&mut ps, 3.0);
+        assert_eq!(ps[1].party.screens(&[]), vec![(s, C.to_string())]);
+        assert!(ps[1].party.annonce(id));
+        assert_eq!(ps[2].page(id).video().as_deref(), Some(X), "et elle arrive sur la vidéo");
+        // Hors ligne : oublié.
+        ps[1].party.clear();
+        assert!(ps[1].party.screens(&[]).is_empty());
     }
 }

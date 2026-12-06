@@ -4430,6 +4430,11 @@ pub(crate) fn to_zone(
         super::machine_request(st, rid, id, chunk, m);
         return;
     }
+    // (v461) Un écran vidéo posé ou retiré dans la province : de même.
+    if let Some(m @ BuildMsg::ScreenPut { .. }) = &msg {
+        super::screen_request(st, rid, id, chunk, m);
+        return;
+    }
     let sovereign = room.sov.get(&region).map(|sv| sv.primary);
     // Objets et coffres de la province (v139) : ce relais arbitre ; un joueur en survie
     // attend son sac (prêté par le relais du monde).

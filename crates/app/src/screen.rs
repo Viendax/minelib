@@ -114,6 +114,23 @@ impl Placed {
         }
     }
 
+    /// (v461) L'écran comme une ligne de `screens.txt` : bloc, face, direction, taille (ce que
+    /// garde le monde en ligne : `BuildMsg::ScreenPut`, `Screen`).
+    pub fn to_line(self) -> [i32; 10] {
+        let [b, n, f] = [self.block, self.normal, self.facing];
+        [b[0], b[1], b[2], n[0], n[1], n[2], f[0], f[1], f[2], i32::from(self.size)]
+    }
+
+    /// (v461) L'écran d'une ligne (`to_line`).
+    pub fn from_line(l: [i32; 10]) -> Self {
+        Self {
+            block: [l[0], l[1], l[2]],
+            normal: [l[3], l[4], l[5]],
+            facing: [l[6], l[7], l[8]],
+            size: l[9].clamp(0, 3) as u8,
+        }
+    }
+
     /// Numéro de l'écran, tiré de sa place (bloc et face) : le même pour tous les joueurs
     /// et d'une partie à l'autre (FNV-1a).
     pub fn id(&self) -> u32 {

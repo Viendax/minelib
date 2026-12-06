@@ -99,6 +99,10 @@ pub fn chunk_of_msg(m: &BuildMsg) -> Option<[i32; 2]> {
         BuildMsg::MachinePut { pos, .. } | BuildMsg::Machine { pos, .. } => {
             Some([pos[0].div_euclid(16), pos[2].div_euclid(16)])
         }
+        // (v461) Les écrans vidéo aussi (le chunk de leur bloc).
+        BuildMsg::ScreenPut { screen, .. } | BuildMsg::Screen { screen, .. } => {
+            Some([screen[0].div_euclid(16), screen[2].div_euclid(16)])
+        }
         _ => None,
     }
 }

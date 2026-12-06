@@ -893,6 +893,37 @@ pub enum BuildMsg {
     /// `CROWD_LINK_NOT_LOCAL`, `CROWD_LINK_TAKEN`, `CROWD_LINK_NOT_HERE`). Ses PNJ connectés
     /// redeviennent des PNJ de sa foule.
     CrowdLinkDenied { why: u8 },
+    /// (v461) Un écran vidéo posé (`on`) ou retiré dans un monde de construction en ligne :
+    /// demande de qui le pose ou le casse, à l'arbitre du chunk de son bloc (le relais du monde,
+    /// ou le relais d'une province), comme les réglages d'une machine. « La télé n'est pas
+    /// enregistrée correctement dans le monde » (Viendax, 6 décembre) : avant, les écrans
+    /// n'étaient que dans le `screens.txt` de chaque joueur ; un monde rouvert ailleurs, ou sans
+    /// celui qui les avait, ne les avait pas. `screen` : bloc (x, y, z), face (normale),
+    /// direction, taille, comme une ligne de `screens.txt` (place absolue). `again` : un écran
+    /// que ce jeu avait déjà chez lui (sa copie du monde, d'avant) : l'arbitre ne le publie que
+    /// s'il n'en sait rien (ni posé ni retiré), pour qu'un écran retiré par un autre ne revienne
+    /// pas ainsi. (En fin d'énumération : un jeu ou un relais d'avant ne sait pas la lire et
+    /// l'ignore.)
+    ScreenPut { screen: [i32; 10], on: bool, again: bool },
+    /// (v461) Publié par l'arbitre : gardé dans l'historique de la zone (le dernier de chaque
+    /// place d'écran : bloc et face), remis aux joueurs proches et à qui y arrive. `by` : qui
+    /// l'a posé (`on` : l'écran est à lui, comme avant), ou retiré. Le jeu le montre, ou le
+    /// retire.
+    Screen { screen: [i32; 10], on: bool, by: String },
+}
+
+/// (v461) Un écran vidéo sensé (`BuildMsg::ScreenPut`, `Screen`) : sur une face d'un bloc du
+/// monde (normale : un seul axe, ±1), tourné sur un axe horizontal (sur un mur, hors du mur),
+/// d'une des quatre tailles.
+pub fn screen_sane(s: &[i32; 10]) -> bool {
+    let unit = |v: &[i32]| v.iter().map(|c| c.abs()).sum::<i32>() == 1 && v.iter().all(|c| c.abs() <= 1);
+    let (normal, facing) = (&s[3..6], &s[6..9]);
+    (0..256).contains(&s[1])
+        && unit(normal)
+        && unit(facing)
+        && facing[1] == 0
+        && (normal[1] != 0 || facing == normal)
+        && (0..=3).contains(&s[9])
 }
 
 /// (PNJ connectés) PNJ connectés d'un OP, au plus (`BuildMsg::CrowdLink`).

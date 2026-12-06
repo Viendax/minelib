@@ -448,6 +448,11 @@ pub struct BuildNet {
     /// (v323) Couleurs de piles de tapis posées, à envoyer après leur bloc (`send_carpet`), et
     /// depuis combien de temps elles attendent leur arbitre.
     carpet_queue: Vec<(BuildMsg, f32)>,
+    /// (v461) Écrans vidéo du monde publiés par l'arbitre de leur chunk (`BuildMsg::Screen`),
+    /// pour la partie (`Session::update_screens`) : (écran à sa place absolue, posé, par qui).
+    /// (En places absolues : ils attendent sans souci une partie qui repart d'une autre
+    /// origine.)
+    screen_inbox: Vec<([i32; 10], bool, String)>,
     /// (v324) Le joueur porte la Foudre de Zeus du serveur : pas de veille au fond d'une
     /// province (et réveillé s'il y était), le relais du monde lui accorde les charges de
     /// l'orage (`set_keep_root`).
@@ -744,6 +749,11 @@ pub fn moved_msg(m: &BuildMsg, origin: [i32; 3], to_abs: bool) -> BuildMsg {
         | BuildMsg::Carpet { pos, .. }
         | BuildMsg::MachinePut { pos, .. }
         | BuildMsg::Machine { pos, .. } => *pos = moved_block(*pos, origin, to_abs),
+        // (v461) Le bloc d'un écran vidéo.
+        BuildMsg::ScreenPut { screen, .. } | BuildMsg::Screen { screen, .. } => {
+            let b = moved_block([screen[0], screen[1], screen[2]], origin, to_abs);
+            screen[..3].copy_from_slice(&b);
+        }
         BuildMsg::LightPut { chunk, light: t, .. } | BuildMsg::Light { chunk, light: t, .. } => {
             light(t);
             *chunk = moved_chunk(*chunk, origin, to_abs);
@@ -857,6 +867,7 @@ impl BuildNet {
             thor_inbox: Vec::new(),
             light_queue: Vec::new(),
             carpet_queue: Vec::new(),
+            screen_inbox: Vec::new(),
             keep_root: false,
             crowd_inbox: Vec::new(),
             crowd_hits: Vec::new(),
@@ -2061,6 +2072,31 @@ impl BuildNet {
         self.carpet_queue.push((req, 0.0));
     }
 
+    /// (v461) Un écran vidéo posé (`on`) ou retiré par ce joueur, ou (`again`) un écran qu'il
+    /// avait déjà chez lui : à l'arbitre du chunk de son bloc, qui le garde avec le monde et le
+    /// dit aux autres (par la même file que les tapis). `screen` : comme une ligne de
+    /// `screens.txt`, à sa place de la partie.
+    pub fn send_screen(&mut self, screen: [i32; 10], on: bool, again: bool) {
+        if !game::screen_sane(&screen) {
+            return;
+        }
+        let req = moved_msg(&BuildMsg::ScreenPut { screen, on, again }, self.origin, true);
+        // (La même place une deuxième fois avant l'envoi : seulement la dernière.)
+        let place = |m: &BuildMsg| match m {
+            BuildMsg::ScreenPut { screen: s, .. } => Some([s[0], s[1], s[2], s[3], s[4], s[5]]),
+            _ => None,
+        };
+        let here = place(&req);
+        self.carpet_queue.retain(|(m, _)| place(m).is_none() || place(m) != here);
+        self.carpet_queue.push((req, 0.0));
+    }
+
+    /// (v461) Écrans vidéo du monde reçus depuis la dernière fois, à leur place absolue (voir
+    /// `screen_inbox`).
+    pub fn take_screens(&mut self) -> Vec<([i32; 10], bool, String)> {
+        std::mem::take(&mut self.screen_inbox)
+    }
+
     /// (v323) Couleurs de piles de tapis à envoyer : à l'arbitre de leur chunk s'il est prêt ;
     /// sinon elles attendent (`LIGHT_WAIT` s au plus, puis restent seulement chez nous).
     fn flush_carpets(&mut self, dt: f32) {
@@ -2811,7 +2847,16 @@ impl BuildNet {
             BuildMsg::Edit { .. }
             | BuildMsg::Signed(_)
             | BuildMsg::CarpetPut { .. }
-            | BuildMsg::MachinePut { .. } => Vec::new(),
+            | BuildMsg::MachinePut { .. }
+            | BuildMsg::ScreenPut { .. } => Vec::new(),
+            // (v461) Un écran vidéo du monde, publié par l'arbitre de son chunk (jamais un
+            // joueur) : pour la partie (à sa place absolue).
+            BuildMsg::Screen { screen, on, by } => {
+                if peer == 0 && game::screen_sane(&screen) && self.screen_inbox.len() < 1024 {
+                    self.screen_inbox.push((screen, on, by));
+                }
+                Vec::new()
+            }
             BuildMsg::Set {
                 pos, block, seq, ..
             } => self.block_set(pos, block, seq, world),

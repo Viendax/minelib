@@ -9,7 +9,7 @@
 //! les modifications et disait qui les avait faites. Le relais le fait lui-même depuis la
 //! v127 : personne d'autre que lui n'écrit l'histoire d'un monde.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -52,6 +52,9 @@ pub struct ZoneLog {
     bytes: usize,
     /// Dernier numéro de chaque sorte (blocs, reste).
     last: [u64; 2],
+    /// (v461) Places des écrans vidéo dont la zone a gardé quelque chose (leurs entrées :
+    /// `by_pos`) : pour compter ceux d'un joueur sans parcourir toutes les cases.
+    screens: HashSet<LogKey>,
 }
 
 /// Ce qu'une entrée d'historique décrit (la suivante de même clé la remplace).
@@ -66,6 +69,8 @@ enum LogKey {
     Carpet([i32; 3]),
     /// (v401) Réglages d'une machine de soirée : les derniers de chaque case.
     Machine([i32; 3]),
+    /// (v461) Écran vidéo (posé ou retiré) : le dernier de chaque place (bloc, face).
+    Screen([i32; 3], [i32; 3]),
 }
 
 /// Ce que décrit une entrée (la suivante de même clé la remplace).
@@ -78,6 +83,9 @@ fn key_of(data: &[u8]) -> Option<LogKey> {
         Some(BuildMsg::Light { uid, .. }) => Some(LogKey::Light(uid)),
         Some(BuildMsg::Carpet { pos, .. }) => Some(LogKey::Carpet(pos)),
         Some(BuildMsg::Machine { pos, .. }) => Some(LogKey::Machine(pos)),
+        Some(BuildMsg::Screen { screen: s, .. }) => {
+            Some(LogKey::Screen([s[0], s[1], s[2]], [s[3], s[4], s[5]]))
+        }
         _ => None,
     }
 }
@@ -103,6 +111,9 @@ impl ZoneLog {
         let mut log = ZoneLog::default();
         for (seq, block, data) in entries {
             if let Some(k) = key_of(&data) {
+                if matches!(k, LogKey::Screen(..)) {
+                    log.screens.insert(k);
+                }
                 log.by_pos.insert(k, seq);
             }
             log.bytes += data.len();
@@ -128,6 +139,9 @@ impl ZoneLog {
                 if let Some((_, d)) = self.entries.remove(&old) {
                     self.bytes -= d.len();
                 }
+            }
+            if matches!(key, LogKey::Screen(..)) {
+                self.screens.insert(key);
             }
             self.by_pos.insert(key, seq);
         }
@@ -162,6 +176,31 @@ impl ZoneLog {
         let seq = self.by_pos.get(&LogKey::Block(pos))?;
         match minelib_net::game::decode(&self.entries.get(seq)?.1)? {
             minelib_net::game::BuildMsg::Set { block, .. } => Some(block),
+            _ => None,
+        }
+    }
+
+    /// (v461) Écrans vidéo posés (et pas retirés) dans la zone par `by` (sans tenir compte des
+    /// majuscules).
+    fn screens_of(&self, by: &str) -> usize {
+        self.screens
+            .iter()
+            .filter_map(|k| self.entries.get(self.by_pos.get(k)?))
+            .filter(|(_, d)| {
+                matches!(
+                    minelib_net::game::decode(d),
+                    Some(minelib_net::game::BuildMsg::Screen { on: true, by: b, .. }) if b.eq_ignore_ascii_case(by)
+                )
+            })
+            .count()
+    }
+
+    /// (v461) Le dernier écran vidéo posé (vrai) ou retiré à cette place (bloc, face), et par
+    /// qui ; rien si aucun ne l'a jamais été.
+    fn screen_at(&self, block: [i32; 3], normal: [i32; 3]) -> Option<(bool, String)> {
+        let seq = self.by_pos.get(&LogKey::Screen(block, normal))?;
+        match minelib_net::game::decode(&self.entries.get(seq)?.1)? {
+            minelib_net::game::BuildMsg::Screen { on, by, .. } => Some((on, by)),
             _ => None,
         }
     }
@@ -975,6 +1014,22 @@ impl Build {
         let zone = minelib_net::proto::zone_of([pos[0].div_euclid(16), pos[2].div_euclid(16)]);
         self.wake(zone);
         self.logs.get(&zone)?.block_at(pos)
+    }
+
+    /// (v461) Le dernier écran vidéo posé (vrai) ou retiré à cette place (bloc, face), et par
+    /// qui, d'après l'historique de sa zone ; rien si aucun ne l'a jamais été.
+    pub fn screen_at(&mut self, block: [i32; 3], normal: [i32; 3]) -> Option<(bool, String)> {
+        let zone = minelib_net::proto::zone_of([block[0].div_euclid(16), block[2].div_euclid(16)]);
+        self.wake(zone);
+        self.logs.get(&zone)?.screen_at(block, normal)
+    }
+
+    /// (v461) Écrans vidéo posés par `by` dans la zone du bloc `block` (voir `ZoneLog::
+    /// screens_of`).
+    pub fn screens_of(&mut self, block: [i32; 3], by: &str) -> usize {
+        let zone = minelib_net::proto::zone_of([block[0].div_euclid(16), block[2].div_euclid(16)]);
+        self.wake(zone);
+        self.logs.get(&zone).map_or(0, |l| l.screens_of(by))
     }
 
     /// Auteur de la dernière modification de la case `pos`, si elle a déjà été modifiée.
@@ -1993,5 +2048,36 @@ mod tests {
         assert!(!b.pos_count.contains_key(&bot(0)));
         assert_eq!(b.nearby(1, [0, 0], 1), vec![2]);
         assert_eq!(b.closest(1, [0, 0], |_| true), vec![2]);
+    }
+
+    /// (v461) Les écrans vidéo que garde une zone : le dernier état de chaque place (bloc,
+    /// face), et combien en a posé chaque joueur (sans tenir compte des majuscules), aussi
+    /// après une sieste de la zone sur le disque.
+    #[test]
+    fn video_screens_kept_by_a_zone_are_counted_per_player() {
+        use minelib_net::game::BuildMsg;
+        let dir = std::env::temp_dir().join(format!("minelib-zones-ecrans-{}", rand::random::<u32>()));
+        let mut b = Build::default();
+        b.set_page_dir(dir.clone());
+        let zone = minelib_net::proto::zone_of([0, 0]);
+        let mut pose = |x: i32, on: bool, by: &str| {
+            let m = BuildMsg::Screen { screen: [x, 64, 3, 0, 0, 1, 0, 0, 1, 1], on, by: by.into() };
+            b.mirror_to(zone, &minelib_net::game::encode(&m), &[]);
+        };
+        pose(1, true, "Eve");
+        pose(2, true, "Eve");
+        pose(3, true, "Eve");
+        pose(4, true, "Bob");
+        pose(3, false, "Eve");
+        pose(5, true, "Bob");
+        pose(5, false, "Op");
+        let n = |b: &mut Build| (b.screens_of([0, 64, 0], "eve"), b.screens_of([0, 64, 0], "BOB"));
+        assert_eq!(n(&mut b), (2, 1));
+        assert_eq!(b.screen_at([3, 64, 3], [0, 0, 1]), Some((false, "Eve".into())));
+        assert_eq!(b.screen_at([3, 64, 3], [0, 1, 0]), None, "une autre face");
+        b.sleep_all();
+        assert_eq!(n(&mut b), (2, 1), "relus du disque");
+        assert_eq!(b.screen_at([5, 64, 3], [0, 0, 1]), Some((false, "Op".into())));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

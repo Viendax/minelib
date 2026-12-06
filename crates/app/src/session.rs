@@ -794,6 +794,10 @@ struct Online {
     ops: Vec<String>,
     /// (v445) Le relais les a dits (`Session::ops_known`).
     ops_known: bool,
+    /// (v461) Les écrans vidéo que garde le monde, et les places d'écran dont le relais nous
+    /// a parlé (`Session::world_screens`, `screens_said`) : en places absolues.
+    world_screens: Vec<([i32; 10], String)>,
+    screens_said: HashSet<[i32; 6]>,
 }
 
 pub struct Session {
@@ -1172,8 +1176,23 @@ pub struct Session {
     /// image depuis le dossier du monde.
     screens: Vec<crate::screen::Placed>,
     screens_loaded: bool,
+    /// (v461) Écrans vidéo des autres joueurs gardés par le monde (son relais : `BuildMsg::
+    /// Screen`), à leur place absolue (une ligne de `screens.txt`), avec qui les a posés :
+    /// montrés même quand celui-ci n'est pas là (`sync_world_screens`). Gardés quand la
+    /// partie repart d'une autre origine (`take_carry`).
+    world_screens: Vec<([i32; 10], String)>,
+    /// (v461) Les mêmes, à leur place de la partie (refaits quand ils changent).
+    world_screens_here: Vec<(crate::screen::Placed, String)>,
+    /// (v461) Places d'écran (bloc et face, absolus) dont le relais du monde nous a dit
+    /// quelque chose, ou où on lui a dit un des nôtres : nos autres écrans lui sont redits une
+    /// fois, quand on en approche. Gardées aussi quand la partie repart d'une autre origine.
+    screens_said: HashSet<[i32; 6]>,
+    /// (v461) Temps avant de pouvoir en redire d'autres (`SCREENS_REDITS` par seconde au
+    /// plus : le relais compte ces demandes avec nos blocs).
+    screens_redit_in: f32,
     /// Écrans montrés : les siens (`screens`), puis ceux des joueurs proches avec leur
-    /// propriétaire (regarder ensemble, en construction en ligne). Refaits à chaque image.
+    /// propriétaire (regarder ensemble, en construction en ligne), puis (v461) ceux que garde
+    /// le monde pour les absents. Refaits à chaque image.
     shown: Vec<(crate::screen::Placed, Option<String>)>,
     /// Regarder ensemble : écrans des autres et vidéos partagées.
     party: crate::watch::Party,
@@ -1803,6 +1822,10 @@ impl Session {
                 .map_or(0, |v| v % 3),
             screens: Vec::new(),
             screens_loaded: false,
+            world_screens: Vec::new(),
+            world_screens_here: Vec::new(),
+            screens_said: HashSet::new(),
+            screens_redit_in: 0.0,
             shown: Vec::new(),
             party: crate::watch::Party::new(),
             displays: crate::screen::Displays::new(),
@@ -2301,6 +2324,8 @@ impl Session {
                 relay_seed: self.relay_seed,
                 ops: std::mem::take(&mut self.ops),
                 ops_known: self.ops_known,
+                world_screens: std::mem::take(&mut self.world_screens),
+                screens_said: std::mem::take(&mut self.screens_said),
             })
         });
         Carry {
@@ -2345,12 +2370,18 @@ impl Session {
             relay_seed,
             ops,
             ops_known,
+            world_screens,
+            screens_said,
         } = *o;
         self.seed_lock = seed_lock;
         self.relay_seed = relay_seed;
         self.ops = ops;
         self.ops_known = ops_known;
         let to = self.world.origin_blocks();
+        // (v461) Les écrans que garde le monde : à leur place depuis la nouvelle origine.
+        self.world_screens_here = screens_here(&world_screens, to);
+        self.world_screens = world_screens;
+        self.screens_said = screens_said;
         // L'écart le plus court entre les deux origines, sur la carte bouclée.
         let w = minelib_world::lap::wrap_block;
         let (dx, dz) = (
@@ -4266,6 +4297,10 @@ impl Session {
         if self.build.is_none() {
             self.party.clear();
         }
+        // (v461) Les écrans que garde le monde : ceux des absents sont montrés et partagés comme
+        // ceux des joueurs proches.
+        self.sync_world_screens(dt);
+        self.party.set_monde(&self.world_screens_here);
         // (v318) Ses écrans partent à leur place absolue (voir `watch::Party::set_origin`).
         self.party.set_origin(self.world.origin_blocks());
         self.shown = self.screens.iter().map(|s| (*s, None)).collect();
@@ -4368,9 +4403,28 @@ impl Session {
                 match owner {
                     Some(owner) if peut => {
                         let id = ids[i];
-                        self.party.casse(&owner, id);
-                        self.screen_aim = None;
-                        self.chat.say(format!("Écran de {owner} retiré."), chat::YELLOW);
+                        // (v461) Son propriétaire n'est pas là (l'écran vient du monde) : un OP
+                        // le fait retirer par le relais ; un ami, non (le relais ne connaît pas
+                        // nos amis).
+                        let absent = !self.party.annonce(id);
+                        if !absent {
+                            self.party.casse(&owner, id);
+                            self.screen_aim = None;
+                            self.chat.say(format!("Écran de {owner} retiré."), chat::YELLOW);
+                        } else if self.suis_op() {
+                            let line = self.shown.get(i).map(|s| s.0.to_line());
+                            if let (Some(line), Some(b)) = (line, self.build.as_mut()) {
+                                b.send_screen(line, false, false);
+                            }
+                            self.screen_aim = None;
+                            self.chat.say(format!("Écran de {owner} retiré."), chat::YELLOW);
+                        } else if self.refus_ecran.is_none_or(|t| t.elapsed().as_secs_f32() >= 3.0) {
+                            self.refus_ecran = Some(std::time::Instant::now());
+                            self.chat.say(
+                                format!("Cet écran est à {owner}, qui n'est pas là : seul un OP peut le retirer."),
+                                chat::YELLOW,
+                            );
+                        }
                     }
                     Some(owner) => self.refus_ecran(&owner, "le retirer"),
                     None => self.break_screen(i),
@@ -4956,6 +5010,12 @@ impl Session {
         }
         self.screens.push(s);
         self.screens_changed(true);
+        // (v461) En ligne : le monde le garde (son relais), pour tous et pour plus tard.
+        if let Some(b) = self.build.as_mut() {
+            b.send_screen(s.to_line(), true, false);
+            let abs = screen_line_moved(s.to_line(), self.world.origin_blocks(), true);
+            self.screens_said.insert(screen_key(&abs));
+        }
     }
 
     /// (v445) « Je ne dois pas pouvoir poser de bloc dans les blocs de place que prend la
@@ -4979,6 +5039,10 @@ impl Session {
         }
         let screen = self.screens.remove(i);
         self.screen_aim = None;
+        // (v461) En ligne : retiré du monde aussi, pour tous.
+        if let Some(b) = self.build.as_mut() {
+            b.send_screen(screen.to_line(), false, false);
+        }
         if self.game.mode != GameMode::Creative {
             let at = Vec3::from(screen.anchor().center);
             let item = Item::Screen(screen.size);
@@ -4987,6 +5051,75 @@ impl Session {
         self.screens_changed(true);
     }
 
+
+    /// (v461) « La télé n'est pas enregistrée correctement dans le monde » (Viendax,
+    /// 6 décembre) : en ligne, les écrans vidéo sont gardés par le monde (son relais, l'historique
+    /// de leur zone, donc sa copie au dépôt), plus seulement dans le `screens.txt` de chacun.
+    /// Ce que le relais publie (`BuildMsg::Screen`) arrive ici : un écran posé par nous va dans
+    /// nos écrans (s'il n'y était plus : posé depuis un autre PC) ; celui d'un autre est montré
+    /// à côté, à son nom, même quand il n'est pas là ; un écran retiré part de nos écrans (retiré
+    /// par un autre, ou par un OP, pendant qu'on n'était pas là). Un écran qu'on avait chez soi
+    /// et que le monde dit à un autre reste le nôtre ici, comme avant.
+    ///
+    /// Nos écrans que le relais ne connaît pas (posés avant la v461, ou dans une partie dont le
+    /// relais ne le savait pas) lui sont redits une fois, quand on en approche (à 8 chunks) :
+    /// il ne les garde que s'il n'en sait rien, posés ou retirés (`relay::screen_request`).
+    fn sync_world_screens(&mut self, dt: f32) {
+        let Some(b) = self.build.as_mut() else {
+            self.world_screens.clear();
+            self.world_screens_here.clear();
+            return;
+        };
+        let me = b.pseudo().to_string();
+        let origin = self.world.origin_blocks();
+        let (mut changed, mut monde) = (false, false);
+        for (abs, on, by) in b.take_screens() {
+            self.screens_said.insert(screen_key(&abs));
+            let avant = self.screens.len();
+            let mine = screen_from_world(&mut self.screens, &mut self.world_screens, &me, origin, abs, on, &by);
+            if mine && !on {
+                log::info!("écrans vidéo : un de nos écrans retiré du monde par {by} (en {:?})", &abs[..3]);
+            } else if mine && self.screens.len() > avant {
+                log::info!("écrans vidéo : un de nos écrans, gardé par le monde, repris ici (en {:?})", &abs[..3]);
+            }
+            changed |= mine;
+            monde = true;
+        }
+        if monde {
+            self.world_screens_here = screens_here(&self.world_screens, origin);
+            self.screen_aim = None;
+        }
+        if changed {
+            self.screens_changed(true);
+        }
+        // Nos écrans que le monde ne connaît pas encore : redits une fois, en approchant
+        // (`SCREENS_REDITS` par seconde au plus).
+        self.screens_redit_in = (self.screens_redit_in - dt).max(0.0);
+        if self.screens_redit_in > 0.0 {
+            return;
+        }
+        let p = self.player.pos;
+        let near = |s: &crate::screen::Placed| {
+            (s.block[0] as f32 - p.x).abs() <= 128.0 && (s.block[2] as f32 - p.z).abs() <= 128.0
+        };
+        let redire: Vec<[i32; 10]> = self
+            .screens
+            .iter()
+            .filter(|s| near(s))
+            .map(|s| s.to_line())
+            .filter(|l| !self.screens_said.contains(&screen_key(&screen_line_moved(*l, origin, true))))
+            .take(SCREENS_REDITS)
+            .collect();
+        if !redire.is_empty() {
+            self.screens_redit_in = 1.0;
+        }
+        if let Some(b) = self.build.as_mut() {
+            for line in redire {
+                self.screens_said.insert(screen_key(&screen_line_moved(line, origin, true)));
+                b.send_screen(line, true, true);
+            }
+        }
+    }
 
     /// Ses écrans ont changé : hitbox pour la physique du joueur (refaite aussi à chaque
     /// image), enregistrement, et les joueurs proches le savent tout de suite.
@@ -17571,6 +17704,80 @@ fn writes_nothing(b: crate::keys::Bind) -> bool {
     }
 }
 
+/// (v461) Nos écrans redits au relais du monde par seconde au plus (`Session::
+/// sync_world_screens`) : il compte ces demandes avec nos blocs (20 par seconde).
+const SCREENS_REDITS: usize = 8;
+
+/// (v461) Une ligne d'écran vidéo (`screen::Placed::to_line`) comptée depuis `origin` (la
+/// partie) à sa place absolue, sur la carte bouclée ; ou (`to_abs` faux) l'inverse.
+fn screen_line_moved(l: [i32; 10], origin: [i32; 3], to_abs: bool) -> [i32; 10] {
+    let w = minelib_world::lap::wrap_block;
+    let k = if to_abs { 1 } else { -1 };
+    let mut out = l;
+    out[0] = w(l[0] as i64 + k * origin[0] as i64);
+    out[2] = w(l[2] as i64 + k * origin[2] as i64);
+    out
+}
+
+/// (v461) La place d'un écran (son bloc et sa face) : celle que garde l'historique du monde.
+fn screen_key(l: &[i32; 10]) -> [i32; 6] {
+    [l[0], l[1], l[2], l[3], l[4], l[5]]
+}
+
+/// (v461) Les écrans que garde le monde (places absolues) à leur place dans la partie qui
+/// compte depuis `origin`.
+fn screens_here(monde: &[([i32; 10], String)], origin: [i32; 3]) -> Vec<(crate::screen::Placed, String)> {
+    monde
+        .iter()
+        .map(|(l, by)| (crate::screen::Placed::from_line(screen_line_moved(*l, origin, false)), by.clone()))
+        .collect()
+}
+
+/// (v461) Un écran vidéo que publie le relais du monde (`BuildMsg::Screen` : `abs`, à sa place
+/// absolue, posé ou retiré, par `by`), appliqué à nos écrans (`screens`, à leur place dans la
+/// partie qui compte depuis `origin`) et à ceux des autres que garde le monde (`monde`, à leur
+/// place absolue). Rend vrai si nos écrans ont changé.
+///
+/// Retiré : il part de nos écrans (retiré par un OP, ou par nous depuis un autre PC) et de ceux
+/// du monde. Posé par nous (`me`) : il est à nous (posé depuis un autre PC, ou une autre taille,
+/// une autre direction). Posé par un autre : montré à son nom, sauf si on a déjà le nôtre à
+/// cette place (il reste le nôtre ici, comme avant).
+fn screen_from_world(
+    screens: &mut Vec<crate::screen::Placed>,
+    monde: &mut Vec<([i32; 10], String)>,
+    me: &str,
+    origin: [i32; 3],
+    abs: [i32; 10],
+    on: bool,
+    by: &str,
+) -> bool {
+    let key = screen_key(&abs);
+    monde.retain(|(l, _)| screen_key(l) != key);
+    let s = crate::screen::Placed::from_line(screen_line_moved(abs, origin, false));
+    let mine = screens.iter().position(|x| x.id() == s.id());
+    if !on {
+        return mine.map(|i| screens.remove(i)).is_some();
+    }
+    if by.eq_ignore_ascii_case(me) {
+        return match mine {
+            Some(i) if screens[i] != s => {
+                screens[i] = s;
+                true
+            }
+            Some(_) => false,
+            None if screens.len() < crate::screen::MAX_SCREENS => {
+                screens.push(s);
+                true
+            }
+            None => false,
+        };
+    }
+    if mine.is_none() && monde.len() < 4 * crate::screen::MAX_SCREENS {
+        monde.push((abs, by.to_string()));
+    }
+    false
+}
+
 /// (v393) L'accroupi de notre modèle en vol (`fly_crouch`) après `dt` : il va vers 1 en
 /// `FLY_CROUCH_S` tant qu'*Accroupi* est tenue en vol, vers 0 sinon.
 ///
@@ -20359,5 +20566,64 @@ mod crowd_render_tests {
             assert_eq!(crate::voice::key_of(p), before(p), "{p}");
         }
         assert_eq!(crate::voice::key_of("ViEnDaX"), crate::voice::key_of("viendax"));
+    }
+}
+
+#[cfg(test)]
+mod world_screen_tests {
+    use super::*;
+    use crate::screen::Placed;
+
+    /// (v461) Une ligne d'écran va à sa place absolue et en revient (sur la carte bouclée) ;
+    /// sa place (bloc, face) est celle que garde le monde.
+    #[test]
+    fn a_screen_line_goes_to_its_absolute_place_and_back() {
+        let origin = [4096, 0, -2048];
+        let here = [10, 64, -3, 0, 0, 1, 0, 0, 1, 2];
+        let abs = screen_line_moved(here, origin, true);
+        assert_eq!(abs, [4106, 64, -2051, 0, 0, 1, 0, 0, 1, 2]);
+        assert_eq!(screen_line_moved(abs, origin, false), here);
+        assert_eq!(screen_key(&abs), [4106, 64, -2051, 0, 0, 1]);
+        let s = Placed::from_line(here);
+        assert_eq!(s.to_line(), here);
+        assert_eq!(screens_here(&[(abs, "Eve".into())], origin), vec![(s, "Eve".to_string())]);
+    }
+
+    /// (v461) « La télé n'est pas enregistrée correctement dans le monde » (Viendax,
+    /// 6 décembre) : ce que dit le relais du monde d'un écran. Posé par un autre : montré à son
+    /// nom (sauf si on a déjà le nôtre à cette place) ; posé par nous ailleurs : il est à nous ;
+    /// retiré : il part, de nos écrans comme de ceux du monde.
+    #[test]
+    fn a_screen_from_the_world_is_ours_or_shown_in_the_name_of_who_put_it() {
+        let origin = [160, 0, 0];
+        let ligne = |x: i32, taille: i32| [x, 64, 0, 0, 0, 1, 0, 0, 1, taille];
+        let abs = |x: i32, taille: i32| screen_line_moved(ligne(x, taille), origin, true);
+        let mut nos = vec![Placed::from_line(ligne(1, 1))];
+        let mut monde = Vec::new();
+        // Celui d'Eve : à côté des nôtres, à son nom.
+        assert!(!screen_from_world(&mut nos, &mut monde, "Fox", origin, abs(5, 1), true, "Eve"));
+        assert_eq!(monde, vec![(abs(5, 1), "Eve".to_string())]);
+        assert_eq!(nos.len(), 1);
+        // Le même, plus grand : remplacé, pas doublé.
+        screen_from_world(&mut nos, &mut monde, "Fox", origin, abs(5, 3), true, "Eve");
+        assert_eq!(monde, vec![(abs(5, 3), "Eve".to_string())]);
+        // À la place d'un des nôtres : il reste le nôtre ici.
+        assert!(!screen_from_world(&mut nos, &mut monde, "Fox", origin, abs(1, 1), true, "Eve"));
+        assert_eq!((nos.len(), monde.len()), (1, 1));
+        // Posé par nous depuis un autre PC (le pseudo sans tenir compte des majuscules) : à nous.
+        assert!(screen_from_world(&mut nos, &mut monde, "Fox", origin, abs(9, 0), true, "fox"));
+        assert_eq!(nos.last(), Some(&Placed::from_line(ligne(9, 0))));
+        // Le nôtre, que le monde a déjà tel quel : rien ne change.
+        assert!(!screen_from_world(&mut nos, &mut monde, "Fox", origin, abs(9, 0), true, "Fox"));
+        // Retirés : le nôtre (par un OP), et celui d'Eve.
+        assert!(screen_from_world(&mut nos, &mut monde, "Fox", origin, abs(1, 1), false, "Op"));
+        assert!(!screen_from_world(&mut nos, &mut monde, "Fox", origin, abs(5, 3), false, "Eve"));
+        assert_eq!(nos, vec![Placed::from_line(ligne(9, 0))]);
+        assert!(monde.is_empty());
+        // Pas plus de 256 écrans des autres.
+        for x in 0..300 {
+            screen_from_world(&mut nos, &mut monde, "Fox", origin, abs(100 + x, 0), true, "Eve");
+        }
+        assert_eq!(monde.len(), 4 * crate::screen::MAX_SCREENS);
     }
 }
