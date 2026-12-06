@@ -323,6 +323,38 @@ pub(crate) fn owner_ready() -> Option<minelib_net::ed25519_dalek::SigningKey> {
     owner_key().filter(|k| proto::is_owner_key(&k.verifying_key().to_bytes()))
 }
 
+/// (v464) Le fichier où le jeu écrit la clé publique du propriétaire de ce PC, à côté de lui.
+pub(crate) const OWNER_PUBLIC_FILE: &str = "cle-proprietaire.txt";
+
+/// (v464) Ce qu'il y écrit : la clé publique (pas secrète : elle ne donne aucun droit à qui la
+/// lit), et si le jeu la reconnaît déjà.
+fn owner_public_text(pk: &[u8; 32]) -> String {
+    format!(
+        "# Clé publique du propriétaire de ce PC (Ed25519). Elle n'est pas secrète : elle ne \
+         donne aucun droit à qui la lit.\n# {}\n{}\n",
+        if proto::is_owner_key(pk) {
+            "Inscrite dans le jeu : les actes du propriétaire partent signés par elle."
+        } else {
+            "Pas encore inscrite dans le jeu (proto::OWNER_KEYS) : rien ne change d'ici là."
+        },
+        crypto::hex(pk)
+    )
+}
+
+/// (v464) Écrit la clé publique du propriétaire de ce PC dans `dir` (le dossier du jeu), si
+/// elle n'y est pas déjà telle quelle.
+fn write_owner_public(dir: &std::path::Path, pk: &[u8; 32]) {
+    let path = dir.join(OWNER_PUBLIC_FILE);
+    let text = owner_public_text(pk);
+    if std::fs::read_to_string(&path).ok().as_deref() == Some(text.as_str()) {
+        return;
+    }
+    match std::fs::write(&path, &text) {
+        Ok(()) => log::info!("propriétaire : clé publique écrite dans {}", path.display()),
+        Err(e) => log::warn!("propriétaire : clé publique pas écrite dans {} ({e})", path.display()),
+    }
+}
+
 /// (Propriétaire) Crée la clé du propriétaire sur ce PC (`/fps proprio`), si elle n'y est pas
 /// déjà. Rend la clé, et si elle vient d'être créée.
 pub(crate) fn owner_create() -> anyhow::Result<(minelib_net::ed25519_dalek::SigningKey, bool)> {
@@ -1594,6 +1626,8 @@ pub struct Accounts {
     certifs_synced: bool,
     /// (v442) Ce compte a reçu le droit de certifier les cartes (`Event::CertifRight`).
     certif_right: bool,
+    /// (v464) La clé du propriétaire a été vue depuis la connexion (`tend_owner`).
+    owner_tended: bool,
     /// (v446) File commune des parties FPS : le relais où ce jeu est entré en visiteur (une
     /// partie y attendait des joueurs), s'il y est ; entré dans la partie ou pas encore.
     visiting: Option<Visit>,
@@ -1819,6 +1853,7 @@ impl Accounts {
             stored_found: Vec::new(),
             certifs_synced: false,
             certif_right: false,
+            owner_tended: false,
             visiting: None,
             visit_over: false,
             search_again: false,
@@ -2533,6 +2568,7 @@ impl Accounts {
                     self.world_states.clear();
                     self.certifs_synced = false;
                     self.certif_right = false;
+                    self.owner_tended = false;
                     // (v442) Sur le relais de ce PC, les cartes sont demandées dès la
                     // connexion : celles qui y sont certifiées par ce compte partent alors
                     // dans sa liste signée (`sync_certifs`), sans attendre qu'il ouvre le menu
@@ -2716,6 +2752,12 @@ impl Accounts {
                 }
                 Event::CertifsPosted(n) => {
                     log::info!("cartes certifiées : la liste signée de ce compte est au dépôt ({n} carte(s)), lue par tous les relais");
+                }
+                Event::OwnerAdopted { rights, maps, failed } => {
+                    log::info!(
+                        "propriétaire : ce que ce compte faisait en son nom est repris par sa clé ({rights} \
+                         joueur(s) qui certifient, {maps} carte(s) certifiée(s), {failed} pas repris)"
+                    );
                 }
                 // (v442) Le droit de certifier, retenu ici aussi (le jeu règle son aide avec) :
                 // un compte qui l'a reçu porte ses cartes dans sa liste signée.
@@ -3008,6 +3050,8 @@ impl Accounts {
                     // signées existent : portées une fois dans celle de ce compte, s'il a le
                     // droit de certifier, pour que les autres relais les voient certifiées.
                     self.sync_certifs();
+                    // (v464) Et la clé du propriétaire, sur son PC.
+                    self.tend_owner();
                 }
                 Event::Party { id, members } => {
                     // Dans un lobby : ses invitations deviennent sans objet.
@@ -5005,6 +5049,44 @@ impl Accounts {
         self.relay_handle().filter(|_| self.on_own_relay())
     }
 
+    /// (v464) « Les joueurs ni moi ne doivent rien avoir à faire de plus […] tout doit se faire
+    /// automatiquement, pas de commande en plus » (Viendax, 6 décembre, pour la clé du
+    /// propriétaire). Une fois par connexion, sur le relais de ce PC, pour le compte du
+    /// propriétaire (`proto::CERTIFIER`) : la clé du propriétaire est créée sur ce PC si elle
+    /// n'y est pas (gardée dans `comptes`, liée à la machine ; avant, il fallait taper
+    /// `/fps proprio`), et sa clé publique (pas secrète) est écrite à côté du jeu, pour être
+    /// inscrite dans le jeu (`proto::OWNER_KEYS`). Une fois inscrite, ce que le compte faisait
+    /// en son nom (les joueurs qui certifient, les cartes certifiées) est repris par elle
+    /// (`Cmd::OwnerAdopt`), sans rien dire au joueur.
+    fn tend_owner(&mut self) {
+        if self.owner_tended
+            || !self.on_own_relay()
+            || !self.pseudo().eq_ignore_ascii_case(proto::CERTIFIER)
+        {
+            return;
+        }
+        self.owner_tended = true;
+        let key = match owner_create() {
+            Ok((key, created)) => {
+                if created {
+                    log::info!("propriétaire : clé créée sur ce PC (dans le dossier comptes, liée à cette machine)");
+                }
+                key
+            }
+            Err(e) => {
+                log::warn!("propriétaire : pas de clé sur ce PC ({e:#})");
+                return;
+            }
+        };
+        let pk = key.verifying_key().to_bytes();
+        if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(std::path::Path::to_path_buf)) {
+            write_owner_public(&dir, &pk);
+        }
+        if proto::is_owner_key(&pk) && self.relay_level >= proto::DEPOT_LEVEL {
+            self.client().send(Cmd::OwnerAdopt { key });
+        }
+    }
+
     /// (v442) Une fois par connexion, sur le relais de ce PC seulement, pour un compte qui a le
     /// droit de certifier : les cartes que ce relais dit certifiées entrent dans la liste
     /// signée de ce compte, rangée au dépôt (`Cmd::CertifSync`). Sur le relais d'un autre, rien :
@@ -6973,5 +7055,38 @@ mod login_file_tests {
         drop((acc, hote, la_bas));
         drop((home, autre));
         let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[cfg(test)]
+mod owner_key_tests {
+    use super::*;
+
+    /// (v464) La clé publique du propriétaire de ce PC, écrite à côté du jeu sans rien lui
+    /// demander : ce qu'en dit le fichier (pas secrète, inscrite ou non), réécrit seulement
+    /// quand ça change. Le compte du propriétaire la fait venir, sur le relais de son PC.
+    #[test]
+    fn the_owner_public_key_is_written_beside_the_game() {
+        let dir = std::env::temp_dir().join(format!("minelib-cle-proprio-{}", rand::random::<u32>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pk = [0xab; 32];
+        write_owner_public(&dir, &pk);
+        let path = dir.join(OWNER_PUBLIC_FILE);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(&"ab".repeat(32)) && text.contains("pas secrète") && text.contains("Pas encore inscrite"), "{text}");
+        assert_eq!(text.lines().filter(|l| !l.starts_with('#')).count(), 1, "une seule ligne de clé");
+        // Déjà là telle quelle : pas réécrite.
+        let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write_owner_public(&dir, &pk);
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+        let src = include_str!("account.rs");
+        let tend = &src[src.find("    fn tend_owner(&mut self) {").unwrap()..];
+        let tend = &tend[..tend.find("\n    }\n").unwrap()];
+        assert!(tend.contains("proto::CERTIFIER") && tend.contains("self.on_own_relay()"));
+        assert!(tend.contains("owner_create()") && tend.contains("Cmd::OwnerAdopt { key }"));
+        let maps = &src[src.find("Event::Maps(list) => {").unwrap()..];
+        assert!(maps[..maps.find("\n                }\n").unwrap()].contains("self.tend_owner();"));
     }
 }

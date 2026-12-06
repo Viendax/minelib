@@ -97,3 +97,59 @@ fn the_owner_acts_by_key_through_a_connection_that_names_no_account() {
     r.stop();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// (v464) La reprise, sans rien demander : ce que le compte du propriétaire faisait en son nom
+/// avant que sa clé soit inscrite dans le jeu (le joueur à qui il donnait le droit de certifier,
+/// la carte qu'il certifiait, dans ses listes signées au dépôt) entre dans les listes de la
+/// clé, par des actes du propriétaire ; une seconde fois, il n'y a plus rien à reprendre.
+#[test]
+fn the_owner_key_takes_over_what_the_account_did_in_his_name() {
+    minelib_net::client::GAME_VERSION.store(377, Ordering::Relaxed);
+    let proprio = SigningKey::from_bytes(&[42; 32]);
+    minelib_net::proto::add_owner_key_for_tests(proprio.verifying_key().to_bytes());
+    let dir = std::env::temp_dir().join(format!("minelib-proprio-reprise-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let r = minelib_relay::start(minelib_relay::Config {
+        dir: dir.clone(),
+        bind: "127.0.0.1:0".into(),
+        pow_bits: 4,
+        name: "essai".into(),
+    })
+    .unwrap();
+    // « Fox » : le compte qui certifie tant que la clé n'est pas inscrite.
+    let fox = Client::spawn(r.addr.to_string(), Some(r.public));
+    fox.send(Cmd::Register { pseudo: minelib_net::proto::CERTIFIER.into(), password: "un mot de passe assez long".into() });
+    wait_for(&fox, "compte du propriétaire", |e| matches!(e, Event::LoggedIn { .. }));
+    let joueur = Client::spawn(r.addr.to_string(), Some(r.public));
+    joueur.send(Cmd::Register { pseudo: "Joueur".into(), password: "un autre mot de passe".into() });
+    wait_for(&joueur, "joueur", |e| matches!(e, Event::LoggedIn { .. }));
+    let bytes = minelib_net::game::MapPackage {
+        seed: 7,
+        generator: "procedural2".into(),
+        edits: (0..2000u32).map(|i| (i * 7 % 251) as u8).collect(),
+        chunks: Vec::new(),
+        torches: Vec::new(),
+        fps: Default::default(),
+    }
+    .to_bytes();
+    let sig = minelib_net::game::signature(&bytes);
+    fox.send(Cmd::UploadMap { sig, name: "Arène".into(), bytes, fps: true });
+    wait_for(&fox, "carte envoyée", |e| matches!(e, Event::MapUploaded(s) if *s == sig));
+    fox.send(Cmd::MapCertify { sig, on: true });
+    wait_for(&fox, "carte certifiée par le compte", |e| matches!(e, Event::CertifsPosted(1)));
+    fox.send(Cmd::CertifPlayer { pseudo: "Joueur".into(), on: true });
+    match wait_for(&fox, "droit donné par le compte", |e| matches!(e, Event::CertifPlayer { .. } | Event::Error(_))) {
+        Event::CertifPlayer { on, total, .. } => assert_eq!((on, total), (true, 1)),
+        e => panic!("{e:?}"),
+    }
+    // La clé reprend tout, puis plus rien n'est à reprendre.
+    for want in [(1, 1, 0), (0, 0, 0)] {
+        fox.send(Cmd::OwnerAdopt { key: proprio.clone() });
+        match wait_for(&fox, "reprise", |e| matches!(e, Event::OwnerAdopted { .. } | Event::Error(_))) {
+            Event::OwnerAdopted { rights, maps, failed } => assert_eq!((rights, maps, failed), want),
+            e => panic!("{e:?}"),
+        }
+    }
+    r.stop();
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -387,6 +387,14 @@ pub enum Cmd {
     /// ce PC, par un compte qui a le droit de certifier. Réponse : `Event::CertifsPosted` si la
     /// liste a changé, sinon rien.
     CertifSync,
+    /// (v464) Le propriétaire reprend ce que ce compte avait fait en son nom avant que sa clé
+    /// `key` soit inscrite dans le jeu : les joueurs à qui il avait donné le droit de certifier
+    /// et les cartes qu'il certifiait (ses listes signées au dépôt) entrent dans celles de la
+    /// clé, par des actes du propriétaire, sans rien dire au joueur. Seulement ce qui manque.
+    /// À n'envoyer qu'au relais de ce PC. Réponse : `Event::OwnerAdopted`.
+    OwnerAdopt {
+        key: ed25519_dalek::SigningKey,
+    },
     /// (v446) File commune : entre en visiteur dans la partie FPS `room` qui attend des joueurs
     /// sur ce relais (un autre que le sien), par la clé du compte : ni mot de passe, ni coffre
     /// ne partent. `avoid` : les joueurs que ce compte a signalés (le relais n'en reçoit que
@@ -765,6 +773,14 @@ pub enum Event {
     /// (v442) La liste signée des cartes que ce compte certifie vient d'être rangée au dépôt :
     /// combien elle en a.
     CertifsPosted(usize),
+    /// (v464) Le propriétaire a repris ce que ce compte avait fait en son nom (`Cmd::OwnerAdopt`) :
+    /// combien de joueurs à qui il donnait le droit de certifier, et de cartes qu'il
+    /// certifiait, sont entrés dans les listes de sa clé ; et combien n'ont pas pu.
+    OwnerAdopted {
+        rights: usize,
+        maps: usize,
+        failed: usize,
+    },
     /// (Secours) La nouvelle clé de secours du compte : à montrer une fois, jamais gardée.
     RecoveryKey(Secret),
     /// (Secours) Compte retrouvé par sa clé de secours sur ce relais. `reset` : il y était
@@ -3045,6 +3061,52 @@ impl Worker {
             },
             Cmd::RecoveryNew { code } => self.recovery_new(code),
             Cmd::Recover { key, password } => self.recover(&key.0, &password.0),
+            Cmd::OwnerAdopt { key } => {
+                let Some(id) = self.identity.clone().filter(|_| self.logged) else {
+                    return Ok(());
+                };
+                if self.relay_level < proto::DEPOT_LEVEL || !proto::is_owner_key(&key.verifying_key().to_bytes()) {
+                    return Ok(());
+                }
+                let (me, owner) = (id.verifying_key().to_bytes(), key.verifying_key().to_bytes());
+                // Ce que ce compte avait signé, et ce que la clé a déjà.
+                let droits = self.depot_droits(&me);
+                let deja = self.depot_droits(&owner);
+                let rights: Vec<String> = droits
+                    .into_iter()
+                    .filter(|(k, _)| !deja.iter().any(|(d, _)| d == k))
+                    .map(|(_, pseudo)| pseudo)
+                    .collect();
+                let certifs = self.depot_certifs(&me).unwrap_or_default();
+                let deja = self.depot_certifs(&owner).unwrap_or_default();
+                let maps: Vec<[u8; 32]> = certifs
+                    .into_iter()
+                    .map(|(sig, _)| sig)
+                    .filter(|sig| !deja.iter().any(|(d, _)| d == sig))
+                    .collect();
+                let (addr, relay, out) = (self.addr.clone(), self.relay_pub, self.out.clone());
+                std::thread::Builder::new()
+                    .name("propriétaire".into())
+                    .spawn(move || {
+                        let mut failed = 0;
+                        let acts = rights
+                            .iter()
+                            .map(|pseudo| OwnerCmd::Delegate { pseudo: pseudo.clone(), on: true })
+                            .chain(maps.iter().map(|sig| OwnerCmd::Certify { sig: *sig, on: true }));
+                        for act in acts {
+                            if let Err(e) = owner_act(&addr, relay, &key, act) {
+                                failed += 1;
+                                log::warn!("propriétaire : reprise d'un acte du compte impossible ({e:#})");
+                            }
+                        }
+                        let _ = out.send(Event::OwnerAdopted {
+                            rights: rights.len(),
+                            maps: maps.len(),
+                            failed,
+                        });
+                    })?;
+                Ok(())
+            }
             Cmd::Owner { key, act } => {
                 if self.relay_level < proto::DEPOT_LEVEL {
                     return Err(anyhow!(

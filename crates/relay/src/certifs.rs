@@ -278,8 +278,22 @@ struct Plan {
     whois: Option<crate::WhoisFn>,
 }
 
+/// (v464) Les clés qu'un relais croit d'office : celles du propriétaire (`owner`) ; tant
+/// qu'aucune n'est inscrite dans le jeu (`by_pseudo`), la clé du compte `CERTIFIER` telle que
+/// ce relais la connaît (`certifieur`). Une fois ses clés inscrites, cette clé-là, si ce relais
+/// la connaissait déjà, compte encore tant qu'il n'a lu aucune liste d'une clé du propriétaire
+/// (`repris`) : les cartes certifiées et les joueurs qui certifient ne disparaissent pas entre
+/// la version qui inscrit sa clé et le moment où son jeu les reprend (`Cmd::OwnerAdopt`). Le
+/// relais n'en apprend plus aucune (ni de son registre, ni des relais fédérés).
+fn racines(owner: &[[u8; 32]], by_pseudo: bool, certifieur: Option<[u8; 32]>, repris: bool) -> Vec<[u8; 32]> {
+    let mut v = owner.to_vec();
+    if by_pseudo || !repris {
+        v.extend(certifieur.filter(|k| !v.contains(k)));
+    }
+    v
+}
+
 fn plan(st: &mut State, now: u64) -> Plan {
-    let mut racines = proto::owner_keys();
     let mut whois = None;
     if proto::owner_by_pseudo() {
         match st.registry.lookup(proto::CERTIFIER).map(|r| r.1) {
@@ -292,8 +306,10 @@ fn plan(st: &mut State, now: u64) -> Plan {
             None if st.certifs.certifieur.is_none() => whois = st.whois.lock().unwrap().clone(),
             None => {}
         }
-        racines.extend(st.certifs.certifieur);
     }
+    let owner = proto::owner_keys();
+    let repris = owner.iter().any(|k| st.certifs.listes.contains_key(k));
+    let racines = racines(&owner, proto::owner_by_pseudo(), st.certifs.certifieur, repris);
     st.certifs.essaye = now;
     st.certifs.voulu = false;
     st.certifs.presse = false;
@@ -656,5 +672,20 @@ mod tests {
         assert_eq!(c.nom(&[3; 32]), None);
         assert_eq!((c.certifieur, c.posees.get(&[2; 32])), (Some([1; 32]), Some(&77)));
         let _ = std::fs::remove_file(path);
+    }
+
+    /// (v464) Les clés crues d'office : avant les clés du propriétaire, le compte qui certifie ;
+    /// une fois ses clés inscrites, ce compte (s'il était déjà connu) tant que le propriétaire
+    /// n'a pas repris ses listes ; ensuite, ses clés seules.
+    #[test]
+    fn the_owner_keys_take_over_without_a_gap() {
+        let (fox, proprio) = ([1; 32], [2; 32]);
+        assert_eq!(super::racines(&[], true, Some(fox), false), vec![fox]);
+        assert_eq!(super::racines(&[], true, None, false), Vec::<[u8; 32]>::new());
+        // Inscrite : le compte compte encore, jusqu'à la reprise ; jamais deux fois.
+        assert_eq!(super::racines(&[proprio], false, Some(fox), false), vec![proprio, fox]);
+        assert_eq!(super::racines(&[proprio], false, Some(proprio), false), vec![proprio]);
+        assert_eq!(super::racines(&[proprio], false, Some(fox), true), vec![proprio]);
+        assert_eq!(super::racines(&[proprio], false, None, false), vec![proprio]);
     }
 }
