@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- (v463) Fiche de l'appli « Minelib Launcher » pour Mac, remplie par faire-appli.sh
+     (@VERSION@ : le numéro de la Release). Le micro est demandé au nom du lanceur quand le jeu
+     qu'il a lancé s'en sert (chat vocal) : la phrase est donc ici aussi. -->
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>fr</string>
+	<key>CFBundleDisplayName</key>
+	<string>Minelib Launcher</string>
+	<key>CFBundleExecutable</key>
+	<string>minelib-launcher</string>
+	<key>CFBundleIconFile</key>
+	<string>minelib</string>
+	<key>CFBundleIdentifier</key>
+	<string>io.github.viendax.minelib.launcher</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>Minelib Launcher</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@VERSION@</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.action-games</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>11.0</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Minelib utilise le micro pour parler aux autres joueurs pendant la partie.</string>
+</dict>
+</plist>

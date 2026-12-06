@@ -2,6 +2,8 @@
 //!
 //! - Windows : `%APPDATA%\.minelib` (dossier « Roaming » de l'utilisateur)
 //! - Linux / macOS : `~/.minelib`
+//! - iPhone : `Library/Application Support/.minelib` dans le bac à sable de l'appli
+//! - Android : le dossier interne de l'appli, donné au démarrage par `set_data_dir`
 //!
 //! ```text
 //! .minelib/
@@ -30,8 +32,23 @@ pub struct Paths {
     pub options: PathBuf,
 }
 
-/// Dossier racine des données du jeu (`MINELIB_HOME` permet de le changer).
+/// (v463) Dossier fixé au démarrage. Android ne donne son dossier interne qu'au lancement
+/// (`android_main`) : le code de lancement l'y range, et `data_dir` le lit. Vaut aussi
+/// ailleurs (essais, réglage à chaud) ; posé une seule fois.
+static OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
+
+/// (v463) Fixe le dossier des données. À appeler avant toute lecture (sur Android, au tout
+/// début de `android_main`, avec le dossier interne de l'appli). Les appels suivants sont
+/// ignorés.
+pub fn set_data_dir(path: PathBuf) {
+    let _ = OVERRIDE.set(path);
+}
+
+/// Dossier racine des données du jeu (`MINELIB_HOME`, ou `set_data_dir`, le changent).
 pub fn data_dir() -> PathBuf {
+    if let Some(p) = OVERRIDE.get() {
+        return p.clone();
+    }
     if let Some(p) = std::env::var_os("MINELIB_HOME") {
         return PathBuf::from(p);
     }
@@ -41,10 +58,31 @@ pub fn data_dir() -> PathBuf {
             return PathBuf::from(appdata).join(".minelib");
         }
     }
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .unwrap_or_else(|| ".".into());
-    PathBuf::from(home).join(".minelib")
+    // (v463) iPhone : HOME pointe sur le bac à sable de l'appli ; les données vont dans
+    // Library/Application Support (sauvegardé par iCloud, invisible dans l'app Fichiers),
+    // là où Apple veut les données d'une appli.
+    #[cfg(target_os = "ios")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join(".minelib");
+        }
+    }
+    // Android sans `set_data_dir` ne doit pas retomber sur « . » (bac à sable en lecture
+    // seule) : au moins un dossier où écrire. En pratique `set_data_dir` est toujours appelé.
+    #[cfg(target_os = "android")]
+    {
+        PathBuf::from("/data/local/tmp/.minelib")
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .unwrap_or_else(|| ".".into());
+        PathBuf::from(home).join(".minelib")
+    }
 }
 
 /// Crée l'arborescence si besoin et installe le pack par défaut.

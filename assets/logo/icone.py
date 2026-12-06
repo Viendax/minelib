@@ -20,8 +20,10 @@ Chaque taille est dessinée à part (coins du cube et rayures recalés sur ses p
 arêtes d'au moins un pixel), sur-échantillonnée 8 × puis réduite (moyenne), pour rester nette à
 16, 20, 24, 30 et 32 px.
 
-Pour refaire `minelib.ico` et `minelib_logo_simplifie.png` (Pillow) :
+Pour refaire `minelib.ico`, `minelib_logo_simplifie.png` et `minelib.icns` (Pillow) :
     python3 assets/logo/icone.py assets/logo
+(v463) Seulement l'icône du Mac (`minelib.icns`, applis du jeu et du lanceur) :
+    python3 assets/logo/icone.py assets/logo --icns
 """
 import math
 import sys
@@ -370,7 +372,38 @@ def write_ico(path):
         f.write(out + data)
 
 
+# (v463) Icône du Mac (`.icns`) : ses types et la taille de leur image PNG. Les types « @2x »
+# (ic11 à ic14, ic10) sont ceux des écrans Retina.
+ICNS_TYPES = [
+    (b"icp4", 16), (b"icp5", 32), (b"icp6", 64), (b"ic07", 128), (b"ic08", 256),
+    (b"ic09", 512), (b"ic10", 1024), (b"ic11", 32), (b"ic12", 64), (b"ic13", 256),
+    (b"ic14", 512),
+]
+
+
+def write_icns(path):
+    """`minelib.icns` : la même icône pour le Mac (appli du jeu et du lanceur), de 16 à
+    1024 px ; le cube seul jusqu'à 24 px, cube et fusil au-delà, comme le `.ico`."""
+    import io
+    import struct
+
+    pngs = {}
+    for _, n in ICNS_TYPES:
+        if n not in pngs:
+            buf = io.BytesIO()
+            icon_frame(n).save(buf, format="PNG", optimize=True)
+            pngs[n] = buf.getvalue()
+    body = bytearray()
+    for kind, n in ICNS_TYPES:
+        body += kind + struct.pack(">I", 8 + len(pngs[n])) + pngs[n]
+    with open(path, "wb") as f:
+        f.write(b"icns" + struct.pack(">I", 8 + len(body)) + body)
+
+
 if __name__ == "__main__":
     out = sys.argv[1]
-    write_ico(f"{out}/minelib.ico")
-    draw_icon(1024, "A").save(f"{out}/minelib_logo_simplifie.png", optimize=True)
+    # (v463) `--icns` : seulement l'icône du Mac (les deux autres fichiers restent tels quels).
+    if "--icns" not in sys.argv[2:]:
+        write_ico(f"{out}/minelib.ico")
+        draw_icon(1024, "A").save(f"{out}/minelib_logo_simplifie.png", optimize=True)
+    write_icns(f"{out}/minelib.icns")

@@ -14,6 +14,11 @@
 //! main pendant qu'on joue) est proposée telle quelle : « Mettre à jour » relance le jeu
 //! dessus, sans rien télécharger, et une version publiée plus ancienne qu'elle n'est jamais
 //! installée par-dessus.
+//!
+//! (v463) Sur Mac aussi : la Release porte un jeu par processeur, `minelib_vNN_macos-aarch64`
+//! (puce Apple) et `minelib_vNN_macos-x86_64` (Intel), avec leur `.sha256` et leur `.zst`
+//! (voir `game_asset_for`). Le nouveau jeu est rendu exécutable avant de prendre la place de
+//! l'ancien.
 //! `MINELIB_NO_UPDATE=1` désactive tout.
 
 use std::path::{Path, PathBuf};
@@ -65,7 +70,7 @@ pub fn clear_match_lock(root: &std::path::Path) {
 }
 
 /// Numéro de cette version (l'étiquette GitHub est `v` suivi de ce nombre).
-pub const VERSION: u32 = 462;
+pub const VERSION: u32 = 463;
 const REPO: &str = "https://api.github.com/repos/Viendax/minelib/releases";
 const EVERY: Duration = Duration::from_secs(120);
 
@@ -117,9 +122,30 @@ pub fn parse_tag(tag: &str) -> Option<u32> {
     t.split(['.', '-']).next()?.parse().ok()
 }
 
+/// (v463) Le jeu publié pour le système `os` et le processeur `arch` (les noms de
+/// `std::env::consts`), d'après le nom d'une pièce jointe (en minuscules) :
+/// `minelib_vNN.exe` sous Windows (ni le relais, ni le lanceur), `minelib_vNN_<os>-<arch>`
+/// ailleurs (`minelib_v460_macos-aarch64`). Ses `.sha256` et `.zst` n'en sont pas.
+pub fn game_asset_for(name: &str, os: &str, arch: &str) -> bool {
+    if os == "windows" {
+        return name.ends_with(".exe")
+            && name.contains("minelib")
+            && !name.contains("relay")
+            && !name.contains("launcher");
+    }
+    name.strip_prefix("minelib_v")
+        .and_then(|rest| rest.strip_suffix(&format!("_{os}-{arch}")))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Lit la réponse de l'API GitHub : version et exécutable du jeu (pas celui du relais),
 /// avec son empreinte si elle est publiée.
 pub fn parse_release(json: &str) -> Option<Release> {
+    parse_release_for(json, std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// (v463) `parse_release` pour un autre système (essais).
+fn parse_release_for(json: &str, os: &str, arch: &str) -> Option<Release> {
     let v: serde_json::Value = serde_json::from_str(json).ok()?;
     let version = parse_tag(v.get("tag_name")?.as_str()?)?;
     let assets = v.get("assets")?.as_array()?;
@@ -129,13 +155,9 @@ pub fn parse_release(json: &str) -> Option<Release> {
             .unwrap_or("")
             .to_lowercase()
     };
-    let asset = assets.iter().find(|a| {
-        let name = name_of(a);
-        name.ends_with(".exe")
-            && name.contains("minelib")
-            && !name.contains("relay")
-            && !name.contains("launcher")
-    })?;
+    let asset = assets
+        .iter()
+        .find(|a| game_asset_for(&name_of(a), os, arch))?;
     let exe_name = name_of(asset);
     let sha256_url = assets
         .iter()
@@ -227,7 +249,9 @@ fn download(r: &Release, done: &AtomicU64) -> Result<Vec<u8>> {
         bytes.extend_from_slice(&buf[..n]);
         done.store(bytes.len() as u64, Ordering::Relaxed);
     }
-    if bytes.len() < 1024 || &bytes[..2] != b"MZ" || (r.size > 0 && bytes.len() as u64 != r.size) {
+    if !looks_like_game(&bytes, std::env::consts::OS)
+        || (r.size > 0 && bytes.len() as u64 != r.size)
+    {
         return Err(anyhow!("fichier reçu invalide"));
     }
     if let Some(want) = expected {
@@ -239,6 +263,24 @@ fn download(r: &Release, done: &AtomicU64) -> Result<Vec<u8>> {
         }
     }
     Ok(bytes)
+}
+
+/// Un programme pour le système `os`, d'après ses premiers octets : `MZ` (Windows), Mach-O
+/// 64 bits ou universel (Mac), ELF (Linux). Plus petit qu'1 Ko : ce n'est pas le jeu.
+fn looks_like_game(bytes: &[u8], os: &str) -> bool {
+    if bytes.len() < 1024 {
+        return false;
+    }
+    match os {
+        "windows" => bytes.starts_with(b"MZ"),
+        // 0xFEEDFACF écrit en petit-boutiste (arm64, x86_64) ; 0xCAFEBABE : plusieurs
+        // processeurs dans le même fichier.
+        "macos" => {
+            bytes.starts_with(&[0xcf, 0xfa, 0xed, 0xfe])
+                || bytes.starts_with(&[0xca, 0xfe, 0xba, 0xbe])
+        }
+        _ => bytes.starts_with(b"\x7fELF"),
+    }
 }
 
 /// (v386) Le jeu installé par le lanceur (`minelib.exe`, avec `version.txt` à côté) ? Une
@@ -334,6 +376,14 @@ fn install_and_restart(bytes: &[u8], version: u32) -> Result<()> {
     let exe = std::env::current_exe()?;
     let new = exe.with_extension("new");
     std::fs::write(&new, bytes).context("écriture de la nouvelle version")?;
+    // (v463) Mac (et Linux) : un fichier écrit n'est pas exécutable. Sans ça, le redémarrage
+    // sur la nouvelle version échoue (« permission refusée ») après avoir mis l'ancienne de côté.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755))
+            .context("nouvelle version rendue exécutable")?;
+    }
     let old = aside_name(&exe);
     std::fs::rename(&exe, &old).context("mise de côté de l'ancienne version")?;
     if let Err(e) = std::fs::rename(&new, &exe) {
@@ -549,7 +599,7 @@ pub enum Check {
     Unreachable,
     /// Aucune version publiée sur GitHub.
     NoRelease,
-    /// Mises à jour coupées (`MINELIB_NO_UPDATE`, ou pas sous Windows).
+    /// Mises à jour coupées (`MINELIB_NO_UPDATE`, ou ni Windows ni Mac).
     Off,
     /// Lancé par le lanceur, qui l'a mis à jour juste avant.
     Launcher,
@@ -561,7 +611,9 @@ impl Updater {
         let by_launcher = std::env::var_os("MINELIB_LAUNCHER").is_some();
         // Le lanceur met le jeu à jour avant de le lancer ; ensuite, comme sans lanceur, le
         // jeu vérifie toutes les 10 minutes et propose « Mettre à jour » sur l'accueil.
-        let enabled = cfg!(windows) && std::env::var_os("MINELIB_NO_UPDATE").is_none();
+        // (v463) Et sur Mac, où la Release porte le jeu pour la puce Apple et pour Intel.
+        let enabled = cfg!(any(windows, target_os = "macos"))
+            && std::env::var_os("MINELIB_NO_UPDATE").is_none();
         let started = std::env::current_exe().ok().and_then(|e| exe_stamp(&e));
         let mut integrity_rx = None;
         if enabled {
@@ -947,7 +999,7 @@ mod tests {
         let json = r#"{"tag_name":"v63","assets":[
             {"name":"minelib-relay.exe","browser_download_url":"https://x/relay.exe","size":10},
             {"name":"minelib_v63.exe","browser_download_url":"https://x/game.exe","size":2048}]}"#;
-        let r = parse_release(json).unwrap();
+        let r = parse_release_for(json, "windows", "x86_64").unwrap();
         assert_eq!(r.version, 63);
         assert_eq!(r.url, "https://x/game.exe");
         assert_eq!(r.size, 2048);
@@ -956,8 +1008,10 @@ mod tests {
         let json = r#"{"tag_name":"v64","assets":[
             {"name":"minelib_v64.exe","browser_download_url":"https://x/g.exe","size":4096},
             {"name":"minelib_v64.exe.sha256","browser_download_url":"https://x/g.sha","size":65}]}"#;
-        let r = parse_release(json).unwrap();
+        let r = parse_release_for(json, "windows", "x86_64").unwrap();
         assert_eq!(r.sha256_url.as_deref(), Some("https://x/g.sha"));
+        // (v463) Pas de jeu pour Mac dans cette Release : rien à proposer à un Mac.
+        assert_eq!(parse_release_for(json, "macos", "aarch64"), None);
         let hex = "00".repeat(31) + "ff";
         assert_eq!(
             parse_sha256(&format!("{hex}  minelib.exe\n")).unwrap()[31],
@@ -965,5 +1019,57 @@ mod tests {
         );
         assert!(parse_sha256("pas une empreinte").is_none());
         assert!(parse_sha256(&"zz".repeat(32)).is_none());
+    }
+
+    /// (v463) Une Release qui porte aussi le jeu pour Mac : chaque Mac prend celui de son
+    /// processeur, avec son empreinte ; Windows garde son `.exe`.
+    #[test]
+    fn each_mac_takes_the_game_for_its_processor() {
+        let json = r#"{"tag_name":"v460","assets":[
+            {"name":"minelib-launcher.exe","browser_download_url":"https://x/l.exe","size":1},
+            {"name":"Minelib-Launcher-macOS.zip","browser_download_url":"https://x/l.zip","size":1},
+            {"name":"minelib_v460.exe","browser_download_url":"https://x/w.exe","size":9},
+            {"name":"minelib_v460_macos-aarch64.zst","browser_download_url":"https://x/a.zst","size":3},
+            {"name":"minelib_v460_macos-aarch64.sha256","browser_download_url":"https://x/a.sha","size":65},
+            {"name":"minelib_v460_macos-aarch64","browser_download_url":"https://x/a","size":7},
+            {"name":"minelib_v460_macos-x86_64","browser_download_url":"https://x/i","size":8},
+            {"name":"minelib-relay_v460_linux-x86_64","browser_download_url":"https://x/r","size":5}]}"#;
+        let mac = parse_release_for(json, "macos", "aarch64").unwrap();
+        assert_eq!(
+            (mac.version, mac.url.as_str(), mac.size),
+            (460, "https://x/a", 7)
+        );
+        assert_eq!(mac.sha256_url.as_deref(), Some("https://x/a.sha"));
+        let intel = parse_release_for(json, "macos", "x86_64").unwrap();
+        assert_eq!(
+            (intel.url.as_str(), intel.sha256_url),
+            ("https://x/i", None)
+        );
+        let win = parse_release_for(json, "windows", "x86_64").unwrap();
+        assert_eq!(win.url, "https://x/w.exe");
+        // Le relais pour Linux n'est pas un jeu.
+        assert_eq!(parse_release_for(json, "linux", "x86_64"), None);
+        assert!(!game_asset_for(
+            "minelib_v_macos-aarch64",
+            "macos",
+            "aarch64"
+        ));
+        assert!(!game_asset_for(
+            "minelib_v12x_macos-aarch64",
+            "macos",
+            "aarch64"
+        ));
+
+        // Le fichier reçu est bien un programme pour ce système.
+        let mut macho = vec![0u8; 2048];
+        macho[..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
+        let mut fat = vec![0u8; 2048];
+        fat[..4].copy_from_slice(&[0xca, 0xfe, 0xba, 0xbe]);
+        let mut pe = vec![0u8; 2048];
+        pe[..2].copy_from_slice(b"MZ");
+        assert!(looks_like_game(&macho, "macos") && looks_like_game(&fat, "macos"));
+        assert!(!looks_like_game(&pe, "macos") && !looks_like_game(&macho, "windows"));
+        assert!(looks_like_game(&pe, "windows"));
+        assert!(!looks_like_game(&macho[..512], "macos"), "trop petit");
     }
 }

@@ -15,6 +15,11 @@
 //! Le jeu est rangé dans `%APPDATA%\.minelib\bin` (`MINELIB_HOME` pour un autre dossier),
 //! avec `version.txt`. GitHub injoignable : la version déjà installée est lancée. Les durées
 //! des derniers lancements sont dans `bin\lanceur.txt`.
+//!
+//! (v463) Sur Mac, le lanceur est l'appli « Minelib Launcher » (`macos/`, faite par la
+//! publication) ; le jeu est rangé dans `~/.minelib/bin/Minelib.app` (`prepare_game_app`),
+//! celui de la puce Apple ou celui d'Intel selon le Mac (`game_asset_for`). Ce qu'il
+//! télécharge n'est pas mis en quarantaine : macOS ne redemande rien à chaque mise à jour.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
@@ -157,8 +162,30 @@ fn parse_tag(tag: &str) -> Option<u32> {
     t.split(['.', '-']).next()?.parse().ok()
 }
 
+/// (v463) Le jeu publié pour le système `os` et le processeur `arch` (les noms de
+/// `std::env::consts`), d'après le nom d'une pièce jointe (en minuscules) :
+/// `minelib_vNN.exe` sous Windows (ni le relais, ni ce lanceur), `minelib_vNN_<os>-<arch>`
+/// ailleurs (`minelib_v460_macos-aarch64`). Ses `.sha256` et `.zst` n'en sont pas. (Même
+/// règle que `update::game_asset_for` du jeu.)
+fn game_asset_for(name: &str, os: &str, arch: &str) -> bool {
+    if os == "windows" {
+        return name.ends_with(".exe")
+            && name.contains("minelib")
+            && !name.contains("relay")
+            && !name.contains("launcher");
+    }
+    name.strip_prefix("minelib_v")
+        .and_then(|rest| rest.strip_suffix(&format!("_{os}-{arch}")))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// L'exécutable du jeu dans une Release (ni le relais, ni ce lanceur) et son empreinte.
 fn parse_release(json: &str) -> Option<Release> {
+    parse_release_for(json, std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// (v463) `parse_release` pour un autre système (essais).
+fn parse_release_for(json: &str, os: &str, arch: &str) -> Option<Release> {
     let v: serde_json::Value = serde_json::from_str(json).ok()?;
     let version = parse_tag(v.get("tag_name")?.as_str()?)?;
     let assets = v.get("assets")?.as_array()?;
@@ -168,13 +195,9 @@ fn parse_release(json: &str) -> Option<Release> {
             .unwrap_or("")
             .to_lowercase()
     };
-    let game = assets.iter().find(|a| {
-        let n = name_of(a);
-        n.ends_with(".exe")
-            && n.contains("minelib")
-            && !n.contains("relay")
-            && !n.contains("launcher")
-    })?;
+    let game = assets
+        .iter()
+        .find(|a| game_asset_for(&name_of(a), os, arch))?;
     let exe = name_of(game);
     let size_of = |a: &serde_json::Value| a.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
     let asset = |name: String| {
@@ -276,6 +299,15 @@ fn match_lock(bin: &Path) -> Option<u32> {
 }
 
 fn game_path(dir: &Path) -> PathBuf {
+    // (v463) Sur Mac, le jeu est dans une appli à lui (`Minelib.app`, faite par
+    // `prepare_game_app`) : son nom et son icône dans le Dock, et la phrase qui demande le micro.
+    if cfg!(target_os = "macos") {
+        return dir
+            .join(GAME_APP)
+            .join("Contents")
+            .join("MacOS")
+            .join("minelib");
+    }
     dir.join(if cfg!(windows) {
         "minelib.exe"
     } else {
@@ -283,15 +315,99 @@ fn game_path(dir: &Path) -> PathBuf {
     })
 }
 
+/// (v463) `version.txt`, à côté du jeu (`bin` sous Windows et Linux, dans l'appli sur Mac) :
+/// là où le jeu l'écrit lui-même après une mise à jour.
+fn version_path(dir: &Path) -> PathBuf {
+    game_path(dir).with_file_name("version.txt")
+}
+
 fn installed(dir: &Path) -> Option<u32> {
     if !game_path(dir).exists() {
         return None;
     }
-    std::fs::read_to_string(dir.join("version.txt"))
+    std::fs::read_to_string(version_path(dir))
         .ok()?
         .trim()
         .parse()
         .ok()
+}
+
+/// (v463) Nom de l'appli du jeu sur Mac, dans `bin`.
+const GAME_APP: &str = "Minelib.app";
+
+/// (v463) Mac : l'icône des applis (`assets/logo/minelib.icns`, faite par `icone.py`).
+#[cfg(target_os = "macos")]
+const GAME_ICNS: &[u8] = include_bytes!("../../../assets/logo/minelib.icns");
+
+/// (v463) Mac : la fiche de l'appli du jeu (`Info.plist`), pour la version `v`. Le micro (chat
+/// vocal) est demandé avec cette phrase ; « jeux d'action » allume le mode Jeu du Mac en plein
+/// écran.
+fn game_info_plist(v: u32) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>fr</string>
+	<key>CFBundleDisplayName</key>
+	<string>Minelib</string>
+	<key>CFBundleExecutable</key>
+	<string>minelib</string>
+	<key>CFBundleIconFile</key>
+	<string>minelib</string>
+	<key>CFBundleIdentifier</key>
+	<string>io.github.viendax.minelib</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>Minelib</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>{v}</string>
+	<key>CFBundleVersion</key>
+	<string>{v}</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.action-games</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>11.0</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Minelib utilise le micro pour parler aux autres joueurs pendant la partie.</string>
+	<key>NSSupportsAutomaticGraphicsSwitching</key>
+	<true/>
+</dict>
+</plist>
+"#
+    )
+}
+
+/// (v463) Mac : l'appli du jeu autour de son exécutable (`bin/Minelib.app` : fiche et icône),
+/// refaite à chaque installation et à chaque lancement (le lanceur peut en avoir une plus
+/// récente). Rien ailleurs.
+fn prepare_game_app(dir: &Path, v: u32) -> Result<()> {
+    if !cfg!(target_os = "macos") {
+        return Ok(());
+    }
+    let contents = dir.join(GAME_APP).join("Contents");
+    std::fs::create_dir_all(contents.join("MacOS")).context("appli du jeu")?;
+    write_if_changed(&contents.join("Info.plist"), game_info_plist(v).as_bytes())?;
+    #[cfg(target_os = "macos")]
+    {
+        std::fs::create_dir_all(contents.join("Resources")).context("appli du jeu")?;
+        write_if_changed(&contents.join("Resources").join("minelib.icns"), GAME_ICNS)?;
+    }
+    Ok(())
+}
+
+/// Écrit `bytes` dans `path` s'il ne les contient pas déjà.
+fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
+    if std::fs::read(path).is_ok_and(|b| b == bytes) {
+        return Ok(());
+    }
+    std::fs::write(path, bytes).with_context(|| format!("écriture de {}", path.display()))
 }
 
 /// Fichier que le jeu écrit quand sa fenêtre apparaît, entièrement chargée. (v409) Il y
@@ -574,6 +690,8 @@ fn install(dir: &Path, r: &Release, state: &Shared, tl: &mut Timeline) -> Result
         .clone()
         .map(|u| std::thread::spawn(move || get_text(&u)));
     std::fs::create_dir_all(dir).context("dossier du jeu")?;
+    // (v463) Sur Mac, le jeu va dans son appli : elle est faite avant d'y écrire.
+    prepare_game_app(dir, r.version)?;
     let new = game_path(dir).with_extension("new");
     let mut got = Err(anyhow!("rien à télécharger"));
     if let Some((url, size)) = &r.packed {
@@ -609,7 +727,7 @@ fn install(dir: &Path, r: &Release, state: &Shared, tl: &mut Timeline) -> Result
         }
     }
     put_in_place(dir, &new)?;
-    std::fs::write(dir.join("version.txt"), r.version.to_string()).context("version.txt")?;
+    std::fs::write(version_path(dir), r.version.to_string()).context("version.txt")?;
     Ok(())
 }
 
@@ -770,6 +888,11 @@ fn start_game(dir: &Path, state: &Shared) -> Result<()> {
     let _ = std::fs::remove_file(&ready);
     if cancelled(state) {
         bail!("lancement annulé");
+    }
+    // (v463) Mac : la fiche et l'icône de l'appli du jeu, à jour (une erreur n'empêche pas de
+    // jouer : l'appli d'avant reste).
+    if let Some(v) = installed(dir) {
+        let _ = prepare_game_app(dir, v);
     }
     let child = std::process::Command::new(game_path(dir))
         .current_dir(dir)
@@ -1495,11 +1618,13 @@ mod tests {
             {"name":"minelib-relay_v80.exe","browser_download_url":"https://x/r.exe","size":1},
             {"name":"minelib_v80.exe","browser_download_url":"https://x/g.exe","size":9},
             {"name":"minelib_v80.exe.sha256","browser_download_url":"https://x/g.sha","size":65}]}"#;
-        let r = parse_release(json).unwrap();
+        let r = parse_release_for(json, "windows", "x86_64").unwrap();
         assert_eq!(
             (r.version, r.url.as_str(), r.size),
             (80, "https://x/g.exe", 9)
         );
+        // (v463) Pas de jeu pour Mac dans cette Release.
+        assert_eq!(parse_release_for(json, "macos", "aarch64"), None);
         assert_eq!(r.sha256_url.as_deref(), Some("https://x/g.sha"));
         assert_eq!(r.packed, None, "pas de jeu compressé publié : l'exécutable");
         assert!(parse_sha256(&"ab".repeat(32)).is_some());
@@ -1510,9 +1635,63 @@ mod tests {
             {"name":"minelib_v409.exe.zst","browser_download_url":"https://x/g.zst","size":33000000},
             {"name":"minelib-relay_v409.exe.zst","browser_download_url":"https://x/r.zst","size":1},
             {"name":"minelib_v409.exe.sha256","browser_download_url":"https://x/g.sha","size":65}]}"#;
-        let r = parse_release(json).unwrap();
+        let r = parse_release_for(json, "windows", "x86_64").unwrap();
         assert_eq!(r.packed, Some(("https://x/g.zst".to_string(), 33_000_000)));
         assert_eq!(r.size, 64_000_000);
+    }
+
+    /// (v463) Sur Mac : le jeu de son processeur, avec son `.zst` et son empreinte ; jamais
+    /// le `.exe`, ni le lanceur pour Mac, ni celui de l'autre processeur.
+    #[test]
+    fn a_mac_takes_the_game_for_its_processor() {
+        let json = r#"{"tag_name":"v460","assets":[
+            {"name":"minelib-launcher.exe","browser_download_url":"https://x/l.exe","size":1},
+            {"name":"Minelib-Launcher-macOS.zip","browser_download_url":"https://x/l.zip","size":1},
+            {"name":"minelib_v460.exe","browser_download_url":"https://x/w.exe","size":9},
+            {"name":"minelib_v460_macos-x86_64","browser_download_url":"https://x/i","size":8},
+            {"name":"minelib_v460_macos-aarch64","browser_download_url":"https://x/a","size":70},
+            {"name":"minelib_v460_macos-aarch64.zst","browser_download_url":"https://x/a.zst","size":30},
+            {"name":"minelib_v460_macos-aarch64.sha256","browser_download_url":"https://x/a.sha","size":65}]}"#;
+        let r = parse_release_for(json, "macos", "aarch64").unwrap();
+        assert_eq!(
+            (r.version, r.url.as_str(), r.size),
+            (460, "https://x/a", 70)
+        );
+        assert_eq!(r.packed, Some(("https://x/a.zst".to_string(), 30)));
+        assert_eq!(r.sha256_url.as_deref(), Some("https://x/a.sha"));
+        let intel = parse_release_for(json, "macos", "x86_64").unwrap();
+        assert_eq!((intel.url.as_str(), intel.packed), ("https://x/i", None));
+        assert_eq!(
+            parse_release_for(json, "windows", "x86_64").unwrap().url,
+            "https://x/w.exe"
+        );
+    }
+
+    /// (v463) La fiche de l'appli du jeu sur Mac : son exécutable, sa version, la phrase du
+    /// micro ; un XML aux balises refermées.
+    #[test]
+    fn the_mac_game_app_says_what_it_is() {
+        let p = game_info_plist(460);
+        for key in [
+            "<string>minelib</string>",
+            "<string>460</string>",
+            "NSMicrophoneUsageDescription",
+            "<string>io.github.viendax.minelib</string>",
+            "public.app-category.action-games",
+        ] {
+            assert!(p.contains(key), "{key}");
+        }
+        assert_eq!(p.matches("<key>").count(), p.matches("</key>").count());
+        assert_eq!(p.matches("<dict>").count(), 1);
+        assert!(p.trim_end().ends_with("</plist>"));
+        // Ailleurs que sur Mac, rien n'est écrit.
+        let d = scratch("appli");
+        prepare_game_app(&d.join("bin"), 460).unwrap();
+        assert_eq!(
+            d.join("bin").join(GAME_APP).exists(),
+            cfg!(target_os = "macos")
+        );
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -1579,22 +1758,45 @@ mod tests {
     #[cfg(unix)]
     fn install_fake(bin: &Path, version: u32, game: &[u8]) {
         use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(game_path(bin).parent().unwrap()).unwrap();
         std::fs::write(game_path(bin), game).unwrap();
         std::fs::set_permissions(game_path(bin), std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::write(bin.join("version.txt"), version.to_string()).unwrap();
+        std::fs::write(version_path(bin), version.to_string()).unwrap();
     }
 
     fn hex(h: &[u8]) -> String {
         h.iter().map(|b| format!("{b:02x}")).collect()
     }
 
+    /// (v463) Le nom du jeu publié pour le système des essais (`minelib_vNN.exe` sous Windows,
+    /// `minelib_vNN_linux-x86_64` sous Linux…).
+    fn game_name(v: u32) -> String {
+        if cfg!(windows) {
+            format!("minelib_v{v}.exe")
+        } else {
+            format!(
+                "minelib_v{v}_{}-{}",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            )
+        }
+    }
+
     fn release_json(base: &str, v: u32, exe: &[u8], packed: Option<usize>) -> Vec<u8> {
+        let name = game_name(v);
         let mut assets = vec![
-            format!(r#"{{"name":"minelib_v{v}.exe","browser_download_url":"{base}/jeu.exe","size":{}}}"#, exe.len()),
-            format!(r#"{{"name":"minelib_v{v}.exe.sha256","browser_download_url":"{base}/jeu.sha256","size":65}}"#),
+            format!(
+                r#"{{"name":"{name}","browser_download_url":"{base}/jeu.exe","size":{}}}"#,
+                exe.len()
+            ),
+            format!(
+                r#"{{"name":"{name}.sha256","browser_download_url":"{base}/jeu.sha256","size":65}}"#
+            ),
         ];
         if let Some(n) = packed {
-            assets.push(format!(r#"{{"name":"minelib_v{v}.exe.zst","browser_download_url":"{base}/jeu.zst","size":{n}}}"#));
+            assets.push(format!(
+                r#"{{"name":"{name}.zst","browser_download_url":"{base}/jeu.zst","size":{n}}}"#
+            ));
         }
         format!(r#"{{"tag_name":"v{v}","assets":[{}]}}"#, assets.join(",")).into_bytes()
     }
@@ -1671,7 +1873,7 @@ mod tests {
         assert!(text.contains("version 409 installée"), "{text}");
         assert!(text.contains("version 409"), "la nouvelle version a été lancée : {text}");
         assert_eq!(std::fs::read(game_path(&bin)).unwrap(), new);
-        assert_eq!(std::fs::read_to_string(bin.join("version.txt")).unwrap(), "409");
+        assert_eq!(std::fs::read_to_string(version_path(&bin)).unwrap(), "409");
         assert!(!bin.join("minelib.new").exists() && !bin.join("minelib.old").exists());
         assert!(state.lock().unwrap().child.is_none());
         let asked = asked.lock().unwrap().clone();
@@ -1719,7 +1921,7 @@ mod tests {
         assert_eq!(res, Ok(()), "{text}");
         assert!(text.contains("mise à jour ratée") && text.contains("empreinte ne correspond pas"), "{text}");
         assert_eq!(std::fs::read(game_path(&bin)).unwrap(), old, "l'ancien jeu est intact");
-        assert_eq!(std::fs::read_to_string(bin.join("version.txt")).unwrap(), "408");
+        assert_eq!(std::fs::read_to_string(version_path(&bin)).unwrap(), "408");
         assert!(!bin.join("minelib.new").exists());
         let _ = std::fs::remove_dir_all(&home);
     }

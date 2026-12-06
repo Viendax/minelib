@@ -158,7 +158,10 @@ impl Store {
             .filter(|m| dir.join(file(&m.sig)).exists())
             .map(|m| (m.sig, m))
             .collect();
-        let fps = match std::fs::read(dir.join("fps.bin")) {
+        // (v463) Type écrit : sur Mac, d'autres bibliothèques (celles d'Apple) ajoutent des
+        // façons de parcourir une référence, et le compilateur ne le devinait plus
+        // (`for sig in &fps` plus bas : « overflow evaluating the requirement »).
+        let fps: std::collections::HashSet<[u8; 32]> = match std::fs::read(dir.join("fps.bin")) {
             Ok(b) => postcard::from_bytes::<Vec<[u8; 32]>>(&b)
                 .unwrap_or_default()
                 .into_iter()

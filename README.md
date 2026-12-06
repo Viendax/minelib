@@ -14,6 +14,8 @@ Gratuit, sans publicité, sans compte e-mail, sans rien à installer.
 
 **[⬇️ Télécharger le lanceur](../../releases/latest/download/minelib-launcher.exe)** · `minelib-launcher.exe` : il télécharge le jeu à jour depuis GitHub et le lance
 
+**[⬇️ Lanceur pour Mac](../../releases/latest/download/Minelib-Launcher-macOS.zip)** · `Minelib-Launcher-macOS.zip` : le même, pour les Mac à puce Apple et Intel (macOS 11 ou plus)
+
 </div>
 
 ---
@@ -276,7 +278,9 @@ Le tchat se navigue avec ← → (Début, Fin, Suppr), et Ctrl + ← / → d'un 
 
 Le jeu compare aussi son propre fichier à la version officielle (« fichiers vérifiés », ou « exécutable non officiel » s'il a été modifié ou abîmé : une alerte honnête, pas une protection absolue, ce sont les garants qui empêchent la triche). La ligne en bas à gauche de l'accueil indique la version, par exemple « Minelib v77 - à jour (lanceur) ».
 
-Tes mondes, captures et réglages sont dans `%APPDATA%\.minelib` (Windows) ou `~/.minelib` (Linux). Dépose un monde Java dans `saves/` ou un pack de textures dans `resourcepacks/`.
+**Mac** (v463) : télécharge **`Minelib-Launcher-macOS.zip`** (lien en haut de la page), ouvre-le et range « Minelib Launcher » dans Applications. La première fois, macOS refuse de l'ouvrir (le lanceur n'est pas signé par un compte développeur Apple) : ouvre Réglages Système → Confidentialité et sécurité, et clique « Ouvrir quand même » en bas, une seule fois. Ensuite il marche comme celui de Windows : il prend le jeu de ton Mac (puce Apple ou Intel) dans la dernière Release, vérifie son empreinte et le lance ; le jeu est rangé dans `~/.minelib/bin/Minelib.app`, et ce que le lanceur télécharge n'est jamais redemandé par macOS. Le jeu se met aussi à jour tout seul, comme sous Windows. Pas encore sur Mac : le navigateur des écrans (ils gardent leur mire).
+
+Tes mondes, captures et réglages sont dans `%APPDATA%\.minelib` (Windows) ou `~/.minelib` (Linux et Mac). Dépose un monde Java dans `saves/` ou un pack de textures dans `resourcepacks/`.
 
 **PC portable** : le jeu dessine avec la carte la plus puissante. Si l'écran est branché sur la partie graphique du processeur, chaque image y est recopiée (FPS plafonnés) : l'écran de debug (F3) le dit, et un écran externe branché sur la prise de la carte dédiée prend le relais tout seul. Pour moins de chaleur et de batterie, *Échap → Paramètres graphiques → Carte graphique : partie intégrée* (au prochain lancement ; seulement sur une machine qui a plusieurs cartes).
 

@@ -462,6 +462,7 @@ pub fn run<G: GameLoop>(title: &str, game: G) -> anyhow::Result<()> {
         ui_was_open: false,
         shown: false,
         created: Instant::now(),
+        exited: false,
     };
     // (Réglage du clavier laissé par un plantage : remis d'abord.)
     key_repeat::restore_leftover();
@@ -479,9 +480,22 @@ struct App<G: GameLoop> {
     /// Fenêtre montrée (elle est créée cachée), et quand elle a été créée.
     shown: bool,
     created: Instant,
+    /// (v463) `on_exit` déjà appelé (voir `finish`).
+    exited: bool,
 }
 
 impl<G: GameLoop> App<G> {
+    /// (v463) La fin du jeu, une seule fois : fenêtre fermée, jeu qui s'arrête de lui-même, ou
+    /// programme qui se termine sans passer par la fenêtre (sur Mac, ⌘Q et « Quitter » du menu
+    /// de l'appli : avant, le jeu s'arrêtait sans `on_exit`, donc sans ranger ses mondes).
+    fn finish(&mut self) {
+        if std::mem::replace(&mut self.exited, true) {
+            return;
+        }
+        self.input.report_presses(true);
+        self.game.on_exit();
+    }
+
     fn set_grab(&mut self, grab: bool) {
         let Some(w) = &self.window else { return };
         if grab {
@@ -584,9 +598,11 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => {
+                // (v460) La croix ne ferme que si le jeu est prêt (il range ses mondes avant).
+                // (v463) `finish` (une seule fois : report_presses + on_exit) est partagé avec
+                // ⌘Q (`exiting`) et l'arrêt interne (`about_to_wait`).
                 if self.game.close_requested() {
-                    self.input.report_presses(true);
-                    self.game.on_exit();
+                    self.finish();
                     event_loop.exit();
                 }
             }
@@ -783,10 +799,15 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
         }
         self.ui_was_open = open;
         if !keep_running {
-            self.input.report_presses(true);
-            self.game.on_exit();
+            self.finish();
             event_loop.exit();
         }
+    }
+
+    /// (v463) La boucle se termine, quelle qu'en soit la raison (sur Mac : ⌘Q) : le jeu range
+    /// ses affaires s'il ne l'a pas déjà fait.
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.finish();
     }
 
     fn device_event(&mut self, _el: &ActiveEventLoop, id: DeviceId, event: DeviceEvent) {

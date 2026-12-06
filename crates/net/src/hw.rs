@@ -7,9 +7,26 @@
 
 use sha2::{Digest, Sha256};
 
+/// (v463) Empreinte de l'appareil sur téléphone, posée au démarrage par le code de
+/// lancement : `identifierForVendor` (iPhone), `ANDROID_ID` (Android). Ces valeurs ne se
+/// lisent qu'avec le système (UIKit, JNI), pas depuis Rust seul, d'où ce crochet. Sans elle,
+/// aucun composant sur téléphone : empreinte vide partagée par tous (moins sûr qu'ailleurs,
+/// ni ban de machine, ni clé des fichiers de connexion liée à l'appareil).
+#[cfg(any(target_os = "ios", target_os = "android"))]
+static DEVICE_ID: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+
+/// (v463) Fixe l'empreinte de l'appareil (voir `DEVICE_ID`). À appeler une fois, avant toute
+/// lecture. Les appels suivants sont ignorés.
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub fn set_device_id(id: Vec<u8>) {
+    let _ = DEVICE_ID.set(id);
+}
+
 /// Composants de la machine : identifiant Windows, UUID de la carte mère (SMBIOS),
 /// numéro de série du BIOS, du disque système et du volume, processeur, cartes réseau
-/// physiques. Linux : /etc/machine-id et identifiant DMI.
+/// physiques. Linux : /etc/machine-id et identifiant DMI. (v463) Mac : identifiant matériel
+/// (`IOPlatformUUID`), numéro de série et modèle, lus dans le registre d'IOKit. (v463)
+/// Téléphone : un seul composant, l'empreinte d'appareil posée par `set_device_id`.
 pub fn components() -> Vec<Vec<u8>> {
     kept(raw())
 }
@@ -90,13 +107,71 @@ fn read() -> Vec<Vec<u8>> {
             t0.elapsed().as_secs_f32()
         );
     }
-    #[cfg(not(windows))]
+    // (v463) Mac : les fichiers de Linux n'y existent pas. Sans ce qui suit, aucun composant :
+    // ni ban de machine, ni clé de fichiers de connexion liée au Mac (moins sûr qu'ailleurs).
+    // `ioreg` est sur tous les Mac ; les trois premiers composants sont ceux de `stable`.
+    #[cfg(target_os = "macos")]
+    {
+        let t0 = std::time::Instant::now();
+        let text = std::process::Command::new("/usr/sbin/ioreg")
+            .args(["-rd1", "-c", "IOPlatformExpertDevice"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default();
+        for key in ["IOPlatformUUID", "IOPlatformSerialNumber", "model"] {
+            out.push(ioreg_value(&text, key));
+        }
+        log::info!(
+            "empreinte du Mac lue en {:.2} s (ioreg, une fois pour tout le lancement)",
+            t0.elapsed().as_secs_f32()
+        );
+    }
+    // (v463) Téléphone : un seul composant, l'empreinte d'appareil posée par le lancement
+    // (`identifierForVendor` sur iPhone, `ANDROID_ID` sur Android). Le bac à sable interdit
+    // /etc/machine-id et /sys (bloc Linux ci-dessous). `same_machine` sait tenir à un seul
+    // composant, et `stable` le garde (il lie les fichiers de connexion à l'appareil).
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        out.push(DEVICE_ID.get().cloned().unwrap_or_default());
+    }
+    #[cfg(all(
+        not(windows),
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    ))]
     {
         out.push(std::fs::read("/etc/machine-id").unwrap_or_default());
         out.push(std::fs::read("/sys/class/dmi/id/product_uuid").unwrap_or_default());
         out.push(std::fs::read("/sys/class/dmi/id/board_serial").unwrap_or_default());
     }
     out
+}
+
+/// (v463) Valeur d'une clé dans la sortie de `ioreg -rd1 -c IOPlatformExpertDevice` : la
+/// ligne `"clé" = "valeur"` ou `"clé" = <"valeur">`, sans guillemets ni chevrons. Vide si
+/// la clé manque.
+#[cfg(any(target_os = "macos", test))]
+fn ioreg_value(text: &str, key: &str) -> Vec<u8> {
+    let quoted = format!("\"{key}\"");
+    text.lines()
+        .find_map(|l| {
+            let rest = l
+                .trim()
+                .strip_prefix(&quoted)?
+                .trim_start()
+                .strip_prefix('=')?;
+            Some(
+                rest.trim()
+                    .trim_start_matches('<')
+                    .trim_end_matches('>')
+                    .trim_matches('"')
+                    .trim()
+                    .as_bytes()
+                    .to_vec(),
+            )
+        })
+        .unwrap_or_default()
 }
 
 /// Empreintes de cette machine pour le relais de clé `relay` (une par composant).
@@ -143,6 +218,33 @@ mod tests {
             salted(&[2; 32], 0, b"x"),
             "salé par relais"
         );
+    }
+
+    /// (v463) Ce que `ioreg` dit d'un Mac (sortie réelle, numéros changés).
+    #[test]
+    fn reads_the_mac_identifiers() {
+        let text = r##"+-o Mac14,2  <class IOPlatformExpertDevice, id 0x100000234, registered, matched, active, busy 0 (2 ms), retain 34>
+    {
+      "IOPolledInterface" = "AppleARMWatchdogTimerHibernateHandler is not serializable"
+      "#address-cells" = <02000000>
+      "model-number" = <4d4c584833000000>
+      "IOPlatformSerialNumber" = "C02ABCDEFGH1"
+      "model" = <"Mac14,2">
+      "IOPlatformUUID" = "1C5E7B8A-0D3F-5A4B-9C2E-7F6A5B4C3D2E"
+    }"##;
+        assert_eq!(
+            ioreg_value(text, "IOPlatformUUID"),
+            b"1C5E7B8A-0D3F-5A4B-9C2E-7F6A5B4C3D2E"
+        );
+        assert_eq!(ioreg_value(text, "IOPlatformSerialNumber"), b"C02ABCDEFGH1");
+        assert_eq!(ioreg_value(text, "model"), b"Mac14,2");
+        assert!(ioreg_value(text, "absent").is_empty());
+        // Les trois gardés (aucun n'est vide ni générique).
+        let raw: Vec<Vec<u8>> = ["IOPlatformUUID", "IOPlatformSerialNumber", "model"]
+            .iter()
+            .map(|k| ioreg_value(text, k))
+            .collect();
+        assert_eq!(kept(raw).len(), 3);
     }
 
     /// (v425) La machine n'est lue qu'une fois par programme, et tout le reste reprend ces

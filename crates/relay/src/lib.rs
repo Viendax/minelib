@@ -2301,7 +2301,23 @@ fn parse_nest(v: &str) -> Option<proto::Nest> {
 }
 
 /// Démarre le relais (fil d'écoute en arrière-plan).
+/// (v463) Refuse d'héberger un relais sur téléphone (voir `start`). Rien ailleurs.
+#[cfg(any(target_os = "ios", target_os = "android"))]
+fn deny_relay_on_phone() -> anyhow::Result<()> {
+    anyhow::bail!("un téléphone ne tient pas un relais (mode joueur seulement)")
+}
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn deny_relay_on_phone() -> anyhow::Result<()> {
+    Ok(())
+}
+
 pub fn start(cfg: Config) -> Result<Handle> {
+    // (v463) Mode « joueur seulement » : un téléphone ne tient pas un relais (arrêté en
+    // arrière-plan, batterie, pas d'adresse stable). Un seul garde-fou ici couvre tous les
+    // chemins d'hébergement (province, garant, compte…) ; sur téléphone, le joueur rejoint le
+    // relais d'un PC. Passé par une fonction (pas un `bail!` direct) pour éviter l'avertissement
+    // « code inatteignable » sur mobile ; les essais tournent sur l'hôte, donc rien n'y change.
+    deny_relay_on_phone()?;
     raise_open_files();
     std::fs::create_dir_all(&cfg.dir)
         .with_context(|| format!("dossier du relais {}", cfg.dir.display()))?;

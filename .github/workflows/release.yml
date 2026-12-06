@@ -3,6 +3,7 @@
 # jeu pour Windows et publie la Release `vNN` avec l'exécutable. Les jeux installés la
 # voient et se mettent à jour tout seuls. (v342) Puis le relais pour Linux, joint à la même
 # Release : les serveurs installés par deploiement/relais-linux se mettent à jour de même.
+# (v463) Et le jeu pour Mac (puce Apple et Intel) avec le lanceur pour Mac, joints de même.
 name: Release
 
 on:
@@ -176,5 +177,113 @@ jobs:
           strip "$f" || true
           sha256sum "$f" | cut -d' ' -f1 > "$f.sha256"
           gh release upload "v$n" "$f" "$f.sha256" --repo "${{ github.repository }}" --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  # (v463) Le jeu pour Mac, joint à la même Release après le jeu pour Windows : un exécutable
+  # par processeur (`minelib_vNN_macos-aarch64` pour les puces Apple, `…_macos-x86_64` pour
+  # Intel), avec son empreinte et sa version compressée, et le lanceur pour Mac
+  # (`Minelib-Launcher-macOS.zip`, toujours le même nom). Compilé sur un Mac de GitHub
+  # (gratuit pour un dépôt public). Ne bloque jamais la publication du jeu pour Windows.
+  macos:
+    needs: release
+    runs-on: macos-15
+    continue-on-error: true
+    steps:
+      - name: Code
+        shell: bash
+        run: |
+          git init -q .
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
+          git fetch -q --depth 1 origin "${{ github.sha }}"
+          git checkout -q FETCH_HEAD
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Numéro de version
+        id: v
+        shell: bash
+        run: |
+          n=$(grep -oE 'pub const VERSION: u32 = [0-9]+' crates/app/src/update.rs | grep -oE '[0-9]+$')
+          echo "n=$n" >> "$GITHUB_OUTPUT"
+          # Rien sans Release (le travail pour Windows n'a rien publié), ni si elle l'a déjà.
+          if ! names=$(gh release view "v$n" --repo "${{ github.repository }}" --json assets --jq '.assets[].name'); then
+            echo "todo=0" >> "$GITHUB_OUTPUT"
+          elif echo "$names" | grep -qx "minelib_v${n}_macos-aarch64"; then
+            echo "todo=0" >> "$GITHUB_OUTPUT"
+          else
+            echo "todo=1" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Rust
+        if: steps.v.outputs.todo == '1'
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Mémoire de compilation
+        if: steps.v.outputs.todo == '1'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: release-macos-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            release-macos-
+
+      # Symboles retirés à l'édition des liens (le jeu passe de ~100 à ~60 Mo) : c'est l'éditeur
+      # de liens qui signe ensuite l'exécutable (signature « ad hoc », exigée sur puce Apple).
+      # Un `strip` après coup casserait cette signature.
+      - name: Compilation
+        if: steps.v.outputs.todo == '1'
+        shell: bash
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          cargo build --release -p minelib -p minelib-launcher --target aarch64-apple-darwin
+          # Intel : si ça échoue, la Release part quand même avec la version pour puce Apple.
+          cargo build --release -p minelib -p minelib-launcher --target x86_64-apple-darwin \
+            || echo "::warning::jeu pour Mac Intel pas compilé"
+
+      - name: Publication
+        if: steps.v.outputs.todo == '1'
+        shell: bash
+        run: |
+          n=${{ steps.v.outputs.n }}
+          files=()
+          for arch in aarch64 x86_64; do
+            exe="target/$arch-apple-darwin/release/minelib"
+            [ -f "$exe" ] || continue
+            f="minelib_v${n}_macos-$arch"
+            cp "$exe" "$f"
+            # Puce Apple : un exécutable sans signature valide est refusé. Celle posée par
+            # l'éditeur de liens est vérifiée, et refaite (ad hoc) si elle ne l'est pas.
+            if [ "$arch" = aarch64 ] && ! codesign --verify "$f" 2>/dev/null; then
+              codesign --force --sign - "$f"
+              codesign --verify "$f"
+            fi
+            shasum -a 256 "$f" | cut -d' ' -f1 > "$f.sha256"
+            files+=("$f" "$f.sha256")
+            # Comme pour Windows : le lanceur prend la version compressée si elle est là.
+            if command -v zstd >/dev/null 2>&1 && zstd -q -19 --long=27 -T0 "$f" -o "$f.zst"; then
+              files+=("$f.zst")
+            else
+              rm -f "$f.zst"
+            fi
+          done
+          intel="target/x86_64-apple-darwin/release/minelib-launcher"
+          [ -f "$intel" ] || intel=""
+          sh crates/launcher/macos/faire-appli.sh "$n" . \
+            target/aarch64-apple-darwin/release/minelib-launcher $intel
+          files+=("Minelib-Launcher-macOS.zip")
+          gh release upload "v$n" "${files[@]}" --repo "${{ github.repository }}" --clobber
         env:
           GH_TOKEN: ${{ github.token }}
