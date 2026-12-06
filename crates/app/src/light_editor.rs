@@ -17,7 +17,7 @@ use glam::{Mat4, Vec3, Vec4};
 use minelib_platform::{Input, KeyCode, Mouse};
 use minelib_render::{tr, DynState, DynStats, Ui};
 
-use crate::keys::{Action, Bind, Bindings};
+use crate::keys::{letter_pressed, Action, Bind, Bindings};
 use crate::lights::{self, Kind, Lights, PlacedLight};
 use crate::menu::{fit, GOLD, GREY, RED, WHITE};
 
@@ -298,26 +298,6 @@ impl Step {
             scene.insert(i, l);
         }
     }
-}
-
-/// (v363) La touche de la lettre `letter` (majuscule) qui vient d'être appuyée, d'après la
-/// disposition du clavier (le Z de l'AZERTY est à la place du W du QWERTY) ; tant que la
-/// touche de cette lettre n'a pas encore été vue, celle du QWERTY, si elle ne porte pas une
-/// autre lettre.
-fn letter_pressed(input: &Input, letter: &str, qwerty: KeyCode) -> Option<KeyCode> {
-    let mut known = false;
-    for (k, l) in &input.key_labels {
-        if l == letter {
-            known = true;
-            if input.pressed(*k) {
-                return Some(*k);
-            }
-        }
-    }
-    (!known
-        && input.pressed(qwerty)
-        && input.key_labels.get(&qwerty).is_none_or(|l| l == letter))
-    .then_some(qwerty)
 }
 
 /// (v363) Actions qui déplacent la caméra libre de l'éditeur (Ctrl la fait courir).

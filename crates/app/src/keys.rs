@@ -811,6 +811,27 @@ pub fn key_name(k: KeyCode, input: &Input) -> String {
     short.replace("Numpad", "Pavé ")
 }
 
+/// (v363) La touche de la lettre `letter` (majuscule) qui vient d'être appuyée, d'après la
+/// disposition du clavier (le Z de l'AZERTY est à la place du W du QWERTY) ; tant que la
+/// touche de cette lettre n'a pas encore été vue, celle du QWERTY, si elle ne porte pas une
+/// autre lettre. (v456) Venue de l'éditeur de lumières (Ctrl+Z, Ctrl+Y) : le tchat s'en sert
+/// aussi (Ctrl+A, Ctrl+C, Ctrl+X, Ctrl+V).
+pub fn letter_pressed(input: &Input, letter: &str, qwerty: KeyCode) -> Option<KeyCode> {
+    let mut known = false;
+    for (k, l) in &input.key_labels {
+        if l == letter {
+            known = true;
+            if input.pressed(*k) {
+                return Some(*k);
+            }
+        }
+    }
+    (!known
+        && input.pressed(qwerty)
+        && input.key_labels.get(&qwerty).is_none_or(|l| l == letter))
+    .then_some(qwerty)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

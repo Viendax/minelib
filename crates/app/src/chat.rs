@@ -7,6 +7,13 @@
 //! sélectionne du texte à la souris (glisser), Ctrl+C le copie ; un clic dans la saisie y
 //! place le curseur, glisser y sélectionne (aussi Maj + flèches, Ctrl+A), Ctrl+C / Ctrl+X /
 //! Ctrl+V copient, coupent et collent.
+//!
+//! (v456) « Dans le tchat du jeu, mêmes raccourcis de sélection de texte : Ctrl+A, et ceux qui
+//! utilisent Ctrl et/ou Maj plus les flèches, comme un input HTML » (Viendax, 6 décembre,
+//! 4 h 12) : Ctrl + ← / → vont d'un mot à l'autre (avec Maj, la sélection aussi), une flèche
+//! ramène le curseur au bout de la sélection, Ctrl + ↑ / ↓ vont au début / à la fin (Maj + ↑ /
+//! ↓ y sélectionnent), Ctrl + Retour arrière / Suppr effacent un mot ; Ctrl+A, Ctrl+C, Ctrl+X,
+//! Ctrl+V suivent la lettre de la touche (en AZERTY, Ctrl+A ne sélectionnait rien).
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -308,6 +315,26 @@ impl Chat {
         true
     }
 
+    /// (v456) Le curseur va en `to` ; `extend` (Maj tenue) : la sélection s'étend jusque-là
+    /// (son autre bout reste où il était), et c'est elle que Ctrl+C copie ; sinon, elle s'en
+    /// va.
+    fn move_cursor(&mut self, to: usize, extend: bool) {
+        if extend {
+            self.anchor.get_or_insert(self.cursor);
+            self.sel = None;
+        } else {
+            self.anchor = None;
+        }
+        self.cursor = to;
+    }
+
+    /// (v456) Retire les caractères `from..to` de la saisie.
+    fn remove_chars(&mut self, from: usize, to: usize) {
+        let byte = |s: &str, i: usize| s.char_indices().nth(i).map_or(s.len(), |(b, _)| b);
+        let (a, b) = (byte(&self.input, from), byte(&self.input, to.max(from)));
+        self.input.replace_range(a..b, "");
+    }
+
     /// (v236) Texte sélectionné dans les messages : les lignes d'un même message jointes par
     /// une espace, deux messages par un saut de ligne.
     fn selected_text(&self) -> Option<String> {
@@ -580,7 +607,10 @@ impl Chat {
         if !self.open {
             return None;
         }
-        let ctrl = input.held(KeyCode::ControlLeft) || input.held(KeyCode::ControlRight);
+        // (v456) Ctrl sans Alt : un raccourci. Alt Gr (Ctrl + Alt droit pour Windows) tape du
+        // texte (« € », le « ą » d'un clavier polonais) : il ne sélectionne ni ne copie rien.
+        let alt = input.held(KeyCode::AltLeft) || input.held(KeyCode::AltRight);
+        let ctrl = (input.held(KeyCode::ControlLeft) || input.held(KeyCode::ControlRight)) && !alt;
         let shift = input.held(KeyCode::ShiftLeft) || input.held(KeyCode::ShiftRight);
         // (v236) Molette : remonter dans les messages (et redescendre). (v262) Sur l'aide des
         // commandes, ou hors de la colonne des messages quand l'aide ne tient pas : l'aide.
@@ -651,8 +681,11 @@ impl Chat {
         } else {
             self.drag = Drag::None;
         }
-        // (v236) Copier, couper, coller, tout sélectionner.
-        if ctrl && input.pressed(KeyCode::KeyC) {
+        // (v236) Copier, couper, coller, tout sélectionner. (v456) D'après la lettre de la
+        // touche, pas sa place : en AZERTY, le A est à la place du Q du QWERTY.
+        let letter =
+            |l: &str, qwerty: KeyCode| ctrl && crate::keys::letter_pressed(input, l, qwerty).is_some();
+        if letter("C", KeyCode::KeyC) {
             let text = self.selected_text().or_else(|| {
                 let (lo, hi) = self.input_selection()?;
                 Some(self.input.chars().skip(lo).take(hi - lo).collect())
@@ -662,7 +695,7 @@ impl Chat {
                 self.copied_at = Some(self.time);
             }
         }
-        if ctrl && input.pressed(KeyCode::KeyX) {
+        if letter("X", KeyCode::KeyX) {
             if let Some((lo, hi)) = self.input_selection() {
                 let t: String = self.input.chars().skip(lo).take(hi - lo).collect();
                 copy_text(&t);
@@ -670,11 +703,13 @@ impl Chat {
                 self.delete_input_selection();
             }
         }
-        if ctrl && input.pressed(KeyCode::KeyA) {
+        if letter("A", KeyCode::KeyA) {
             self.anchor = Some(0);
             self.cursor = self.input.chars().count();
+            // (v456) La sélection est dans la saisie (Ctrl+C copie celle-là, pas des messages).
+            self.sel = None;
         }
-        let pasted = if ctrl && input.pressed(KeyCode::KeyV) {
+        let pasted = if letter("V", KeyCode::KeyV) {
             paste_text()
         } else {
             String::new()
@@ -714,44 +749,56 @@ impl Chat {
         let (left, right) = (act(KeyCode::ArrowLeft), act(KeyCode::ArrowRight));
         let (back, del) = (act(KeyCode::Backspace), act(KeyCode::Delete));
         let (home, end) = (input.pressed(KeyCode::Home), input.pressed(KeyCode::End));
+        // (v456) Ctrl ou Maj + ↑ / ↓ : au début / à la fin (avec Maj, la sélection s'étend
+        // jusque-là), comme dans un champ HTML ; seuls, ils restent à l'historique.
+        let up = (ctrl || shift) && input.pressed(KeyCode::ArrowUp);
+        let down = (ctrl || shift) && input.pressed(KeyCode::ArrowDown);
         let len = self.input.chars().count();
         self.cursor = self.cursor.min(len);
+        let chars: Vec<char> = self.input.chars().collect();
         // (v236) Maj + flèches, Début, Fin : la sélection s'étend ; sans Maj, elle s'en va.
-        if left || right || home || end {
-            if shift {
-                self.anchor.get_or_insert(self.cursor);
-            } else {
-                self.anchor = None;
-            }
-        }
+        // (v456) Comme dans un champ HTML : Ctrl + flèche va d'un mot à l'autre (avec Maj, la
+        // sélection aussi) ; sans Maj ni Ctrl, une flèche ramène le curseur au bout de la
+        // sélection, de son côté, sans aller plus loin.
         if left {
-            self.cursor = self.cursor.saturating_sub(1);
+            let to = match (ctrl, shift, self.input_selection()) {
+                (true, ..) => word_left(&chars, self.cursor),
+                (false, false, Some((lo, _))) => lo,
+                _ => self.cursor.saturating_sub(1),
+            };
+            self.move_cursor(to, shift);
         }
         if right {
-            self.cursor = (self.cursor + 1).min(len);
+            let to = match (ctrl, shift, self.input_selection()) {
+                (true, ..) => word_right(&chars, self.cursor),
+                (false, false, Some((_, hi))) => hi,
+                _ => (self.cursor + 1).min(len),
+            };
+            self.move_cursor(to, shift);
         }
-        if home {
-            self.cursor = 0;
+        if home || up {
+            self.move_cursor(0, shift);
         }
-        if end {
-            self.cursor = len;
+        if end || down {
+            self.move_cursor(len, shift);
         }
+        // (v456) Ctrl + Retour arrière, Ctrl + Suppr : un mot (jusqu'où irait Ctrl + flèche).
         let cut = (back || del) && self.delete_input_selection();
         if back && !cut && self.cursor > 0 {
-            let at = byte(&self.input, self.cursor - 1);
-            self.input.remove(at);
-            self.cursor -= 1;
+            let from = if ctrl { word_left(&chars, self.cursor) } else { self.cursor - 1 };
+            self.remove_chars(from, self.cursor);
+            self.cursor = from;
         }
-        if del && !cut && self.cursor < self.input.chars().count() {
-            let at = byte(&self.input, self.cursor);
-            self.input.remove(at);
+        if del && !cut && self.cursor < len {
+            let to = if ctrl { word_right(&chars, self.cursor) } else { self.cursor + 1 };
+            self.remove_chars(self.cursor, to);
         }
         if input.pressed(KeyCode::Tab) {
             self.complete(shift);
         } else if !input.text.is_empty() || back || del {
             self.completing = None;
         }
-        if input.pressed(KeyCode::ArrowUp) && !self.history.is_empty() {
+        if !up && input.pressed(KeyCode::ArrowUp) && !self.history.is_empty() {
             let i = self
                 .history_pos
                 .map_or(self.history.len() - 1, |i| i.saturating_sub(1));
@@ -760,7 +807,7 @@ impl Chat {
             self.cursor = self.input.chars().count();
             self.anchor = None;
         }
-        if input.pressed(KeyCode::ArrowDown) {
+        if !down && input.pressed(KeyCode::ArrowDown) {
             if let Some(i) = self.history_pos {
                 if i + 1 < self.history.len() {
                     self.history_pos = Some(i + 1);
@@ -1080,6 +1127,50 @@ impl Chat {
             row += n;
         }
     }
+}
+
+/// (v456) Genre d'un caractère pour aller de mot en mot : espace, lettre ou chiffre (et `_`),
+/// autre signe (une suite de signes compte pour un mot, comme sous Windows).
+fn word_kind(c: char) -> u8 {
+    if c.is_whitespace() {
+        0
+    } else if c.is_alphanumeric() || c == '_' {
+        1
+    } else {
+        2
+    }
+}
+
+/// (v456) Ctrl + ← : le début du mot avant `at` (les espaces d'abord, puis le mot).
+fn word_left(chars: &[char], at: usize) -> usize {
+    let mut i = at.min(chars.len());
+    while i > 0 && word_kind(chars[i - 1]) == 0 {
+        i -= 1;
+    }
+    if i > 0 {
+        let kind = word_kind(chars[i - 1]);
+        while i > 0 && word_kind(chars[i - 1]) == kind {
+            i -= 1;
+        }
+    }
+    i
+}
+
+/// (v456) Ctrl + → (comme sous Windows) : le début du mot suivant (la fin du mot où est `at`,
+/// puis les espaces).
+fn word_right(chars: &[char], at: usize) -> usize {
+    let n = chars.len();
+    let mut i = at.min(n);
+    if i < n && word_kind(chars[i]) != 0 {
+        let kind = word_kind(chars[i]);
+        while i < n && word_kind(chars[i]) == kind {
+            i += 1;
+        }
+    }
+    while i < n && word_kind(chars[i]) == 0 {
+        i += 1;
+    }
+    i
 }
 
 /// (v236) Caractère de `text` (à l'échelle `s`) le plus proche de l'abscisse `dx` comptée
@@ -1517,5 +1608,176 @@ mod mouse_tests {
         i.text = "z".into();
         c.update(&i, 0.016);
         assert_eq!(c.input, "z");
+    }
+}
+
+/// (v456) Les raccourcis de sélection de la saisie, comme dans un champ HTML.
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    fn typed(text: &str) -> Chat {
+        Chat {
+            open: true,
+            input: text.into(),
+            cursor: text.chars().count(),
+            ..Default::default()
+        }
+    }
+
+    /// Une image où `mods` sont tenues et `k` vient d'être appuyée (`labels` : la lettre de
+    /// certaines touches, d'après la disposition du clavier).
+    fn hit_with(c: &mut Chat, mods: &[KeyCode], k: KeyCode, labels: &[(KeyCode, &str)]) {
+        let mut i = Input::default();
+        for (key, l) in labels {
+            i.key_labels.insert(*key, (*l).to_string());
+        }
+        for m in mods {
+            i.press(*m);
+        }
+        i.press(k);
+        c.update(&i, 0.016);
+    }
+
+    fn hit(c: &mut Chat, mods: &[KeyCode], k: KeyCode) {
+        hit_with(c, mods, k, &[]);
+    }
+
+    const CTRL: KeyCode = KeyCode::ControlLeft;
+    const SHIFT: KeyCode = KeyCode::ShiftLeft;
+
+    /// Ctrl + ← / → vont de mot en mot (au début du mot suivant, comme sous Windows) ; avec
+    /// Maj, la sélection les suit ; un signe compte pour un mot.
+    #[test]
+    fn ctrl_arrows_go_from_word_to_word() {
+        let mut c = typed("salut les amis");
+        for want in [10, 6, 0, 0] {
+            hit(&mut c, &[CTRL], KeyCode::ArrowLeft);
+            assert_eq!(c.cursor, want);
+            assert_eq!(c.input_selection(), None);
+        }
+        for want in [6, 10, 14, 14] {
+            hit(&mut c, &[CTRL], KeyCode::ArrowRight);
+            assert_eq!(c.cursor, want);
+        }
+        // Ctrl + Maj : la sélection s'étend d'un mot à chaque fois, puis revient.
+        hit(&mut c, &[CTRL, SHIFT], KeyCode::ArrowLeft);
+        assert_eq!(c.input_selection(), Some((10, 14)));
+        hit(&mut c, &[CTRL, SHIFT], KeyCode::ArrowLeft);
+        assert_eq!(c.input_selection(), Some((6, 14)));
+        hit(&mut c, &[CTRL, SHIFT], KeyCode::ArrowRight);
+        assert_eq!(c.input_selection(), Some((10, 14)));
+        // Des signes et des espaces en trop.
+        let chars: Vec<char> = "/fps set  spawn, ct".chars().collect();
+        assert_eq!(word_right(&chars, 0), 1, "« / » est un mot");
+        assert_eq!(word_right(&chars, 1), 5);
+        assert_eq!(word_right(&chars, 5), 10, "les deux espaces sautés");
+        assert_eq!(word_right(&chars, 10), 15, "« spawn » s'arrête à la virgule");
+        assert_eq!(word_right(&chars, 15), 17);
+        assert_eq!(word_left(&chars, 17), 15);
+        assert_eq!(word_left(&chars, 15), 10);
+        assert_eq!(word_left(&chars, 10), 5);
+        assert_eq!(word_left(&chars, 1), 0);
+        let accents: Vec<char> = "été à Noël".chars().collect();
+        assert_eq!(word_right(&accents, 0), 4);
+        assert_eq!(word_left(&accents, 10), 6);
+    }
+
+    /// Sans Maj, une flèche ramène le curseur au bout de la sélection, de son côté, et la
+    /// sélection s'en va ; avec Maj, elle s'étend.
+    #[test]
+    fn an_arrow_goes_to_the_end_of_the_selection() {
+        let mut c = typed("bonjour");
+        hit(&mut c, &[SHIFT], KeyCode::ArrowLeft);
+        hit(&mut c, &[SHIFT], KeyCode::ArrowLeft);
+        hit(&mut c, &[SHIFT], KeyCode::ArrowLeft);
+        assert_eq!(c.input_selection(), Some((4, 7)));
+        hit(&mut c, &[], KeyCode::ArrowLeft);
+        assert_eq!((c.cursor, c.input_selection()), (4, None), "au début de la sélection");
+        hit(&mut c, &[], KeyCode::ArrowLeft);
+        assert_eq!(c.cursor, 3);
+        hit(&mut c, &[CTRL], KeyCode::KeyA);
+        hit(&mut c, &[], KeyCode::ArrowRight);
+        assert_eq!((c.cursor, c.input_selection()), (7, None), "à la fin de la sélection");
+        hit(&mut c, &[CTRL], KeyCode::KeyA);
+        hit(&mut c, &[], KeyCode::ArrowLeft);
+        assert_eq!(c.cursor, 0);
+        // Début et Fin (et Ctrl + Début, Ctrl + Fin), avec Maj : jusqu'au bout.
+        hit(&mut c, &[SHIFT, CTRL], KeyCode::End);
+        assert_eq!(c.input_selection(), Some((0, 7)));
+    }
+
+    /// Maj + ↑ / ↓ sélectionnent jusqu'au début / à la fin, Ctrl + ↑ / ↓ y vont ; seuls, ↑
+    /// et ↓ restent à l'historique.
+    #[test]
+    fn shift_up_and_down_select_to_the_ends() {
+        let mut c = typed("salut les amis");
+        c.history = vec!["/aide".into()];
+        hit(&mut c, &[], KeyCode::ArrowLeft);
+        hit(&mut c, &[SHIFT], KeyCode::ArrowUp);
+        assert_eq!((c.input.as_str(), c.input_selection()), ("salut les amis", Some((0, 13))));
+        // L'autre bout reste à 13 : de là jusqu'à la fin.
+        hit(&mut c, &[SHIFT], KeyCode::ArrowDown);
+        assert_eq!((c.cursor, c.input_selection()), (14, Some((13, 14))));
+        hit(&mut c, &[CTRL], KeyCode::ArrowUp);
+        assert_eq!((c.input.as_str(), c.cursor, c.input_selection()), ("salut les amis", 0, None));
+        hit(&mut c, &[CTRL], KeyCode::ArrowDown);
+        assert_eq!((c.input.as_str(), c.cursor), ("salut les amis", 14));
+        hit(&mut c, &[], KeyCode::ArrowUp);
+        assert_eq!(c.input, "/aide", "l'historique");
+        hit(&mut c, &[], KeyCode::ArrowDown);
+        assert_eq!(c.input, "");
+    }
+
+    /// Ctrl + Retour arrière efface le mot d'avant (et ses espaces), Ctrl + Suppr jusqu'au
+    /// mot suivant ; une sélection, elle seule.
+    #[test]
+    fn ctrl_backspace_and_delete_take_a_word() {
+        let mut c = typed("salut les amis ");
+        hit(&mut c, &[CTRL], KeyCode::Backspace);
+        assert_eq!(c.input, "salut les ");
+        hit(&mut c, &[CTRL], KeyCode::Backspace);
+        assert_eq!(c.input, "salut ");
+        hit(&mut c, &[CTRL], KeyCode::Home);
+        hit(&mut c, &[CTRL], KeyCode::Delete);
+        assert_eq!((c.input.as_str(), c.cursor), ("", 0));
+        let mut c = typed("salut les amis");
+        hit(&mut c, &[], KeyCode::Home);
+        hit(&mut c, &[CTRL], KeyCode::Delete);
+        assert_eq!((c.input.as_str(), c.cursor), ("les amis", 0));
+        hit(&mut c, &[SHIFT], KeyCode::ArrowRight);
+        hit(&mut c, &[CTRL], KeyCode::Backspace);
+        assert_eq!(c.input, "es amis", "la sélection seule");
+        hit(&mut c, &[CTRL], KeyCode::Backspace);
+        assert_eq!(c.input, "es amis", "rien avant le curseur");
+    }
+
+    /// Ctrl+A suit la lettre de la touche : en AZERTY, la touche A est à la place du Q du
+    /// QWERTY. Ctrl + la touche Q de l'AZERTY ne sélectionne rien. Sans disposition connue,
+    /// la place du QWERTY. Alt Gr (Ctrl + Alt) n'est pas un raccourci.
+    #[test]
+    fn ctrl_a_follows_the_keyboard_layout() {
+        let azerty = [(KeyCode::KeyQ, "A"), (KeyCode::KeyA, "Q"), (KeyCode::KeyW, "Z"), (KeyCode::KeyZ, "W")];
+        let mut c = typed("bonjour");
+        hit_with(&mut c, &[CTRL], KeyCode::KeyA, &azerty);
+        assert_eq!(c.input_selection(), None, "la touche Q de l'AZERTY");
+        hit_with(&mut c, &[CTRL], KeyCode::KeyQ, &azerty);
+        assert_eq!(c.input_selection(), Some((0, 7)), "la touche A de l'AZERTY");
+        let mut c = typed("bonjour");
+        hit(&mut c, &[CTRL], KeyCode::KeyA);
+        assert_eq!(c.input_selection(), Some((0, 7)), "disposition pas encore connue : le QWERTY");
+        let mut c = typed("bonjour");
+        hit_with(&mut c, &[CTRL, KeyCode::AltRight], KeyCode::KeyQ, &azerty);
+        assert_eq!(c.input_selection(), None, "Alt Gr tape du texte");
+        hit(&mut c, &[CTRL, KeyCode::AltRight], KeyCode::ArrowLeft);
+        assert_eq!(c.cursor, 6, "Alt Gr + ← : une lettre, pas un mot");
+        // Ctrl+A met la sélection dans la saisie : plus celle des messages.
+        c.sel = Some(((0, 0), (0, 3)));
+        hit(&mut c, &[CTRL], KeyCode::KeyA);
+        assert!(c.sel.is_none());
+        hit(&mut c, &[SHIFT], KeyCode::ArrowLeft);
+        c.sel = Some(((0, 0), (0, 3)));
+        hit(&mut c, &[SHIFT], KeyCode::ArrowLeft);
+        assert!(c.sel.is_none(), "Maj + flèche aussi");
     }
 }
