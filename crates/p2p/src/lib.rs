@@ -274,6 +274,39 @@ fn own_relays_up() -> Vec<iroh::RelayUrl> {
 /// tiers) plutôt que par ceux de l'équipe d'iroh ?
 static OWN_IN_USE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// (v465) « Moins d'accusés de réception dans les tunnels » (Viendax, 6 décembre : « ça oui
+/// fais-le »). Ils pesaient 13 % de ce que l'hôte d'une partie envoie à un invité par les
+/// serveurs relais d'iroh (2,4 Ko/s sur 18,7 à 128 mises à jour par seconde) : un paquet à
+/// part toutes les deux entrées de l'invité. QUIC (`noq`, sous iroh) n'accuse réception que
+/// quand il le doit (seuil de paquets reçus, délai écoulé, désordre), dans un paquet à lui le
+/// plus souvent. Chaque bout d'une connexion demande maintenant à l'autre (l'extension de QUIC
+/// sur la fréquence des accusés, que comprennent tous les jeux depuis iroh 1.4) de n'accuser
+/// réception qu'après `ACK_AFTER` paquets reçus de plus, ou au bout de `ACK_DELAY` (QUIC le
+/// ramène à l'aller-retour du chemin s'il est plus court, 25 ms au moins) : par les serveurs
+/// d'iroh (60 ms d'aller-retour), un accusé pour trois ou quatre entrées. Un paquet reçu dans le
+/// désordre (un autre est perdu) est accusé sans attendre, comme avant : une perte se voit
+/// aussi vite.
+const ACK_AFTER: u32 = 8;
+const ACK_DELAY: Duration = Duration::from_millis(50);
+
+/// (Essais) Les accusés de réception comme avant la v465 (la mesure « avant » :
+/// `MINELIB_ESSAI_ACCUSES=avant`), pour les nœuds lancés ensuite.
+#[doc(hidden)]
+pub static ACKS_AS_BEFORE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// (v465) Le réglage de QUIC des nœuds du jeu : celui d'iroh, avec moins d'accusés de
+/// réception (`ACK_AFTER`).
+fn transport() -> iroh::endpoint::QuicTransportConfig {
+    let b = iroh::endpoint::QuicTransportConfig::builder();
+    if ACKS_AS_BEFORE.load(std::sync::atomic::Ordering::Relaxed) {
+        return b.build();
+    }
+    let mut ack = iroh::endpoint::AckFrequencyConfig::default();
+    ack.ack_eliciting_threshold(iroh::endpoint::VarInt::from_u32(ACK_AFTER))
+        .max_ack_delay(Some(ACK_DELAY));
+    b.ack_frequency_config(Some(ack)).build()
+}
+
 pub fn own_relays_in_use() -> bool {
     OWN_IN_USE.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -993,6 +1026,7 @@ impl Node {
                     .relay_mode(iroh::RelayMode::Disabled)
                     .clear_address_lookup()
                     .address_lookup(lookup.clone())
+                    .transport_config(transport())
                     .alpns(vec![ALPN.to_vec(), cartes::ALPN.to_vec()])
                     .bind_addr("127.0.0.1:0")
                     .map_err(|e| anyhow!("{e}"))?
@@ -1060,6 +1094,7 @@ impl Node {
                         .relay_mode(iroh::RelayMode::Custom(ours.iter().cloned().collect()))
                 };
                 let mut b = b
+                    .transport_config(transport())
                     .alpns(vec![ALPN.to_vec(), cartes::ALPN.to_vec()])
                     .add_custom_transport(std::sync::Arc::new(passeurs.clone()));
                 if let Some(s) = secret {
@@ -1649,6 +1684,114 @@ mod tests {
     fn serial() -> std::sync::MutexGuard<'static, ()> {
         static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
         SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// (v465) Moins d'accusés de réception : un hôte pousse 128 mises à jour par seconde à un
+    /// invité qui lui envoie 64 entrées par seconde (comme une partie). Avant, l'hôte accusait
+    /// réception d'une entrée sur deux ; maintenant, bien moins. Toutes les mises à jour
+    /// arrivent. (Compté en accusés, pas en paquets : sur une machine chargée, les mises à
+    /// jour se regroupent dans moins de paquets.)
+    #[test]
+    fn fewer_acks_go_out_on_their_own() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::Ordering::Relaxed;
+        let _serial = serial();
+        struct Back;
+        impl Drop for Back {
+            fn drop(&mut self) {
+                ACKS_AS_BEFORE.store(false, Relaxed);
+            }
+        }
+        let _back = Back;
+        let net = LocalNet::new();
+        // Ce que l'hôte a envoyé jusqu'ici : paquets, et accusés de réception.
+        let sent = |host: [u8; 32]| -> (u64, u64) {
+            let (mut packets, mut acks) = (0, 0);
+            for (node, weak) in SENT.lock().unwrap().conns() {
+                let Some(conn) = weak.upgrade() else { continue };
+                if node != host {
+                    continue;
+                }
+                for p in conn.paths().iter() {
+                    let st = p.stats();
+                    packets += st.udp_tx.datagrams;
+                    acks += st.frame_tx.acks + st.frame_tx.path_acks;
+                }
+            }
+            (packets, acks)
+        };
+        // Pendant les 1,5 dernières secondes (la connexion ouverte et lancée) : paquets et
+        // accusés envoyés par l'hôte ; et toutes les mises à jour reçues.
+        let run = |avant: bool| -> (u64, u64, usize) {
+            ACKS_AS_BEFORE.store(avant, Relaxed);
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let at = server.local_addr().unwrap();
+            std::thread::spawn(move || {
+                let Ok((mut s, _)) = server.accept() else { return };
+                let mut head = [0u8; 5];
+                if s.read_exact(&mut head).is_err() {
+                    return;
+                }
+                let mut who = vec![0u8; head[4] as usize];
+                let _ = s.read_exact(&mut who);
+                let _ = s.set_nodelay(true);
+                let mut inputs = s.try_clone().unwrap();
+                std::thread::spawn(move || {
+                    let mut b = [0u8; 4096];
+                    while inputs.read(&mut b).is_ok_and(|n| n > 0) {}
+                });
+                let t = std::time::Instant::now();
+                for n in 0..256u32 {
+                    let due = Duration::from_secs_f64(f64::from(n) / 128.0);
+                    if let Some(w) = due.checked_sub(t.elapsed()) {
+                        std::thread::sleep(w);
+                    }
+                    if s.write_all(&[n as u8; 62]).is_err() {
+                        return;
+                    }
+                }
+            });
+            let host = Node::start_local(&net).unwrap();
+            host.serve(at);
+            let guest = Node::start_local(&net).unwrap();
+            let t = guest.tunnel(host.id()).unwrap();
+            let mut c = std::net::TcpStream::connect(t).unwrap();
+            c.set_nodelay(true).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            let mut back = c.try_clone().unwrap();
+            let reader = std::thread::spawn(move || {
+                let mut b = [0u8; 62];
+                let mut n = 0;
+                while n < 256 && back.read_exact(&mut b).is_ok() {
+                    n += 1;
+                }
+                n
+            });
+            let t0 = std::time::Instant::now();
+            let mut from = (0, 0);
+            for n in 0..128u32 {
+                let due = Duration::from_secs_f64(f64::from(n) / 64.0);
+                if let Some(w) = due.checked_sub(t0.elapsed()) {
+                    std::thread::sleep(w);
+                }
+                if n == 32 {
+                    from = sent(host.id());
+                }
+                c.write_all(&[7u8; 40]).unwrap();
+            }
+            let got = reader.join().unwrap();
+            let to = sent(host.id());
+            drop(c);
+            (to.0 - from.0, to.1 - from.1, got)
+        };
+        let (p0, a0, got0) = run(true);
+        let (p1, a1, got1) = run(false);
+        assert_eq!((got0, got1), (256, 256), "toutes les mises à jour arrivent");
+        eprintln!("accusés : avant {p0} paquets dont {a0} accusés ; maintenant {p1} dont {a1}");
+        assert!(a0 >= 30, "avant, un accusé pour une ou deux entrées : {a0}");
+        // (Ici, l'aller-retour est nul : le délai est ramené à 25 ms. Par les serveurs d'iroh,
+        // moins encore.)
+        assert!(a1 * 3 < a0 * 2, "avant {a0} accusés, maintenant {a1}");
     }
 
     /// (v317) Un jeu en veille au fond d'un pays n'a plus de lien avec le relais du monde.
@@ -2420,6 +2563,11 @@ mod tests {
             .collect();
         let size: usize = var("MINELIB_ESSAI_OCTETS", "62").parse().unwrap_or(62).clamp(12, 1200);
         let secs: u32 = var("MINELIB_ESSAI_SECONDES", "12").parse().unwrap_or(12).clamp(4, 20);
+        // (v465) `MINELIB_ESSAI_ACCUSES=avant` : les accusés de réception d'avant (la mesure
+        // « avant »).
+        let avant = var("MINELIB_ESSAI_ACCUSES", "") == "avant";
+        ACKS_AS_BEFORE.store(avant, std::sync::atomic::Ordering::Relaxed);
+        eprintln!("RESEAU accusés de réception : {}", if avant { "comme avant" } else { "moins (v465)" });
         let (up_rate, up_size) = {
             let v = var("MINELIB_ESSAI_ENTREES", "64x40");
             let (r, s) = v.split_once('x').unwrap_or(("64", "40"));
@@ -2658,6 +2806,10 @@ mod tests {
         let size = var("MINELIB_ESSAI_OCTETS", 62, 12, 1200);
         let secs = var("MINELIB_ESSAI_SECONDES", 20, 6, 30) as u32;
         let extra = var("MINELIB_ESSAI_AUTRE", 0, 0, 60_000) as u32;
+        // (v465) `MINELIB_ESSAI_ACCUSES=avant` : les accusés de réception d'avant.
+        let avant = std::env::var("MINELIB_ESSAI_ACCUSES").is_ok_and(|v| v == "avant");
+        ACKS_AS_BEFORE.store(avant, Ordering::Relaxed);
+        eprintln!("RESEAU accusés de réception : {}", if avant { "comme avant" } else { "moins (v465)" });
         // La cadence de chaque invité (une mise à jour tous les tant de pas), et ce que
         // l'hôte envoie d'autre à chacun (octets par seconde).
         let every: Arc<Vec<AtomicU8>> = Arc::new((0..n).map(|_| AtomicU8::new(1)).collect());
