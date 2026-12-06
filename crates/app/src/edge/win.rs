@@ -757,6 +757,8 @@ impl Navigateur {
             js.push(scripts::SCROLL_JS.into());
         }
         js.push(scripts::PUB_JS.into());
+        // (v457) Le son d'une vidéo dans le cadre du lecteur de Vimeo ou de Dailymotion.
+        js.push(scripts::SON_CADRE_JS.into());
         let reste = Rc::new(Cell::new(js.len()));
         for s in &js {
             let etat = self.etat.clone();

@@ -42,8 +42,30 @@
 /// (v398) L'état dit aussi où est la vidéo dans la page (`vr` : gauche, haut, droite, bas, de 0
 /// à 1, sa part visible ; `null` sans vidéo) : les machines de soirée ne prennent leurs couleurs
 /// que dans son image, pas dans les miniatures ni le bandeau autour.
+/// (v457) « Tout le travail fait à partir du son et de la vidéo fonctionne sur YouTube mais pas
+/// sur Vimeo, Dailymotion : ça devrait » (Viendax, 6 décembre, 4 h 57). Leur vidéo est dans le
+/// cadre de leur lecteur (`player.vimeo.com` dans la page du lecteur du jeu, un cadre de
+/// `dailymotion.com` sur son site), où cette page ne va pas : elle n'entendait rien, et sans
+/// `vr` les couleurs se prenaient dans toute la page (sur le site de Dailymotion, les
+/// miniatures). Maintenant, sans vidéo à elle, `vr` est le cadre du lecteur (`cadre` : le plus
+/// grand) ; et tant que le jeu demande le son, la page le demande chaque demi-seconde aux cadres
+/// de ces lecteurs (`{__mlb_son:1}`, chacun à son origine), qui écoutent leur vidéo
+/// (`SON_CADRE_JS`) et lui renvoient ses niveaux : elle les relaie au jeu tels quels, s'ils
+/// viennent d'un de ces cadres et ont la forme `__minelib_son__g,m,a` ; de même les lignes de ce
+/// script pour le journal du navigateur, de leur forme seulement (« son du cadre (hôte) : … »,
+/// courtes, sur une ligne).
 pub const PAGE_JS: &str = r#"(()=>{if(window.top!==window||window.__minelib)return;window.__minelib=1;
 const dit=s=>{try{window.chrome.webview.postMessage(s);}catch(e){}};
+const CS=/^https:\/\/(player\.vimeo\.com|([a-z0-9-]+\.)*dailymotion\.com)$/;
+const orig=f=>{try{return new URL(f.src,location.href).origin;}catch(e){return '';}};
+const cadre=()=>{let g=null,ga=0;for(const f of document.querySelectorAll('iframe')){if(!CS.test(orig(f)))continue;
+const b=f.getBoundingClientRect();if(b.width>=160&&b.height>=90&&b.width*b.height>ga){g=f;ga=b.width*b.height;}}return g;};
+const veut=()=>!!window.__mlb_son&&Date.now()-window.__mlb_son<=2500;
+window.addEventListener('message',e=>{const m=e.data&&e.data.__mlb;
+if(typeof m==='string'&&CS.test(e.origin)&&veut()&&(/^__minelib_son__\d{1,3},\d{1,3},\d{1,3}$/.test(m)
+||/^__minelib_diag__son du cadre \([a-z0-9.-]{1,60}\) : [^\x00-\x1f]{1,60}$/.test(m)))dit(m);});
+setInterval(()=>{if(!veut())return;for(const f of document.querySelectorAll('iframe')){const o=orig(f);
+if(CS.test(o)&&f.contentWindow)try{f.contentWindow.postMessage({__mlb_son:1},o);}catch(e){}}},500);
 
 const ed=e=>!!e&&(e.isContentEditable||e.tagName==='TEXTAREA'||(e.tagName==='INPUT'&&!/^(button|checkbox|color|file|hidden|image|radio|range|reset|submit)$/i.test(e.type||'')));
 const deep=()=>{let a=document.activeElement;while(a&&a.shadowRoot&&a.shadowRoot.activeElement)a=a.shadowRoot.activeElement;return a;};
@@ -117,7 +139,7 @@ return x.getState();}).then(st=>{dmS=st;dmQ=Date.now();}).catch(()=>{});}
 if(SH()&&v&&!v.paused&&v.duration>3){const c=v.currentTime;if(der>v.duration-1.5&&c<1.5)fin=Date.now();der=c;}
 let i='';try{if(mp&&mp.getVideoData)i=mp.getVideoData().video_id||'';}catch(e){}
 let du=-1;try{du=mp&&mp.getDuration?+mp.getDuration():(v?+v.duration:-1);}catch(e){}
-let vr=null;if(v&&innerWidth>0&&innerHeight>0){const b=v.getBoundingClientRect(),q=(x,n)=>Math.round(Math.min(1,Math.max(0,x/n))*1000)/1000;
+let vr=null;const vb=v||cadre();if(vb&&innerWidth>0&&innerHeight>0){const b=vb.getBoundingClientRect(),q=(x,n)=>Math.round(Math.min(1,Math.max(0,x/n))*1000)/1000;
 vr=[q(b.left,innerWidth),q(b.top,innerHeight),q(b.right,innerWidth),q(b.bottom,innerHeight)];}
 const FS=window.__mlb_fin_short;
 let o={u:location.href,t:v?Math.round(v.currentTime*1000)/1000:-1,p:v?v.paused:true,a:!!document.querySelector('.ad-showing')||pubShort(),w:attend(),i:i,e:!!(v&&v.ended)||Date.now()-fin<1600||!!(FS&&FS.u===location.href&&Date.now()-FS.t<1600),d:du>0&&isFinite(du)?Math.round(du*1000)/1000:-1,fs:!!document.fullscreenElement,fy:!!(mp&&mp.classList&&mp.classList.contains('ytp-fullscreen')),vr:vr};
@@ -140,6 +162,37 @@ if(AC.state==='suspended')AC.resume();
 AN.getByteFrequencyData(AB);const hz=AC.sampleRate/AN.fftSize;
 const moy=(a,b)=>{const i0=Math.max(1,Math.round(a/hz)),i1=Math.min(AB.length-1,Math.round(b/hz));let x=0;for(let i=i0;i<=i1;i++)x+=AB[i];return Math.round(x/Math.max(1,i1-i0+1));};
 AS=1;dit('__minelib_son__'+moy(40,150)+','+moy(300,2000)+','+moy(4000,12000));}catch(e){tait();}},40);})();"#;
+
+/// (v457) Dans le cadre du lecteur de Vimeo (`player.vimeo.com`) ou de Dailymotion (un hôte de
+/// `dailymotion.com`), et seulement là : tant que la page du dessus le demande (`{__mlb_son:1}`,
+/// de la page du lecteur du jeu, du site de Dailymotion ou de celui de Vimeo ; à redire : il
+/// s'arrête 2,5 s après la dernière demande), il écoute la vidéo qui joue dans le cadre, comme
+/// `PAGE_JS` sur YouTube (`captureStream`, le même analyseur, les mêmes trois bandes, 25 fois
+/// par seconde ; le son qu'on entend n'est pas touché ; s'il y a plusieurs vidéos, comme une pub
+/// à côté, celle qui joue), et envoie les niveaux à la page du dessus, à ces trois origines
+/// seulement : elle les relaie au jeu (`PAGE_JS`). Un seul « 0,0,0 » quand la vidéo s'arrête ou
+/// que plus personne ne demande. Il lit, il ne touche à rien. Une ligne au journal du navigateur
+/// (`__minelib_diag__`, relayée aussi), une fois par chose : « écoute sa vidéo », « pas de piste
+/// de son », ou « écoute impossible » et pourquoi (rien n'a pu être essayé dans un vrai Edge).
+pub const SON_CADRE_JS: &str = r#"(()=>{if(window.top===window||window.__mlb_son_cadre)return;
+if(!/^(player\.vimeo\.com|([a-z0-9-]+\.)*dailymotion\.com)$/.test(location.hostname))return;window.__mlb_son_cadre=1;
+const HAUT=['https://viendax.github.io','https://www.dailymotion.com','https://vimeo.com'];
+const dit=s=>{for(const o of HAUT){try{window.top.postMessage({__mlb:s},o);}catch(e){}}};
+let veut=0;window.addEventListener('message',e=>{if(HAUT.includes(e.origin)&&e.data&&e.data.__mlb_son===1)veut=Date.now();});
+const dits=new Set();const note=m=>{if(dits.has(m))return;dits.add(m);dit('__minelib_diag__son du cadre ('+location.hostname+') : '+m);};
+let AC=null,AN=null,AV=null,AT=null,ST=null,AB=null,AS=0;const tait=()=>{if(AS){AS=0;dit('__minelib_son__0,0,0');}};
+setInterval(()=>{if(!veut||Date.now()-veut>2500){tait();return;}
+const v=[...document.querySelectorAll('video')].find(x=>!x.paused&&!x.ended&&x.readyState>=3);
+if(!v||!v.captureStream){tait();return;}
+try{if(v!==AV){ST=v.captureStream();AV=v;AT=null;}
+const tr=ST.getAudioTracks().find(t=>t.readyState==='live');if(!tr){note('pas de piste de son');tait();return;}
+if(tr!==AT){if(!AC)AC=new (window.AudioContext||window.webkitAudioContext)();
+AN=AC.createAnalyser();AN.fftSize=1024;AN.smoothingTimeConstant=0.35;AN.minDecibels=-80;AN.maxDecibels=-10;
+AC.createMediaStreamSource(new MediaStream([tr])).connect(AN);AB=new Uint8Array(AN.frequencyBinCount);AT=tr;note('écoute sa vidéo');}
+if(AC.state==='suspended')AC.resume();
+AN.getByteFrequencyData(AB);const hz=AC.sampleRate/AN.fftSize;
+const moy=(a,b)=>{const i0=Math.max(1,Math.round(a/hz)),i1=Math.min(AB.length-1,Math.round(b/hz));let x=0;for(let i=i0;i<=i1;i++)x+=AB[i];return Math.round(x/Math.max(1,i1-i0+1));};
+AS=1;dit('__minelib_son__'+moy(40,150)+','+moy(300,2000)+','+moy(4000,12000));}catch(e){note('écoute impossible : '+((e&&e.name)||'erreur'));tait();}},40);})();"#;
 
 /// (v444) « Sur la télé, un Short est censé se mettre en pause quand il est fini, même quand il
 /// n'y a plus de vidéo dans la playlist après » (Viendax, 5 décembre). YouTube fait tourner un
@@ -292,6 +345,219 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    /// (v457) « Tout le travail fait à partir du son et de la vidéo fonctionne sur YouTube mais
+    /// pas sur Vimeo, Dailymotion » : dans un faux cadre du lecteur de Vimeo (Node, s'il est là),
+    /// `SON_CADRE_JS` ne dit rien tant qu'on ne lui demande pas, ni quand c'est une autre page
+    /// qui demande ; demandé par la page du lecteur du jeu (ou le site de Vimeo), il écoute la
+    /// vidéo qui joue (pas celle d'à côté, arrêtée) et envoie ses trois bandes à la page du
+    /// dessus, à ses trois origines seulement ; en pause, puis quand plus personne ne demande,
+    /// un seul « 0,0,0 » ; pour le journal, une ligne par chose (il écoute ; une vidéo dont le
+    /// son ne se capture pas). Hors d'un cadre, ou dans le cadre d'un autre site, rien.
+    #[test]
+    fn le_cadre_d_un_lecteur_ecoute_sa_video_quand_on_le_lui_demande() {
+        let page = |hote: &str, cadre: bool| {
+            format!(
+                r#"
+const sent=[],diags=[];let now=1000;const intervals=[];const listeners={{}};
+global.window=global;window.top={top};
+global.location={{hostname:'{hote}'}};
+Date.now=()=>now;
+global.setInterval=f=>{{intervals.push(f);}};
+window.addEventListener=(k,f)=>{{(listeners[k]=listeners[k]||[]).push(f);}};
+const track={{readyState:'live'}};
+const video={{paused:false,ended:false,readyState:4,captureStream:()=>({{getAudioTracks:()=>[track]}})}};
+const arretee={{paused:true,ended:false,readyState:4,captureStream:()=>{{throw new Error('pas celle-là');}}}};
+let liste=[arretee,video];global.document={{querySelectorAll:s=>s==='video'?liste:[]}};
+global.MediaStream=function(t){{this.t=t;}};
+global.AudioContext=function(){{this.state='running';this.sampleRate=48000;
+this.createAnalyser=()=>({{frequencyBinCount:512,getByteFrequencyData:a=>{{for(let i=0;i<a.length;i++)a[i]=i<4?200:(i<43?100:50);}}}});
+this.createMediaStreamSource=()=>({{connect:()=>{{}}}});}};
+{script}
+const tick=()=>{{now+=40;intervals.forEach(f=>f());}};
+const ask=o=>(listeners.message||[]).forEach(f=>f({{origin:o,data:{{__mlb_son:1}}}}));
+tick();const avant=sent.length;
+ask('https://evil.example');tick();const autre=sent.length;
+ask('https://viendax.github.io');tick();const demande=sent.slice();
+video.paused=true;tick();tick();const pause=sent.slice(demande.length);
+video.paused=false;const p0=sent.length;ask('https://vimeo.com');tick();const relance=sent.slice(p0);const n=sent.length;
+now+=2600;tick();tick();const fin=sent.slice(n);
+ask('https://viendax.github.io');liste=[arretee,{{paused:false,ended:false,readyState:4,captureStream:()=>{{throw {{name:'SecurityError'}};}}}}];tick();tick();
+console.log(JSON.stringify({{avant,autre,demande,pause,relance,fin,diags,apres:sent.length-n-fin.length,timers:intervals.length}}));
+"#,
+                top = if cadre {
+                    "{postMessage:(m,o)=>(m.__mlb.startsWith('__minelib_son__')?sent:diags).push([m.__mlb,o])}"
+                } else {
+                    "window"
+                },
+                script = SON_CADRE_JS,
+            )
+        };
+        let Some(sortie) = node(&page("player.vimeo.com", true), "son_cadre") else {
+            eprintln!("Node absent : essai sauté");
+            return;
+        };
+        let v: serde_json::Value = serde_json::from_str(&sortie).unwrap();
+        assert_eq!(
+            (v["avant"].as_u64(), v["autre"].as_u64()),
+            (Some(0), Some(0)),
+            "rien sans demande : {v}"
+        );
+        // Graves (40 à 150 Hz) : 200 ; médiums (300 à 2 000 Hz) : 37 cases à 100 et une à 50 ;
+        // aigus : 50. À la page du lecteur du jeu et aux sites de Dailymotion et de Vimeo, rien
+        // d'autre.
+        let a_tous = |m: &str| {
+            let origines = [
+                "https://viendax.github.io",
+                "https://www.dailymotion.com",
+                "https://vimeo.com",
+            ];
+            serde_json::json!(origines.map(|o| serde_json::json!([m, o])))
+        };
+        let attendu = a_tous("__minelib_son__200,99,50");
+        assert_eq!(v["demande"], attendu, "{v}");
+        assert_eq!(
+            v["relance"], attendu,
+            "redemandé par le site de Vimeo : {v}"
+        );
+        let un_zero = a_tous("__minelib_son__0,0,0");
+        assert_eq!(v["pause"], un_zero, "en pause, un seul 0,0,0 : {v}");
+        assert_eq!(v["fin"], un_zero, "plus de demande, un seul 0,0,0 : {v}");
+        // Pour le journal du navigateur, une fois chaque chose : il écoute ; puis une vidéo dont
+        // le son ne se capture pas, et rien d'autre.
+        let journal = |m: &str| {
+            a_tous(&format!(
+                "__minelib_diag__son du cadre (player.vimeo.com) : {m}"
+            ))
+        };
+        let (a, b) = (
+            journal("écoute sa vidéo"),
+            journal("écoute impossible : SecurityError"),
+        );
+        let attendus: Vec<_> = a
+            .as_array()
+            .unwrap()
+            .iter()
+            .chain(b.as_array().unwrap())
+            .cloned()
+            .collect();
+        assert_eq!(v["diags"], serde_json::json!(attendus), "{v}");
+        assert_eq!(v["apres"].as_u64(), Some(0), "{v}");
+        assert_eq!(v["timers"].as_u64(), Some(1));
+        for (hote, cadre) in [
+            ("player.vimeo.com", false),
+            ("www.youtube-nocookie.com", true),
+            ("evil.example", true),
+        ] {
+            let v: serde_json::Value =
+                serde_json::from_str(&node(&page(hote, cadre), "son_cadre_non").unwrap()).unwrap();
+            assert_eq!(v["timers"].as_u64(), Some(0), "{hote}, cadre {cadre} : {v}");
+        }
+        // Un autre hôte de Dailymotion (le cadre de son lecteur) : il écoute.
+        let v: serde_json::Value = serde_json::from_str(
+            &node(&page("geo.dailymotion.com", true), "son_cadre_dm").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v["demande"], attendu, "{v}");
+    }
+
+    /// (v457) Le même, côté page : sur le site de Dailymotion (la vidéo dans le cadre de son
+    /// lecteur), `PAGE_JS` dit que la vidéo est dans ce cadre (`vr` : le plus grand des cadres de
+    /// lecteur, pas une publicité, ni le petit lecteur d'à côté, ni le cadre caché) ; tant que le
+    /// jeu demande le son, il le demande chaque demi-seconde aux cadres des lecteurs seulement,
+    /// chacun à son origine, et relaie leurs niveaux et leurs lignes pour le journal, seulement
+    /// d'un cadre de lecteur et de la bonne forme ; sans demande du jeu, ni l'un ni l'autre.
+    #[test]
+    fn la_page_relaie_le_son_du_cadre_de_son_lecteur() {
+        let page = format!(
+            r#"
+global.window=global;window.top=window;
+const posted=[];window.chrome={{webview:{{postMessage:s=>posted.push(s)}}}};
+global.location={{hostname:'www.dailymotion.com',pathname:'/video/xc1h8aq',href:'https://www.dailymotion.com/video/xc1h8aq?mlb=site',origin:'https://www.dailymotion.com',replace:()=>{{}}}};
+global.history={{length:1,back(){{}}}};
+global.sessionStorage={{getItem:()=>null,setItem:()=>{{}}}};
+global.innerWidth=1280;global.innerHeight=720;
+const listeners={{}};window.addEventListener=(k,f)=>{{(listeners[k]=listeners[k]||[]).push(f);}};
+const intervals=[];global.setInterval=(f,ms)=>{{intervals.push([f,ms]);}};global.setTimeout=()=>0;
+let now=5000;Date.now=()=>now;
+const pinged=[];
+const frame=(src,w,h)=>({{src,getBoundingClientRect:()=>({{left:100,top:72,right:100+w,bottom:72+h,width:w,height:h}}),contentWindow:{{postMessage:(m,o)=>pinged.push([src,o,m.__mlb_son])}}}});
+const frames=[frame('https://geo.dailymotion.com/player/cache.html',0,0),frame('https://www.dailymotion.com/embed/video/xpetit',320,180),frame('https://geo.dailymotion.com/player/xtv3w.html?video=xc1h8aq',960,540),frame('https://ads.example/x',1000,600)];
+global.document={{addEventListener(){{}},activeElement:null,querySelector:()=>null,querySelectorAll:s=>s==='iframe'?frames:[],getElementById:()=>null,fullscreenElement:null}};
+{script}
+const run=ms=>intervals.filter(x=>x[1]===ms).forEach(x=>x[0]());
+const msg=o=>(listeners.message||[]).forEach(f=>f(o));
+const sons=()=>posted.filter(s=>s.startsWith('__minelib_son__'));
+run(500);
+const etat=JSON.parse(posted.find(s=>s.startsWith('__minelib_state__')).slice(17));
+msg({{origin:'https://geo.dailymotion.com',data:{{__mlb:'__minelib_son__200,99,50'}}}});
+const avant=[sons().length,pinged.length];
+window.__mlb_son=now;run(500);const pings=pinged.slice();
+msg({{origin:'https://geo.dailymotion.com',data:{{__mlb:'__minelib_son__200,99,50'}}}});
+msg({{origin:'https://evil.example',data:{{__mlb:'__minelib_son__1,2,3'}}}});
+msg({{origin:'https://geo.dailymotion.com',data:{{__mlb:'__minelib_son__1,2,3;x'}}}});
+msg({{origin:'https://geo.dailymotion.com',data:'__minelib_son__1,2,3'}});
+msg({{origin:'https://player.vimeo.com',data:{{__mlb:'__minelib_son__0,0,0'}}}});
+msg({{origin:'https://geo.dailymotion.com',data:{{__mlb:'__minelib_diag__son du cadre (geo.dailymotion.com) : écoute sa vidéo'}}}});
+msg({{origin:'https://geo.dailymotion.com',data:{{__mlb:'__minelib_diag__son du cadre (geo.dailymotion.com) : a\nb'}}}});
+msg({{origin:'https://geo.dailymotion.com',data:{{__mlb:'__minelib_diag__plein écran : x'}}}});
+msg({{origin:'https://evil.example',data:{{__mlb:'__minelib_diag__son du cadre (evil.example) : x'}}}});
+const relaye=sons(),journal=posted.filter(s=>s.startsWith('__minelib_diag__'));
+now+=2600;msg({{origin:'https://geo.dailymotion.com',data:{{__mlb:'__minelib_son__9,9,9'}}}});run(500);
+console.log(JSON.stringify({{vr:etat.vr,avant,pings,relaye,journal,apres:[sons().length,pinged.length]}}));
+"#,
+            script = PAGE_JS,
+        );
+        let Some(sortie) = node(&page, "relais_son") else {
+            eprintln!("Node absent : essai sauté");
+            return;
+        };
+        let v: serde_json::Value = serde_json::from_str(&sortie).unwrap();
+        assert_eq!(
+            v["vr"],
+            serde_json::json!([0.078, 0.1, 0.828, 0.85]),
+            "le cadre du lecteur : {v}"
+        );
+        assert_eq!(
+            v["avant"],
+            serde_json::json!([0, 0]),
+            "sans demande du jeu, rien : {v}"
+        );
+        let geo = "https://geo.dailymotion.com/player/xtv3w.html?video=xc1h8aq";
+        assert_eq!(
+            v["pings"],
+            serde_json::json!([
+                [
+                    "https://geo.dailymotion.com/player/cache.html",
+                    "https://geo.dailymotion.com",
+                    1
+                ],
+                [
+                    "https://www.dailymotion.com/embed/video/xpetit",
+                    "https://www.dailymotion.com",
+                    1
+                ],
+                [geo, "https://geo.dailymotion.com", 1]
+            ]),
+            "les cadres de Dailymotion, à leur origine : {v}"
+        );
+        assert_eq!(
+            v["relaye"],
+            serde_json::json!(["__minelib_son__200,99,50", "__minelib_son__0,0,0"]),
+            "seulement d'un cadre de lecteur, de la bonne forme : {v}"
+        );
+        let ligne = "__minelib_diag__son du cadre (geo.dailymotion.com) : écoute sa vidéo";
+        assert_eq!(
+            v["journal"],
+            serde_json::json!([ligne]),
+            "pour le journal, de sa forme seulement : {v}"
+        );
+        assert_eq!(
+            v["apres"],
+            serde_json::json!([2, 3]),
+            "plus de demande du jeu, plus rien : {v}"
+        );
     }
 
     /// (v444) « Un Short est censé se mettre en pause quand il est fini, même quand il n'y a plus

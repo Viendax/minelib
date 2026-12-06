@@ -262,7 +262,13 @@ setInterval(()=>{
   const fige=s===1&&now-depuis>1200;
   // (v302) L'attente du regard (`w`) n'est pas une pub (`a`) : le jeu les distingue.
   const a=fige||pub;
-  const o={u:location.href,t:t,p:p,a:a,w:!permis,i:i,e:fini,o:ouvert,r:cote,d:d};
+  // (v457) Où est la vidéo (`vr`, comme les autres pages : gauche, haut, droite, bas, de 0 à 1) :
+  // le cadre du lecteur, que le volet décale ; les machines de soirée prennent leurs couleurs là.
+  let vr=null;const fr=document.querySelector('#cadre iframe');
+  if(fr&&innerWidth>0&&innerHeight>0){const b=fr.getBoundingClientRect(),
+    q=(x,n)=>Math.round(Math.min(1,Math.max(0,x/n))*1000)/1000;
+    if(b.width>0&&b.height>0)vr=[q(b.left,innerWidth),q(b.top,innerHeight),q(b.right,innerWidth),q(b.bottom,innerHeight)];}
+  const o={u:location.href,t:t,p:p,a:a,w:!permis,i:i,e:fini,o:ouvert,r:cote,d:d,vr:vr};
   const st=JSON.stringify(o);
   if(st!==etat){etat=st;o.n=Date.now();dit('__minelib_state__'+JSON.stringify(o));}
 },500);
