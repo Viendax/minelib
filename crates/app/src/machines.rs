@@ -526,6 +526,33 @@ const STICK: f32 = 1.3;
 const JUMP: f32 = 0.1;
 /// Une image en noir et blanc depuis tant de secondes : les machines passent au blanc.
 const GREY_AFTER: f32 = 1.0;
+/// (v454) « Quand l'image est fixe et que c'est sombre comme ça, les lumières marron, noir ou
+/// blanc, mais pas ce que je vois là […] plutôt ajuster les cas d'image sombre » ; « je
+/// préférerais qu'elles prennent les 3 couleurs des règles qui tirent 3 couleurs » ; « y'a pas de
+/// noir en couleur de lumière » ; « violet foncé quand ça tire plus vers le violet foncé que
+/// marron » (Viendax, 6 décembre, de 1 h 17 à 1 h 40, devant la pochette sombre d'un clip : un
+/// homme en noir sur des rochers noirs, une fumée grise et gris-bleu, un peu de brun en bas ; ses
+/// lyres gardaient les couleurs vives d'avant, l'image n'ayant aucune couleur franche). Une image
+/// sans couleur franche, ni en noir et blanc ni toute noire, depuis tant de secondes (tout de
+/// suite s'il n'y a pas encore de couleurs) : ses teintes à elle (`tones`, `choose_tones`).
+const TONES_AFTER: f32 = 0.5;
+/// Chacun de ses points y est la moyenne d'un carré de l'image de `2 × TONE_BLOCK + 1` pixels de
+/// côté autour de lui : le grain de la vidéo s'y efface (sinon, regroupé par teinte, il ferait
+/// des teintes qui ne sont pas dans l'image).
+const TONE_BLOCK: usize = 3;
+/// Regroupés par teinte rapportée à leur clarté (a/L, b/L) : la clarté n'y compte presque pas
+/// (une lumière a toujours toute la sienne).
+const TONE_L: f32 = 0.02;
+/// En lumière, une teinte de vivacité (HSV) sous `TONE_WHITE` donne du blanc (le gris neutre,
+/// comme avant : « c'était parfait, touche pas ») ; de `TONE_WHITE` à `TONE_FULL`, de plus en
+/// plus sa teinte, jusqu'à `TONE_TOP` (une ombre brune, du brun ; violette, du violet), que la
+/// scène sombre assombrit (`scene`).
+const TONE_WHITE: f32 = 0.08;
+const TONE_FULL: f32 = 0.3;
+const TONE_TOP: f32 = 0.75;
+/// La deuxième et la troisième couleur d'une image sans couleur franche comptent dès cette part
+/// de la première (le brun de sa pochette : environ 4 % de ce qui y est éclairé).
+const TONE_SHARE: f32 = 0.03;
 
 /// sRGB (0 … 255) vers linéaire.
 fn linear_lut() -> &'static [f32; 256] {
@@ -613,6 +640,10 @@ struct Patch {
 struct Picture {
     /// Ses couleurs, de la plus présente à la moins présente ; vide : pas de couleur.
     patches: Vec<Patch>,
+    /// (v454) Sans couleur franche, ni en noir et blanc ni toute noire (une scène sombre,
+    /// presque grise) : ses teintes (`tones`), de la plus présente à la moins présente ; vide
+    /// sinon.
+    tones: Vec<Patch>,
     /// Sans couleur, du gris clair ou du blanc en quantité : une image en noir et blanc (pas
     /// un fondu au noir).
     grey: bool,
@@ -671,19 +702,93 @@ fn picture(pixels: &[u8], w: u32, h: u32, video: Option<[f32; 4]>, seeds: &[[f32
     let level = level / n;
     // Presque rien de coloré (moins de 2 % de la vidéo en couleur franche).
     if colored < 0.02 * n {
+        let grey = grey as f32 > 0.15 * n;
         return Some(Picture {
             patches: Vec::new(),
-            grey: grey as f32 > 0.15 * n,
+            // (v454) Une scène sombre, presque grise : ses teintes.
+            tones: if grey || black {
+                Vec::new()
+            } else {
+                tones(pixels, (w, h), [x0, y0, x1, y1], (nx, ny))
+            },
+            grey,
             black,
             level,
         });
     }
     Some(Picture {
         patches: cluster(&points, seeds),
+        tones: Vec::new(),
         grey: false,
         black,
         level,
     })
+}
+
+/// (v454) Les teintes d'une image sans couleur franche (`TONES_AFTER`) : aux points de la même
+/// grille que `picture` (`nx` × `ny` dans le rectangle `rect`, en pixels, sans les bandes du haut
+/// et du bas), la moyenne d'un carré de l'image autour de chacun (`TONE_BLOCK`, en linéaire), ceux
+/// qui ne sont pas noirs (le noir ne fait pas de lumière), chacun pesant autant ; regroupés par
+/// teinte rapportée à leur clarté (`TONE_L`, les k-moyennes des couleurs franches). Chaque teinte :
+/// sa clarté moyenne et sa teinte moyenne (dans Oklab).
+fn tones(
+    pixels: &[u8],
+    (w, h): (usize, usize),
+    rect: [f32; 4],
+    (nx, ny): (usize, usize),
+) -> Vec<Patch> {
+    let [x0, y0, x1, y1] = rect;
+    let lut = linear_lut();
+    let (cw, ch) = (x1 - x0, y1 - y0);
+    let (left, right) = (x0.max(0.0) as usize, (x1.ceil() as usize).clamp(1, w) - 1);
+    let (top, bottom) = (y0.max(0.0) as usize, (y1.ceil() as usize).clamp(1, h) - 1);
+    let mut points: Vec<([f32; 3], f32)> = Vec::with_capacity(nx * ny);
+    for j in 0..ny {
+        for i in 0..nx {
+            let x = ((x0 + (i as f32 + 0.5) * cw / nx as f32) as usize).min(w - 1);
+            let y = ((y0 + (j as f32 + 0.5) * ch / ny as f32) as usize).min(h - 1);
+            let (mut sum, mut count) = ([0.0f32; 3], 0.0f32);
+            for py in y.saturating_sub(TONE_BLOCK).max(top)..=(y + TONE_BLOCK).min(bottom) {
+                for px in x.saturating_sub(TONE_BLOCK).max(left)..=(x + TONE_BLOCK).min(right) {
+                    let p = &pixels[(py * w + px) * 4..][..4];
+                    sum[0] += lut[usize::from(p[2])];
+                    sum[1] += lut[usize::from(p[1])];
+                    sum[2] += lut[usize::from(p[0])];
+                    count += 1.0;
+                }
+            }
+            if count == 0.0 {
+                continue;
+            }
+            let lab = oklab(sum.map(|v| v / count));
+            if lab[0] >= BLACK_L {
+                points.push(([lab[0] * TONE_L, lab[1] / lab[0], lab[2] / lab[0]], 1.0));
+            }
+        }
+    }
+    cluster(&points, &[])
+        .into_iter()
+        .map(|p| {
+            let l = p.lab[0] / TONE_L;
+            Patch {
+                lab: [l, p.lab[1] * l, p.lab[2] * l],
+                weight: p.weight,
+            }
+        })
+        .collect()
+}
+
+/// (v454) La lumière d'une teinte d'une image sans couleur franche : sa teinte ; sa vivacité
+/// (HSV) prise de `TONE_WHITE` (en dessous : du blanc) à `TONE_FULL` (au-dessus : `TONE_TOP`) ; à
+/// pleine valeur. Le gris neutre, du blanc ; le gris-bleu d'une fumée, un blanc froid ; une ombre
+/// brune, du brun ; violette, du violet.
+fn tone_light(lab: [f32; 3]) -> [f32; 3] {
+    let [h, s, _] = hsv(srgb_of_lab(lab));
+    rgb_of(
+        h,
+        TONE_TOP * ((s - TONE_WHITE) / (TONE_FULL - TONE_WHITE)).clamp(0.0, 1.0),
+        1.0,
+    )
 }
 
 /// Les k-moyennes pondérées de `points` : en partant de `seeds` (les couleurs de l'image
@@ -766,18 +871,42 @@ fn cluster(points: &[([f32; 3], f32)], seeds: &[[f32; 3]]) -> Vec<Patch> {
 /// troisième, une autre bien différente des deux, si elle compte. Les couleurs d'avant
 /// (`before`) comptent un peu plus (`STICK`).
 fn choose(patches: &[Patch], before: Option<&Palette>) -> Option<Palette> {
+    pick(
+        patches.iter().map(|p| (light_of(p.lab), p.weight)),
+        before,
+        [SECOND_SHARE, THIRD_SHARE],
+    )
+}
+
+/// (v454) Les couleurs d'une image sans couleur franche : les mêmes règles sur ses teintes
+/// (`tones`, en lumières par `tone_light`), la deuxième et la troisième comptant dès
+/// `TONE_SHARE` de la première. Le noir n'en est pas (`tones` le laisse de côté).
+fn choose_tones(tones: &[Patch], before: Option<&Palette>) -> Option<Palette> {
+    pick(
+        tones.iter().map(|p| (tone_light(p.lab), p.weight)),
+        before,
+        [TONE_SHARE, TONE_SHARE],
+    )
+}
+
+/// Les règles de `choose` sur des lumières et leurs poids (`lights`) ; la deuxième et la
+/// troisième pèsent au moins `shares` de la première.
+fn pick(
+    lights: impl Iterator<Item = ([f32; 3], f32)>,
+    before: Option<&Palette>,
+    [second_share, third_share]: [f32; 2],
+) -> Option<Palette> {
     /// Une lumière et son poids.
     type Light = ([f32; 3], f32);
-    // En lumières : deux trop proches n'en font qu'une (leurs poids s'ajoutent).
-    let mut lights: Vec<Light> = Vec::new();
-    for p in patches {
-        let l = light_of(p.lab);
-        match lights.iter_mut().find(|(c, _)| gap(*c, l) < SAME) {
-            Some(m) => m.1 += p.weight,
-            None => lights.push((l, p.weight)),
+    // Deux lumières trop proches n'en font qu'une (leurs poids s'ajoutent).
+    let mut merged: Vec<Light> = Vec::new();
+    for (l, weight) in lights {
+        match merged.iter_mut().find(|(c, _)| gap(*c, l) < SAME) {
+            Some(m) => m.1 += weight,
+            None => merged.push((l, weight)),
         }
     }
-    let lights: Vec<Light> = lights
+    let lights: Vec<Light> = merged
         .into_iter()
         .map(|(c, w)| {
             let kept = before.is_some_and(|b| b.colors[..b.count].iter().any(|x| gap(*x, c) < 1.4 * SAME));
@@ -792,11 +921,11 @@ fn choose(patches: &[Patch], before: Option<&Palette>) -> Option<Palette> {
             .copied()
     };
     let (c1, w1) = best(&|_| true)?;
-    let second = best(&|(c, w)| gap(*c, c1) >= DISTINCT && *w >= SECOND_SHARE * w1)
-        .or_else(|| best(&|(c, w)| gap(*c, c1) >= NUANCE && *w >= SECOND_SHARE * w1));
+    let second = best(&|(c, w)| gap(*c, c1) >= DISTINCT && *w >= second_share * w1)
+        .or_else(|| best(&|(c, w)| gap(*c, c1) >= NUANCE && *w >= second_share * w1));
     let c2 = second.map_or(c1, |l| l.0);
     let third = second.and_then(|_| {
-        best(&|(c, w)| gap(*c, c1) >= DISTINCT && gap(*c, c2) >= DISTINCT && *w >= THIRD_SHARE * w1)
+        best(&|(c, w)| gap(*c, c1) >= DISTINCT && gap(*c, c2) >= DISTINCT && *w >= third_share * w1)
     });
     Some(match third {
         Some((c3, _)) => Palette {
@@ -852,6 +981,10 @@ pub struct VideoColors {
     since: f32,
     /// Depuis combien de temps l'image est en noir et blanc (secondes).
     grey_for: f32,
+    /// (v454) Depuis combien de temps l'image est sombre sans couleur franche (secondes) ; et si
+    /// le journal l'a déjà dit pour cet écran (une fois).
+    plain_for: f32,
+    plain_logged: bool,
     /// (v404) La dernière image regardée est toute noire, depuis tant de secondes (elle le
     /// reste tant qu'aucune autre n'arrive : une image noire fixe).
     black: bool,
@@ -896,7 +1029,8 @@ impl VideoColors {
     /// Regarde la nouvelle image `pixels` (BGRA, `w` × `h`, numéro `version`) de la page,
     /// sa vidéo dans le rectangle `video` (de 0 à 1 ; `None` : toute la page). Une image noire
     /// (un fondu) garde les couleurs d'avant ; une image en noir et blanc donne du blanc après
-    /// `GREY_AFTER`.
+    /// `GREY_AFTER` ; (v454) une image sombre sans couleur franche, ses teintes après
+    /// `TONES_AFTER`.
     pub fn look(&mut self, version: u64, pixels: &[u8], (w, h): (u32, u32), video: Option<[f32; 4]>) {
         if !self.fresh(version) {
             return;
@@ -923,9 +1057,44 @@ impl VideoColors {
             if self.grey_for >= GREY_AFTER - 1e-4 {
                 self.palette = Some(DEFAULT_PALETTE);
             }
+            // (v454) Sombre sans couleur franche (ni en noir et blanc, ni toute noire : `tones`
+            // est vide alors) : ses teintes, après `TONES_AFTER` ou s'il n'y a pas encore de
+            // couleurs ; une image fixe les garde exactement.
+            self.plain_for = if seen.tones.is_empty() {
+                0.0
+            } else {
+                self.plain_for + dt
+            };
+            if !seen.tones.is_empty()
+                && (self.palette.is_none() || self.plain_for >= TONES_AFTER - 1e-4)
+            {
+                if let Some(new) = choose_tones(&seen.tones, self.palette.as_ref()) {
+                    let now = match self.palette {
+                        Some(old) => follow(old, new),
+                        None => new,
+                    };
+                    if !self.plain_logged {
+                        self.plain_logged = true;
+                        let hex: Vec<String> = now.colors[..now.count]
+                            .iter()
+                            .map(|c| {
+                                let [r, g, b] = srgb8(*c);
+                                format!("#{r:02x}{g:02x}{b:02x}")
+                            })
+                            .collect();
+                        log::info!(
+                            "couleurs auto : image sombre sans couleur franche (clarté {:.2}) — ses teintes en lumières : {} (dit une fois par écran)",
+                            seen.level,
+                            hex.join(", ")
+                        );
+                    }
+                    self.palette = Some(now);
+                }
+            }
             return;
         }
         self.grey_for = 0.0;
+        self.plain_for = 0.0;
         self.seeds = seen.patches.iter().map(|p| p.lab).collect();
         if let Some(new) = choose(&seen.patches, self.palette.as_ref()) {
             self.palette = Some(match self.palette {
@@ -3782,6 +3951,108 @@ mod tests {
         seen.tick(0.2);
         seen.look(7, &two([20, 40, 200], [30, 200, 230], 64), (96, 54), None);
         assert_eq!(seen.palette(), a);
+    }
+
+    /// (v454) « Quand l'image est fixe et que c'est sombre comme ça, les lumières marron, noir ou
+    /// blanc, mais pas ce que je vois là » ; « les 3 couleurs des règles qui tirent 3 couleurs » ;
+    /// « y'a pas de noir en couleur de lumière » ; « violet foncé quand ça tire plus vers le
+    /// violet foncé que marron » (Viendax, 6 décembre, de 1 h 17 à 1 h 40) : une pochette sombre
+    /// sans couleur franche (refaite d'après la sienne) donne ses teintes en une demi-seconde, à
+    /// la place des couleurs vives d'avant : le gris neutre, du blanc ; la fumée gris-bleu, un
+    /// blanc froid ; la brume du bas, du brun (du violet si elle tire vers le violet) ; le noir,
+    /// rien. Une image fixe les garde. Le grain d'une image grise ne fait pas de couleurs.
+    #[test]
+    fn a_dark_picture_without_colour_gives_its_own_tones() {
+        // Des bandes noires sur les côtés, une fumée gris-bleu en haut, du gris neutre, des
+        // rochers noirs au milieu en bas, une brume sombre dans les coins du bas.
+        let cover = |haze: [u8; 3]| {
+            image(320, 180, move |x, y| match (x, y) {
+                (0..=69 | 250.., _) => [6, 6, 7],
+                (_, 0..=69) => [62, 67, 72],
+                (110..=210, 100..) => [10, 10, 10],
+                (0..=109 | 211.., 105..) => haze,
+                _ => [42, 42, 42],
+            })
+        };
+        let (brown, purple) = ([38, 30, 22], [34, 24, 42]);
+        // Aucune couleur franche : la règle des couleurs ne trouve rien (avant, les couleurs
+        // d'avant restaient) ; ni en noir et blanc, ni toute noire.
+        for haze in [brown, purple] {
+            let p = picture(&cover(haze), 320, 180, None, &[]).unwrap();
+            assert!(
+                p.patches.is_empty() && !p.grey && !p.black && !p.tones.is_empty(),
+                "{p:?}"
+            );
+            assert_eq!(palette_of(&cover(haze), 320, 180), None);
+        }
+        // Les trois couleurs attendues : du blanc, un blanc froid (bleuté, pâle), du brun ou du
+        // violet (franc) ; rien d'autre.
+        let white = |c: &[f32; 3]| hsv(*c)[1] < 0.03;
+        let cold = |c: &[f32; 3]| {
+            let [h, s, _] = hsv(*c);
+            (0.5..0.7).contains(&h) && (0.08..0.45).contains(&s)
+        };
+        let hued = |c: &[f32; 3], hues: std::ops::Range<f32>| {
+            let [h, s, _] = hsv(*c);
+            hues.contains(&h) && s > 0.5
+        };
+        let tones_of = |p: &Palette, hues: std::ops::Range<f32>| {
+            let c = &p.colors[..p.count];
+            p.count == 3
+                && c.iter().filter(|c| white(c)).count() == 1
+                && c.iter().filter(|c| cold(c)).count() == 1
+                && c.iter().filter(|c| hued(c, hues.clone())).count() == 1
+        };
+        // Avant : une vidéo aux couleurs vives (rouge, violet).
+        let vivid = image(96, 54, |x, _| {
+            if x < 50 {
+                [230, 20, 60]
+            } else {
+                [150, 30, 220]
+            }
+        });
+        let mut seen = VideoColors::default();
+        seen.tick(0.1);
+        seen.look(1, &vivid, (96, 54), None);
+        let before = seen.palette().unwrap();
+        // La pochette : les couleurs d'avant un moment (moins d'une demi-seconde : un fondu)…
+        let still = cover(brown);
+        for v in 2..=5 {
+            seen.tick(0.1);
+            seen.look(v, &still, (320, 180), None);
+            assert_eq!(seen.palette(), Some(before), "image {v}");
+        }
+        // … puis ses teintes : blanc, blanc froid, brun.
+        seen.tick(0.1);
+        seen.look(6, &still, (320, 180), None);
+        let p = seen.palette().unwrap();
+        assert!(tones_of(&p, 0.03..0.14), "{p:?}");
+        // Fixe : exactement les mêmes.
+        for v in 7..20 {
+            seen.tick(0.1);
+            seen.look(v, &still, (320, 180), None);
+            assert_eq!(seen.palette(), Some(p), "image {v}");
+        }
+        // Sans couleurs avant (la vidéo démarre sur sa pochette) : tout de suite. Une brume qui
+        // tire vers le violet : du violet.
+        let mut seen = VideoColors::default();
+        seen.tick(0.1);
+        seen.look(1, &cover(purple), (320, 180), None);
+        let p = seen.palette().unwrap();
+        assert!(tones_of(&p, 0.7..0.85), "{p:?}");
+        // Une image grise et sombre au grain fort (±12 sur chaque canal, à chaque point) : du
+        // blanc seulement, pas de couleurs nées du grain.
+        let grain = image(320, 180, |x, y| {
+            let v = 40 + (x / 8) as i32;
+            [0, 1, 2].map(|c| (v + (dice(x * 3 + c, y) * 25.0) as i32 - 12).clamp(0, 255) as u8)
+        });
+        let p = picture(&grain, 320, 180, None, &[]).unwrap();
+        assert!(p.patches.is_empty() && !p.grey && !p.black, "{p:?}");
+        let mut seen = VideoColors::default();
+        seen.tick(0.1);
+        seen.look(1, &grain, (320, 180), None);
+        let p = seen.palette().unwrap();
+        assert!(p.colors[..p.count].iter().all(white), "{p:?}");
     }
 
     /// (v404) « Quand l'écran est complètement noir, coupe les lumières des lyres » : une image
