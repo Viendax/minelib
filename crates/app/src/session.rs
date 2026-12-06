@@ -4257,6 +4257,11 @@ impl Session {
         if !self.screens_loaded {
             self.screens = crate::screen::load(&self.dir, self.world.origin_blocks());
             self.screens_loaded = true;
+            // (v458) En ligne, la vidéo en cours de nos écrans vient des autres joueurs dans les
+            // secondes qui suivent l'arrivée : leurs pages ne s'ouvrent pas sur l'accueil avant.
+            if self.build.is_some() {
+                self.displays.attends_la_video(crate::screen::ATTENTE_VIDEO_S);
+            }
         }
         if self.build.is_none() {
             self.party.clear();

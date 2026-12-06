@@ -791,6 +791,11 @@ const PAGE_W: u32 = 1280;
 const PAGE_H: u32 = 720;
 /// Page ouverte sur un nouvel écran.
 pub const HOME_URL: &str = "https://www.youtube.com/";
+/// (v458) En ligne, à l'arrivée dans un monde : le temps au plus qu'une page neuve attend la
+/// vidéo partagée de son écran avant de s'ouvrir sur l'accueil (les autres joueurs la donnent
+/// dès qu'ils voient arriver le nouveau venu ; un jeu d'avant, à sa prochaine annonce, 2 s au
+/// plus : voir `watch::Party::update`).
+pub const ATTENTE_VIDEO_S: f32 = 6.0;
 /// Script qui met en pause les vidéos et les sons d'une page.
 /// (v353) Aussi le lecteur du site de YouTube (pendant une pub, c'est lui qui garde la
 /// pause) et celui du site de Dailymotion, dans son cadre (par son API officielle).
@@ -1022,6 +1027,11 @@ pub struct Displays {
     volumes_a_ecrire: Option<f32>,
     /// (v444) Le joueur de ces volumes (`volumes_de`).
     volumes_moi: Option<String>,
+    /// (v458) En ligne, à l'arrivée dans un monde : une page neuve attend la vidéo partagée au
+    /// plus tant de secondes encore avant de s'ouvrir sur l'accueil de YouTube (voir
+    /// [`Displays::attends_la_video`]) ; et depuis combien de temps elle attend.
+    retenue: f32,
+    retenue_depuis: f32,
 }
 
 /// (v444) Volumes gardés par fichier au plus (pseudos de propriétaires).
@@ -1120,6 +1130,8 @@ impl Displays {
             volumes_fichier: None,
             volumes_a_ecrire: None,
             volumes_moi: None,
+            retenue: 0.0,
+            retenue_depuis: 0.0,
         }
     }
 
@@ -1453,8 +1465,11 @@ impl Displays {
         let Some(b) = self.browser.as_mut() else {
             return;
         };
+        // (v458) À l'arrivée en ligne, une page neuve n'ouvre pas l'accueil tout de suite : la
+        // vidéo partagée de son écran va arriver (voir `Displays::attends_la_video`).
+        let retenue = self.retenue > 0.0;
         for (id, tab) in self.tabs.iter_mut() {
-            if tab.want_awake && !tab.opened {
+            if tab.want_awake && !tab.opened && !(retenue && tab.url == HOME_URL) {
                 b.send(&format!("open {id} {}", tab.url));
                 tab.opened = true;
                 tab.fps_sent = FPS_DEFAULT;
@@ -1595,6 +1610,13 @@ impl Displays {
     /// `false` : pas de navigateur.
     pub fn open(&mut self, id: u32, url: &str) -> bool {
         if let Some(tab) = self.tabs.get_mut(&id) {
+            if self.retenue > 0.0 && !tab.opened && tab.url == HOME_URL && url != HOME_URL {
+                log::info!(
+                    "écrans vidéo : écran {id}, la page ouvre directement la vidéo partagée, {:.1} s \
+                     après l'arrivée (pas d'accueil avant)",
+                    self.retenue_depuis
+                );
+            }
             tab.url = url.to_string();
             // (La nouvelle page dira elle-même si elle défile.)
             tab.scroll = 0;
@@ -1606,6 +1628,47 @@ impl Displays {
             }
         }
         self.available()
+    }
+
+    /// (v458) En ligne, à l'arrivée dans un monde (demande de Viendax, 6 décembre : « Foxy
+    /// avait déjà lancé une vidéo YouTube quand j'ai rejoint et ça m'a chargé la page d'accueil
+    /// au lieu de la vidéo où elle en était ») : pendant `s` secondes, une page neuve attend la
+    /// vidéo partagée de son écran au lieu de s'ouvrir sur l'accueil de YouTube ; elle s'ouvre
+    /// dessus dès qu'elle arrive ([`Displays::open`]), sur l'accueil au bout de `s` sinon.
+    pub fn attends_la_video(&mut self, s: f32) {
+        self.retenue = s.max(0.0);
+        self.retenue_depuis = 0.0;
+        if self.retenue > 0.0 {
+            log::info!(
+                "écrans vidéo : arrivée en ligne, les pages attendent la vidéo partagée {s:.0} s au \
+                 plus avant l'accueil"
+            );
+        }
+    }
+
+    /// (v458) L'attente de la vidéo partagée à l'arrivée avance de `dt` : au bout, les pages
+    /// qui l'attendaient encore s'ouvrent sur l'accueil (à la prochaine mise à jour).
+    fn avance_attente(&mut self, dt: f32) {
+        if self.retenue <= 0.0 {
+            return;
+        }
+        self.retenue -= dt;
+        self.retenue_depuis += dt;
+        if self.retenue <= 0.0 {
+            self.retenue = 0.0;
+            let n = self
+                .tabs
+                .values()
+                .filter(|t| t.want_awake && !t.opened && t.url == HOME_URL)
+                .count();
+            if n > 0 {
+                log::info!(
+                    "écrans vidéo : aucune vidéo partagée en {:.0} s : {n} page(s) ouverte(s) sur \
+                     l'accueil",
+                    self.retenue_depuis
+                );
+            }
+        }
     }
 
     /// Le réticule survole le point `uv` de l'écran `id` (`None` : d'aucun écran).
@@ -2087,6 +2150,7 @@ impl Displays {
     pub fn update(&mut self, dt: f32) {
         self.retry_in = (self.retry_in - dt).max(0.0);
         self.avance_volumes(dt);
+        self.avance_attente(dt);
         // (v398) L'essai réel du plein écran, à la demande.
         self.essai_dans -= dt;
         if self.essai_dans <= 0.0 {
@@ -4697,6 +4761,54 @@ console.log(JSON.stringify({{log,yt:vids[0].k2&&vids[0].k2.gain.v,cdn:vids[1].__
         assert!(fichier_des_volumes("Fox").ends_with(std::path::Path::new("comptes").join("fox.teles")));
         assert!(fichier_des_volumes("").ends_with("solo.teles"));
         assert!(fichier_des_volumes("../x").ends_with(std::path::Path::new("comptes").join("___x.teles")));
+    }
+
+    /// (v458) « Foxy avait déjà lancé une vidéo YouTube quand j'ai rejoint et ça m'a chargé la
+    /// page d'accueil au lieu de la vidéo où elle en était » (Viendax, 6 décembre). En ligne, à
+    /// l'arrivée, une page neuve attend la vidéo partagée au lieu d'ouvrir l'accueil : elle
+    /// s'ouvre dessus dès qu'elle arrive, sur l'accueil au bout de l'attente sinon.
+    #[test]
+    fn a_l_arrivee_une_page_attend_la_video_partagee() {
+        let mut d = Displays::new();
+        d.browser = Some(Browser {
+            child: None,
+            stdin: None,
+            inbox: Default::default(),
+            started: std::time::Instant::now(),
+        });
+        d.attends_la_video(ATTENTE_VIDEO_S);
+        d.sync(&[1, 2]);
+        assert!(d.tabs.values().all(|t| t.want_awake));
+        d.apply();
+        assert!(!d.tabs[&1].opened && !d.tabs[&2].opened, "aucun accueil pendant l'attente");
+        // La vidéo partagée de l'écran 1 arrive : sa page s'ouvre dessus, directement.
+        let url = crate::watch::watch_url("dQw4w9WgXcQ", 204.0);
+        d.open(1, &url);
+        d.avance_attente(1.0);
+        d.apply();
+        assert!(d.tabs[&1].opened && d.tabs[&1].url == url);
+        assert!(!d.tabs[&2].opened);
+        // Rien pour l'écran 2 : l'accueil au bout de l'attente.
+        d.avance_attente(ATTENTE_VIDEO_S - 1.5);
+        d.apply();
+        assert!(!d.tabs[&2].opened);
+        d.avance_attente(1.0);
+        d.apply();
+        assert!(d.tabs[&2].opened && d.tabs[&2].url == HOME_URL);
+        // Ensuite (un écran posé plus tard, ou hors ligne : jamais d'attente), tout de suite.
+        d.sync(&[1, 2, 3]);
+        d.apply();
+        assert!(d.tabs[&3].opened);
+        let mut solo = Displays::new();
+        solo.browser = Some(Browser {
+            child: None,
+            stdin: None,
+            inbox: Default::default(),
+            started: std::time::Instant::now(),
+        });
+        solo.sync(&[7]);
+        solo.apply();
+        assert!(solo.tabs[&7].opened && solo.tabs[&7].url == HOME_URL);
     }
 
     /// (v289) Le volet est créé la première fois qu'on le fait venir, et reçoit ce qu'il

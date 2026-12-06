@@ -1337,11 +1337,7 @@ impl Party {
         let local_ids: HashSet<u32> = local.iter().map(Placed::id).collect();
         match msg {
             Msg::Screens(list) => {
-                // On ne croit un écran que près de celui qui l'annonce.
-                let Some(pos) = from_pos else {
-                    return true;
-                };
-                let mut screens: Vec<Placed> = Vec::new();
+                let mut autres: Vec<(Placed, Option<Video>)> = Vec::new();
                 for s in list.into_iter().take(MAX_PER_MSG) {
                     // (v318) Reçu à sa place absolue : compté depuis l'origine de la partie.
                     let p = local_placed(
@@ -1353,14 +1349,34 @@ impl Party {
                         },
                         self.origin,
                     );
+                    // (v458) Un écran qu'on a aussi, à la même place (deux joueurs qui ont les
+                    // écrans du monde : chacun l'annonce, avec sa vidéo) : jamais doublé, mais sa
+                    // vidéo compte, comme celle d'un `Msg::Video`, même sans savoir où est celui
+                    // qui l'annonce. Avant, elle était jetée avec lui : qui arrivait pendant la
+                    // vidéo d'un autre restait sur l'accueil jusqu'à son prochain geste (Viendax,
+                    // 6 décembre : « ça m'a chargé la page d'accueil au lieu de la vidéo où elle
+                    // en était »).
+                    if local_ids.contains(&p.id()) {
+                        if let Some(v) = s.video {
+                            self.offer_annoncee(p.id(), v, from);
+                        }
+                        continue;
+                    }
+                    autres.push((p, s.video));
+                }
+                // On ne croit un écran que près de celui qui l'annonce.
+                let Some(pos) = from_pos else {
+                    return true;
+                };
+                let mut screens: Vec<Placed> = Vec::new();
+                for (p, video) in autres {
                     if !valid_place(&p)
                         || (center(&p) - pos).length() > ACCEPT_RANGE
-                        || local_ids.contains(&p.id())
                         || screens.iter().any(|q| q.id() == p.id())
                     {
                         continue;
                     }
-                    if let Some(v) = s.video {
+                    if let Some(v) = video {
                         self.offer(p.id(), v, from);
                     }
                     screens.push(p);
@@ -1419,6 +1435,27 @@ impl Party {
             }
         }
         true
+    }
+
+    /// (v458) Vidéo d'un de nos écrans lue dans l'annonce de `from` (le même écran chez lui) :
+    /// comme [`Party::offer`], et le journal dit quand elle change la nôtre (un nouveau venu
+    /// qui reçoit la vidéo en cours).
+    fn offer_annoncee(&mut self, id: u32, v: Video, from: &str) {
+        let avant = self.tracks.get(&id).map(|t| (t.video.seq, t.video.by.clone()));
+        self.offer(id, v, from);
+        if let Some(t) = self.tracks.get(&id) {
+            if avant.as_ref() != Some(&(t.video.seq, t.video.by.clone())) {
+                log::info!(
+                    "regarder ensemble : écran {id}, {} reçue dans l'annonce de {from} (le même écran \
+                     chez lui)",
+                    if t.video.arretee() {
+                        "plus rien en cours".to_string()
+                    } else {
+                        format!("vidéo {} à {:.1} s", t.video.id, t.now())
+                    }
+                );
+            }
+        }
     }
 
     /// Vidéo de l'écran `id` reçue de `from` : gardée si elle est plus récente ; s'il a
@@ -1575,6 +1612,17 @@ impl Party {
                 };
                 self.send(vec![who], &msg);
             }
+        }
+        // (v458) Un joueur qui arrive près de nos écrans les reçoit tout de suite, avec leur
+        // vidéo, sans attendre la prochaine annonce (jusqu'à 2 s) : qui rejoint pendant une
+        // vidéo y arrive aussitôt.
+        if !self.dirty
+            && players.iter().any(|(who, pos)| {
+                !self.told.contains_key(&who.to_lowercase())
+                    && local.iter().any(|s| (center(s) - *pos).length() <= RANGE)
+            })
+        {
+            self.dirty = true;
         }
         self.announce_in -= dt;
         if self.announce_in <= 0.0 || self.dirty {
@@ -3935,5 +3983,114 @@ mod tests {
         run(&mut ps, 3.0);
         assert_eq!(ps[1].page(id).url, "https://www.youtube.com/");
         assert!(ps[1].party.tracks.is_empty());
+    }
+
+    /// (v458) Les deux joueurs ont l'écran (les écrans du monde, chez chacun) : Foxy regarde
+    /// une vidéo, Fox arrive. Il est amené à la vidéo en cours, où elle en est, sans geste de
+    /// Foxy ; avant, il restait sur l'accueil jusqu'à son prochain geste (Viendax, 6 décembre).
+    #[test]
+    fn qui_arrive_sur_un_ecran_du_monde_rejoint_la_video_en_cours() {
+        let s = screen_at(0);
+        let id = s.id();
+        let mut ps = vec![
+            Player::new(A, Vec3::new(0.0, 65.0, 6.0)),
+            Player::new(B, Vec3::new(500.0, 65.0, 6.0)),
+        ];
+        ps[0].local.push(s);
+        ps[1].local.push(s);
+        run(&mut ps, 0.5);
+        ps[0].page(id).act(&Act::Open(id, watch_url(X, 0.0)));
+        run(&mut ps, 30.0);
+        // Loin : Bob n'en sait rien, sa page est restée sur l'accueil.
+        assert_eq!(ps[1].page(id).video(), None);
+        assert!(ps[1].party.tracks.is_empty());
+        ps[1].pos = Vec3::new(2.0, 65.0, 10.0);
+        // Annoncé dès qu'il arrive (pas au bout de 2 s) ; la page met 0,8 s à charger.
+        run(&mut ps, 0.3);
+        assert_eq!(
+            ps[1].party.tracks.get(&id).map(|t| t.video.id.clone()).as_deref(),
+            Some(X),
+            "la vidéo en cours arrive avec la première annonce"
+        );
+        run(&mut ps, 4.0);
+        let (a, b) = (ps[0].page(id).t, ps[1].page(id).t);
+        assert_eq!(ps[1].page(id).video().as_deref(), Some(X));
+        assert!(a > 30.0 && close(a, b, 1.0), "Foxy {a}, Fox {b}");
+        // L'écran n'est jamais doublé : il reste le sien, chez chacun.
+        assert!(ps[1].party.screens(&ps[1].local).is_empty());
+        assert!(ps[0].party.screens(&ps[0].local).is_empty());
+        // Et un geste de Fox va chez Foxy, comme avant.
+        ps[1].page(id).paused = true;
+        run(&mut ps, 2.0);
+        assert!(ps[0].page(id).paused, "la pause de Fox arrive chez Foxy");
+    }
+
+    /// (v458) La vidéo d'un de nos écrans lue dans l'annonce d'un autre qui a le même écran :
+    /// gardée comme un `Msg::Video`, même sans savoir où il est ; plus ancienne que la nôtre,
+    /// on lui répond avec la nôtre ; et l'écran ne devient pas le sien.
+    #[test]
+    fn la_video_d_un_ecran_qu_on_a_aussi_compte_dans_l_annonce() {
+        let s = screen_at(0);
+        let id = s.id();
+        let msg = |m: &Msg| {
+            let mut d = MAGIC.to_vec();
+            d.extend(minelib_net::game::encode(m));
+            d
+        };
+        let annonce = |v: Option<Video>| {
+            msg(&Msg::Screens(vec![Shared {
+                block: s.block,
+                normal: s.normal,
+                facing: s.facing,
+                size: s.size,
+                video: v,
+            }]))
+        };
+        let video = |seq, t| Video {
+            id: X.into(),
+            t,
+            paused: false,
+            seq,
+            by: A.into(),
+            short: false,
+            queue: Vec::new(),
+            lus: Vec::new(),
+        };
+        let mut p = Party::new();
+        assert!(p.receive(A, &annonce(Some(video(5, 120.0))), None, &[s]));
+        assert!(p.screens(&[s]).is_empty(), "jamais doublé");
+        let acts = p.update(0.05, &[s], &[]);
+        assert!(
+            acts.iter().any(|a| matches!(a, Act::Open(i, u) if *i == id && video_of(u).as_deref() == Some(X))),
+            "{acts:?}"
+        );
+        assert!(close(p.tracks[&id].now(), 120.0, 0.2));
+        // Une annonce sans vidéo, ou plus ancienne : rien ne change ; à l'ancienne, on répond.
+        p.receive(B, &annonce(None), None, &[s]);
+        p.receive(B, &annonce(Some(video(3, 10.0))), None, &[s]);
+        assert_eq!(p.tracks[&id].video.seq, 5);
+        p.update(0.05, &[s], &[]);
+        let out = p.take_out();
+        assert!(out.iter().any(|(to, _)| to.iter().any(|n| n == B)), "réponse à B : {out:?}");
+    }
+
+    /// (v458) Un joueur qui arrive près de nos écrans les reçoit à la mise à jour suivante,
+    /// sans attendre la prochaine annonce (2 s) ; une fois annoncé, il attend la suivante.
+    #[test]
+    fn un_joueur_qui_arrive_recoit_nos_ecrans_tout_de_suite() {
+        let s = screen_at(0);
+        let mut p = Party::new();
+        let pres = vec![(B.to_string(), Vec3::new(2.0, 65.0, 8.0))];
+        // Seul un moment : l'annonce part sur son rythme (personne à qui la dire).
+        for _ in 0..60 {
+            p.update(0.05, &[s], &[]);
+        }
+        assert!(p.take_out().is_empty());
+        p.update(0.05, &[s], &pres);
+        let out = p.take_out();
+        assert!(out.iter().any(|(to, _)| to == &vec![B.to_string()]), "{out:?}");
+        // Déjà annoncé : la suivante attend son tour.
+        p.update(0.05, &[s], &pres);
+        assert!(p.take_out().is_empty());
     }
 }
