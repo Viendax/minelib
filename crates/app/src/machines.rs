@@ -1823,6 +1823,23 @@ fn figure_middle(prog: u8) -> (f32, f32) {
     }
 }
 
+/// (v455) « Les autres programmes […] : changer de centre au hasard à chaque temps fort, plus
+/// loin quand l'amplitude est plus haute » (Viendax, 6 décembre, 3 h 34) : le centre de la figure
+/// d'une lyre qui n'est pas « … sync » s'écarte au hasard, un autre écart à chaque temps fort,
+/// d'au plus tant (radians, en pan comme en tilt, de part et d'autre) à 100 % : à peu près la
+/// surface de 16 blocs des « … sync » (`SYNC_SPREAD`) vue à 16 blocs.
+const CENTER_SPREAD: f32 = 0.5;
+
+/// (v455) L'écart (pan, tilt) du centre de la figure d'une lyre de numéro `seed` (`seed_of`), au
+/// temps fort `beats` de la musique, pour l'amplitude de ses mouvements `moves` (0 … 1).
+fn center_shift(seed: u32, beats: u32, moves: f32) -> (f32, f32) {
+    let size = CENTER_SPREAD * moves.clamp(0.0, 1.0);
+    (
+        (dice(seed ^ 0x6c1, beats) * 2.0 - 1.0) * size,
+        (dice(seed ^ 0x6c2, beats) * 2.0 - 1.0) * size,
+    )
+}
+
 /// (v453) La pose (pan, tilt) de la figure de `prog`, ses mouvements grandis de `size` autour de
 /// son milieu (`figure_middle`), dans les butées de la tête.
 fn sized_pose(prog: u8, (pan, tilt): (f32, f32), size: f32) -> (f32, f32) {
@@ -1855,6 +1872,26 @@ pub const SYNC_AHEAD: f32 = 16.0;
 const SYNC_ACROSS: f32 = 4.0;
 const SYNC_DEPTH: f32 = 3.0;
 const SYNC_FAN: f32 = 10.0;
+/// (v455) « L'amplitude des mouvements fait que, quand elle augmente, le point de référence n'est
+/// plus un bloc précis mais peut aller jusqu'à 16 blocs à 100 % (à 0 %, 1 bloc, comme
+/// maintenant), vers la droite, la gauche et la hauteur ; chaque machine a son point de
+/// référence, choisi au hasard sur la surface possible » (Viendax, 6 décembre, 3 h 24) ; « 16
+/// blocs en tout », ce point suivant le son (« les deux » : à chaque lyre le sien, vers lequel
+/// elle part avec le son), et la figure grandit aussi (3 h 33). La taille de cette surface à
+/// 100 %, en blocs, en travers de la télé comme en hauteur.
+const SYNC_SPREAD: f32 = 16.0;
+
+/// (v455) Le point à elle d'une lyre « … sync » de numéro `seed` (`seed_of`, d'après sa place),
+/// au temps fort `beats` de la musique, pour l'amplitude de ses mouvements `moves` (0 … 1) : tiré
+/// au hasard, un autre à chaque temps fort (« il change de point de référence au hasard aussi,
+/// fais que le hasard dépende de la musique », 3 h 32), sur une surface debout face à la télé,
+/// autour du point commun, de `SYNC_SPREAD × moves` blocs de large (la moitié de chaque côté) et
+/// de haut (depuis le sol). À 0 %, le point commun.
+fn sync_own_point(r: &SyncRef, seed: u32, beats: u32, moves: f32) -> Vec3 {
+    let size = SYNC_SPREAD * moves.clamp(0.0, 1.0);
+    let (across, up) = (dice(seed ^ 0x5f1, beats), dice(seed ^ 0x5f2, beats));
+    r.point + r.right * ((across - 0.5) * size) + Vec3::Y * (up * size)
+}
 
 /// (v447) Un programme « … sync » ?
 fn sync_prog(prog: u8) -> bool {
@@ -2405,10 +2442,15 @@ impl Rig {
                             // (v447) « … sync » : vers le point commun, ou la figure autour de
                             // lui sur le sol, la tête tournée par le chemin le plus court.
                             // (v453) La figure au sol, plus ou moins grande autour du point.
+                            // (v455) Autour de son point à elle (`sync_own_point`, un autre à
+                            // chaque temps fort), vers lequel elle part avec le son ; au calme,
+                            // le point commun.
                             Some(r) => {
                                 let now = self.heads.get(&f.pos).copied().unwrap_or(LYRE_REST);
                                 let target = sync_target(prog, &r, common, &sound, f.center());
-                                let target = r.point + (target - r.point) * size;
+                                let own = sync_own_point(&r, seed, sound.beats, ll.moves);
+                                let own = r.point + (own - r.point) * swing;
+                                let target = own + (target - r.point) * size;
                                 let (pan, tilt) = aim_at(base, target, now);
                                 (pan, tilt, sync_dim(prog, &sound))
                             }
@@ -2417,6 +2459,13 @@ impl Rig {
                                 let prog = unsynced(prog);
                                 let (pan, tilt, dim) = lyre_pose(prog, t, &sound, seed);
                                 let (pan, tilt) = sized_pose(prog, (pan, tilt), size);
+                                // (v455) Son centre, ailleurs à chaque temps fort : plus loin avec
+                                // l'amplitude, et avec le son (au calme, là où il était).
+                                let (shift_pan, shift_tilt) =
+                                    center_shift(seed, sound.beats, ll.moves);
+                                let pan = (pan + shift_pan * swing).clamp(-PAN_LIMIT, PAN_LIMIT);
+                                let tilt =
+                                    (tilt + shift_tilt * swing).clamp(-TILT_LIMIT, TILT_LIMIT);
                                 (pan, tilt, dim)
                             }
                         }
@@ -5054,11 +5103,14 @@ mod tests {
         assert_eq!(rig.heads[&lyre.pos], LYRE_REST);
         assert!(rig.show.beams.is_empty() && rig.show.lights.is_empty());
         assert!(!rig.show.model.is_empty(), "son modèle est là");
-        // La vidéo joue : sa tête va devant elle, à 45°.
+        // La vidéo joue : sa tête va devant elle, à 45° ((v455) à l'écart de son centre près, qui
+        // suit le son).
         for _ in 0..60 {
             rig.update(&w, cam, 1.0 / 60.0, 5.0, &music, &day, true);
         }
-        assert!((rig.heads[&lyre.pos].1 - FRAC_PI_2 / 2.0).abs() < 1e-3);
+        let (_, shift_tilt) = center_shift(seed_of(lyre.pos), 3, MOVES_DEFAULT);
+        let swing = rig.lyre_open[&lyre.pos].swing;
+        assert!((rig.heads[&lyre.pos].1 - FRAC_PI_2 / 2.0 - shift_tilt * swing).abs() < 1e-3);
         assert!(!rig.show.beams.is_empty() && !rig.show.lights.is_empty());
         // La vidéo s'arrête : éteinte tout de suite, la tête revient à sa vitesse.
         let mut last = rig.heads[&lyre.pos];
@@ -5987,28 +6039,62 @@ mod tests {
         }
     }
 
+    /// (v455) Ce que vise une lyre « … sync » à une image : le départ et la direction de son
+    /// faisceau, son point à elle à cet instant (`sync_own_point`, suivant le son) et l'endroit que
+    /// vise sa figure autour de lui (le calcul du jeu, refait).
+    #[derive(Clone, Copy, Debug)]
+    struct Aim {
+        from: Vec3,
+        dir: Vec3,
+        own: Vec3,
+        target: Vec3,
+    }
+
+    impl Aim {
+        /// La distance de `p` à son faisceau (devant elle).
+        fn off(&self, p: Vec3) -> f32 {
+            let to = p - self.from;
+            if to.dot(self.dir) <= 0.0 {
+                return f32::INFINITY;
+            }
+            to.cross(self.dir).length()
+        }
+    }
+
+    /// (v453) La musique forte et tenue des essais des lyres « … sync » (leurs mouvements suivent
+    /// le son).
+    const LOUD: Sound = Sound {
+        bass: 0.95,
+        mid: 0.9,
+        treble: 0.85,
+        beat: 0.0,
+        beats: 3,
+        bpm: 120.0,
+    };
+
     /// Des lyres de toutes les poses autour d'une télé, au programme `prog`, qui la suivent
-    /// (`r`) : leurs têtes après `frames` images, et ce qu'elles visent sur le sol (`r.point.y`)
-    /// à chacune des `then` images d'après.
-    /// (v453) Sur une musique forte et tenue (ses mouvements suivent le son), chaque lyre aux
-    /// mouvements d'avant (« Amplitude des mouvements » à 50 %).
-    fn synced(prog: u8, r: SyncRef, frames: usize, then: usize) -> Vec<Vec<Vec3>> {
+    /// (`r`) : (v455) ce qu'elles visent à chacune des `then` images après les `frames` premières.
+    /// (v453) Sur une musique forte et tenue, chaque lyre aux mouvements d'avant (« Amplitude des
+    /// mouvements » à 50 %).
+    fn synced(prog: u8, r: SyncRef, frames: usize, then: usize) -> Vec<Vec<Aim>> {
         let data = LyreLight {
             moves: 0.5,
             ..Default::default()
         }
         .to_data();
-        synced_with(prog, r, frames, then, &data)
+        synced_with(prog, r, frames, then, &data, Some(LOUD))
     }
 
-    /// (v453) Pareil, chaque lyre avec les réglages `data` (le texte de sa case).
+    /// (v453) Pareil, chaque lyre avec les réglages `data` (le texte de sa case) ; (v455) sur le son
+    /// `sound` (`None` : rien d'entendu).
     fn synced_with(
         prog: u8,
         r: SyncRef,
         frames: usize,
         then: usize,
         data: &[u8],
-    ) -> Vec<Vec<Vec3>> {
+        sound: Option<Sound>,
+    ) -> Vec<Vec<Aim>> {
         let mut w = world();
         let mount_of = |n: [i32; 3]| (0..registry::MACHINE_MOUNTS).find(|m| registry::machine_normal(*m) == n).unwrap();
         let lyre = |pos: [i32; 3], mount: u8, yaw: u8| Found {
@@ -6027,25 +6113,39 @@ mod tests {
             w.set(f.pos[0], f.pos[1], f.pos[2], registry::machine_block(f.machine));
             w.set_machine_data(f.pos, data);
         }
+        let moves = LyreLight::from_data(data).map_or(MOVES_DEFAULT, |l| l.moves);
         let cam = Vec3::new(0.0, 14.0, 0.0);
         let day = |_: Vec3| [1.0; 3];
-        let music = Sound { bass: 0.95, mid: 0.9, treble: 0.85, beat: 0.0, beats: 3, bpm: 120.0 };
-        let heard = move |_: &Found| Heard { playing: true, sound: Some(music), sync: Some(r), ..Default::default() };
+        let heard = move |_: &Found| Heard {
+            playing: true,
+            sound,
+            sync: Some(r),
+            ..Default::default()
+        };
         let mut rig = Rig { found: lyres.to_vec(), ..Default::default() };
         let mut out = Vec::new();
         for k in 0..frames + then {
-            rig.update(&w, cam, 1.0 / 60.0, 3.0 + k as f64 / 60.0, &heard, &day, true);
+            let clock = 3.0 + k as f64 / 60.0;
+            rig.update(&w, cam, 1.0 / 60.0, clock, &heard, &day, true);
             if k >= frames {
+                let common = rig.common[&r.seed].0;
+                let now = sound.unwrap_or_else(|| Sound::idle(clock));
                 out.push(
                     lyres
                         .iter()
                         .map(|f| {
                             let (pan, tilt) = rig.heads[&f.pos];
                             let (_, head) = lyre_head(f.frame(), pan, tilt);
-                            let from = head.transform_point3(Vec3::ZERO);
-                            let dir = head.transform_vector3(Vec3::Y).normalize();
-                            assert!(dir.y < 0.0, "vers le sol");
-                            from + dir * ((r.point.y - from.y) / dir.y)
+                            let swing = rig.lyre_open[&f.pos].swing;
+                            let own = sync_own_point(&r, seed_of(f.pos), now.beats, moves);
+                            let own = r.point + (own - r.point) * swing;
+                            let figure = sync_target(prog, &r, common, &now, f.center()) - r.point;
+                            Aim {
+                                from: head.transform_point3(Vec3::ZERO),
+                                dir: head.transform_vector3(Vec3::Y).normalize(),
+                                own,
+                                target: own + figure * moves_size(moves) * swing,
+                            }
                         })
                         .collect(),
                 );
@@ -6055,30 +6155,61 @@ mod tests {
         out
     }
 
-    /// (v447) « Toutes les lyres doivent pouvoir avoir le même point de référence » : en « Fixe
-    /// sync », des lyres posées au sol, au plafond et au mur, tournées chacune autrement, visent
-    /// toutes le point commun ; en « Cercle sync » et « Huit sync », toutes visent le même endroit
-    /// du sol au même instant, qui fait la figure autour du point ; en « Éventail sync », elles
-    /// se rejoignent sur le point puis s'écartent chacune de son côté ; en « Croix sync », leurs
+    /// (v447) « Toutes les lyres doivent pouvoir avoir le même point de référence » : des lyres
+    /// posées au sol, au plafond et au mur, tournées chacune autrement, (v455) à 0 % d'amplitude,
+    /// visent toutes le point commun, en « Fixe sync » comme en « Cercle sync » (la figure n'a
+    /// plus de taille). Plus haut, chacune vise son point à elle (`sync_own_point`) : en « Fixe
+    /// sync », lui ; en « Cercle sync », « Huit sync », « Carré sync » et « Lissajous sync », la
+    /// même figure au même instant autour de chacun, à plat. En « Éventail sync », elles se
+    /// rejoignent sur le point puis s'écartent chacune de son côté ; en « Croix sync », leurs
     /// faisceaux se croisent (celle de gauche vise à droite du point).
     #[test]
     fn synced_lyres_share_the_point_in_front_of_the_tv() {
         let r = SyncRef { point: Vec3::new(-10.5, 11.0, 0.5), right: Vec3::Z, front: Vec3::NEG_X, seed: 1234 };
-        for hits in synced(S_FIXED, r, 180, 30) {
-            for h in hits {
-                assert!(h.distance(r.point) < 0.02, "{h} au lieu de {}", r.point);
+        let still = LyreLight {
+            moves: 0.0,
+            ..Default::default()
+        }
+        .to_data();
+        for prog in [S_FIXED, S_CIRCLE] {
+            for aims in synced_with(prog, r, 180, 30, &still, Some(LOUD)) {
+                for a in aims {
+                    assert!(a.own == r.point && a.off(r.point) < 0.02, "{prog} : {a:?}");
+                }
             }
+        }
+        for aims in synced(S_FIXED, r, 180, 30) {
+            for a in &aims {
+                assert!(a.target == a.own && a.off(a.own) < 0.05, "{a:?}");
+            }
+            assert!(
+                aims.iter().any(|a| a.own.distance(aims[0].own) > 0.5),
+                "chacune le sien"
+            );
         }
         for prog in [S_CIRCLE, S_EIGHT, S_SQUARE, S_LISSAJOUS] {
             let frames = synced(prog, r, 180, 90);
-            for hits in &frames {
-                for h in hits {
-                    assert!(h.distance(hits[0]) < 0.02, "{prog} : {h} et {}", hits[0]);
-                    let (x, y) = ((*h - r.point).dot(r.right), (*h - r.point).dot(r.front));
-                    assert!(x.abs() <= SYNC_ACROSS + 0.01 && y.abs() <= SYNC_DEPTH + 0.01, "{prog} : {h}");
+            for aims in &frames {
+                let first = aims[0].target - aims[0].own;
+                for a in aims {
+                    assert!(a.off(a.target) < 0.1, "{prog} : {a:?}");
+                    let d = a.target - a.own;
+                    assert!(
+                        d.distance(first) < 1e-3,
+                        "{prog} : la même figure au même instant"
+                    );
+                    assert!(
+                        d.y.abs() < 1e-4
+                            && d.dot(r.right).abs() <= SYNC_ACROSS + 0.01
+                            && d.dot(r.front).abs() <= SYNC_DEPTH + 0.01,
+                        "{prog} : {a:?}"
+                    );
                 }
             }
-            assert!(frames[0][0].distance(frames[89][0]) > 1.0, "{prog} : la figure avance");
+            assert!(
+                frames[0][0].target.distance(frames[89][0].target) > 1.0,
+                "{prog} : la figure avance"
+            );
         }
         let music = Sound { bass: 0.5, mid: 0.5, treble: 0.5, beat: 0.0, beats: 3, bpm: 120.0 };
         let (left, right) = (r.point - r.right * 6.0 + Vec3::Y * 8.0, r.point + r.right * 3.0 + Vec3::Y * 8.0);
@@ -6095,6 +6226,79 @@ mod tests {
         let a = sync_target(S_JUMPS, &r, 0.0, &music, left);
         assert_eq!(a, sync_target(S_JUMPS, &r, 2.0, &music, right));
         assert_ne!(a, sync_target(S_JUMPS, &r, 0.0, &Sound { beats: 4, ..music }, left));
+    }
+
+    /// (v455) « L'amplitude des mouvements fait que, quand elle augmente, le point de référence
+    /// n'est plus un bloc précis mais peut aller jusqu'à 16 blocs à 100 % (à 0 %, 1 bloc) vers la
+    /// droite, la gauche et la hauteur ; chaque machine a son point de référence, choisi au hasard
+    /// sur la surface possible » (Viendax, 6 décembre, 3 h 24 ; « 16 blocs en tout », 3 h 33) ;
+    /// « il change de point de référence au hasard aussi, fais que le hasard dépende de la
+    /// musique » (3 h 32). À 0 %, le point commun ; à 100 %, une surface debout face à la télé,
+    /// 8 blocs de part et d'autre, du sol à 16 blocs de haut, couverte partout ; à 50 %, la moitié
+    /// de l'écart ; un autre point à chaque temps fort. Dans le jeu : sans rien entendre, toutes
+    /// sur le point commun ; au temps fort suivant, chacune vise un autre point.
+    #[test]
+    fn each_synced_lyre_has_its_own_point_as_wide_as_its_moves() {
+        let r = SyncRef {
+            point: Vec3::new(-10.5, 11.0, 0.5),
+            right: Vec3::Z,
+            front: Vec3::NEG_X,
+            seed: 1234,
+        };
+        let mut cells = [[0u32; 4]; 4];
+        let mut moved = 0;
+        for x in -20..20i32 {
+            for z in -20..20i32 {
+                let (seed, beats) = (seed_of([x, 15, z]), (x * 40 + z + 1000) as u32);
+                assert_eq!(sync_own_point(&r, seed, beats, 0.0), r.point);
+                let p = sync_own_point(&r, seed, beats, 1.0);
+                let (across, up) = ((p - r.point).dot(r.right), p.y - r.point.y);
+                assert!(across.abs() <= 8.0 && (0.0..=16.0).contains(&up), "{p}");
+                assert!(
+                    (p - r.point).dot(r.front).abs() < 1e-4,
+                    "face à la télé : {p}"
+                );
+                let half = sync_own_point(&r, seed, beats, 0.5) - r.point;
+                assert!(half.distance((p - r.point) * 0.5) < 1e-4, "{half} {p}");
+                cells[((across + 8.0) / 4.0).min(3.0) as usize][(up / 4.0).min(3.0) as usize] += 1;
+                if sync_own_point(&r, seed, beats + 1, 1.0).distance(p) > 1.0 {
+                    moved += 1;
+                }
+            }
+        }
+        // Partout sur la surface : 1 600 tirages, 100 en moyenne par case de 4 × 4 blocs.
+        assert!(cells.iter().flatten().all(|n| *n > 50), "{cells:?}");
+        // Au temps fort suivant, presque toujours à plus d'un bloc.
+        assert!(moved > 1500, "{moved}");
+        // Dans le jeu, à 100 % : sans rien entendre, toutes sur le point commun.
+        let wide = LyreLight {
+            moves: 1.0,
+            ..Default::default()
+        }
+        .to_data();
+        for aims in synced_with(S_FIXED, r, 240, 10, &wide, None) {
+            for a in aims {
+                assert!(
+                    a.own.distance(r.point) < 0.05 && a.off(r.point) < 0.05,
+                    "au calme : {a:?}"
+                );
+            }
+        }
+        // À 50 %, sur une musique forte : chacune vise son point, un autre au temps fort suivant.
+        let half = LyreLight {
+            moves: 0.5,
+            ..Default::default()
+        }
+        .to_data();
+        let at = |beats: u32| synced_with(S_FIXED, r, 180, 1, &half, Some(Sound { beats, ..LOUD }));
+        let (a, b) = (at(3), at(4));
+        for (x, y) in a[0].iter().zip(&b[0]) {
+            assert!(x.off(x.own) < 0.05 && y.off(y.own) < 0.05, "{x:?} {y:?}");
+            assert!(
+                x.own.distance(y.own) > 0.3,
+                "un autre point au temps fort suivant : {x:?} {y:?}"
+            );
+        }
     }
 
     /// (v447) Sans télé qui joue (pas de point commun), une lyre « … sync » fait la figure pareille
@@ -6219,26 +6423,29 @@ mod tests {
             treble: 0.02,
             ..loud
         };
+        // (v455) Les pans de sa tête, comptés depuis le centre de sa figure (`center_shift`, qui
+        // s'écarte avec le son), et son tilt, qui ne bouge que de cet écart.
         let pans = |w: &World, h: Heard| {
             let heard = move |_: &Found| h;
             let mut rig = Rig {
                 found: vec![f],
                 ..Default::default()
             };
+            let moves = LyreLight::from_data(w.machine_data(f.pos).unwrap_or_default())
+                .map_or(MOVES_DEFAULT, |l| l.moves);
             let (mut lo, mut hi) = (f32::MAX, f32::MIN);
             for k in 0..900 {
-                rig.update(
-                    w,
-                    cam,
-                    1.0 / 60.0,
-                    3.0 + k as f64 / 60.0,
-                    &heard,
-                    &day,
-                    true,
-                );
+                let clock = 3.0 + k as f64 / 60.0;
+                rig.update(w, cam, 1.0 / 60.0, clock, &heard, &day, true);
                 if k >= 300 {
                     let (pan, tilt) = rig.heads[&f.pos];
-                    assert!((tilt - 0.9).abs() < 1e-4, "{tilt}");
+                    let beats = h.sound.unwrap_or_else(|| Sound::idle(clock)).beats;
+                    let (shift_pan, shift_tilt) = center_shift(seed_of(f.pos), beats, moves);
+                    let swing = rig.lyre_open[&f.pos].swing;
+                    if h.sound.is_some() {
+                        assert!((tilt - 0.9 - shift_tilt * swing).abs() < 1e-3, "{tilt}");
+                    }
+                    let pan = pan - shift_pan * swing;
                     (lo, hi) = (lo.min(pan), hi.max(pan));
                 }
             }
@@ -6276,7 +6483,8 @@ mod tests {
         let r = pans(&w, sound(loud));
         assert!(near(r, 0.0), "0 %, fort : {r:?}");
         // Le son plus faible : moins de mouvement ; calme ou rien : plus de mouvement ; en test
-        // (et devant un écran qui n'a jamais rien fait entendre), au tempo tranquille.
+        // (et devant un écran qui n'a jamais rien fait entendre), au tempo tranquille (et son
+        // centre ailleurs à chaque temps : la tête y court, d'où des bornes plus larges).
         set(&mut w, 1.0);
         let (lo, hi) = pans(&w, sound(middle));
         assert!(
@@ -6306,11 +6514,69 @@ mod tests {
             },
         ] {
             let (lo, hi) = pans(&w, h);
+            let most = 2.1 + 2.0 * CENTER_SPREAD;
             assert!(
-                hi > 0.5 && lo < -0.5 && hi < 2.11 && lo > -2.11,
+                hi > 0.5 && lo < -0.5 && hi < most && lo > -most,
                 "100 %, au tempo : de {lo} à {hi}"
             );
         }
+        // (v455) Son centre : un autre à chaque temps fort, au plus à `CENTER_SPREAD` × l'amplitude ;
+        // à 100 %, sur un son fort, le balayage est bien centré là.
+        let seed = seed_of(f.pos);
+        let mut moved = 0;
+        for beats in 0..1000 {
+            assert_eq!(center_shift(seed, beats, 0.0), (0.0, 0.0));
+            let (p, t) = center_shift(seed, beats, 1.0);
+            assert!(
+                p.abs() <= CENTER_SPREAD && t.abs() <= CENTER_SPREAD,
+                "{p} {t}"
+            );
+            let (half_p, half_t) = center_shift(seed, beats, 0.5);
+            assert!((half_p - p / 2.0).abs() < 1e-6 && (half_t - t / 2.0).abs() < 1e-6);
+            let (q, u) = center_shift(seed, beats + 1, 1.0);
+            if (q - p).hypot(u - t) > 0.05 {
+                moved += 1;
+            }
+        }
+        assert!(moved > 950, "{moved}");
+        let (lo_p, hi_p, lo_t, hi_t) = (0..1000).map(|b| center_shift(seed, b, 1.0)).fold(
+            (f32::MAX, f32::MIN, f32::MAX, f32::MIN),
+            |(a, b, c, d), (p, t)| (a.min(p), b.max(p), c.min(t), d.max(t)),
+        );
+        assert!(
+            lo_p < -0.45 && hi_p > 0.45 && lo_t < -0.45 && hi_t > 0.45,
+            "toute l'étendue"
+        );
+        let heard = move |_: &Found| sound(loud);
+        let mut rig = Rig {
+            found: vec![f],
+            ..Default::default()
+        };
+        let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+        for k in 0..900 {
+            rig.update(
+                &w,
+                cam,
+                1.0 / 60.0,
+                3.0 + k as f64 / 60.0,
+                &heard,
+                &day,
+                true,
+            );
+            if k >= 300 {
+                let pan = rig.heads[&f.pos].0;
+                (lo, hi) = (lo.min(pan), hi.max(pan));
+            }
+        }
+        let (shift_pan, _) = center_shift(seed, loud.beats, 1.0);
+        let swing = rig.lyre_open[&f.pos].swing;
+        assert!(swing > 0.95, "{swing}");
+        assert!(
+            ((lo + hi) / 2.0 - shift_pan * swing).abs() < 0.03,
+            "centre {} pour {}",
+            (lo + hi) / 2.0,
+            shift_pan * swing
+        );
         // La part des mouvements : le son fort l'ouvre en 0,1 s, le silence la referme en
         // 0,5 s (pas d'un coup).
         let mut o = Opening::default();
@@ -6342,22 +6608,28 @@ mod tests {
                 "{pan} {tilt}"
             );
         }
-        // Cercle sync, sur une musique forte : sa figure au sol, de 4 blocs de part et d'autre du
-        // point (en travers de la télé) à 50 % ; à 100 %, 8 ; à 0 %, toutes les lyres sur lui.
+        // Cercle sync, sur une musique forte : sa figure, à plat autour du point de chaque lyre
+        // (v455), de 4 blocs de part et d'autre (en travers de la télé) à 50 % ; à 100 %, 8 ; à 0 %,
+        // toutes les lyres sur le point commun.
         let r = SyncRef {
             point: Vec3::new(-10.5, 11.0, 0.5),
             right: Vec3::Z,
             front: Vec3::NEG_X,
             seed: 1234,
         };
-        let across = |frames: &[Vec<Vec3>]| {
+        let across = |frames: &[Vec<Aim>]| {
             frames
                 .iter()
                 .flatten()
-                .map(|h| (*h - r.point).dot(r.right).abs())
+                .map(|a| (a.target - a.own).dot(r.right).abs())
                 .fold(0.0f32, f32::max)
         };
-        let normal = across(&synced(S_CIRCLE, r, 180, 300));
+        let normal = synced(S_CIRCLE, r, 180, 300);
+        assert!(
+            normal.iter().flatten().all(|a| a.off(a.target) < 0.1),
+            "elles visent leur figure"
+        );
+        let normal = across(&normal);
         assert!(
             normal > SYNC_ACROSS - 0.1 && normal < SYNC_ACROSS + 0.05,
             "50 % : {normal}"
@@ -6367,17 +6639,7 @@ mod tests {
             ..Default::default()
         }
         .to_data();
-        let big = synced_with(S_CIRCLE, r, 180, 300, &data);
-        for hits in &big {
-            for h in hits {
-                assert!(
-                    h.distance(hits[0]) < 0.05,
-                    "toujours au même endroit : {h} et {}",
-                    hits[0]
-                );
-            }
-        }
-        let big = across(&big);
+        let big = across(&synced_with(S_CIRCLE, r, 180, 300, &data, Some(LOUD)));
         assert!(
             big > 2.0 * SYNC_ACROSS - 0.2 && big < 2.0 * SYNC_ACROSS + 0.1,
             "100 % : {big}"
@@ -6387,13 +6649,9 @@ mod tests {
             ..Default::default()
         }
         .to_data();
-        for hits in synced_with(S_CIRCLE, r, 180, 60, &data) {
-            for h in hits {
-                assert!(
-                    h.distance(r.point) < 0.02,
-                    "0 % : {h} au lieu de {}",
-                    r.point
-                );
+        for aims in synced_with(S_CIRCLE, r, 180, 60, &data, Some(LOUD)) {
+            for a in aims {
+                assert!(a.off(r.point) < 0.02, "0 % : {a:?}");
             }
         }
     }
