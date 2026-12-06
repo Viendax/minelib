@@ -14895,14 +14895,15 @@ impl Session {
         let mut l = before.to_placed();
         let defaults = crate::machines::LyreLight::default().to_placed();
         // (v419) Son bouton « Angle selon le son » ; (v451) coché au départ (le décocher garde
-        // l'angle réglé), et son curseur « Angle minimum » (`LyreLight::sound`).
-        let mut sound = before.sound();
+        // l'angle réglé), et son curseur « Angle minimum » ; (v453) « Amplitude des
+        // mouvements » (`LyreLight::extra`).
+        let mut extra = before.extra();
         if self
             .lyre_panel
-            .lyre_panel(ui, input, area, page.s, &mut l, &defaults, &mut sound)
+            .lyre_panel(ui, input, area, page.s, &mut l, &defaults, &mut extra)
         {
             let mut after = crate::machines::LyreLight::from_placed(&l, &before);
-            after.set_sound(sound);
+            after.set_extra(extra);
             if after != before {
                 self.world.set_machine_data(at, &after.to_data());
                 self.lyre_send = Some(at);

@@ -1014,10 +1014,32 @@ pub struct LyreLight {
     /// question « curseur plus haut = angle minimum plus haut ? » : « oui » (22 h 46). L'angle
     /// minimum de son faisceau quand il suit le son, en part de l'angle réglé, de 0 à 1 (le
     /// curseur « Angle minimum » de sa page, sous la case) : 0, au départ, 1° ; 0,5, la moitié de
-    /// l'angle réglé ; 1, l'angle réglé (il ne varie plus). Jamais sous 1° (`sound_angle_min`,
-    /// `opened`). Le plus grand angle reste toujours celui réglé.
-    #[serde(rename = "am")]
+    /// l'angle réglé ; 1, l'angle réglé (il ne varie plus). Jamais sous 1°. Le plus grand angle
+    /// reste toujours celui réglé.
+    ///
+    /// (v453) « Le curseur Angle, si angle du faisceau est à 52° : angle minimum à 0 % = (1 degré
+    /// => 52 degrés). Jusqu'à 49 %, l'angle diminue quand le son est moins fort. Angle minimum à
+    /// 50 % (= 100 % actuel) = (52 degrés = 52 degrés). Au-dessus de 51 %, c'est l'inverse :
+    /// l'angle augmente quand le son est moins fort. Angle minimum à 100 % = (1 degré <=
+    /// 52 degrés) » (Viendax, 6 décembre, 0 h 31). Le curseur va dans les deux sens
+    /// (`sound_angle_ends`, `opened`) : de 0 à 0,5, celui de la v451 (0,5 ici = 1 là : l'angle
+    /// réglé, fixe) ; de 0,5 à 1, l'inverse (l'angle réglé au calme, de plus en plus serré sur les
+    /// coups ; à 1, jusqu'à 1°). 0 au départ. Clé « ab » ; celle de la v451, « am » (un seul
+    /// sens), est lue à la moitié (`from_data`) : un réglage d'alors garde son effet.
+    #[serde(rename = "ab")]
     pub min_angle: f32,
+    /// (v453) « Un curseur en plus pour que les lyres aient un % par défaut à 50, pour que leurs
+    /// mouvements de rotation soient plus ou moins grands » (Viendax, 6 décembre, 0 h 31) ;
+    /// « Amplitude des mouvements augmente par rapport au volume du son (comme pour l'angle en
+    /// fonction de l'intensité du son) ; le pourcentage choisi est le maximum » (1 h 02) ;
+    /// « Amplitude des mouvements 75 % au départ » (1 h 05). La plus grande taille des
+    /// mouvements de sa tête, de 0 à 1 (le curseur « Amplitude des mouvements » de sa page) :
+    /// atteinte sur un son fort, rien au silence (`Opening::swing`). 0,5 : la taille d'avant ;
+    /// 1 : deux fois plus grands (`MOVES_SIZE_MAX`) ; 0 : la tête ne bouge plus (au milieu de sa
+    /// figure ; un programme « … sync » : sur le point commun). 0,75 au départ. Dans les butées
+    /// de la tête (`moves_size`, `sized_pose`).
+    #[serde(rename = "mv")]
+    pub moves: f32,
 }
 
 impl Default for LyreLight {
@@ -1045,6 +1067,7 @@ impl Default for LyreLight {
             blocks_only: false,
             fixed_angle: false,
             min_angle: 0.0,
+            moves: MOVES_DEFAULT,
         }
     }
 }
@@ -1060,11 +1083,20 @@ impl LyreLight {
         self.saturation = f(keep.saturation, 1.0);
         self.value = f(keep.value, 1.0);
         self.min_angle = f(keep.min_angle, 0.0);
+        self.moves = f(keep.moves, MOVES_DEFAULT);
     }
 
     /// Ses réglages lus du texte d'une machine (`World::machine_data`) ; illisibles : `None`.
     pub fn from_data(data: &[u8]) -> Option<Self> {
-        let mut l: Self = serde_json::from_slice(data).ok()?;
+        let text: serde_json::Value = serde_json::from_slice(data).ok()?;
+        let mut l = <Self as serde::Deserialize>::deserialize(&text).ok()?;
+        // (v453) L'angle minimum de la v451 (clé « am », dans un seul sens, de 0 à 1) : la
+        // première moitié du curseur d'aujourd'hui, au même effet.
+        if text.get("ab").is_none() {
+            if let Some(am) = text.get("am").and_then(serde_json::Value::as_f64) {
+                l.min_angle = am.clamp(0.0, 1.0) as f32 / 2.0;
+            }
+        }
         l.sanitize();
         Some(l)
     }
@@ -1074,7 +1106,8 @@ impl LyreLight {
     /// (v451) À la fin, pour les jeux d'avant (v419 à v450) : leur clé « sa », vraie quand
     /// l'angle suit le son. Eux ne lisent ni « af » ni « am » ; ce jeu-ci ne lit plus « sa »
     /// (`fixed_angle`). Chez eux, une lyre réglée ici suit donc le son ou non comme ici (de 1° à
-    /// l'angle réglé : ils n'ont pas l'angle minimum).
+    /// l'angle réglé : ils n'ont pas l'angle minimum). (v453) Ni « ab » ni « mv » : ni le sens
+    /// inverse, ni l'amplitude des mouvements.
     pub fn to_data(self) -> Vec<u8> {
         if self == Self::default() {
             return Vec::new();
@@ -1087,7 +1120,7 @@ impl LyreLight {
         }
         let text = Text {
             now: self,
-            sa: !self.fixed_angle && self.min_angle < 1.0,
+            sa: !self.fixed_angle && (self.min_angle - 0.5).abs() > 1e-3,
         };
         serde_json::to_vec(&text).unwrap_or_default()
     }
@@ -1149,6 +1182,7 @@ impl LyreLight {
             // (v419) Pas dans le panneau de l'éditeur : ceux d'avant.
             fixed_angle: before.fixed_angle,
             min_angle: before.min_angle,
+            moves: before.moves,
         }
     }
 
@@ -1156,14 +1190,16 @@ impl LyreLight {
     /// de son bord) : celle d'une lyre dont l'angle suit le son (`fixed_angle`). (v447) De 1°
     /// (`SOUND_ANGLE_MIN_DEG`, `open` à 0) à l'angle réglé (`open` à 1) ; le bord dans la même
     /// proportion. Une lumière tout autour (au-delà de l'angle le plus grand) ne change pas.
-    /// (v451) Le plus serré est son angle minimum (`min_angle`, `sound_angle_min`) : 1° au départ,
-    /// la moitié de l'angle réglé à 0,5 (pour 30° : de 15° à 30°), l'angle réglé à 1.
+    /// (v451) Le plus serré est son angle minimum (`min_angle`) : 1° au départ. (v453) Au calme
+    /// et au plus fort, les deux bouts de `sound_angle_ends` : de 1° à l'angle réglé au départ,
+    /// l'inverse dans la seconde moitié du curseur (pour 30°, à 0,75 : 30° au calme, 15° au plus
+    /// fort).
     pub fn opened(self, open: f32) -> Self {
         if self.angle > crate::lights::ANGLE_MAX + 0.5 {
             return self;
         }
-        let min = sound_angle_min(self.angle, self.min_angle);
-        let angle = min + (self.angle - min) * open.clamp(0.0, 1.0);
+        let (calm, loud) = sound_angle_ends(self.angle, self.min_angle);
+        let angle = calm + (loud - calm) * open.clamp(0.0, 1.0);
         let k = if self.angle > 0.0 { angle / self.angle } else { 1.0 };
         Self {
             angle,
@@ -1172,23 +1208,23 @@ impl LyreLight {
         }
     }
 
-    /// (v451) Ce que sa page règle sous « Angle du faisceau » : la case « Angle selon le son » et
-    /// le curseur « Angle minimum » (`light_editor::SoundAngle`).
-    pub fn sound(&self) -> crate::light_editor::SoundAngle {
-        crate::light_editor::SoundAngle {
-            on: !self.fixed_angle,
-            min: self.min_angle,
+    /// (v451) Ce que sa page règle en plus d'une lumière de l'éditeur : la case « Angle selon le
+    /// son », le curseur « Angle minimum » et (v453) « Amplitude des mouvements »
+    /// (`light_editor::LyreExtra`).
+    pub fn extra(&self) -> crate::light_editor::LyreExtra {
+        crate::light_editor::LyreExtra {
+            follow: !self.fixed_angle,
+            min_angle: self.min_angle,
+            moves: self.moves,
         }
     }
 
-    /// (v451) Ces deux réglages, d'après sa page.
-    pub fn set_sound(&mut self, s: crate::light_editor::SoundAngle) {
-        self.fixed_angle = !s.on;
-        self.min_angle = if s.min.is_finite() {
-            s.min.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+    /// (v451) Ces réglages, d'après sa page.
+    pub fn set_extra(&mut self, x: crate::light_editor::LyreExtra) {
+        let f = |v: f32, d: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { d };
+        self.fixed_angle = !x.follow;
+        self.min_angle = f(x.min_angle, 0.0);
+        self.moves = f(x.moves, MOVES_DEFAULT);
     }
 
     /// La couleur `c` (sRGB) de la lyre, nuancée par sa saturation et sa valeur.
@@ -1590,6 +1626,44 @@ fn with((pan, tilt): (f32, f32), dim: f32) -> (f32, f32, f32) {
     (pan, tilt, dim)
 }
 
+/// (v453) L'amplitude des mouvements d'une lyre au plus haut de son curseur (100 %) : tant de
+/// fois ceux d'avant (50 %, une fois ; 0 %, plus rien), sur un son fort.
+const MOVES_SIZE_MAX: f32 = 2.0;
+/// (v453) Son curseur au départ : 75 % (« Amplitude des mouvements 75 % au départ », Viendax,
+/// 6 décembre, 1 h 05) ; sur un son fort, une fois et demie ceux d'avant.
+pub const MOVES_DEFAULT: f32 = 0.75;
+
+/// (v453) De combien ses mouvements sont grandis sur un son fort (`LyreLight::moves`, de 0 à 1) :
+/// 0 à 0, 1 à 0,5 (ceux d'avant), `MOVES_SIZE_MAX` à 1. Le son la multiplie (`Opening::swing`).
+fn moves_size(moves: f32) -> f32 {
+    MOVES_SIZE_MAX * moves.clamp(0.0, 1.0)
+}
+
+/// (v453) Le milieu de la figure du programme `prog` (déjà choisi : pas « Auto », pas « … sync »)
+/// en (pan, tilt) : là où la tête reste quand ses mouvements sont à 0 %, et d'où ils grandissent
+/// (`sized_pose`). Celui de chaque figure de `lyre_pose` (vérifié par l'essai
+/// `the_moves_of_a_lyre_are_as_large_as_its_page_says`) ; Fixe : sa pose.
+fn figure_middle(prog: u8) -> (f32, f32) {
+    match prog {
+        L_SWEEP | L_JUMPS => (0.0, 0.9),
+        L_CIRCLES => (0.0, 0.85),
+        L_EIGHT => (0.0, 0.65),
+        L_DIAMOND | L_SQUARE | L_CORNERS | L_LEAF | L_LISSAJOUS | L_LINE | L_SAW | L_WAVE
+        | L_ROSETTE => (0.0, TILT_MID),
+        _ => (0.0, FRAC_PI_2 / 2.0),
+    }
+}
+
+/// (v453) La pose (pan, tilt) de la figure de `prog`, ses mouvements grandis de `size` autour de
+/// son milieu (`figure_middle`), dans les butées de la tête.
+fn sized_pose(prog: u8, (pan, tilt): (f32, f32), size: f32) -> (f32, f32) {
+    let (mid_pan, mid_tilt) = figure_middle(prog);
+    (
+        (mid_pan + size * (pan - mid_pan)).clamp(-PAN_LIMIT, PAN_LIMIT),
+        (mid_tilt + size * (tilt - mid_tilt)).clamp(-TILT_LIMIT, TILT_LIMIT),
+    )
+}
+
 /// (v447) « Je veux un mode synchronisé aussi : toutes les lyres doivent pouvoir avoir le même
 /// point de référence, qui sera donc le bloc à 16 blocs devant la télé, en bas » (Viendax,
 /// 5 décembre, 15 h 11). Le point commun des programmes « … sync » des lyres qui suivent une
@@ -1866,7 +1940,8 @@ pub struct Rig {
     /// (`World::machine_data`).
     lyre_lights: HashMap<[i32; 3], (Vec<u8>, LyreLight)>,
     /// (v419) L'ouverture du faisceau de chaque lyre dont l'angle suit le son, suivie image
-    /// après image ((v447) `Opening`).
+    /// après image ((v447) `Opening`). (v453) De chaque lyre qui joue : la taille de ses
+    /// mouvements la suit aussi (`Opening::swing`).
     lyre_open: HashMap<[i32; 3], Opening>,
     /// (v451) Ce qu'elles ont fait depuis la dernière ligne du journal (`OpenLog`).
     open_log: OpenLog,
@@ -2133,22 +2208,47 @@ impl Rig {
                         }
                         None => idle_phase(clock, 0),
                     };
+                    // (v447) Ce qu'elle entend : l'ouverture de son faisceau le suit ; (v453) la
+                    // taille de ses mouvements aussi, lissée. En test sans vidéo, un coup à chaque
+                    // temps du tempo tranquille ; (v451) pareil devant un écran qui n'a jamais rien
+                    // fait entendre (`Heard::deaf`) ; après du son, un silence : 1°, et plus de
+                    // mouvement.
+                    let i = match h.sound {
+                        Some(s) => Some(loudness(&s)),
+                        None => (h.test || h.deaf).then_some(0.1 + 0.85 * sound.beat),
+                    };
+                    let (open, swing) = if h.playing {
+                        let o = self.lyre_open.entry(f.pos).or_default();
+                        let open = o.follow(i, dt);
+                        (open, o.swing(dt))
+                    } else {
+                        self.lyre_open.remove(&f.pos);
+                        (0.0, 0.0)
+                    };
                     let (pan_to, tilt_to, dim) = if !h.playing {
                         (LYRE_REST.0, LYRE_REST.1, 0.0)
                     } else {
                         let prog = program(f.machine, &sound, seed);
+                        // (v453) L'amplitude de ses mouvements : celle de sa page sur un son fort
+                        // (50 % : ceux d'avant), rien au silence.
+                        let size = moves_size(ll.moves) * swing;
                         match h.sync.filter(|_| sync_prog(prog)) {
                             // (v447) « … sync » : vers le point commun, ou la figure autour de
                             // lui sur le sol, la tête tournée par le chemin le plus court.
+                            // (v453) La figure au sol, plus ou moins grande autour du point.
                             Some(r) => {
                                 let now = self.heads.get(&f.pos).copied().unwrap_or(LYRE_REST);
                                 let target = sync_target(prog, &r, common, &sound, f.center());
+                                let target = r.point + (target - r.point) * size;
                                 let (pan, tilt) = aim_at(base, target, now);
                                 (pan, tilt, sync_dim(prog, &sound))
                             }
                             None => {
                                 let t = Moment { own: turn, common, along: along_of(f.pos), clock };
-                                lyre_pose(unsynced(prog), t, &sound, seed)
+                                let prog = unsynced(prog);
+                                let (pan, tilt, dim) = lyre_pose(prog, t, &sound, seed);
+                                let (pan, tilt) = sized_pose(prog, (pan, tilt), size);
+                                (pan, tilt, dim)
                             }
                         }
                     };
@@ -2190,18 +2290,11 @@ impl Rig {
                     // télé : l'angle réglé au plus fort. (v451) D'office ; sa page peut le couper
                     // (`fixed_angle`).
                     // (v447) De 1° (rien d'entendu) à l'angle réglé ; en test sans vidéo, un
-                    // coup à chaque temps du tempo tranquille l'ouvre en grand.
+                    // coup à chaque temps du tempo tranquille l'ouvre en grand. (v453) Son
+                    // ouverture est suivie plus haut, avant sa pose (ses mouvements la suivent).
                     let ll = if ll.fixed_angle {
-                        self.lyre_open.remove(&f.pos);
                         ll
                     } else {
-                        let i = match h.sound {
-                            Some(s) => Some(loudness(&s)),
-                            // (v451) Pareil devant un écran qui n'a jamais rien fait entendre
-                            // (`Heard::deaf`). Après du son, un silence : 1°.
-                            None => (h.test || h.deaf).then_some(0.1 + 0.85 * sound.beat),
-                        };
-                        let open = self.lyre_open.entry(f.pos).or_default().follow(i, dt);
                         let now = ll.opened(open);
                         // (v451) Pour le journal.
                         self.open_log.note(
@@ -2374,16 +2467,24 @@ const SOUND_HIGH_FALL: f32 = 3.0;
 /// l'intensité elle-même (un son fort tenu, grand ouvert).
 const SOUND_SPAN: f32 = 0.2;
 
-/// (v451) L'angle le plus serré (degrés) d'un faisceau réglé à `set` degrés dont l'angle suit le
-/// son : sa part `part` de l'angle réglé (0 … 1, `LyreLight::min_angle`, le curseur « Angle
-/// minimum » de sa page), jamais moins de 1°. À 0 (au départ) : 1° ; à 0,5 : la moitié de l'angle
-/// réglé ; à 1 : l'angle réglé. « 1° à l'angle réglé, jusqu'à 100 % de l'angle réglé, et Intensité
-/// de la variation augmente l'angle minimum par rapport au réglé » (Viendax, 5 décembre,
-/// 21 h 38) : le plus grand angle reste toujours celui réglé ; c'est le plus petit que le curseur
-/// remonte (sa page montre les deux à côté du pour cent).
-pub fn sound_angle_min(set: f32, part: f32) -> f32 {
-    let tight = SOUND_ANGLE_MIN_DEG.min(set);
-    (set * part.clamp(0.0, 1.0)).max(tight)
+/// (v453) Les deux bouts du faisceau d'une lyre réglée à `set` degrés dont l'angle suit le son,
+/// pour la valeur `v` de son curseur « Angle minimum » (0 … 1, `LyreLight::min_angle`) : (au
+/// calme, au plus fort), en degrés. Le bout serré va de 1° (aux deux bouts du curseur) à l'angle
+/// réglé (au milieu), en ligne droite, jamais sous 1° ; de 0 à 0,5, il est au calme (le faisceau
+/// s'ouvre avec le son) ; de 0,5 à 1, au plus fort (il se referme avec le son). Le plus grand
+/// angle est toujours celui réglé. Pour 52° : 0 → (1°, 52°) ; 0,25 → (26°, 52°) ; 0,5 →
+/// (52°, 52°) ; 0,75 → (52°, 26°) ; 1 → (52°, 1°). « Angle minimum à 0 % = (1 degré =>
+/// 52 degrés) […] à 50 % (= 100 % actuel) = (52 degrés = 52 degrés). Au-dessus de 51 %, c'est
+/// l'inverse […] à 100 % = (1 degré <= 52 degrés) » (Viendax, 6 décembre, 0 h 31). (v451, de 0
+/// à 1 : la moitié de celui-ci.)
+pub fn sound_angle_ends(set: f32, v: f32) -> (f32, f32) {
+    let v = v.clamp(0.0, 1.0);
+    let tight = (set * (1.0 - (2.0 * v - 1.0).abs())).max(SOUND_ANGLE_MIN_DEG.min(set));
+    if v <= 0.5 {
+        (tight, set)
+    } else {
+        (set, tight)
+    }
 }
 
 /// (v447) L'intensité du son à cet instant (0 … 1, sur l'échelle de l'oreille, qui suit le plus
@@ -2393,12 +2494,23 @@ fn loudness(s: &Sound) -> f32 {
 }
 
 /// (v447) L'ouverture du faisceau d'une lyre dont l'angle suit le son, image après image.
+/// (v453) Et la taille de ses mouvements, qui la suit lissée (`swing`).
 #[derive(Clone, Copy, Debug, Default)]
 struct Opening {
     open: f32,
     /// Le plus faible et le plus fort récents (`None` : rien entendu encore).
     range: Option<(f32, f32)>,
+    /// (v453) La part de ses mouvements (0 … 1) : son ouverture, lissée (`swing`).
+    swing: f32,
 }
+
+/// (v453) La taille des mouvements d'une lyre suit l'ouverture de son faisceau, lissée : elle
+/// monte en tant de secondes, et redescend en tant. Telle quelle, elle grandit et rapetisse à
+/// chaque coup, et la tête, qui a sa vitesse, tremble (calculé sur des morceaux de musique :
+/// `claude/lyres-angle-d-office.md`) ; lissée, les mouvements restent amples sur une musique
+/// forte et se resserrent sur un passage calme.
+const SWING_RISE: f32 = 0.1;
+const SWING_FALL: f32 = 0.5;
 
 impl Opening {
     /// Suit l'intensité `i` du son (`loudness` ; `None` : rien d'entendu, le silence) pendant
@@ -2425,6 +2537,19 @@ impl Opening {
             self.open + (target - self.open) * (1.0 - (-dt / SOUND_OPEN_FALL).exp())
         };
         self.open
+    }
+
+    /// (v453) La part de ses mouvements, après `dt` secondes de plus : son ouverture
+    /// (`follow`, juste avant), lissée (`SWING_RISE`, `SWING_FALL`). De 0 (silence : la tête au
+    /// milieu de sa figure) à 1 (son fort : l'amplitude réglée sur sa page).
+    fn swing(&mut self, dt: f32) -> f32 {
+        let tau = if self.open > self.swing {
+            SWING_RISE
+        } else {
+            SWING_FALL
+        };
+        self.swing += (self.open - self.swing) * (1.0 - (-dt.max(0.0) / tau).exp());
+        self.swing
     }
 }
 
@@ -3760,7 +3885,9 @@ mod tests {
         let w = world();
         let cam = Vec3::new(4.5, 12.0, 0.0);
         let day = |_: Vec3| [1.0; 3];
-        let test = |_: &Found| Heard { playing: true, ..Default::default() };
+        // (v453) `test` : ce que la partie fait entendre d'une machine en test depuis la v447 (sans
+        // lui, rien d'entendu : les mouvements d'une lyre, qui suivent le son, s'arrêteraient).
+        let test = |_: &Found| Heard { playing: true, test: true, ..Default::default() };
         // Une lyre en Auto (couleur 0), au balayage : elle bouge, blanche.
         let f = found(MachineKind::Lyre, 1, 0, 0);
         let mut rig = Rig { found: vec![f], ..Default::default() };
@@ -3787,13 +3914,17 @@ mod tests {
         let cam = Vec3::new(4.5, 12.0, 0.0);
         let day = |_: Vec3| [1.0; 3];
         let dark = |_: &Found| Heard { playing: true, dark: true, ..Default::default() };
+        // (v453) La lyre sur une musique : ses mouvements suivent le son.
+        let music = Sound { bass: 0.95, mid: 0.9, treble: 0.85, beat: 0.0, beats: 3, bpm: 120.0 };
+        let dark_music = move |_: &Found| Heard { playing: true, dark: true, sound: Some(music), ..Default::default() };
         for (kind, preset, lit_when_dark) in [(MachineKind::Lyre, 1, false), (MachineKind::Laser, 1, true), (MachineKind::Strobe, 3, true)] {
             let f = found(kind, preset, 1, 0);
             let mut rig = Rig { found: vec![f], rays: true, ..Default::default() };
             let mut shone = false;
             let mut heads = Vec::new();
+            let heard: &dyn Fn(&Found) -> Heard = if kind == MachineKind::Lyre { &dark_music } else { &dark };
             for i in 0..90 {
-                rig.update(&w, cam, 1.0 / 60.0, 5.0 + i as f64 / 60.0, &dark, &day, true);
+                rig.update(&w, cam, 1.0 / 60.0, 5.0 + i as f64 / 60.0, heard, &day, true);
                 shone |= !rig.show.lights.is_empty() || !rig.show.beams.is_empty();
                 heads.push(rig.heads.get(&f.pos).copied());
             }
@@ -3889,13 +4020,20 @@ mod tests {
             assert!(p.min_element() > -0.01 && p.max_element() < 1.01, "{p}");
         }
         // « Saccades » : sa cible saute à chaque temps fort, la tête la rejoint sans saut.
+        // (v453) En test (le tempo tranquille) : sans rien d'entendu, ses mouvements, qui suivent
+        // le son, s'arrêteraient.
         let jumpy = found(MachineKind::Lyre, 4, 1, 0);
         let mut rig = Rig { found: vec![jumpy], ..Default::default() };
         let mut last: Option<Vec3> = None;
         let mut turned = 0.0f32;
+        let tested = |_: &Found| Heard {
+            playing: true,
+            test: true,
+            ..Default::default()
+        };
         for i in 0..240 {
             let clock = 20.0 + i as f64 / 60.0;
-            rig.update(&w, cam, 1.0 / 60.0, clock, &quiet, &day, true);
+            rig.update(&w, cam, 1.0 / 60.0, clock, &tested, &day, true);
             let beam = rig.show.beams.iter().find(|b| b.a[3] == minelib_render::BOLT_BEAM).unwrap();
             let d = (Vec3::from_slice(&beam.b[..3]) - Vec3::from_slice(&beam.a[..3])).normalize();
             if let Some(l) = last {
@@ -4073,9 +4211,10 @@ mod tests {
             saturation: 0.25,
             value: 0.75,
             volumetric: false,
-            // (v419, v451)
+            // (v419, v451, v???)
             fixed_angle: true,
             min_angle: 0.35,
+            moves: 0.8,
         };
         let data = set.to_data();
         assert!(!data.is_empty() && data.len() <= minelib_world::MACHINE_DATA_MAX && !data.contains(&b'\n'));
@@ -4087,7 +4226,7 @@ mod tests {
         let dark = LyreLight { value: 0.0, saturation: 0.4, ..d };
         assert_eq!(LyreLight::from_placed(&dark.to_placed(), &dark).saturation, 0.4);
         let l = LyreLight::from_data(
-            br#"{"i":1e9,"p":-5,"a":720,"e":-3,"s":7,"v":-1,"f":99,"am":7,"zz":1}"#,
+            br#"{"i":1e9,"p":-5,"a":720,"e":-3,"s":7,"v":-1,"f":99,"ab":7,"mv":-3,"zz":1}"#,
         )
         .unwrap();
         assert_eq!(
@@ -4095,12 +4234,17 @@ mod tests {
             (20.0, 0.1, 0.0, 1.0, 0.0, 5.0)
         );
         assert!(l.angle >= 359.0);
-        // (v451) Son angle minimum aussi : de 0 à 1.
-        assert_eq!(l.min_angle, 1.0);
-        assert_eq!(
-            LyreLight::from_data(br#"{"am":-2}"#).map(|l| l.min_angle),
-            Some(0.0)
-        );
+        // (v451) Son angle minimum aussi : de 0 à 1 ; (v453) et l'amplitude de ses mouvements.
+        assert_eq!((l.min_angle, l.moves), (1.0, 0.0));
+        let l = LyreLight::from_data(br#"{"ab":-2,"mv":9}"#).unwrap();
+        assert_eq!((l.min_angle, l.moves), (0.0, 1.0));
+        // (v453) Celui de la v451 (« am », un seul sens) : lu à la moitié, borné ; « ab » d'abord.
+        let am = |text: &[u8]| LyreLight::from_data(text).map(|l| l.min_angle);
+        assert_eq!(am(br#"{"am":0.75}"#), Some(0.375));
+        assert_eq!(am(br#"{"am":1.0}"#), Some(0.5));
+        assert_eq!(am(br#"{"am":-2}"#), Some(0.0));
+        assert_eq!(am(br#"{"am":7}"#), Some(0.5));
+        assert_eq!(am(br#"{"am":0.75,"ab":0.9}"#), Some(0.9));
         assert_eq!(LyreLight::from_data(b"pas du json"), None);
     }
 
@@ -4773,6 +4917,11 @@ mod tests {
     /// variait chez lui) : une lyre jamais réglée, et ses dix lyres telles qu'elles sont
     /// enregistrées, avec leur « sa » faux d'avant. Seule sa page le coupe (« af »). Les jeux
     /// d'avant lisent toujours « sa » : il est écrit comme ils l'attendent.
+    ///
+    /// (v453) Le curseur « Angle minimum » va dans les deux sens : 0 % de 1° à l'angle réglé,
+    /// 25 % de la moitié à lui, 50 % l'angle réglé fixe, 75 % l'inverse (l'angle réglé au calme,
+    /// la moitié sur les coups), 100 % jusqu'à 1° sur les coups. Les réglages de la v451 (« am »)
+    /// gardent leur effet.
     #[test]
     fn the_beam_of_a_lyre_follows_the_sound_unless_its_page_says_no() {
         assert!(!LyreLight::default().fixed_angle);
@@ -4817,57 +4966,70 @@ mod tests {
         assert!(!LyreLight::from_placed(&set.to_placed(), &set).fixed_angle);
         // (v451) « Fais un curseur pour l'intensité de cette variation » ; « Intensité de la
         // variation augmente l'angle minimum par rapport au réglé » : le curseur « Angle
-        // minimum », en part de l'angle réglé. Au départ, 0 : de 1° à l'angle réglé. À moitié, de
-        // 15° à 30°. À 1, 30° toujours. Jamais sous 1°. Gardé avec ses réglages (« am ») ; un jeu
-        // d'avant, qui ne le connaît pas, lit « sa » : faux quand l'angle ne varie plus.
+        // minimum ». Au départ, 0 : de 1° à l'angle réglé. (v453) À deux sens : à 25 %, de 15° à
+        // 30° ; à 50 %, 30° toujours ; à 75 %, l'inverse, 30° au calme et 15° au plus fort ; à
+        // 100 %, 30° au calme et 1° au plus fort. Jamais sous 1°. Gardé avec ses réglages
+        // (« ab ») ; un jeu d'avant, qui ne le connaît pas, lit « sa » : faux quand l'angle ne
+        // varie plus.
         assert_eq!(LyreLight::default().min_angle, 0.0);
-        let half = LyreLight {
-            min_angle: 0.5,
+        let at = |v: f32| LyreLight {
+            min_angle: v,
             ..set
         };
-        let full = LyreLight {
-            min_angle: 1.0,
-            ..set
-        };
-        assert_eq!(
-            (half.opened(0.0).angle, half.opened(1.0).angle),
-            (15.0, 30.0)
+        let ends = |v: f32| (at(v).opened(0.0).angle, at(v).opened(1.0).angle);
+        assert_eq!(ends(0.0), (1.0, 30.0));
+        assert_eq!(ends(0.25), (15.0, 30.0));
+        assert_eq!(ends(0.5), (30.0, 30.0));
+        assert_eq!(ends(0.75), (30.0, 15.0));
+        assert_eq!(ends(1.0), (30.0, 1.0));
+        assert!(
+            (at(0.25).opened(0.5).angle - 22.5).abs() < 1e-4
+                && (at(0.25).opened(0.0).edge - 4.0).abs() < 1e-4
         );
         assert!(
-            (half.opened(0.5).angle - 22.5).abs() < 1e-4
-                && (half.opened(0.0).edge - 4.0).abs() < 1e-4
+            (at(0.75).opened(0.5).angle - 22.5).abs() < 1e-4
+                && (at(0.75).opened(1.0).edge - 4.0).abs() < 1e-4
         );
         assert_eq!(
-            (
-                full.opened(0.0).angle,
-                full.opened(0.3).angle,
-                full.opened(0.0).edge
-            ),
-            (30.0, 30.0, 8.0)
+            (at(0.5).opened(0.3).angle, at(0.5).opened(0.7).edge),
+            (30.0, 8.0)
         );
-        let tiny = LyreLight {
-            min_angle: 0.01,
-            ..set
-        };
-        assert_eq!(tiny.opened(0.0).angle, SOUND_ANGLE_MIN_DEG);
-        assert_eq!(
-            (
-                sound_angle_min(52.0, 0.0),
-                sound_angle_min(52.0, 0.5),
-                sound_angle_min(52.0, 1.0)
-            ),
-            (1.0, 26.0, 52.0)
-        );
+        assert_eq!(at(0.01).opened(0.0).angle, SOUND_ANGLE_MIN_DEG);
+        assert_eq!(at(0.99).opened(1.0).angle, SOUND_ANGLE_MIN_DEG);
+        // Pour 52° (l'exemple de Viendax).
+        assert_eq!(sound_angle_ends(52.0, 0.0), (1.0, 52.0));
+        assert_eq!(sound_angle_ends(52.0, 0.25), (26.0, 52.0));
+        assert_eq!(sound_angle_ends(52.0, 0.5), (52.0, 52.0));
+        assert_eq!(sound_angle_ends(52.0, 0.75), (52.0, 26.0));
+        assert_eq!(sound_angle_ends(52.0, 1.0), (52.0, 1.0));
+        for v in [0.25, 0.75] {
+            assert!(
+                text(at(v)).contains(&format!(r#""ab":{v}"#))
+                    && text(at(v)).ends_with(r#","sa":true}"#),
+                "{}",
+                text(at(v))
+            );
+            assert_eq!(LyreLight::from_data(&at(v).to_data()), Some(at(v)));
+            assert_eq!(
+                LyreLight::from_placed(&at(v).to_placed(), &at(v)).min_angle,
+                v
+            );
+        }
         assert!(
-            text(half).contains(r#""am":0.5"#) && text(half).ends_with(r#","sa":true}"#),
+            text(at(0.5)).ends_with(r#","sa":false}"#),
             "{}",
-            text(half)
+            text(at(0.5))
         );
-        assert!(text(full).ends_with(r#","sa":false}"#), "{}", text(full));
-        assert_eq!(LyreLight::from_data(&half.to_data()), Some(half));
+        // Un réglage de la v451 (« am » : 0,75, un seul sens, 35° — sa lyre en (−83, 149, −72),
+        // telle qu'enregistrée le 6 décembre à 0 h 00) : le même effet, de 26,25° à 35°.
+        let v451 = LyreLight::from_data(
+            br#"{"i":20.0,"p":40.0,"a":35.0,"e":5.0,"af":false,"am":0.75,"sa":true}"#,
+        )
+        .unwrap();
+        assert_eq!(v451.min_angle, 0.375);
         assert_eq!(
-            LyreLight::from_placed(&half.to_placed(), &half).min_angle,
-            0.5
+            (v451.opened(0.0).angle, v451.opened(1.0).angle),
+            (26.25, 35.0)
         );
         assert_eq!(set.opened(0.0).angle, SOUND_ANGLE_MIN_DEG);
         assert_eq!((set.opened(1.0).angle, set.opened(1.0).edge), (30.0, 8.0));
@@ -4924,22 +5086,35 @@ mod tests {
             (run(&w, Some(calm)).0 - 30.0).abs() < 0.1,
             "coupé sur sa page : l'angle réglé"
         );
-        // (v451) Angle minimum à la moitié : un son très calme la laisse à 15°, un son fort à 30°.
-        w.set_machine_data(f.pos, &half.to_data());
+        // (v451) Angle minimum à 15° (25 %) : un son très calme la laisse à 15°, un son fort à 30°.
+        w.set_machine_data(f.pos, &at(0.25).to_data());
         let (a, e) = run(&w, Some(calm));
         assert!(
             (a - 15.0).abs() < 0.1 && (e - 4.0).abs() < 0.1,
-            "minimum à la moitié, calme : {a}° (bord {e}°)"
+            "25 %, calme : {a}° (bord {e}°)"
+        );
+        assert!((run(&w, Some(loud)).0 - 30.0).abs() < 0.1, "25 %, fort");
+        w.set_machine_data(f.pos, &at(0.5).to_data());
+        assert!(
+            (run(&w, Some(calm)).0 - 30.0).abs() < 0.1,
+            "50 % : il ne varie plus"
         );
         assert!(
             (run(&w, Some(loud)).0 - 30.0).abs() < 0.1,
-            "minimum à la moitié, fort"
+            "50 % : il ne varie plus"
         );
-        w.set_machine_data(f.pos, &full.to_data());
+        // (v453) L'inverse : à 100 %, 30° au calme (et au silence), 1° sur un son fort tenu.
+        w.set_machine_data(f.pos, &at(1.0).to_data());
+        let (a, e) = run(&w, Some(calm));
         assert!(
-            (run(&w, Some(calm)).0 - 30.0).abs() < 0.1,
-            "minimum à l'angle réglé : il ne varie plus"
+            (a - 30.0).abs() < 0.1 && (e - 8.0).abs() < 0.1,
+            "100 %, calme : {a}° (bord {e}°)"
         );
+        assert!((run(&w, None).0 - 30.0).abs() < 0.1, "100 %, rien");
+        let (a, _) = run(&w, Some(loud));
+        assert!((a - SOUND_ANGLE_MIN_DEG).abs() < 0.1, "100 %, fort : {a}°");
+        let (a, _) = run(&w, Some(middle));
+        assert!((12.0..18.0).contains(&a), "100 %, moyen : {a}°");
         // (v451) Une lyre jamais réglée (aucun texte) : son angle par défaut, 11°, suit le son.
         w.set_machine_data(f.pos, &[]);
         let (a, _) = run(&w, Some(loud));
@@ -5544,8 +5719,26 @@ mod tests {
     /// Des lyres de toutes les poses autour d'une télé, au programme `prog`, qui la suivent
     /// (`r`) : leurs têtes après `frames` images, et ce qu'elles visent sur le sol (`r.point.y`)
     /// à chacune des `then` images d'après.
+    /// (v453) Sur une musique forte et tenue (ses mouvements suivent le son), chaque lyre aux
+    /// mouvements d'avant (« Amplitude des mouvements » à 50 %).
     fn synced(prog: u8, r: SyncRef, frames: usize, then: usize) -> Vec<Vec<Vec3>> {
-        let w = world();
+        let data = LyreLight {
+            moves: 0.5,
+            ..Default::default()
+        }
+        .to_data();
+        synced_with(prog, r, frames, then, &data)
+    }
+
+    /// (v453) Pareil, chaque lyre avec les réglages `data` (le texte de sa case).
+    fn synced_with(
+        prog: u8,
+        r: SyncRef,
+        frames: usize,
+        then: usize,
+        data: &[u8],
+    ) -> Vec<Vec<Vec3>> {
+        let mut w = world();
         let mount_of = |n: [i32; 3]| (0..registry::MACHINE_MOUNTS).find(|m| registry::machine_normal(*m) == n).unwrap();
         let lyre = |pos: [i32; 3], mount: u8, yaw: u8| Found {
             pos,
@@ -5558,9 +5751,14 @@ mod tests {
             lyre([-5, 15, 8], mount_of([0, 0, -1]), 2),
             lyre([-3, 18, -9], mount_of([0, -1, 0]), 3),
         ];
+        // (Leurs blocs : une case ne garde de réglages que s'il y a une machine.)
+        for f in &lyres {
+            w.set(f.pos[0], f.pos[1], f.pos[2], registry::machine_block(f.machine));
+            w.set_machine_data(f.pos, data);
+        }
         let cam = Vec3::new(0.0, 14.0, 0.0);
         let day = |_: Vec3| [1.0; 3];
-        let music = Sound { bass: 0.5, mid: 0.5, treble: 0.5, beat: 0.0, beats: 3, bpm: 120.0 };
+        let music = Sound { bass: 0.95, mid: 0.9, treble: 0.85, beat: 0.0, beats: 3, bpm: 120.0 };
         let heard = move |_: &Found| Heard { playing: true, sound: Some(music), sync: Some(r), ..Default::default() };
         let mut rig = Rig { found: lyres.to_vec(), ..Default::default() };
         let mut out = Vec::new();
@@ -5638,12 +5836,294 @@ mod tests {
         let day = |_: Vec3| [1.0; 3];
         let mut rig = Rig { found: vec![f], ..Default::default() };
         let mut seen = Vec::new();
+        // (v453) Sur une musique (ses mouvements suivent le son).
+        let music = Sound {
+            bass: 0.95,
+            mid: 0.9,
+            treble: 0.85,
+            beat: 0.0,
+            beats: 3,
+            bpm: 120.0,
+        };
+        let heard = move |_: &Found| Heard {
+            playing: true,
+            sound: Some(music),
+            ..Default::default()
+        };
         for k in 0..240 {
-            rig.update(&w, cam, 1.0 / 60.0, 3.0 + k as f64 / 60.0, &playing, &day, true);
+            rig.update(
+                &w,
+                cam,
+                1.0 / 60.0,
+                3.0 + k as f64 / 60.0,
+                &heard,
+                &day,
+                true,
+            );
             seen.push(rig.heads[&f.pos]);
         }
         let (a, b) = (seen[120], seen[239]);
         assert!((a.0 - b.0).abs() + (a.1 - b.1).abs() > 0.1, "{a:?} {b:?}");
         assert!(rig.common.is_empty());
+    }
+
+    /// (v453) « Un curseur en plus pour que les lyres aient un % par défaut à 50, pour que leurs
+    /// mouvements de rotation soient plus ou moins grands » (Viendax, 6 décembre, 0 h 31) ;
+    /// « Amplitude des mouvements augmente par rapport au volume du son […], le pourcentage
+    /// choisi est le maximum » (1 h 02) ; « 75 % au départ » (1 h 05). Le milieu de chaque figure
+    /// (`figure_middle`) est bien celui de ses poses. Sur un son fort et tenu : à 50 %, les
+    /// mouvements d'avant ; à 100 %, deux fois plus grands ; à 75 % (au départ), une fois et
+    /// demie ; à 0 %, la tête ne bouge plus. Sur un son moyen, moins ; calme ou rien, plus de
+    /// mouvement ; en test, au tempo tranquille. Un programme « … sync » : sa figure au sol, deux
+    /// fois plus grande autour du point commun, ou toutes les lyres sur lui.
+    #[test]
+    fn the_moves_of_a_lyre_are_as_large_as_its_page_says() {
+        // Le milieu des poses de chaque figure : 64 tours de chaque, à 64 instants de la rotation
+        // de Rosace ; Saccades et Coins sur 16 384 temps forts.
+        let music = Sound {
+            bass: 0.5,
+            mid: 0.5,
+            treble: 0.5,
+            beat: 0.0,
+            beats: 0,
+            bpm: 120.0,
+        };
+        for prog in 1..FIRST_SYNC {
+            let (mut lo, mut hi) = ((f32::MAX, f32::MAX), (f32::MIN, f32::MIN));
+            for k in 0..16_384u32 {
+                let p = (k % 256) as f32 / 256.0 * TAU;
+                let t = Moment {
+                    own: p,
+                    common: p,
+                    along: 0.0,
+                    clock: f64::from(k / 256) * 24.0 / 64.0,
+                };
+                let (pan, tilt, _) = lyre_pose(prog, t, &Sound { beats: k, ..music }, 77);
+                (lo, hi) = (
+                    (lo.0.min(pan), lo.1.min(tilt)),
+                    (hi.0.max(pan), hi.1.max(tilt)),
+                );
+            }
+            let mid = ((lo.0 + hi.0) / 2.0, (lo.1 + hi.1) / 2.0);
+            let want = figure_middle(prog);
+            assert!(
+                (mid.0 - want.0).abs() < 0.03 && (mid.1 - want.1).abs() < 0.03,
+                "programme {prog} : milieu {mid:?}, {want:?} attendu"
+            );
+        }
+        assert_eq!((LyreLight::default().moves, MOVES_DEFAULT), (0.75, 0.75));
+        assert_eq!(
+            (moves_size(0.0), moves_size(0.5), moves_size(1.0)),
+            (0.0, 1.0, 2.0)
+        );
+        // Balayage (de −1,05 à 1,05 rad de pan, à 120 par minute : un aller-retour en 4 s), une
+        // lyre au sol.
+        let mut w = world();
+        let f = found(MachineKind::Lyre, L_SWEEP, 0, 0);
+        w.set(
+            f.pos[0],
+            f.pos[1],
+            f.pos[2],
+            registry::machine_block(f.machine),
+        );
+        let cam = Vec3::new(4.5, 12.0, 0.0);
+        let day = |_: Vec3| [1.0; 3];
+        let loud = Sound {
+            bass: 0.95,
+            mid: 0.9,
+            treble: 0.85,
+            beat: 0.0,
+            beats: 3,
+            bpm: 120.0,
+        };
+        let middle = Sound {
+            bass: 0.4,
+            mid: 0.4,
+            treble: 0.4,
+            ..loud
+        };
+        let calm = Sound {
+            bass: 0.05,
+            mid: 0.05,
+            treble: 0.02,
+            ..loud
+        };
+        let pans = |w: &World, h: Heard| {
+            let heard = move |_: &Found| h;
+            let mut rig = Rig {
+                found: vec![f],
+                ..Default::default()
+            };
+            let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+            for k in 0..900 {
+                rig.update(
+                    w,
+                    cam,
+                    1.0 / 60.0,
+                    3.0 + k as f64 / 60.0,
+                    &heard,
+                    &day,
+                    true,
+                );
+                if k >= 300 {
+                    let (pan, tilt) = rig.heads[&f.pos];
+                    assert!((tilt - 0.9).abs() < 1e-4, "{tilt}");
+                    (lo, hi) = (lo.min(pan), hi.max(pan));
+                }
+            }
+            (lo, hi)
+        };
+        let sound = |s: Sound| Heard {
+            playing: true,
+            sound: Some(s),
+            ..Default::default()
+        };
+        let near =
+            |(lo, hi): (f32, f32), half: f32| (hi - half).abs() < 0.02 && (lo + half).abs() < 0.02;
+        let set = |w: &mut World, moves: f32| {
+            w.set_machine_data(
+                f.pos,
+                &LyreLight {
+                    moves,
+                    ..Default::default()
+                }
+                .to_data(),
+            )
+        };
+        let r = pans(&w, sound(loud));
+        assert!(near(r, 1.575), "75 % (au départ), fort : {r:?}");
+        set(&mut w, 0.5);
+        let r = pans(&w, sound(loud));
+        assert!(near(r, 1.05), "50 %, fort : {r:?}");
+        set(&mut w, 1.0);
+        let r = pans(&w, sound(loud));
+        assert!(near(r, 2.1), "100 %, fort : {r:?}");
+        set(&mut w, 0.25);
+        let r = pans(&w, sound(loud));
+        assert!(near(r, 0.525), "25 %, fort : {r:?}");
+        set(&mut w, 0.0);
+        let r = pans(&w, sound(loud));
+        assert!(near(r, 0.0), "0 %, fort : {r:?}");
+        // Le son plus faible : moins de mouvement ; calme ou rien : plus de mouvement ; en test
+        // (et devant un écran qui n'a jamais rien fait entendre), au tempo tranquille.
+        set(&mut w, 1.0);
+        let (lo, hi) = pans(&w, sound(middle));
+        assert!(
+            hi > 0.5 && hi < 1.3 && lo < -0.5 && lo > -1.3,
+            "100 %, moyen : de {lo} à {hi}"
+        );
+        let r = pans(&w, sound(calm));
+        assert!(near(r, 0.0), "100 %, calme : {r:?}");
+        let r = pans(
+            &w,
+            Heard {
+                playing: true,
+                ..Default::default()
+            },
+        );
+        assert!(near(r, 0.0), "100 %, rien : {r:?}");
+        for h in [
+            Heard {
+                playing: true,
+                test: true,
+                ..Default::default()
+            },
+            Heard {
+                playing: true,
+                deaf: true,
+                ..Default::default()
+            },
+        ] {
+            let (lo, hi) = pans(&w, h);
+            assert!(
+                hi > 0.5 && lo < -0.5 && hi < 2.11 && lo > -2.11,
+                "100 %, au tempo : de {lo} à {hi}"
+            );
+        }
+        // La part des mouvements : le son fort l'ouvre en 0,1 s, le silence la referme en
+        // 0,5 s (pas d'un coup).
+        let mut o = Opening::default();
+        let dt = 1.0 / 60.0;
+        for _ in 0..12 {
+            o.follow(Some(loudness(&loud)), dt);
+            o.swing(dt);
+        }
+        assert!(o.swing > 0.8, "{}", o.swing);
+        let mut steps = 0;
+        while o.swing > 0.1 {
+            o.follow(None, dt);
+            o.swing(dt);
+            steps += 1;
+        }
+        assert!((40..=120).contains(&steps), "refermée en {steps} images");
+        // Dans les butées de la tête : Saccades à 100 % (±5,2 rad demandés) reste à ±270°.
+        for k in 0..400 {
+            let t = Moment {
+                own: 0.0,
+                common: 0.0,
+                along: 0.0,
+                clock: 0.0,
+            };
+            let (pan, tilt, _) = lyre_pose(L_JUMPS, t, &Sound { beats: k, ..music }, 3);
+            let (pan, tilt) = sized_pose(L_JUMPS, (pan, tilt), 2.0);
+            assert!(
+                pan.abs() <= PAN_LIMIT && tilt.abs() <= TILT_LIMIT,
+                "{pan} {tilt}"
+            );
+        }
+        // Cercle sync, sur une musique forte : sa figure au sol, de 4 blocs de part et d'autre du
+        // point (en travers de la télé) à 50 % ; à 100 %, 8 ; à 0 %, toutes les lyres sur lui.
+        let r = SyncRef {
+            point: Vec3::new(-10.5, 11.0, 0.5),
+            right: Vec3::Z,
+            front: Vec3::NEG_X,
+            seed: 1234,
+        };
+        let across = |frames: &[Vec<Vec3>]| {
+            frames
+                .iter()
+                .flatten()
+                .map(|h| (*h - r.point).dot(r.right).abs())
+                .fold(0.0f32, f32::max)
+        };
+        let normal = across(&synced(S_CIRCLE, r, 180, 300));
+        assert!(
+            normal > SYNC_ACROSS - 0.1 && normal < SYNC_ACROSS + 0.05,
+            "50 % : {normal}"
+        );
+        let data = LyreLight {
+            moves: 1.0,
+            ..Default::default()
+        }
+        .to_data();
+        let big = synced_with(S_CIRCLE, r, 180, 300, &data);
+        for hits in &big {
+            for h in hits {
+                assert!(
+                    h.distance(hits[0]) < 0.05,
+                    "toujours au même endroit : {h} et {}",
+                    hits[0]
+                );
+            }
+        }
+        let big = across(&big);
+        assert!(
+            big > 2.0 * SYNC_ACROSS - 0.2 && big < 2.0 * SYNC_ACROSS + 0.1,
+            "100 % : {big}"
+        );
+        let data = LyreLight {
+            moves: 0.0,
+            ..Default::default()
+        }
+        .to_data();
+        for hits in synced_with(S_CIRCLE, r, 180, 60, &data) {
+            for h in hits {
+                assert!(
+                    h.distance(r.point) < 0.02,
+                    "0 % : {h} au lieu de {}",
+                    r.point
+                );
+            }
+        }
     }
 }

@@ -1247,6 +1247,17 @@ const TABLE: &[[&str; 7]] = &[
         "Ângulo mínimo",
         "Kleinste hoek",
     ],
+    // (v453) En haut de la page d'une lyre : la plus grande taille des mouvements de sa tête, sur
+    // un son fort (un curseur, en pour cent ; 50 % : ceux d'avant ; 75 % au départ).
+    [
+        "Amplitude des mouvements",
+        "Movement size",
+        "Amplitud de los movimientos",
+        "Bewegungsweite",
+        "Ampiezza dei movimenti",
+        "Amplitude dos movimentos",
+        "Bewegingsgrootte",
+    ],
     [
         "Rayon",
         "Radius",
