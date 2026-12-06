@@ -125,6 +125,9 @@ const _: () = assert!(MAX <= minelib_net::evide::MAX_PER_OWNER);
 const WIRE_HUNCH: f32 = 2.0;
 const WIRE_HEAD: f32 = 1.6;
 const PUPPET_GONE_S: f32 = 3.0;
+/// (v462) Un pantin sans nouvelles depuis tant de secondes, à la place d'un Évidé qu'un autre
+/// joueur mène désormais : celui de l'ancien meneur, parti.
+const PUPPET_STALE_S: f32 = 0.5;
 /// Pantins au plus dans un jeu ; leurs numéros commencent là (ceux de nos Évidés sont petits).
 const PUPPETS: usize = 64;
 const PUPPET_IDS: u32 = 0x4000_0000;
@@ -2896,6 +2899,28 @@ impl Evide {
         }
     }
 
+    /// (v462) Au repos, tel que le monde le garde (`minelib_net::evide::Repos`) : à sa place
+    /// absolue (la partie compte depuis `origin`).
+    pub fn repos(&self, origin: [i32; 3]) -> minelib_net::evide::Repos {
+        let wrap = minelib_world::lap::wrap_f64;
+        minelib_net::evide::Repos {
+            pos: [
+                wrap(self.pos.x as f64 + origin[0] as f64),
+                self.pos.y as f64,
+                wrap(self.pos.z as f64 + origin[2] as f64),
+            ],
+            yaw: self.yaw,
+            crawling: self.crawling,
+            wild: self.wild,
+            bites: self
+                .flesh
+                .bites()
+                .iter()
+                .map(|b| [b.part, b.start[0], b.start[1], b.start[2]])
+                .collect(),
+        }
+    }
+
     /// (v312) Le pantin de l'Évidé `m` que mène `owner` : figé, il suit ce que le relais en
     /// publie (`hear`).
     pub fn puppet(owner: &str, m: minelib_net::evide::Mob) -> Self {
@@ -2981,6 +3006,10 @@ pub struct Horde {
     rng: u32,
     /// Temps avant le prochain tirage d'une apparition (s).
     wait: f32,
+    /// (v462) Le monde garde les Évidés (son relais : `Session::evides_world`) : les nôtres
+    /// sortis d'un œuf ne disparaissent plus loin de nous (`DESPAWN`) ; le jeu les lui lâche
+    /// (`let_go_far`).
+    pub keep_eggs: bool,
 }
 
 /// Secondes entre deux tirages d'une apparition naturelle.
@@ -3057,11 +3086,16 @@ impl Horde {
             events.extend(e.update(world, dt, prey));
         }
         let prey = preys.iter().copied().find(|p| p.tag == 0);
+        let keep_eggs = self.keep_eggs;
         self.list.retain(|e| {
             !e.is_dead()
                 && e.pos.y > -80.0
                 && (e.lead.is_none() || e.dying.is_some() || e.silent < PUPPET_GONE_S)
-                && prey.is_none_or(|p| e.frozen || p.feet.distance(e.pos) < DESPAWN)
+                && prey.is_none_or(|p| {
+                    e.frozen
+                        || (keep_eggs && !e.wild && e.lead.is_none())
+                        || p.feet.distance(e.pos) < DESPAWN
+                })
         });
         if let (true, Some(p)) = (night, prey) {
             self.wait -= dt;
@@ -3114,6 +3148,17 @@ impl Horde {
             let _ = std::fs::remove_file(file);
         } else if let Err(e) = std::fs::write(&file, text) {
             log::warn!("Évidés non enregistrés ({}) : {e}", file.display());
+        }
+    }
+
+    /// (v462) Le monde garde les Évidés (son relais) : la copie de ce joueur ne les garde plus.
+    pub fn forget_saved(dir: &std::path::Path) {
+        let file = dir.join("evides.txt");
+        if file.exists() {
+            match std::fs::remove_file(&file) {
+                Ok(()) => log::info!("Évidés : {} retiré (le monde les garde)", file.display()),
+                Err(e) => log::warn!("Évidés : {} pas retiré : {e}", file.display()),
+            }
         }
     }
 
@@ -3204,6 +3249,17 @@ impl Horde {
                     .as_ref()
                     .is_some_and(|(o, id)| *id == m.id && o.eq_ignore_ascii_case(owner))
             });
+            if known.is_none() {
+                // (v462) Un autre joueur mène désormais un Évidé dont le meneur est parti (le
+                // monde le lui a donné) : le pantin de l'ancien, muet, à sa place, s'en va.
+                let at = Vec3::from(m.pos.map(|v| v as f32));
+                self.list.retain(|e| {
+                    !(e.lead.as_ref().is_some_and(|(o, _)| !o.eq_ignore_ascii_case(owner))
+                        && e.dying.is_none()
+                        && e.silent > PUPPET_STALE_S
+                        && e.pos.distance(at) < 1.5)
+                });
+            }
             match known {
                 Some(i) => self.list[i].hear(m),
                 None if self.list.iter().filter(|e| e.lead.is_some()).count() < PUPPETS => {
@@ -3215,6 +3271,69 @@ impl Horde {
                 None => {}
             }
         }
+    }
+
+    /// (v462) « Les mobs aussi ne doivent pas disparaître » (Viendax, 6 décembre). Des Évidés
+    /// gardés par le monde (`mobs`, à leur place absolue) que ce jeu mène désormais : les
+    /// nôtres, dans la partie qui compte depuis `origin` ; le pantin d'un autre à leur place
+    /// s'en va. Rend ceux qu'on ne peut pas mener (déjà `MAX`) : à rendre au monde.
+    pub fn adopt(
+        &mut self,
+        mobs: Vec<minelib_net::evide::Repos>,
+        origin: [i32; 3],
+    ) -> Vec<minelib_net::evide::Repos> {
+        let dims = grids();
+        let mut back = Vec::new();
+        for r in mobs {
+            if self.list.iter().filter(|e| e.lead.is_none()).count() >= MAX {
+                back.push(r);
+                continue;
+            }
+            let wrap = minelib_world::lap::wrap_f64;
+            let at = Vec3::new(
+                wrap(r.pos[0] - origin[0] as f64) as f32,
+                r.pos[1] as f32,
+                wrap(r.pos[2] - origin[2] as f64) as f32,
+            );
+            self.list
+                .retain(|e| e.lead.is_none() || e.dying.is_some() || e.pos.distance(at) >= 1.5);
+            let seed = (self.unit() * 16_777_216.0) as u32;
+            let mut e = Evide::new(at, r.yaw, seed);
+            self.count += 1;
+            e.id = self.count;
+            e.wild = r.wild;
+            e.crawling = r.crawling;
+            e.tall = if e.crawling { CRAWL_H } else { HEIGHT };
+            e.anim.crawl = if e.crawling { 1.0 } else { 0.0 };
+            for [part, x, y, z] in r.bites {
+                let (part, cell) = (usize::from(part), [x, y, z].map(usize::from));
+                if part < PARTS {
+                    e.flesh.bite_at(part, cell, OUR_BITE, &dims);
+                }
+            }
+            self.list.push(e);
+        }
+        back
+    }
+
+    /// (v462) Les nôtres que le monde garde quand on les lâche (`Session::evides_world`) : à leur
+    /// place absolue (la partie compte depuis `origin`), avec leur numéro sur le fil ; retirés
+    /// d'ici. `keep` : ceux qu'on garde.
+    pub fn let_go(
+        &mut self,
+        origin: [i32; 3],
+        mut keep: impl FnMut(&Evide) -> bool,
+    ) -> Vec<(u16, minelib_net::evide::Repos)> {
+        let mut out = Vec::new();
+        self.list.retain(|e| {
+            let ours = e.lead.is_none() && !e.frozen && e.dying.is_none();
+            if !ours || keep(e) {
+                return true;
+            }
+            out.push((e.id as u16, e.repos(origin)));
+            false
+        });
+        out
     }
 
     /// (v312) Notre Évidé qui porte ce numéro sur le fil (`Evide::wire`).
@@ -3695,6 +3814,65 @@ mod tests {
             }
         }
         assert!(!victims.is_empty() && victims.iter().all(|&v| v == 7), "{victims:?}");
+    }
+
+    /// (v462) « Les mobs aussi ne doivent pas disparaître » (Viendax, 6 décembre). Un Évidé
+    /// lâché au monde (`let_go`) puis mené ailleurs (`adopt`) revient tel qu'il était : à sa
+    /// place (chaque partie compte depuis son origine), ce qu'on lui a mangé, s'il rampe, s'il
+    /// est venu tout seul ; le pantin d'un autre à sa place s'en va ; pas plus de `MAX` des
+    /// nôtres (les autres sont rendus). Le monde gardant les Évidés, ceux sortis d'un œuf ne
+    /// disparaissent plus loin de nous (les autres, si).
+    #[test]
+    fn mobs_go_to_the_world_and_come_back_as_they_were() {
+        use minelib_net::evide::Repos;
+        let w = flat();
+        let (here, there) = ([0, 0, 0], [32, 0, -16]);
+        let mut a = Horde::default();
+        assert!(a.spawn(Vec3::new(0.5, 11.0, 6.5), 0.0));
+        let from = a.list[0].pos + Vec3::new(0.0, 1.5, -1.0);
+        assert_eq!(a.list[0].eaten_at(CHEST, [1, 2, 0], from), Some(false));
+        a.list[0].crawling = true;
+        assert!(a.spawn(Vec3::new(3.5, 11.0, 6.5), 0.0));
+        a.list[1].wild = true;
+        let gone = a.let_go(here, |e| e.wild);
+        assert_eq!((gone.len(), a.list.len()), (1, 1), "le venu tout seul reste");
+        let (id, r) = gone[0].clone();
+        assert_eq!(id, 1);
+        assert_eq!(r.pos, [0.5, 11.0, 6.5]);
+        assert!(r.crawling && !r.wild && r.bites.len() == 1, "{r:?}");
+        // Ailleurs (une partie qui compte depuis `there`) : le pantin d'Eve y est.
+        let mut b = Horde::default();
+        let mut eve = Horde::default();
+        assert!(eve.spawn(Vec3::new(0.5 - 32.0, 11.0, 6.5 + 16.0), 0.0));
+        b.remote("Eve", eve.wire(Vec3::ZERO));
+        assert_eq!(b.list.len(), 1);
+        assert!(b.adopt(vec![r.clone()], there).is_empty());
+        assert_eq!(b.list.len(), 1, "le pantin d'Eve s'en va");
+        let e = &b.list[0];
+        assert!(e.lead.is_none() && e.crawling && !e.wild);
+        assert_eq!(e.pos, Vec3::new(0.5 - 32.0, 11.0, 6.5 + 16.0));
+        assert_eq!(e.health(), LIFE - OUR_BITE_HURTS);
+        assert_eq!(e.repos(there), r, "tel qu'il était");
+        // Pas plus de `MAX` des nôtres : les autres sont rendus.
+        let many: Vec<Repos> = (0..MAX + 1).map(|k| Repos { pos: [k as f64, 11.0, 0.0], ..r.clone() }).collect();
+        assert_eq!(b.adopt(many, there).len(), 2);
+        assert_eq!(b.list.len(), MAX);
+        // Le monde garde les Évidés : loin de nous, celui sorti d'un œuf reste (le jeu le lâche
+        // au monde), celui venu tout seul s'en va ; sans le monde, tous s'en vont, comme avant.
+        let mut c = Horde {
+            keep_eggs: true,
+            ..Horde::default()
+        };
+        assert!(c.spawn(Vec3::new(0.5, 11.0, 6.5), 0.0));
+        assert!(c.spawn(Vec3::new(1.5, 11.0, 6.5), 0.0));
+        c.list[1].wild = true;
+        let far = prey(Vec3::new(0.5, 11.0, 6.5 + DESPAWN + 10.0));
+        c.update(&w, 1.0 / 60.0, &[far], false);
+        assert_eq!(c.list.len(), 1);
+        assert!(!c.list[0].wild);
+        c.keep_eggs = false;
+        c.update(&w, 1.0 / 60.0, &[far], false);
+        assert!(c.list.is_empty());
     }
 
     #[test]

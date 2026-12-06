@@ -910,6 +910,18 @@ pub enum BuildMsg {
     /// l'a posé (`on` : l'écran est à lui, comme avant), ou retiré. Le jeu le montre, ou le
     /// retire.
     Screen { screen: [i32; 10], on: bool, by: String },
+    /// (v462) « Les mobs aussi ne doivent pas disparaître » (Viendax, 6 décembre). Au relais
+    /// du monde : les Évidés que ce jeu ne mène plus (son joueur quitte le monde, ou s'éloigne
+    /// d'un Évidé sorti d'un œuf), avec leur numéro chez lui : gardés par le monde, au repos,
+    /// jusqu'à ce qu'un joueur arrive près d'eux (`EvideTake`). Le relais prend ce qu'il en
+    /// sait lui-même (sa place, sa vie) quand il les suit ; sinon ce que dit le jeu, près de
+    /// son joueur. (En fin d'énumération : un jeu ou un relais d'avant ne sait pas la lire et
+    /// l'ignore.)
+    EvideRest { mobs: Vec<(u16, crate::evide::Repos)> },
+    /// (v462) Du relais du monde : des Évidés gardés par le monde que ce jeu mène désormais
+    /// (son joueur est près d'eux). Vide : ce monde garde les Évidés (le jeu lui lâche les
+    /// siens en partant au lieu de les enregistrer dans sa copie).
+    EvideTake { mobs: Vec<crate::evide::Repos> },
 }
 
 /// (v461) Un écran vidéo sensé (`BuildMsg::ScreenPut`, `Screen`) : sur une face d'un bloc du

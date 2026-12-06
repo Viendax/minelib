@@ -1630,6 +1630,9 @@ struct Conn {
     /// (`EVIDE_RATE`, `EVIDE_ACT_RATE`).
     evide_rate: (Instant, u32),
     evide_act_rate: (Instant, u32),
+    /// (v462) La partie à laquelle ce relais a dit qu'il y garde les Évidés
+    /// (`BuildMsg::EvideTake` vide).
+    evides_said: Option<u64>,
     /// (v231) Invisible pour ses amis (`Request::Presence`) : hors ligne pour eux, pas
     /// d'invitations.
     hidden_presence: bool,
@@ -1711,6 +1714,7 @@ impl Conn {
             crowd_hit_rate: (Instant::now(), 0),
             evide_rate: (Instant::now(), 0),
             evide_act_rate: (Instant::now(), 0),
+            evides_said: None,
             hidden_presence: false,
             passkey_challenge: None,
             invite_rate: (Instant::now(), 0),
@@ -2125,6 +2129,9 @@ struct State {
     evides: HashMap<u64, minelib_net::evide::Watch>,
     evide_seen: HashMap<u64, [f64; 3]>,
     evide_clock: Instant,
+    /// (v462) Quand ce relais a cherché pour la dernière fois, dans chaque partie, des
+    /// joueurs près de ses Évidés au repos (`evides_take`, une fois par seconde au plus).
+    evides_checked: HashMap<u64, Instant>,
     /// (v435) PNJ connectés de la foule d'essai des OP (`pnj`).
     pnj: pnj::Pnj,
     /// Passeurs de la voie rapide des parties FPS, et parties qu'ils portent.
@@ -2335,6 +2342,7 @@ pub fn start(cfg: Config) -> Result<Handle> {
         evides: HashMap::new(),
         evide_seen: HashMap::new(),
         evide_clock: Instant::now(),
+        evides_checked: HashMap::new(),
         pnj: pnj::Pnj::default(),
         whois: whois.clone(),
         peer_servers: peer_servers.clone(),
@@ -3148,6 +3156,16 @@ fn close_room(st: &mut State, room_id: u64) {
         return;
     };
     passeurs::room_gone(st, room_id);
+    // (v462) Les Évidés que mènent les jeux encore là : au repos, gardés par le monde (avant
+    // qu'il ne parte au dépôt).
+    if keeps_evides(&room) {
+        let everyone: Vec<u64> = room.everyone().collect();
+        for &m in &everyone {
+            evides_left(st, room_id, m, &room.server, &[]);
+        }
+    }
+    st.evides.remove(&room_id);
+    st.evides_checked.remove(&room_id);
     // (v311) Un monde de construction s'endort : son dernier propriétaire, dont le
     // jeu l'enregistre en partant, en garde le dernier état. (v325) Pas pour une
     // province : son monde ne dort pas, il vit au relais de son pays.
@@ -3198,6 +3216,18 @@ fn leave_room(st: &mut State, id: u64) {
     // (v243) Sa partie FPS du serveur de construction : il en sort (son hôte : elle se ferme).
     match_left(st, room_id, id);
     let me = st.conns.get(&id).and_then(|c| c.pseudo.clone());
+    // (v462) Les Évidés que menait son jeu : au repos, gardés par le monde ; un joueur près
+    // d'eux les prend.
+    if let Some((server, everyone)) = st
+        .rooms
+        .get(&room_id)
+        .filter(|r| keeps_evides(r) && !r.hidden.contains(&id))
+        .map(|r| (r.server.clone(), r.everyone().collect::<Vec<u64>>()))
+    {
+        if evides_left(st, room_id, id, &server, &everyone) > 0 {
+            evides_take(st, room_id, Some(id));
+        }
+    }
     let Some(room) = st.rooms.get_mut(&room_id) else {
         return;
     };
@@ -5208,6 +5238,209 @@ pub(crate) fn crowd_request(
     }
 }
 
+/// (v462) Jeux qui mènent les Évidés que garde le monde (`BuildMsg::EvideTake`) et lui
+/// lâchent les leurs (`BuildMsg::EvideRest`) : seulement à eux, ce relais dit qu'il garde les
+/// Évidés du monde ; seulement leurs Évidés vont au repos quand ils partent (un jeu d'avant
+/// garde les siens dans sa copie du monde, comme avant). Le numéro de la version qui l'apporte.
+const EVIDES_KEPT_SINCE: u32 = 462;
+
+/// (v462) Un monde dont ce relais garde les Évidés : un monde de construction servi par lui
+/// seul (pas une province, ni un monde dont des régions ou des provinces sont servies
+/// ailleurs : ses Évidés y sont suivis par d'autres relais).
+fn keeps_evides(room: &Room) -> bool {
+    room.kind == 1 && room.province.is_none() && room.delegated.is_empty() && room.shards.is_empty()
+}
+
+/// (v462) Les Évidés que mène le jeu `id` dans la partie `rid` (son joueur la quitte, ou elle
+/// se ferme) : au repos, gardés par le monde `server`, tels que ce relais les suit (leur place,
+/// leur vie). Seulement d'un jeu à jour (`EVIDES_KEPT_SINCE`), et pas si le même joueur est
+/// encore dans la partie par une autre connexion (`others` : ceux de la partie). Rend combien
+/// sont gardés.
+fn evides_left(st: &mut State, rid: u64, id: u64, server: &str, others: &[u64]) -> usize {
+    let Some(p) = st
+        .conns
+        .get(&id)
+        .filter(|c| c.version >= EVIDES_KEPT_SINCE)
+        .and_then(|c| c.pseudo.clone())
+    else {
+        return 0;
+    };
+    let still = others.iter().any(|&o| {
+        o != id
+            && st
+                .conns
+                .get(&o)
+                .and_then(|c| c.pseudo.as_deref())
+                .is_some_and(|q| q.eq_ignore_ascii_case(&p))
+    });
+    if still {
+        return 0;
+    }
+    let now = st.evide_clock.elapsed().as_secs_f64();
+    let mobs = st
+        .evides
+        .get_mut(&rid)
+        .map(|w| w.let_go_all(&p.to_lowercase(), now))
+        .unwrap_or_default();
+    if mobs.is_empty() {
+        return 0;
+    }
+    let (n, of) = (st.servers.rest(server, mobs.clone()), mobs.len());
+    log::info!("Évidés : {n} sur {of} de {p} au repos dans le monde « {server} » (il n'y est plus)");
+    n
+}
+
+/// (v462) Les Évidés au repos du monde de la partie `rid` vont aux jeux à jour dont le joueur
+/// est près d'eux (`evide::TAKE_REACH`, à plat et en hauteur), au plus proche d'abord, sans
+/// qu'aucun ne mène plus de `evide::MAX_PER_OWNER` Évidés : son jeu les mène désormais
+/// (`BuildMsg::EvideTake`). `except` : pas à lui (il vient de les lâcher).
+fn evides_take(st: &mut State, rid: u64, except: Option<u64>) {
+    use minelib_net::evide as ev;
+    let Some(room) = st.rooms.get(&rid).filter(|r| keeps_evides(r)) else {
+        return;
+    };
+    let server = room.server.clone();
+    if st.servers.resting(&server).is_empty() {
+        return;
+    }
+    let watch = st.evides.get(&rid);
+    // (connexion, ses pieds, combien il peut encore en mener)
+    let mut takers: Vec<(u64, [f64; 3], usize)> = Vec::new();
+    for m in room.everyone().filter(|m| Some(*m) != except) {
+        let Some(c) = st
+            .conns
+            .get(&m)
+            .filter(|c| c.version >= EVIDES_KEPT_SINCE && c.room == Some(rid))
+        else {
+            continue;
+        };
+        let (Some(p), Some(at)) = (c.pseudo.as_deref(), st.evide_seen.get(&m)) else {
+            continue;
+        };
+        let led = watch.map_or(0, |w| w.led(&p.to_lowercase()));
+        let free = ev::MAX_PER_OWNER.saturating_sub(led);
+        if free > 0 && !takers.iter().any(|t| t.0 == m) {
+            takers.push((m, *at, free));
+        }
+    }
+    if takers.is_empty() {
+        return;
+    }
+    let mut to: Vec<u64> = Vec::new();
+    let taken = st.servers.take_resting(&server, |r| {
+        let near = |t: &&mut (u64, [f64; 3], usize)| {
+            t.2 > 0
+                && ev::flat(r.pos, t.1) <= ev::TAKE_REACH
+                && (r.pos[1] - t.1[1]).abs() <= f64::from(ev::TAKE_REACH)
+        };
+        let best = takers
+            .iter_mut()
+            .filter(near)
+            .min_by(|a, b| ev::flat(r.pos, a.1).total_cmp(&ev::flat(r.pos, b.1)));
+        match best {
+            Some(t) => {
+                t.2 -= 1;
+                to.push(t.0);
+                false
+            }
+            None => true,
+        }
+    });
+    let mut by: HashMap<u64, Vec<ev::Repos>> = HashMap::new();
+    for (m, r) in to.into_iter().zip(taken) {
+        by.entry(m).or_default().push(r);
+    }
+    for (m, mobs) in by {
+        if let Some(c) = st.conns.get_mut(&m) {
+            log::info!(
+                "Évidés : {} au repos du monde « {server} » menés désormais par {}",
+                mobs.len(),
+                c.pseudo.as_deref().unwrap_or("?")
+            );
+            c.evides_said = Some(rid);
+            let data = game::encode(&game::BuildMsg::EvideTake { mobs });
+            transport::push(&c.tx, &Response::FromZone { peer: 0, chunk: [0, 0], data });
+        }
+    }
+}
+
+/// (v462) Les Évidés que le jeu du joueur `name` (connexion `id`, ses pieds en `here`) ne
+/// mène plus (`BuildMsg::EvideRest` : il quitte le monde, ou s'éloigne d'un Évidé sorti d'un
+/// œuf) : au repos, gardés par le monde de la partie `rid`. Ce que ce relais en sait lui-même
+/// s'il les suit (leur dernière place admise, leur vie ; mort, rien) ; sinon ce qu'en dit le
+/// jeu, près de son joueur (`evide::REST_REACH`). Puis un joueur près d'eux les prend.
+fn evides_rest(
+    st: &mut State,
+    rid: u64,
+    id: u64,
+    name: &str,
+    here: [f64; 3],
+    mobs: Vec<(u16, minelib_net::evide::Repos)>,
+) {
+    use minelib_net::evide as ev;
+    let calm = st.conns.get_mut(&id).is_some_and(|c| {
+        c.version >= EVIDES_KEPT_SINCE && within_rate(&mut c.evide_act_rate, EVIDE_ACT_RATE)
+    });
+    if !calm || mobs.len() > ev::MAX_PER_OWNER {
+        return;
+    }
+    let Some(server) = st
+        .rooms
+        .get(&rid)
+        .filter(|r| keeps_evides(r))
+        .map(|r| r.server.clone())
+    else {
+        return;
+    };
+    let owner = name.to_lowercase();
+    let watch = st.evides.entry(rid).or_default();
+    let mut kept = Vec::new();
+    for (mid, r) in mobs {
+        if watch.knows(&owner, mid) {
+            kept.extend(watch.let_go(&owner, mid, r.wild));
+        } else if ev::repos_sane(&r)
+            && ev::flat(r.pos, here) <= ev::REST_REACH
+            && (r.pos[1] - here[1]).abs() <= f64::from(ev::REST_REACH)
+        {
+            kept.push(r);
+        }
+    }
+    if kept.is_empty() {
+        return;
+    }
+    let of = kept.len();
+    let n = st.servers.rest(&server, kept);
+    log::info!("Évidés : {n} sur {of} lâchés par {name} au repos dans le monde « {server} »");
+    evides_take(st, rid, Some(id));
+}
+
+/// (v462) À chaque position du joueur `id` dans la partie `rid` : la première fois, ce relais
+/// dit à son jeu (à jour) qu'il garde les Évidés de ce monde (`BuildMsg::EvideTake` vide) ;
+/// et, une fois par seconde au plus par partie, les Évidés au repos vont aux joueurs près
+/// d'eux (`evides_take`).
+fn evides_tick(st: &mut State, rid: u64, id: u64) {
+    if !st.rooms.get(&rid).is_some_and(keeps_evides) {
+        return;
+    }
+    if let Some(c) = st
+        .conns
+        .get_mut(&id)
+        .filter(|c| c.version >= EVIDES_KEPT_SINCE && c.evides_said != Some(rid))
+    {
+        c.evides_said = Some(rid);
+        let data = game::encode(&game::BuildMsg::EvideTake { mobs: Vec::new() });
+        transport::push(&c.tx, &Response::FromZone { peer: 0, chunk: [0, 0], data });
+    }
+    let due = st
+        .evides_checked
+        .get(&rid)
+        .is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
+    if due {
+        st.evides_checked.insert(rid, Instant::now());
+        evides_take(st, rid, None);
+    }
+}
+
 /// (v312) L'Évidé partagé en construction en ligne (`minelib_net::evide`), arrivé avec les
 /// positions de celui qui l'envoie (`chunk` : le sien). Les états des monstres qu'il mène :
 /// surveillés (place, vie, morceaux mangés : ceux du relais) puis remis aux joueurs proches.
@@ -5247,6 +5480,11 @@ pub(crate) fn evide_request(
         })
     };
     let (out, extra): (Vec<u8>, Vec<u64>) = match m {
+        // (v462) Ceux que son jeu ne mène plus : au repos, gardés par le monde.
+        game::BuildMsg::EvideRest { mobs } => {
+            evides_rest(st, rid, id, &name, here, mobs);
+            return;
+        }
         game::BuildMsg::Evide { data, .. } => {
             let calm = st
                 .conns
@@ -8849,6 +9087,8 @@ fn stockes_publish(st: &mut State, key: &str, now: u64) {
                 suite: {
                     let mut suite = s::Suite::default();
                     suite.put(s::SECTION_ETAT, &st.servers.world_state(key));
+                    // (v462) Et ses Évidés au repos.
+                    suite.put(s::SECTION_EVIDES, &st.servers.resting(key).to_vec());
                     suite
                 },
             },
@@ -9380,6 +9620,11 @@ fn stockes_install(st: &mut State, j: &StockesJob, t: &stockes::Lue, p: stockes:
     // la copie (une copie d'avant n'en a pas : celles d'ici restent).
     if let Some(etat) = p.suite.get::<servers::WorldState>(stockes::SECTION_ETAT) {
         st.servers.adopt_state(&key, &etat);
+    }
+    // (v462) Ses Évidés au repos (une copie d'avant n'en a pas : ceux d'ici restent).
+    if let Some(mobs) = p.suite.get::<Vec<minelib_net::evide::Repos>>(stockes::SECTION_EVIDES) {
+        let mobs: Vec<_> = mobs.into_iter().filter(minelib_net::evide::repos_sane).collect();
+        st.servers.set_resting(&key, mobs);
     }
     for (pseudo, bag) in &p.bags {
         st.bags.put(&key, pseudo, bag.clone());
@@ -12109,10 +12354,12 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
                 return None;
             }
             // (v312) Ses Évidés, une morsure, une bouchée : surveillés avant d'être publiés.
+            // (v462) Ceux que son jeu ne mène plus : au repos.
             if let Some(
                 m @ (game::BuildMsg::Evide { .. }
                 | game::BuildMsg::EvideBite { .. }
-                | game::BuildMsg::EvideEat { .. }),
+                | game::BuildMsg::EvideEat { .. }
+                | game::BuildMsg::EvideRest { .. }),
             ) = msg
             {
                 if let Some(rid) = my_room {
@@ -12143,6 +12390,10 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
             // (v312) Où ce relais le voit : la portée des morsures et des bouchées de L'Évidé
             // se compte de là, pas de ce qu'en dit un autre joueur.
             st.evide_seen.insert(id, pose.pos);
+            // (v462) Les Évidés au repos près de lui.
+            if let Some(rid) = my_room {
+                evides_tick(st, rid, id);
+            }
             // (v344) Son chunk tel que ce relais le tient vient de `Position`, envoyé quand il
             // change. S'il n'y est pas, ou plus le même (une demande perdue, arrivée avant
             // l'entrée dans le monde), personne ne recevait ses positions et il ne recevait
@@ -15050,6 +15301,15 @@ mod tests {
         admin(&fox, proto::SERVER_SETSPAWN, "12.5 70 -3.5 90 0");
         let voulu = ((0.0, true), (proto::WEATHER_RAIN, -1.0, true), Some([12.5, 70.0, -3.5, 90.0, 0.0]));
         until("réglé sur A", 10, &|| etat(&ha, &key) == voulu);
+        // (v462) Et deux Évidés au repos dans le monde.
+        let repos = |x: f64| minelib_net::evide::Repos {
+            pos: [x, 70.0, 0.0],
+            yaw: 1.0,
+            crawling: true,
+            wild: false,
+            bites: vec![[1, 0, 0, 0]],
+        };
+        ha.state.lock().unwrap().servers.rest(&key, vec![repos(3.0), repos(4.0)]);
         fox.send(Cmd::Leave);
         until("version 1 posée par A", 30, &|| posee(&ha, &key, 1));
         drop(fox);
@@ -15059,6 +15319,7 @@ mod tests {
         let foxy = login(&hb, "Foxy", true);
         assert_eq!(wake(&foxy, a_key, &key).as_deref(), Ok("Foxy"));
         assert_eq!(etat(&hb, &key), voulu);
+        assert_eq!(hb.state.lock().unwrap().servers.resting(&key), [repos(3.0), repos(4.0)], "les Évidés au repos");
         // Le relais le redit à qui y est (comme à toute arrivée).
         admin(&foxy, proto::SERVER_WEATHER, "");
         match wait(&foxy, |e| matches!(e, Event::SetWeather { .. })) {
@@ -15071,6 +15332,8 @@ mod tests {
             ..hb.state.lock().unwrap().servers.world_state(&key)
         };
         hb.state.lock().unwrap().servers.adopt_state(&key, &midi);
+        // (Un des Évidés pris par un joueur de B : il n'en reste qu'un au repos.)
+        hb.state.lock().unwrap().servers.take_resting(&key, |r| r.pos[0] == 4.0);
         foxy.send(Cmd::Leave);
         until("version 2 posée par B", 30, &|| posee(&hb, &key, 2));
         drop(foxy);
@@ -15081,6 +15344,7 @@ mod tests {
         let fox = login(&ha, "Fox", false);
         assert_eq!(wake(&fox, [0; 32], &key).as_deref(), Ok("Fox"));
         assert_eq!(etat(&ha, &key), ((12.0, true), voulu.1, voulu.2));
+        assert_eq!(ha.state.lock().unwrap().servers.resting(&key), [repos(4.0)], "ceux de la version de B");
         drop(fox);
         ha.stop();
         drop(gardiens);
@@ -25724,5 +25988,155 @@ mod tests {
         // Personne de ce relais par ces serveurs : rien.
         assert_eq!(players_of(&loads[..1], || conns[5..].iter()), (0.0, Vec::new()));
         assert_eq!(players_of(&[], || conns.iter()), (0.0, Vec::new()));
+    }
+
+    /// (v462) « Les mobs aussi ne doivent pas disparaître » (Viendax, 6 décembre). Les Évidés
+    /// d'un joueur qui quitte le monde y restent au repos, tels que le relais les suivait ; un
+    /// joueur à jour qui arrive près d'eux les mène ; un jeu peut en lâcher au monde (ce que le
+    /// relais en sait fait foi, ou ce qu'il en dit près de lui) ; le jeu d'avant garde les siens
+    /// dans sa copie, comme avant ; la partie qui se ferme garde ceux qu'on y menait encore.
+    #[test]
+    fn evides_stay_with_the_world_when_their_player_leaves() {
+        use minelib_net::evide;
+        let (h, dir) = crowd_world("evides_gardes");
+        {
+            let mut guard = h.state.lock().unwrap();
+            let st = &mut *guard;
+            let mut crowd = Crowd::new();
+            let (owner, room) = host_world(&mut crowd, st);
+            let eve = crowd.conn(st, "Eve", false);
+            let bob = crowd.conn(st, "Bob", false);
+            let vieux = crowd.conn(st, "Vieux", false);
+            for id in [owner, eve, bob] {
+                st.conns.get_mut(&id).unwrap().version = EVIDES_KEPT_SINCE;
+            }
+            st.conns.get_mut(&vieux).unwrap().version = EVIDES_KEPT_SINCE - 1;
+            for id in [eve, bob, vieux] {
+                assert!(matches!(
+                    crowd.ask(st, id, Request::Join { room }),
+                    Some(Response::Joined { .. })
+                ));
+            }
+            let server = st.rooms[&room].server.clone();
+            let stand = |pseudo: &str, x: f64| Request::Nearby {
+                chunk: [x.div_euclid(16.0) as i32, 0],
+                data: game::encode(&game::BuildMsg::Player {
+                    pseudo: pseudo.into(),
+                    pos: [x, 64.0, 0.0],
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    crouch: 0.0,
+                    speed: 0.0,
+                    ping: 0,
+                    held: 0,
+                }),
+            };
+            let mob = |id: u16, x: f64| evide::Mob {
+                id,
+                pos: [x, 64.0, 0.0],
+                yaw: 1.0,
+                tall: 3.5,
+                pose: [0; evide::POSE],
+                flags: 0,
+                health: evide::LIFE,
+                bites: Vec::new(),
+            };
+            let lead = |owner: &str, mobs: &[evide::Mob]| Request::Nearby {
+                chunk: [0, 0],
+                data: game::encode(&game::BuildMsg::Evide {
+                    owner: owner.into(),
+                    data: evide::pack(mobs),
+                }),
+            };
+            // Ce que le relais a dit à ce joueur des Évidés que garde le monde.
+            let takes = |crowd: &Crowd, id: u64| -> Vec<Vec<evide::Repos>> {
+                crowd
+                    .got(id)
+                    .0
+                    .into_iter()
+                    .filter_map(|r| match r {
+                        Response::FromZone { peer: 0, data, .. } => match game::decode(&data) {
+                            Some(game::BuildMsg::EvideTake { mobs }) => Some(mobs),
+                            _ => None,
+                        },
+                        _ => None,
+                    })
+                    .collect()
+            };
+            crowd.ask(st, eve, stand("Eve", 0.0));
+            crowd.ask(st, bob, stand("Bob", 500.0));
+            crowd.ask(st, vieux, stand("Vieux", 2.0));
+            // À jour : le relais leur dit qu'il garde les Évidés de ce monde ; pas au jeu d'avant.
+            assert_eq!(takes(&crowd, eve), vec![Vec::new()]);
+            assert_eq!(takes(&crowd, bob), vec![Vec::new()]);
+            assert!(takes(&crowd, vieux).is_empty());
+            // Eve mène deux Évidés ; on mange un morceau du second ; elle s'en va.
+            crowd.ask(st, eve, lead("Eve", &[mob(1, 5.0), mob(2, 4.0)]));
+            crowd.ask(
+                st,
+                eve,
+                Request::Nearby {
+                    chunk: [0, 0],
+                    data: game::encode(&game::BuildMsg::EvideEat {
+                        owner: "Eve".into(),
+                        id: 2,
+                        part: 1,
+                        cell: [0, 0, 0],
+                        by: String::new(),
+                        health: 0,
+                    }),
+                },
+            );
+            leave_room(st, eve);
+            let rest = st.servers.resting(&server).to_vec();
+            assert_eq!(rest.len(), 2, "au repos : {rest:?}");
+            assert!(rest.iter().all(|r| evide::repos_sane(r) && r.wild));
+            assert!(rest.iter().any(|r| r.bites == vec![[1, 0, 0, 0]]), "ce qu'on lui a mangé");
+            // Personne près d'eux (Bob est loin, Vieux a un jeu d'avant) : ils attendent.
+            assert!(takes(&crowd, bob).is_empty() && takes(&crowd, vieux).is_empty());
+            // Bob arrive : son jeu les mène.
+            st.evides_checked.clear();
+            crowd.ask(st, bob, stand("Bob", 10.0));
+            let got = takes(&crowd, bob);
+            assert_eq!(got.len(), 1);
+            assert_eq!(got[0].len(), 2);
+            assert!(st.servers.resting(&server).is_empty());
+            // Bob les mène (1 et 2), puis en lâche deux : le 1 (le relais le suit : sa place à
+            // lui, même si le jeu dit autre chose), et un qu'il ne connaît pas, près de Bob ; un
+            // autre, trop loin de lui, n'est pas gardé.
+            crowd.ask(st, bob, lead("Bob", &[mob(1, 12.0), mob(2, 13.0)]));
+            let said = |x: f64, wild: bool| evide::Repos {
+                pos: [x, 64.0, 0.0],
+                yaw: 0.5,
+                crawling: false,
+                wild,
+                bites: Vec::new(),
+            };
+            crowd.ask(
+                st,
+                bob,
+                Request::Nearby {
+                    chunk: [0, 0],
+                    data: game::encode(&game::BuildMsg::EvideRest {
+                        mobs: vec![(1, said(300.0, false)), (9, said(30.0, false)), (8, said(900.0, true))],
+                    }),
+                },
+            );
+            let rest = st.servers.resting(&server).to_vec();
+            assert_eq!(rest.len(), 2, "{rest:?}");
+            assert!(rest.iter().any(|r| r.pos[0] == 12.0 && !r.wild), "sa place, pas celle que dit le jeu");
+            assert!(rest.iter().any(|r| r.pos[0] == 30.0));
+            assert!(takes(&crowd, bob).is_empty(), "pas rendus tout de suite à qui les lâche");
+            // Le jeu d'avant : ses Évidés restent les siens (sa copie), rien au repos.
+            crowd.ask(st, vieux, lead("Vieux", &[mob(1, 4.0)]));
+            leave_room(st, vieux);
+            assert_eq!(st.servers.resting(&server).len(), 2);
+            // La partie se ferme : le 2 que Bob menait encore est gardé aussi.
+            close_room(st, room);
+            assert_eq!(st.servers.resting(&server).len(), 3);
+            assert!(!st.evides.contains_key(&room));
+        }
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

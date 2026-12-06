@@ -19,6 +19,8 @@
 
 use std::collections::HashMap;
 
+use serde::{Deserialize, Serialize};
+
 /// Monstres au plus par meneur, taille d'un paquet d'états (octets).
 pub const MAX_PER_OWNER: usize = 16;
 pub const MAX_BYTES: usize = 1024;
@@ -52,6 +54,15 @@ pub const EAT_ABOVE: f32 = 5.0;
 /// Oublié par le relais après tant de secondes sans nouvelles de son meneur.
 pub const FORGET_S: f64 = 10.0;
 
+/// (v462) Évidés au repos gardés par un monde, au plus (`Repos`) ; un joueur à tant de blocs au
+/// plus (à plat) d'un Évidé au repos le prend, et son jeu lâche au monde un Évidé sorti d'un
+/// œuf à plus de tant de blocs de lui ; un Évidé qu'un jeu lâche est gardé s'il est à tant de
+/// blocs au plus (à plat) de ce joueur.
+pub const REST_MAX: usize = 64;
+pub const TAKE_REACH: f32 = 64.0;
+pub const LET_GO: f32 = 88.0;
+pub const REST_REACH: f32 = 330.0;
+
 /// Drapeaux d'un monstre : il rampe, il crie (sa gueule ronde), il meurt.
 pub const CRAWLING: u8 = 1;
 pub const MAW: u8 = 2;
@@ -73,6 +84,34 @@ pub struct Mob {
     pub health: u8,
     /// Les morceaux qu'on lui a mangés, dans l'ordre : (pavé, cube).
     pub bites: Vec<[u8; 4]>,
+}
+
+/// (v462) « Les mobs aussi ne doivent pas disparaître » (Viendax, 6 décembre). Un Évidé que
+/// plus personne ne mène (son joueur a quitté le monde, ou s'en est éloigné) : gardé par le
+/// monde (son relais, et la copie du monde au dépôt), à sa place, jusqu'à ce qu'un joueur
+/// arrive près de lui ; son jeu le mène alors (`BuildMsg::EvideTake`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Repos {
+    /// Ses pieds, à leur place absolue (sur la carte bouclée).
+    pub pos: [f64; 3],
+    /// Son cap (rad).
+    pub yaw: f32,
+    pub crawling: bool,
+    /// Venu tout seul, la nuit (pas sorti d'un œuf).
+    pub wild: bool,
+    /// Les morceaux qu'on lui a mangés : (pavé, cube).
+    pub bites: Vec<[u8; 4]>,
+}
+
+/// (v462) Un Évidé au repos possible : à une place du monde, des morceaux possibles, pas tous
+/// mangés (il serait mort), sans doublon.
+pub fn repos_sane(r: &Repos) -> bool {
+    let n = r.bites.len();
+    crate::proto::sane_place(r.pos)
+        && r.yaw.is_finite()
+        && n < (LIFE / EAT_HURTS) as usize
+        && r.bites.iter().all(|b| bite_sane(b[0], [b[1], b[2], b[3]]))
+        && (0..n).all(|i| !r.bites[..i].contains(&r.bites[i]))
 }
 
 fn angle(a: f32) -> u8 {
@@ -181,8 +220,8 @@ pub fn bite_sane(part: u8, cell: [u8; 3]) -> bool {
 }
 
 /// (v318) L'écart à plat, le plus court sur la carte bouclée (de part et d'autre de sa limite,
-/// deux voisins restent voisins).
-fn flat(a: [f64; 3], b: [f64; 3]) -> f32 {
+/// deux voisins restent voisins). (v462) Pour le relais aussi (les Évidés au repos).
+pub fn flat(a: [f64; 3], b: [f64; 3]) -> f32 {
     let dx = crate::proto::place_gap(a[0], b[0]);
     let dz = crate::proto::place_gap(a[2], b[2]);
     (dx * dx + dz * dz).sqrt() as f32
@@ -196,6 +235,22 @@ struct Seen {
     health: u8,
     bites: Vec<[u8; 4]>,
     last_bite: f64,
+    /// (v462) Son cap et s'il rampe, tels que son meneur les a dits la dernière fois.
+    yaw: f32,
+    crawling: bool,
+}
+
+impl Seen {
+    /// (v462) Au repos, tel que le relais le connaît.
+    fn repos(&self, wild: bool) -> Repos {
+        Repos {
+            pos: self.pos,
+            yaw: self.yaw,
+            crawling: self.crawling,
+            wild,
+            bites: self.bites.clone(),
+        }
+    }
 }
 
 /// La surveillance des Évidés d'un monde par un relais (voir le haut du fichier). Les
@@ -236,6 +291,7 @@ impl Watch {
                     m.pos[1] = m.pos[1].clamp(seen.pos[1] - high, seen.pos[1] + high);
                     seen.pos = m.pos;
                     seen.at = now;
+                    (seen.yaw, seen.crawling) = (m.yaw, m.flags & CRAWLING != 0);
                     seen
                 }
                 None => {
@@ -251,6 +307,8 @@ impl Watch {
                         health: LIFE.saturating_sub(EAT_HURTS.saturating_mul(m.bites.len() as u8)),
                         bites: m.bites.clone(),
                         last_bite: f64::MIN,
+                        yaw: m.yaw,
+                        crawling: m.flags & CRAWLING != 0,
                     })
                 }
             };
@@ -307,6 +365,53 @@ impl Watch {
         seen.bites.push(bite);
         seen.health = seen.health.saturating_sub(EAT_HURTS);
         Some(seen.health)
+    }
+
+    /// (v462) Combien de monstres de `owner` sont suivis.
+    pub fn led(&self, owner: &str) -> usize {
+        self.mobs.keys().filter(|k| k.0 == owner).count()
+    }
+
+    /// (v462) Le relais suit-il le monstre `id` de `owner` (vivant ou mort) ?
+    pub fn knows(&self, owner: &str, id: u16) -> bool {
+        self.mobs.contains_key(&(owner.to_string(), id))
+    }
+
+    /// (v462) Le monstre `id` de `owner`, que son jeu lâche (`wild` : venu tout seul) : plus
+    /// suivi ; rendu au repos tel que le relais le connaît (sa dernière place admise, sa vie),
+    /// s'il vit encore.
+    pub fn let_go(&mut self, owner: &str, id: u16, wild: bool) -> Option<Repos> {
+        let seen = self.mobs.remove(&(owner.to_string(), id))?;
+        (seen.health > 0).then(|| seen.repos(wild))
+    }
+
+    /// (v462) Tous ceux de `owner` (son joueur a quitté le monde) : plus suivis ; rendus au
+    /// repos ceux qui vivent encore et dont il a parlé depuis moins de `FORGET_S` secondes
+    /// (comptés venus tout seuls : on ne sait pas).
+    pub fn let_go_all(&mut self, owner: &str, now: f64) -> Vec<Repos> {
+        let keys: Vec<(String, u16)> = self.mobs.keys().filter(|k| k.0 == owner).cloned().collect();
+        let mut out: Vec<(u16, Repos)> = Vec::new();
+        for k in keys {
+            if let Some(seen) = self.mobs.remove(&k) {
+                if seen.health > 0 && now - seen.at <= FORGET_S {
+                    out.push((k.1, seen.repos(true)));
+                }
+            }
+        }
+        out.sort_by_key(|(id, _)| *id);
+        out.into_iter().map(|(_, r)| r).collect()
+    }
+
+    /// (v462) Tous ceux que le relais suit, au repos (pour la copie du monde), du plus ancien
+    /// numéro au plus récent de chaque meneur.
+    pub fn all_resting(&self) -> Vec<Repos> {
+        let mut keys: Vec<&(String, u16)> = self.mobs.keys().collect();
+        keys.sort();
+        keys.into_iter()
+            .filter_map(|k| self.mobs.get(k))
+            .filter(|s| s.health > 0)
+            .map(|s| s.repos(true))
+            .collect()
     }
 
     /// Oublie les monstres dont le meneur ne dit plus rien depuis `FORGET_S` secondes.
@@ -487,5 +592,58 @@ mod tests {
         old.bites = vec![[1, 0, 0, 0], [1, 1, 0, 0]];
         let out = unpack(&w.states("zoe", lead, 1.0, &pack(&[old])).unwrap()).unwrap();
         assert_eq!((out[0].health, out[0].bites.len()), (12, 2));
+    }
+
+    /// (v462) Un Évidé au repos possible ; ceux que le relais suit, lâchés par leur jeu ou au
+    /// départ de leur joueur, rendus au repos tels que le relais les connaît (sa place à lui,
+    /// ce qu'on leur a mangé), pas les morts ni ceux dont on n'a plus de nouvelles.
+    #[test]
+    fn mobs_let_go_are_given_back_as_the_relay_knows_them() {
+        let ok = Repos {
+            pos: [5.0, 64.0, 0.0],
+            yaw: 1.0,
+            crawling: true,
+            wild: false,
+            bites: vec![[1, 0, 0, 0]],
+        };
+        assert!(repos_sane(&ok));
+        for bad in [
+            Repos { pos: [f64::NAN, 64.0, 0.0], ..ok.clone() },
+            Repos { yaw: f32::INFINITY, ..ok.clone() },
+            Repos { bites: vec![[7, 0, 0, 0]], ..ok.clone() },
+            Repos { bites: vec![[1, 0, 0, 0], [1, 0, 0, 0]], ..ok.clone() },
+            Repos { bites: vec![[1, 0, 0, 0], [1, 1, 0, 0], [1, 2, 0, 0], [1, 3, 0, 0], [1, 4, 0, 0]], ..ok.clone() },
+        ] {
+            assert!(!repos_sane(&bad), "{bad:?}");
+        }
+        let mut w = Watch::default();
+        let lead = [0.0, 64.0, 0.0];
+        let mut m = mob(1, [5.0, 64.0, 0.0]);
+        m.yaw = 2.0;
+        w.states("eve", lead, 0.0, &pack(&[m, mob(2, [6.0, 64.0, 0.0]), mob(3, [7.0, 64.0, 0.0])]));
+        // Il dit une autre place : le relais ne la fait avancer que de ce qu'il pouvait faire.
+        w.states("eve", lead, 0.1, &pack(&[mob(1, [50.0, 64.0, 0.0])]));
+        assert_eq!(w.eat("eve", 2, 1, [0, 0, 0], [6.0, 64.0, 0.0], 0.1), Some(16));
+        assert_eq!(w.led("eve"), 3);
+        assert!(w.knows("eve", 1) && !w.knows("eve", 9));
+        let r = w.let_go("eve", 1, false).unwrap();
+        assert!(r.pos[0] < 7.0 && !r.wild && r.crawling, "{r:?}");
+        assert_eq!(w.let_go("eve", 1, false), None, "plus suivi");
+        assert!(!w.knows("eve", 1));
+        // Mort : rien.
+        for k in 0..5u8 {
+            w.eat("eve", 3, 0, [k, 0, 0], [7.0, 64.0, 0.0], 0.2);
+        }
+        assert!(w.knows("eve", 3));
+        assert_eq!(w.let_go("eve", 3, false), None);
+        w.states("eve", lead, 3.0, &pack(&[mob(4, [8.0, 64.0, 0.0])]));
+        let all = w.all_resting();
+        assert_eq!(all.len(), 2);
+        // Au départ de son joueur : ceux dont il a parlé depuis moins de `FORGET_S`.
+        let gone = w.let_go_all("eve", 4.0);
+        assert_eq!(gone.len(), 2);
+        assert_eq!(gone[0].bites, vec![[1, 0, 0, 0]], "ce qu'on lui a mangé");
+        assert!(gone.iter().all(|r| r.wild && repos_sane(r)));
+        assert_eq!(w.led("eve"), 0);
     }
 }

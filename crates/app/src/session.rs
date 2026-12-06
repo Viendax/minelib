@@ -798,6 +798,9 @@ struct Online {
     /// a parlé (`Session::world_screens`, `screens_said`) : en places absolues.
     world_screens: Vec<([i32; 10], String)>,
     screens_said: HashSet<[i32; 6]>,
+    /// (v462) Le monde garde les Évidés (`Session::evides_world`) : les nôtres, à leur place
+    /// absolue, menés de nouveau par la partie rouverte.
+    evides: Option<Vec<minelib_net::evide::Repos>>,
 }
 
 pub struct Session {
@@ -992,6 +995,13 @@ pub struct Session {
     evides: crate::evide::Horde,
     /// (v312) En ligne : temps depuis le dernier envoi au relais des Évidés qu'on mène (s).
     evide_out: f32,
+    /// (v462) « Les mobs aussi ne doivent pas disparaître » (Viendax, 6 décembre) : le relais
+    /// du monde garde les Évidés (`BuildNet::evides_kept`). Nos Évidés lui sont lâchés quand on
+    /// s'en éloigne (ceux sortis d'un œuf) ou qu'on quitte le monde, au lieu d'être enregistrés
+    /// dans notre copie ; il nous donne à mener ceux qu'il garde près de nous. Et le temps
+    /// avant de chercher les nôtres trop loin de nous.
+    evides_world: bool,
+    evides_far_in: f32,
     /// (v272) Notre bouchée en cours sur un Évidé : (son numéro, pavé, cube visés, temps écoulé
     /// en s, déjà mordu). On se plie vers le morceau, on le mange si notre bouche le touche.
     eating: Option<(u32, usize, [usize; 3], f32, bool)>,
@@ -1713,6 +1723,8 @@ impl Session {
             // la posture nommée : debout, court, rampe, mord, mange ; vivant sans posture) ;
             // plusieurs séparés par « ; ».
             evide_out: 0.0,
+            evides_world: false,
+            evides_far_in: 0.0,
             evides: {
                 let mut horde = evides_saved;
                 for one in std::env::var("MINELIB_EVIDE").unwrap_or_default().split(';') {
@@ -2042,8 +2054,8 @@ impl Session {
             laps: self.teleport_laps.unwrap_or_else(|| self.laps()),
         };
         // (v272) Les Évidés : avec le monde (en ligne : avec la copie de ce joueur, ce sont
-        // les siens).
-        if self.net.is_none() {
+        // les siens). (v462) Sauf quand le relais du monde les garde : il les a.
+        if self.net.is_none() && !self.evides_world {
             self.evides.save(&self.dir, self.world.origin_blocks());
         }
         // Lumières de l'éditeur : avec la copie du monde de ce joueur (même en ligne).
@@ -2326,6 +2338,13 @@ impl Session {
                 ops_known: self.ops_known,
                 world_screens: std::mem::take(&mut self.world_screens),
                 screens_said: std::mem::take(&mut self.screens_said),
+                evides: self.evides_world.then(|| {
+                    self.evides
+                        .let_go(from, |_| false)
+                        .into_iter()
+                        .map(|(_, r)| r)
+                        .collect()
+                }),
             })
         });
         Carry {
@@ -2372,6 +2391,7 @@ impl Session {
             ops_known,
             world_screens,
             screens_said,
+            evides,
         } = *o;
         self.seed_lock = seed_lock;
         self.relay_seed = relay_seed;
@@ -2402,6 +2422,15 @@ impl Session {
                 .collect(),
         );
         self.build = Some(build);
+        // (v462) Le monde garde les Évidés : les nôtres, menés de nouveau ici.
+        if let Some(mobs) = evides {
+            self.evides_world = true;
+            self.evides.keep_eggs = true;
+            let back = self.evides.adopt(mobs, to);
+            if let (false, Some(b)) = (back.is_empty(), self.build.as_ref()) {
+                b.send_evide_rest(back.into_iter().map(|r| (0, r)).collect());
+            }
+        }
         self.voice = voice;
         // (Le sien, donné par le jeu à l'ouverture, reste.)
         let mine = self.skins.mine();
@@ -10003,12 +10032,79 @@ impl Session {
         self.evide_spot = None;
     }
 
+    /// (v462) Le monde garde les Évidés (son relais l'a dit) : la première fois, notre copie ne
+    /// les garde plus (ceux qu'elle avait, menés ici, sont lâchés au monde loin de nous ; les
+    /// autres, quand on s'en éloigne ou qu'on part) ; ceux qu'il nous donne sont menés ici ;
+    /// une fois par seconde, nos Évidés sortis d'un œuf trop loin de nous lui sont lâchés.
+    fn evides_world_tick(&mut self, dt: f32) {
+        use minelib_net::evide as ev;
+        let Some(b) = self.build.as_mut() else {
+            return;
+        };
+        if !b.evides_kept() {
+            return;
+        }
+        let origin = self.world.origin_blocks();
+        let first = !self.evides_world;
+        if first {
+            evides_world_on(&mut self.evides_world, &mut self.evides, &self.dir);
+            self.evides_far_in = 0.0;
+        }
+        let takes = b.take_evide_takes();
+        let mut rest: Vec<(u16, ev::Repos)> = Vec::new();
+        if !takes.is_empty() {
+            let n = takes.len();
+            let back = self.evides.adopt(takes, origin);
+            log::info!("Évidés : {} gardé(s) par le monde, menés ici", n - back.len());
+            rest.extend(back.into_iter().map(|r| (0, r)));
+        }
+        self.evides_far_in -= dt;
+        if self.evides_far_in <= 0.0 {
+            self.evides_far_in = 1.0;
+            let me = self.player.pos;
+            // (La première fois, tous ceux de notre copie loin de nous, même venus tout seuls :
+            // le relais ne les connaît pas encore.)
+            let far = self.evides.let_go(origin, |e| {
+                let gap = Vec3::new(e.pos.x - me.x, 0.0, e.pos.z - me.z).length();
+                gap <= ev::LET_GO || (e.wild && !first)
+            });
+            if !far.is_empty() {
+                log::info!("Évidés : {} lâché(s) au monde (loin de nous)", far.len());
+            }
+            rest.extend(far);
+        }
+        if !rest.is_empty() {
+            b.send_evide_rest(rest);
+        }
+    }
+
+    /// (v462) On quitte le monde (ou le jeu se ferme) : s'il garde les Évidés, les nôtres lui
+    /// sont lâchés, et ceux qu'il nous donnait sans qu'on les mène encore lui sont rendus
+    /// (sinon notre copie les garde, comme avant : `save`).
+    pub fn evides_leave(&mut self) {
+        let Some(b) = self.build.as_mut() else {
+            return;
+        };
+        if !self.evides_world && !b.evides_kept() {
+            return;
+        }
+        evides_world_on(&mut self.evides_world, &mut self.evides, &self.dir);
+        let origin = self.world.origin_blocks();
+        let mut mobs = self.evides.let_go(origin, |_| false);
+        mobs.extend(b.take_evide_takes().into_iter().map(|r| (0, r)));
+        if !mobs.is_empty() {
+            log::info!("Évidés : {} lâché(s) au monde en le quittant", mobs.len());
+            b.send_evide_rest(mobs);
+        }
+    }
+
     fn evides_online(&mut self, dt: f32) {
         // (v355) Juste revenu au jeu : les morsures et bouchées de l'intervalle ne font pas
         // leurs bruits tous d'un coup.
         let en_retard = self.reseau_en_retard();
         let sons_avant = self.fps.sounds.len();
         let muet = crate::audio::muted_scope(en_retard);
+        self.evides_world_tick(dt);
         self.evides_online_inner(dt);
         drop(muet);
         if en_retard {
@@ -17702,6 +17798,19 @@ fn writes_nothing(b: crate::keys::Bind) -> bool {
                 | K::F19 | K::F20 | K::F21 | K::F22 | K::F23 | K::F24
         ),
     }
+}
+
+/// (v462) Le relais du monde garde les Évidés (`Session::evides_world`) : la première fois,
+/// notre copie ne les garde plus, et nos Évidés sortis d'un œuf ne disparaissent plus loin de
+/// nous (le jeu les lâche au monde).
+fn evides_world_on(on: &mut bool, horde: &mut crate::evide::Horde, dir: &std::path::Path) {
+    if *on {
+        return;
+    }
+    *on = true;
+    horde.keep_eggs = true;
+    crate::evide::Horde::forget_saved(dir);
+    log::info!("Évidés : le relais du monde les garde (plus dans notre copie)");
 }
 
 /// (v461) Nos écrans redits au relais du monde par seconde au plus (`Session::

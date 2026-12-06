@@ -102,6 +102,9 @@ pub struct Store {
     /// hôte en l'ouvrant : elles ne sont plus dans sa carte. La clé va à qui le rejoint, la
     /// graine à ses OP seulement.
     world_seeds: HashMap<String, WorldSeed>,
+    /// (v462) Évidés au repos de chaque monde (fichier `….evides`) : personne ne les mène ;
+    /// le premier joueur qui arrive près d'eux les prend (`minelib_net::evide::Repos`).
+    evides: HashMap<String, Vec<minelib_net::evide::Repos>>,
 }
 
 /// (v330) Graine d'un monde (`minelib_net::graine` ; celle d'un monde d'avant la v330 tient
@@ -236,6 +239,10 @@ impl Store {
             .ok()
             .and_then(|b| postcard::from_bytes(&b).ok())
             .unwrap_or_default();
+        let evides = std::fs::read(path.with_extension("evides"))
+            .ok()
+            .and_then(|b| postcard::from_bytes(&b).ok())
+            .unwrap_or_default();
         Self {
             path,
             servers,
@@ -253,6 +260,65 @@ impl Store {
             legends,
             seeds_open,
             world_seeds,
+            evides,
+        }
+    }
+
+    /// (v462) Les Évidés au repos du monde `server`.
+    pub fn resting(&self, server: &str) -> &[minelib_net::evide::Repos] {
+        self.evides.get(server).map_or(&[], Vec::as_slice)
+    }
+
+    /// (v462) Des Évidés de plus au repos dans le monde `server` (au plus
+    /// `evide::REST_MAX` en tout : les suivants sont laissés) ; rend combien sont gardés.
+    pub fn rest(&mut self, server: &str, mobs: Vec<minelib_net::evide::Repos>) -> usize {
+        let list = self.evides.entry(server.to_string()).or_default();
+        let room = minelib_net::evide::REST_MAX.saturating_sub(list.len());
+        let n = mobs.len().min(room);
+        list.extend(mobs.into_iter().take(n));
+        if n > 0 {
+            self.save_evides();
+        }
+        n
+    }
+
+    /// (v462) Ceux que les joueurs prennent : retirés du repos (`keep` : vrai pour ceux qui
+    /// restent), rendus.
+    pub fn take_resting(
+        &mut self,
+        server: &str,
+        mut keep: impl FnMut(&minelib_net::evide::Repos) -> bool,
+    ) -> Vec<minelib_net::evide::Repos> {
+        let Some(list) = self.evides.get_mut(server) else {
+            return Vec::new();
+        };
+        let (kept, taken): (Vec<_>, Vec<_>) = std::mem::take(list).into_iter().partition(|r| keep(r));
+        *list = kept;
+        if list.is_empty() {
+            self.evides.remove(server);
+        }
+        if !taken.is_empty() {
+            self.save_evides();
+        }
+        taken
+    }
+
+    /// (v462) Ceux d'une copie du monde (le dépôt) : à la place de ceux d'ici.
+    pub fn set_resting(&mut self, server: &str, mobs: Vec<minelib_net::evide::Repos>) {
+        let mobs: Vec<_> = mobs.into_iter().take(minelib_net::evide::REST_MAX).collect();
+        if mobs.is_empty() {
+            if self.evides.remove(server).is_none() {
+                return;
+            }
+        } else {
+            self.evides.insert(server.to_string(), mobs);
+        }
+        self.save_evides();
+    }
+
+    fn save_evides(&self) {
+        if let Ok(b) = postcard::to_allocvec(&self.evides) {
+            let _ = crate::accounts::write_atomic(&self.path.with_extension("evides"), &b);
         }
     }
 
@@ -593,6 +659,10 @@ impl Store {
         self.weathers.remove(server);
         self.legends.remove(server);
         self.op_ready.remove(server);
+        // (v462) Ses Évidés au repos.
+        if self.evides.remove(server).is_some() {
+            self.save_evides();
+        }
         // (v330) Sa graine aussi, verrouillée ou non.
         if self.world_seeds.remove(server).is_some() {
             self.save_world_seeds();
@@ -614,6 +684,7 @@ impl Store {
     pub fn forget_many(&mut self, servers: &[String]) {
         let mut seeds = false;
         let mut opened = false;
+        let mut evides = false;
         for s in servers {
             self.servers.remove(s);
             self.whitelists.remove(s);
@@ -623,12 +694,16 @@ impl Store {
             self.weathers.remove(s);
             self.legends.remove(s);
             self.op_ready.remove(s);
+            evides |= self.evides.remove(s).is_some();
             seeds |= self.world_seeds.remove(s).is_some();
             opened |= self.seeds_open.remove(s);
             self.positions_dirty |= self.positions.remove(s).is_some();
         }
         if seeds {
             self.save_world_seeds();
+        }
+        if evides {
+            self.save_evides();
         }
         if opened {
             if let Ok(b) = postcard::to_allocvec(&self.seeds_open) {
@@ -658,6 +733,7 @@ impl Store {
             len(self.spawns.get(server)),
             len(self.legends.get(server)),
             len(self.world_seeds.get(server)),
+            len(self.evides.get(server)),
             self.seeds_open.contains(server) as u64,
         ];
         let key = server.len() as u64 + 1;

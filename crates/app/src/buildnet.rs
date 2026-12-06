@@ -470,6 +470,10 @@ pub struct BuildNet {
     evide_inbox: Vec<(String, Vec<u8>)>,
     pub evide_bites: Vec<(String, u16, String, bool, u32, u32)>,
     pub evide_eats: Vec<(String, u16, u8, [u8; 3], String, u8)>,
+    /// (v462) Le relais du monde garde ses Évidés (il l'a dit : `BuildMsg::EvideTake`) ; et
+    /// ceux qu'il nous donne à mener, à leur place absolue (`take_evide_takes`).
+    evides_kept: bool,
+    evide_takes: Vec<minelib_net::evide::Repos>,
     /// (v227) Notre foule d'essai a été refusée par le relais (pas OP, trop de paquets).
     pub crowd_denied: bool,
     /// (v435) Nos PNJ connectés ont été refusés par le relais (`game::CROWD_LINK_NOT_OP`…).
@@ -872,6 +876,8 @@ impl BuildNet {
             crowd_inbox: Vec::new(),
             crowd_hits: Vec::new(),
             evide_inbox: Vec::new(),
+            evides_kept: false,
+            evide_takes: Vec::new(),
             evide_bites: Vec::new(),
             evide_eats: Vec::new(),
             crowd_denied: false,
@@ -1778,6 +1784,31 @@ impl BuildNet {
             .into_iter()
             .filter_map(|(who, d)| moved_crowd(&d, o, false).map(|d| (who, d)))
             .collect()
+    }
+
+    /// (v462) Le relais du monde garde ses Évidés (`BuildMsg::EvideTake`) : on lui lâche les
+    /// nôtres (`send_evide_rest`) au lieu de les enregistrer dans notre copie du monde.
+    pub fn evides_kept(&self) -> bool {
+        self.evides_kept
+    }
+
+    /// (v462) Les Évidés gardés par le monde qu'il nous donne à mener, à leur place absolue.
+    pub fn take_evide_takes(&mut self) -> Vec<minelib_net::evide::Repos> {
+        std::mem::take(&mut self.evide_takes)
+    }
+
+    /// (v462) Nos Évidés que le monde garde désormais (à leur place absolue, avec leur numéro
+    /// sur le fil) : au relais du monde (lui seul les garde), par paquets de
+    /// `evide::MAX_PER_OWNER`.
+    pub fn send_evide_rest(&self, mobs: Vec<(u16, minelib_net::evide::Repos)>) {
+        let chunk = self.chunk.unwrap_or([0, 0]);
+        for part in mobs.chunks(minelib_net::evide::MAX_PER_OWNER) {
+            let msg = BuildMsg::EvideRest { mobs: part.to_vec() };
+            self.send(Request::Nearby {
+                chunk,
+                data: game::encode(&msg),
+            });
+        }
     }
 
     /// (v312) L'Évidé partagé : les monstres que mènent d'autres joueurs (pseudo du meneur,
@@ -3007,6 +3038,20 @@ impl BuildNet {
                 }
                 Vec::new()
             }
+            // (v462) Le relais du monde garde ses Évidés, et nous en donne à mener (jamais un
+            // joueur). Notre demande ne va qu'aux relais.
+            BuildMsg::EvideTake { mobs } => {
+                if peer == 0 {
+                    self.evides_kept = true;
+                    // (Un monde en garde au plus `REST_MAX` à la fois ; un jeu qui ne les mène
+                    // pas, les gardant jusqu'à son départ, en reçoit au plus quatre fois plus.)
+                    let room = (4 * minelib_net::evide::REST_MAX).saturating_sub(self.evide_takes.len());
+                    self.evide_takes
+                        .extend(mobs.into_iter().filter(minelib_net::evide::repos_sane).take(room));
+                }
+                Vec::new()
+            }
+            BuildMsg::EvideRest { .. } => Vec::new(),
             // (v312) L'Évidé partagé : seulement ce qu'un relais publie (`peer` 0).
             BuildMsg::Evide { owner, data } => {
                 if peer == 0 && !owner.eq_ignore_ascii_case(&self.pseudo) {

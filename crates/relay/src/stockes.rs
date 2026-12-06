@@ -127,6 +127,9 @@ pub struct Suite {
 /// (v460) L'état du monde que tient son relais : heure, météo imposée, point d'apparition,
 /// places des joueurs, Foudre (`servers::WorldState`).
 pub const SECTION_ETAT: u16 = 1;
+/// (v462) Les Évidés au repos du monde (`servers::Store::resting` :
+/// `Vec<minelib_net::evide::Repos>`).
+pub const SECTION_EVIDES: u16 = 2;
 
 impl Suite {
     /// Met la section `tag` (remplace celle qui y était).

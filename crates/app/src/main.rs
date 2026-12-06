@@ -1573,6 +1573,8 @@ impl Game {
             // s'enregistre.
             let online = s.ranked_match();
             let owner = s.build.as_ref().is_some_and(|b| b.is_owner());
+            // (v462) Nos Évidés au monde qui les garde, avant de le quitter.
+            s.evides_leave();
             if online || s.build.is_some() {
                 self.accounts.room(minelib_net::client::Cmd::Leave);
             }
@@ -7876,6 +7878,8 @@ impl Game {
     fn save_for_exit(&mut self) {
         if let Some(mut s) = self.session.take() {
             s.flush_reports();
+            // (v462) Nos Évidés au monde qui les garde.
+            s.evides_leave();
             if let Err(e) = s.save() {
                 log::error!("sauvegarde impossible : {e:#}");
             }
@@ -8494,6 +8498,23 @@ mod joining_tests {
         assert!(tick.contains(&fin) && frame.contains(&fin));
         let platform = include_str!("../../platform/src/lib.rs");
         assert!(platform.contains("if self.game.close_requested() {"));
+    }
+
+    /// (v462) Le monde garde les Évidés : en le quittant, et à la fermeture du jeu, les nôtres
+    /// lui sont lâchés avant que le jeu ne le quitte et n'enregistre sa copie.
+    #[test]
+    fn our_evides_go_to_the_world_before_we_leave_it() {
+        let src = include_str!("main.rs");
+        let body = |head: &str| {
+            let at = src.find(head).unwrap_or_else(|| panic!("{head}"));
+            let rest = &src[at..];
+            &rest[..rest.find("\n    }\n").unwrap()]
+        };
+        let leave = body("fn leave_world(&mut self) {");
+        let (go, quit) = (leave.find("s.evides_leave();").unwrap(), leave.find("Cmd::Leave").unwrap());
+        assert!(go < quit && go < leave.find("s.save()").unwrap());
+        let exit = body("fn save_for_exit(&mut self) {");
+        assert!(exit.find("s.evides_leave();").unwrap() < exit.find("s.save()").unwrap());
     }
 }
 
