@@ -2266,6 +2266,25 @@ const TABLE: &[[&str; 7]] = &[
         "O seu relé pede o código da tua app de autenticação de dois fatores (só uma vez a partir deste PC).",
         "Zijn relay vraagt de code uit je tweestapsverificatie-app (maar één keer vanaf deze pc).",
     ],
+    // (v481) Jamais d'attente sans fin, et les listes qui reviennent toutes seules.
+    [
+        "La connexion au relais n'avait plus ton compte : retour à ton relais. Réessaie.",
+        "The connection to the relay no longer had your account: back to your relay. Try again.",
+        "La conexión con el relé ya no tenía tu cuenta: vuelta a tu relé. Inténtalo de nuevo.",
+        "Die Verbindung zum Relais hatte dein Konto nicht mehr: zurück zu deinem Relais. Versuch es noch einmal.",
+        "La connessione al relay non aveva più il tuo account: ritorno al tuo relay. Riprova.",
+        "A ligação ao relé já não tinha a tua conta: de volta ao teu relé. Tenta de novo.",
+        "De verbinding met de relay had je account niet meer: terug naar je relay. Probeer het opnieuw.",
+    ],
+    [
+        "rien n'a avancé depuis 60 secondes. Réessaie dans un moment.",
+        "nothing has moved for 60 seconds. Try again in a moment.",
+        "nada ha avanzado en 60 segundos. Vuelve a intentarlo en un momento.",
+        "seit 60 Sekunden geht nichts voran. Versuch es gleich noch einmal.",
+        "niente è andato avanti da 60 secondi. Riprova tra un momento.",
+        "nada avançou há 60 segundos. Tenta de novo daqui a pouco.",
+        "er is al 60 seconden niets veranderd. Probeer het zo opnieuw.",
+    ],
     [
         "Code incorrect : tape le nouveau code de ton appli.",
         "Wrong code: type the new code from your app.",

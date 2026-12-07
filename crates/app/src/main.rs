@@ -320,7 +320,17 @@ struct Joining {
     /// (v478) Le code de double authentification que tape le joueur, quand le relais du PC où
     /// est le monde le demande (`Accounts::join_code_asked`).
     code: String,
+    /// (v481) Les étapes telles qu'elles étaient montrées, et depuis quand (`Game::time`) rien
+    /// n'y a changé (`watch`).
+    seen: String,
+    moved: f32,
 }
+
+/// (v481) L'écran de chargement d'un monde qu'on rejoint ne reste jamais plus longtemps sans
+/// que rien n'y change (s) : « si je rejoins j'attends toujours à l'infini […] ça doit être
+/// impossible » (Viendax, 7 décembre). Le code que tape le joueur, le réveil par le dépôt et la
+/// recherche du monde ont leur propre délai (`Accounts::join_waits_on_its_own`).
+const JOIN_STALL_S: f32 = 60.0;
 
 /// (v445) Où en est une étape de `Joining`.
 const STEP_RUNNING: &str = "en cours…";
@@ -343,7 +353,21 @@ impl Joining {
             since: time,
             opened: None,
             code: String::new(),
+            seen: String::new(),
+            moved: time,
         }
+    }
+
+    /// (v481) À chaque image de l'écran de chargement : vrai quand rien n'a changé dans ses
+    /// étapes depuis `JOIN_STALL_S` (le temps de `paused`, une attente qui a son propre délai,
+    /// ne compte pas).
+    fn watch(&mut self, time: f32, paused: bool) -> bool {
+        let line = self.line(|t| t.to_string());
+        if paused || line != self.seen {
+            self.seen = line;
+            self.moved = time;
+        }
+        time - self.moved > JOIN_STALL_S
     }
 
     /// (v478) L'étape en cours n'aboutit pas ici (`state` au lieu de « fait ») : `next` la
@@ -2651,7 +2675,16 @@ impl Game {
                                 }
                             }
                         }
-                        Err(e) => self.fps_status = Some(format!("Carte illisible : {e:#}")),
+                        Err(e) => {
+                            self.fps_status = Some(format!("Carte illisible : {e:#}"));
+                            // (v481) Celle du monde qu'on rejoignait : il ne s'ouvrira pas,
+                            // l'écran de chargement s'en va (avant, il restait).
+                            if !for_garant && self.pending_build.take().is_some() {
+                                self.current_room = None;
+                                self.accounts.room(Cmd::Leave);
+                                self.join_failed(format!("Carte illisible : {e:#}"));
+                            }
+                        }
                     }
                 }
                 Event::MapFailed(sig, m) => {
@@ -4100,6 +4133,14 @@ impl Game {
             j.name,
             self.time - j.since
         );
+        self.drop_join();
+    }
+
+    /// (v481) Ce qui était demandé pour le monde qu'on rejoignait est abandonné (Échap, ou rien
+    /// n'avance : `join_stalled`) : plus de réveil redemandé ; passé sur le relais d'un autre
+    /// PC, retour à celui du compte (`Accounts::cancel_world_join`) ; si le monde s'ouvre quand
+    /// même, on en repart (`join_cancelled`, vu à `Event::Joined` et `Event::Hosted`).
+    fn drop_join(&mut self) {
         self.join_cancelled = true;
         self.accounts.cancel_world_join();
         // Déjà entré dans la partie, sa carte en téléchargement : on en repart.
@@ -4108,6 +4149,27 @@ impl Game {
             self.current_room = None;
             self.accounts.room(minelib_net::client::Cmd::Leave);
         }
+    }
+
+    /// (v481) Rien n'a changé sur l'écran de chargement depuis `JOIN_STALL_S` (sans attente qui
+    /// ait son propre délai) : le jeu abandonne comme Échap, et dit pourquoi. L'écran ne reste
+    /// jamais à attendre sans fin.
+    fn join_stalled(&mut self) {
+        let Some(j) = self.joining.take() else {
+            return;
+        };
+        log::warn!(
+            "rejoindre « {} » : rien n'a avancé depuis {:.0} s ({}) : abandonné, {:.1} s après le clic",
+            j.name,
+            JOIN_STALL_S,
+            j.line(|t| t.to_string()),
+            self.time - j.since
+        );
+        self.drop_join();
+        self.notify(format!(
+            "« {} » ne répond pas : rien n'a avancé depuis {:.0} secondes. Réessaie dans un moment.",
+            j.name, JOIN_STALL_S
+        ));
     }
 
     /// (v445) L'écran de chargement d'un monde qu'on rejoint, avant que sa partie n'existe :
@@ -4136,6 +4198,13 @@ impl Game {
         }
         if input.pressed(KeyCode::Escape) {
             self.cancel_joining();
+        }
+        // (v481) Jamais d'attente sans fin : rien qui change pendant `JOIN_STALL_S`, on
+        // abandonne et on le dit.
+        let waits = self.accounts.join_waits_on_its_own();
+        let time = self.time;
+        if self.joining.as_mut().is_some_and(|j| j.watch(time, waits)) {
+            self.join_stalled();
         }
     }
 
@@ -4485,6 +4554,11 @@ impl Game {
                 && self.searching.is_none()
                 && self.garant.is_none()
                 && self.garant_worker.is_none(),
+        );
+        // (v481) Un monde qui se lit, se télécharge ou s'ouvre : le compte ne change pas de
+        // relais pendant ce temps (au menu sans rien en cours, il revient sur le sien).
+        self.accounts.set_loading(
+            self.joining.is_some() || self.pending_build.is_some() || self.solo_map_pending.is_some(),
         );
         self.accounts.poll();
         // (v432) Un monde qui se lit chez les gardiens du dépôt : où on en est. (v445) Sur
@@ -8637,6 +8711,48 @@ mod joining_tests {
         assert!(screen.contains("if j.code.len() == 6 {"));
         assert!(screen.contains("self.accounts.send_join_code(code);"));
         assert!(body("fn poll_accounts(&mut self)").contains("self.accounts.take_join_notes()"));
+    }
+
+    /// (v481) L'écran de chargement ne reste jamais sans rien qui avance : 60 s sans aucun
+    /// changement de ses étapes, il abandonne comme Échap et le dit ; une étape qui avance,
+    /// ou une attente qui a son propre délai (le code du joueur, le dépôt, la recherche du
+    /// monde), remet le compte à zéro. Une carte illisible le retire aussi.
+    #[test]
+    fn the_loading_screen_never_waits_forever() {
+        let mut j = Joining::new("Nouveau monde 18 (Fox)", "Connexion à son relais", 0.0);
+        assert!(!j.watch(1.0, false));
+        assert!(!j.watch(60.0, false));
+        assert!(j.watch(61.5, false), "61 s sans rien qui change");
+        // Une étape qui avance remet le compte à zéro.
+        let mut j = Joining::new("Nouveau monde 18 (Fox)", "Connexion au monde", 0.0);
+        assert!(!j.watch(0.0, false));
+        j.step("Téléchargement de la carte", "10 %");
+        assert!(!j.watch(50.0, false));
+        j.step("Téléchargement de la carte", "60 %");
+        assert!(!j.watch(100.0, false));
+        assert!(!j.watch(159.0, false));
+        assert!(j.watch(161.0, false));
+        // Le temps d'une attente qui a son propre délai ne compte pas.
+        let mut j = Joining::new("Nouveau monde 18 (Fox)", "Connexion à son relais", 0.0);
+        assert!(!j.watch(0.0, false));
+        assert!(!j.watch(300.0, true), "le joueur tape son code");
+        assert!(!j.watch(359.0, false));
+        assert!(j.watch(361.0, false));
+        // Le message de l'abandon se traduit (sauf le nom du monde).
+        assert!(i18n::lookup(1, "rien n'a avancé depuis 60 secondes. Réessaie dans un moment.").is_some());
+        assert_eq!(JOIN_STALL_S, 60.0, "le texte traduit dit 60 secondes");
+        let src = include_str!("main.rs");
+        let body = |name: &str| {
+            let b = &src[src.find(name).unwrap()..];
+            &b[..b.find("\n    }\n").unwrap()]
+        };
+        let screen = body("fn joining_screen(&mut self");
+        assert!(screen.contains("let waits = self.accounts.join_waits_on_its_own();"));
+        assert!(screen.contains("j.watch(time, waits)") && screen.contains("self.join_stalled();"));
+        assert!(body("fn join_stalled(&mut self)").contains("self.drop_join();"));
+        assert!(body("fn cancel_joining(&mut self)").contains("self.drop_join();"));
+        let events = body("fn handle_game_events(&mut self)");
+        assert!(events.contains("self.join_failed(format!(\"Carte illisible : {e:#}\"));"));
     }
 
     /// Chaque façon de rejoindre un monde montre l'écran de chargement dès la demande au

@@ -1570,6 +1570,26 @@ const SEEK_WAKE_EVERY: Duration = Duration::from_secs(6);
 /// (`minelib_relay`, `stockes_job`).
 const OPEN_ELSEWHERE: &str = "Ce monde est ouvert sur le relais d'un autre PC";
 
+/// (v481) Une demande qui n'a pas pu partir faute de compte sur la connexion : refusée par le
+/// relais (« Session expirée : reconnecte-toi. », la connexion n'y a pas de compte connecté),
+/// ou par la connexion elle-même (`NOT_OPEN` : elle n'est plus ouverte).
+fn no_account_here(m: &str) -> bool {
+    m == minelib_net::client::error_text(proto::ErrorCode::NotLoggedIn, "") || m == NOT_OPEN
+}
+
+/// (v481) Ce que dit `minelib_net::client` d'une demande faite sur une connexion qui n'est pas
+/// (ou plus) ouverte (seuls `Cmd::Login`, `Cmd::Register` et `Cmd::Warm` l'ouvrent).
+const NOT_OPEN: &str = "pas connecté";
+
+/// (v481) Retour au relais du compte faute de compte sur la connexion (`Accounts::heal_due`) :
+/// pas plus d'une fois par….
+const HEAL_EVERY: Duration = Duration::from_secs(20);
+
+/// (v481) Au menu sans rien en cours depuis… (`Accounts::rest_upkeep`) : le compte revient
+/// sur son relais (il était resté sur celui d'un autre PC, ou sa connexion était tombée
+/// pendant une partie).
+const REST_HOME: Duration = Duration::from_secs(3);
+
 /// (v478) Le passage en cours sur le relais d'un autre PC (`go_elsewhere`), tant que le compte
 /// n'y est pas connecté : sa clé, son nom, et le code de double authentification qu'il
 /// demande, tapé sur l'écran de chargement (`send_join_code`).
@@ -1859,6 +1879,19 @@ pub struct Accounts {
     away: Option<[u8; 32]>,
     seek: Option<Seek>,
     join_notes: Vec<JoinNote>,
+    /// (v481) Le relais du compte (retenu à sa connexion, `Event::LoggedIn`) : y revenir par la
+    /// liste ne demande pas de code (son jeton à lui, `token_key`). Et le dernier retour au
+    /// relais du compte fait parce que la connexion n'avait plus de compte (« Session
+    /// expirée » au menu : `heal_due`).
+    home_key: Option<[u8; 32]>,
+    healed_at: Option<std::time::Instant>,
+    /// (v481) L'écran de chargement d'un monde est affiché (dit par le jeu à chaque image,
+    /// `set_loading`) ; depuis quand le jeu est au menu sans rien en cours (`rest_upkeep`) ;
+    /// et la connexion du compte est tombée pendant une partie : de retour au menu, il se
+    /// reconnecte.
+    loading: bool,
+    rest_since: Option<std::time::Instant>,
+    relogin_at_rest: bool,
 }
 
 /// (v146) Retour au relais du monde après la veille : nouvel essai au bout de… ; au-delà de
@@ -2022,6 +2055,11 @@ impl Accounts {
             away: None,
             seek: None,
             join_notes: Vec::new(),
+            home_key: None,
+            healed_at: None,
+            loading: false,
+            rest_since: None,
+            relogin_at_rest: false,
         }
     }
 
@@ -2049,9 +2087,22 @@ impl Accounts {
     }
 
     /// (v478) Le relais d'un autre PC où le jeu passe, ou où il est connecté (`go_elsewhere`) ;
-    /// `None` : le relais du compte.
+    /// `None` : le relais du compte. (v481) Y compris quand c'est par la liste que le jeu y
+    /// revient (`token_key`).
     fn away_key(&self) -> Option<[u8; 32]> {
-        self.going.as_ref().map(|g| g.key).or(self.away)
+        self.going
+            .as_ref()
+            .map(|g| g.key)
+            .or(self.away)
+            .and_then(|k| self.token_key(k))
+    }
+
+    /// (v481) La clé sous laquelle ce PC garde le jeton d'appareil de confiance du relais `key` :
+    /// aucune pour le relais du compte (`device_file`), la sienne pour un autre. Revenir sur le
+    /// relais du compte par la liste (le monde d'un de ses propres mondes, vu depuis le relais
+    /// d'un ami) ne redemande donc pas le code.
+    fn token_key(&self, key: [u8; 32]) -> Option<[u8; 32]> {
+        (self.home_key != Some(key)).then_some(key)
     }
 
     /// (v478) Jeton d'appareil de confiance d'un compte pour le relais où l'on est, ou où l'on
@@ -2348,6 +2399,8 @@ impl Accounts {
     fn send(&mut self, cmd: Cmd) {
         self.error = None;
         self.info = None;
+        // (v481) Une connexion demandée : plus de reconnexion à faire au menu.
+        self.relogin_at_rest = false;
         self.busy = Some("Connexion au relais…".into());
         // (v345) Avant chaque connexion : de quoi faire déménager le compte, 2FA comprise,
         // si le relais joint est officiel et ne l'a pas encore entier (sinon rien).
@@ -2646,6 +2699,11 @@ impl Accounts {
                     fingerprint,
                     totp,
                 } => {
+                    // (v481) Connecté sans passer par le relais d'un autre PC : c'est le relais
+                    // du compte (y revenir plus tard par la liste ne demandera pas de code).
+                    if self.going.is_none() && self.away.is_none() {
+                        self.home_key = self.relay_at.as_ref().map(|r| r.1);
+                    }
                     // (v478) Connecté au relais d'un autre PC où le jeu passait : il y est
                     // désormais (ses jetons d'appareil de confiance sont les siens).
                     if let Some(g) = self.going.take() {
@@ -2656,12 +2714,14 @@ impl Accounts {
                             );
                             self.join_notes.push(JoinNote::CodeOk);
                         }
-                        self.away = Some(g.key);
+                        // (v481) Revenu par la liste sur le relais du compte : chez soi.
+                        self.away = self.token_key(g.key);
                     }
                     self.busy = None;
                     self.need_totp = false;
                     self.auto_pending = false;
                     self.auto_fails = 0;
+                    self.relogin_at_rest = false;
                     // (v279) Ce relais détient bien le compte : il sera joint directement
                     // aux prochains lancements, quoi que dise la liste du DHT.
                     remember_relay(&self.relay_dir);
@@ -2979,7 +3039,28 @@ impl Accounts {
                 // partie ou dans un monde, la perte est dite comme toute perte de connexion :
                 // le jeu doit en sortir proprement.
                 Event::Lost if fell && self.direct_reenter() => {}
-                Event::Lost => {}
+                // (v481) Au menu, la connexion du compte vient de tomber (relais relancé ou
+                // arrêté) : le compte n'y est plus connecté. Retour au relais du compte, qui le
+                // reconnecte, sans attendre que les listes restent vides (`heal`). La perte est
+                // dite comme avant (« Connexion au relais perdue. », qui suit).
+                Event::Lost
+                    if self.account.is_some()
+                        && self.idle
+                        && self.going.is_none()
+                        && !self.direct_back
+                        && self.heal_due() =>
+                {
+                    self.heal("connexion perdue", false);
+                    go_home = true;
+                }
+                // (v481) Tombée pendant une partie (ou trop tôt après un premier retour) : la
+                // perte est dite comme avant, et le compte se reconnecte une fois revenu au
+                // menu (`rest_upkeep`), au lieu d'y laisser les listes vides.
+                Event::Lost => {
+                    if self.account.is_some() {
+                        self.relogin_at_rest = true;
+                    }
+                }
                 // Monde en pause, ou qui repart (le jeu garde les modifications du joueur
                 // en attendant).
                 Event::Paused(p) => {
@@ -3014,6 +3095,30 @@ impl Accounts {
                         self.cert = cert.clone();
                     }
                     self.game_events.push(e);
+                }
+                // (v481) Une demande refusée faute de compte pendant le passage sur le relais d'un
+                // autre PC, où le compte n'est pas encore connecté (partie entre-temps) : rien à
+                // en dire, le passage continue.
+                Event::Error(m) if self.going.is_some() && no_account_here(&m) => {
+                    log::debug!("relais : « {m} » pendant le passage sur un autre relais (pas encore connecté)");
+                }
+                // (v481) Le retour au relais du compte est déjà décidé (plus bas) : les autres
+                // demandes refusées de la même connexion n'ont rien à dire.
+                Event::Error(m) if go_home && no_account_here(&m) => {}
+                // (v481) Une demande refusée faute de compte (« Session expirée », connexion
+                // fermée) alors que le jeu se croit connecté : la connexion n'a plus le compte
+                // (relais relancé, connexion restée sans compte…). Au menu, le jeu revient au
+                // relais du compte, qui le reconnecte (`heal`), au lieu de laisser les listes
+                // vides jusqu'au relancement (Viendax, 7 décembre : « que le problème
+                // n'apparaisse pas ailleurs plus tard »).
+                Event::Error(m)
+                    if no_account_here(&m)
+                        && self.account.is_some()
+                        && self.idle
+                        && self.heal_due() =>
+                {
+                    self.heal(&m, true);
+                    go_home = true;
                 }
                 // (v478) Le réveil par le dépôt : ce monde est ouvert sur le relais d'un autre PC
                 // (celui de son créateur, rallumé). Ce n'est pas un échec : le jeu l'y rejoint
@@ -3323,9 +3428,81 @@ impl Accounts {
             self.link_moved = true;
             go_home = true;
         }
+        // (v481) Au menu sans rien en cours : le compte est sur son relais (`rest_upkeep`).
+        if !go_home && self.rest_upkeep(std::time::Instant::now()) {
+            go_home = true;
+        }
         if go_home {
             self.back_home();
         }
+    }
+
+    /// (v481) Au menu, rien en cours depuis `REST_HOME` : le compte est sur son relais. Resté
+    /// sur celui d'un autre PC (un monde d'ami quitté, une entrée ratée après y être passé),
+    /// il y revient : sur le relais d'un autre, la liste ne montre pas ses mondes fermés, et
+    /// ses amis sont ceux de ce relais-là (Viendax, 7 décembre : « que le problème
+    /// n'apparaisse pas ailleurs plus tard »). Sa connexion tombée pendant une partie
+    /// (`relogin_at_rest`) : il se reconnecte, au lieu de laisser les listes vides. Vrai :
+    /// retour au relais du compte (`back_home`, fait par `poll`).
+    fn rest_upkeep(&mut self, now: std::time::Instant) -> bool {
+        let away = self.account.is_some() && self.away.is_some();
+        let lost = self.account.is_none() && self.relogin_at_rest && self.heal_due();
+        if !(away || lost) || !self.at_rest() {
+            self.rest_since = None;
+            return false;
+        }
+        let since = *self.rest_since.get_or_insert(now);
+        if now.saturating_duration_since(since) < REST_HOME {
+            return false;
+        }
+        self.rest_since = None;
+        if lost {
+            self.relogin_at_rest = false;
+            self.healed_at = Some(now);
+            log::info!(
+                "au menu : la connexion du compte était tombée pendant la partie ; retour au relais du compte, qui le reconnecte"
+            );
+        } else {
+            log::info!(
+                "au menu, sur le relais d'un autre PC sans rien y faire : retour au relais du compte"
+            );
+        }
+        true
+    }
+
+    /// (v481) Le jeu est-il au menu sans rien en cours : ni partie, ni écran de chargement, ni
+    /// entrée dans un monde, passage, réveil, lobby, changement de connexion ou connexion au
+    /// compte (code à taper compris) ?
+    fn at_rest(&self) -> bool {
+        self.idle
+            && !self.loading
+            && !self.join_in_progress()
+            && self.visiting.is_none()
+            && self.dozing.is_none()
+            && self.waking.is_none()
+            && self.taking_over.is_none()
+            && self.probe.is_none()
+            && self.world_at.is_none()
+            && self.standby.is_none()
+            && self.party.0 == 0
+            && self.moving.is_none()
+            && self.direct_try.is_none()
+            && self.direct_hold.is_none()
+            && self.busy.is_none()
+            && self.sent.is_none()
+            && !self.auto_pending
+            && self.auto_files.is_none()
+            && self.auto_next.is_none()
+            && !self.need_totp
+            && !self.passkey_login
+            && self.passkey_job.is_none()
+    }
+
+    /// (v481) Le jeu dit à chaque image si l'écran de chargement d'un monde est affiché (le
+    /// monde se lit, se télécharge ou s'ouvre) : le compte ne change pas de relais pendant ce
+    /// temps (`at_rest`).
+    pub fn set_loading(&mut self, loading: bool) {
+        self.loading = loading;
     }
 
     /// Retour au relais du compte : la connexion à l'autre relais est fermée, et le compte s'y
@@ -3390,10 +3567,12 @@ impl Accounts {
         if self.logged_in() {
             // (v320) Une partie s'ouvre peut-être : pas de changement de connexion pendant ce
             // temps (elle s'ouvre sur celle-ci).
+            // (v481) Une invitation acceptée aussi : le relais y fait entrer.
             if matches!(
                 cmd,
                 Cmd::Join(_) | Cmd::Host { .. } | Cmd::Search { .. } | Cmd::Party { .. }
-            ) {
+            ) || matches!(cmd, Cmd::InviteReply { reply, .. } if reply == proto::INVITE_ACCEPT)
+            {
                 self.room_at = Some(std::time::Instant::now());
             }
             self.client().send(cmd);
@@ -4250,12 +4429,16 @@ impl Accounts {
         }
         if let (Some(room), Some(c)) = (self.join_after_login.take(), &self.client) {
             c.send(Cmd::Join(room));
+            // (v481) Une demande d'entrée, comme celles de `room` : pas de changement de
+            // connexion pendant ce temps, et elle compte comme une entrée en cours.
+            self.room_at = Some(std::time::Instant::now());
         }
         // (v427) Un monde endormi de ce relais, choisi depuis un autre : réveillé
         // ici, depuis la copie que ce relais en garde (comme `wake_world`).
         if let (Some(world), Some(c)) = (self.wake_after_login.take(), &self.client) {
             log::info!("réveil du monde {world} depuis la copie de son relais");
             c.send(Cmd::WakeKept(world));
+            self.room_at = Some(std::time::Instant::now());
         }
     }
 
@@ -5068,7 +5251,60 @@ impl Accounts {
                 g.name
             );
             self.back_home();
+        } else if self.away.is_some() {
+            // (v481) Et déjà connecté là-bas (le monde pas encore ouvert) : de même. Le joueur
+            // retrouve sa liste, chez lui, quelle que soit l'étape où il renonce.
+            log::info!(
+                "monde d'un autre relais abandonné avant d'y entrer : retour au relais du compte"
+            );
+            self.back_home();
         }
+    }
+
+    /// (v481) Un retour au relais du compte faute de compte sur la connexion est-il permis
+    /// (pas plus d'un par `HEAL_EVERY` : jamais de boucle) ?
+    fn heal_due(&self) -> bool {
+        self.healed_at.is_none_or(|t| t.elapsed() >= HEAL_EVERY)
+    }
+
+    /// (v481) Au menu, la connexion n'a plus le compte (`why`) : le jeu revient au relais du
+    /// compte, qui le reconnecte (`back_home`, fait par `poll` à la fin de sa lecture). Un
+    /// monde qu'on rejoignait est dit abandonné (`say` : sauf si la connexion le dit déjà,
+    /// comme pour sa perte) ; sinon, rien à dire au joueur.
+    fn heal(&mut self, why: &str, say: bool) {
+        log::info!(
+            "relais : « {why} » alors que le compte s'y croyait connecté ; retour au relais du compte, qui le reconnecte"
+        );
+        self.healed_at = Some(std::time::Instant::now());
+        if say && self.join_in_progress() {
+            let msg = "La connexion au relais n'avait plus ton compte : retour à ton relais. \
+                       Réessaie."
+                .to_string();
+            self.error = Some(msg.clone());
+            self.game_events.push(Event::Error(msg));
+        }
+        self.stored_wake = None;
+        self.seek = None;
+        self.join_after_login = None;
+        self.wake_after_login = None;
+    }
+
+    /// (v481) Le jeu est-il en train d'entrer dans un monde ou une partie (passage sur un autre
+    /// relais, réveil par le dépôt, recherche du monde, demande d'entrée récente) ?
+    fn join_in_progress(&self) -> bool {
+        self.going.is_some()
+            || self.stored_wake.is_some()
+            || self.seek.is_some()
+            || self.join_after_login.is_some()
+            || self.wake_after_login.is_some()
+            || self.room_at.is_some_and(|t| t.elapsed() < Duration::from_secs(30))
+    }
+
+    /// (v481) L'entrée en cours attend-elle quelque chose qui a son propre délai (le code tapé
+    /// par le joueur, le réveil par le dépôt, la recherche du monde sur son relais) ? L'écran
+    /// de chargement ne compte alors pas ce temps comme une attente sans rien qui avance.
+    pub fn join_waits_on_its_own(&self) -> bool {
+        self.join_code_asked().is_some() || self.stored_wake.is_some() || self.seek.is_some()
     }
 
     /// (v478) Le réveil par le dépôt dit ce monde ouvert sur le relais d'un autre PC : il y est
@@ -5189,7 +5425,7 @@ impl Accounts {
             return false;
         };
         let backup = std::fs::read(self.backup_path(&pseudo)).ok();
-        let device = device_for(&self.relay_dir, &pseudo, Some(&key));
+        let device = device_for(&self.relay_dir, &pseudo, self.token_key(key).as_ref());
         if let Some(g) = &mut self.going {
             g.code = JoinCode::Sent;
             log::info!("relais « {} » : code de double authentification donné", g.name);
@@ -5239,8 +5475,10 @@ impl Accounts {
         };
         let backup = std::fs::read(self.backup_path(&pseudo)).ok();
         // (v478) Le jeton d'appareil de confiance que ce relais-là a donné à ce PC, s'il en a
-        // donné un ; jamais celui du relais du compte (avant, il partait chez l'ami).
-        let device = device_for(&self.relay_dir, &pseudo, Some(&e.relay_key));
+        // donné un ; jamais celui du relais du compte (avant, il partait chez l'ami). (v481)
+        // Sauf si c'est le relais du compte lui-même (un de ses mondes, vu depuis le relais
+        // d'un ami) : le sien.
+        let device = device_for(&self.relay_dir, &pseudo, self.token_key(e.relay_key).as_ref());
         let (addr, key, node) = (e.relay_addr.clone(), e.relay_key, e.relay_node);
         log::info!(
             "« {} » sur le relais « {} » : on y passe ({})",
@@ -5938,6 +6176,7 @@ impl Accounts {
         }
         if logout {
             self.login_secret = None;
+            self.relogin_at_rest = false;
             self.client().send(Cmd::Logout);
             self.account = None;
             self.forget_friends();
@@ -7624,12 +7863,366 @@ mod login_file_tests {
         assert!(a.account.is_none() && a.client.is_none(), "reconnexion au relais du compte");
         assert_eq!(a.join_code_asked(), None);
         assert!(!a.send_join_code(123_456), "plus rien n'est demandé");
-        // Déjà connecté au relais de l'ami : il y reste.
+        // (v481) Déjà connecté au relais de l'ami, le monde pas encore ouvert : de même, retour
+        // au relais du compte (avant, il y restait).
         a.account = Some(compte());
         a.away = Some([5; 32]);
+        a.room_at = Some(std::time::Instant::now());
+        assert!(a.join_in_progress());
         a.cancel_world_join();
-        assert!(a.account.is_some() && a.away == Some([5; 32]));
+        assert!(a.account.is_none() && a.away.is_none() && a.going.is_none());
+        // Chez soi, renoncer ne déconnecte rien.
+        a.account = Some(compte());
+        a.cancel_world_join();
+        assert!(a.account.is_some());
         let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    /// (v481) Le relais du compte est retenu à sa connexion : y revenir par la liste (un de ses
+    /// mondes, vu depuis le relais d'un ami) prend son jeton à lui, jamais celui d'un autre
+    /// relais, et ne compte pas comme un autre relais une fois connecté.
+    #[test]
+    fn coming_back_to_the_account_relay_takes_its_own_token() {
+        let _seul = DOSSIER.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("minelib-chez-soi-{}", rand::random::<u32>()));
+        let relay_dir = tmp.join("relay");
+        let mut a = Accounts::new("127.0.0.1:1".into(), "", relay_dir.clone(), String::new());
+        let (chez_soi, ami) = ([7u8; 32], [8u8; 32]);
+        keep_device_for(&relay_dir, "Foxy", None, &[1; 32]);
+        keep_device_for(&relay_dir, "Foxy", Some(&ami), &[2; 32]);
+        a.home_key = Some(chez_soi);
+        assert_eq!(a.token_key(chez_soi), None);
+        assert_eq!(a.token_key(ami), Some(ami));
+        let passe = |key: [u8; 32]| Going {
+            key,
+            name: String::new(),
+            code: JoinCode::No,
+        };
+        a.going = Some(passe(chez_soi));
+        assert_eq!(a.device_here("Foxy"), Some([1; 32]), "le jeton du relais du compte");
+        a.going = Some(passe(ami));
+        assert_eq!(a.device_here("Foxy"), Some([2; 32]));
+        a.going = None;
+        a.away = Some(chez_soi);
+        assert_eq!(a.away_key(), None);
+        a.away = Some(ami);
+        assert_eq!(a.away_key(), Some(ami));
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    /// (v481) Au menu, une connexion qui n'a plus le compte (« Session expirée » : relais
+    /// relancé, connexion restée sans compte…) ramène tout seul au relais du compte, qui le
+    /// reconnecte ; les listes répondent de nouveau, sans erreur montrée (Viendax, 7 décembre :
+    /// « que le problème n'apparaisse pas ailleurs plus tard »). Pas de boucle : une fois toutes
+    /// les 20 s au plus ; en partie, rien ne change (l'erreur est dite, comme avant).
+    #[test]
+    fn a_connection_that_lost_the_account_at_the_menu_comes_back_home() {
+        let _seul = DOSSIER.lock().unwrap_or_else(|e| e.into_inner());
+        let (root, home, mut acc) = auto_setup("session-perdue", "Remi", true);
+        fn tick(acc: &mut Accounts, what: &str, f: &dyn Fn(&Accounts) -> bool) {
+            let t = std::time::Instant::now();
+            loop {
+                acc.poll();
+                if f(acc) {
+                    return;
+                }
+                assert!(t.elapsed() < Duration::from_secs(40), "{what} : délai dépassé");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        acc.read_auto_with(|dir| AutoLogin::read(&dir));
+        tick(&mut acc, "connecté", &|a| a.logged_in() && a.relay_at.is_some());
+        assert_eq!(acc.home_key, Some(home.public), "relais du compte retenu");
+        let erreur = |a: &Accounts| a.game_events.iter().any(|e| matches!(e, Event::Error(_)));
+        // La connexion n'a plus le compte (une connexion neuve, ouverte au relais mais où le
+        // compte n'est pas connecté : le relais refuse, « Session expirée ») ; le jeu se croit
+        // toujours connecté.
+        acc.set_idle(true);
+        acc.game_events.clear();
+        let neuve = Client::spawn(home.addr.to_string(), Some(home.public));
+        neuve.send(Cmd::Warm);
+        neuve.send(Cmd::Servers(1));
+        let t = std::time::Instant::now();
+        let refus = loop {
+            if let Some(Event::Error(m)) = neuve.poll() {
+                break m;
+            }
+            assert!(t.elapsed() < Duration::from_secs(20), "le refus du relais");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(refus, "Session expirée : reconnecte-toi.");
+        acc.client = Some(neuve);
+        acc.refresh_servers(1);
+        tick(&mut acc, "retour au relais du compte", &|a| a.healed_at.is_some());
+        tick(&mut acc, "reconnecté", &|a| a.logged_in());
+        assert!(!erreur(&acc) && acc.error.is_none(), "{:?}", acc.error);
+        let rev = acc.servers_rev;
+        acc.refresh_servers(1);
+        tick(&mut acc, "la liste des mondes", &|a| a.servers_rev != rev);
+        for _ in 0..100 {
+            acc.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!erreur(&acc) && acc.error.is_none(), "{:?}", acc.error);
+        // Une seconde fois dans les 20 s, une connexion qui n'est plus ouverte (« pas
+        // connecté ») : pas de nouveau retour (l'erreur est dite).
+        acc.client = Some(Client::spawn(home.addr.to_string(), Some(home.public)));
+        acc.refresh_servers(1);
+        tick(&mut acc, "l'erreur dite", &|a| a.error.is_some());
+        assert!(acc.logged_in(), "pas de boucle de reconnexions");
+        // En partie (pas au menu) : comme avant.
+        acc.healed_at = None;
+        acc.error = None;
+        acc.set_idle(false);
+        acc.room(Cmd::Leaderboard { friends: false });
+        tick(&mut acc, "l'erreur dite en partie", &|a| a.error.is_some());
+        assert!(acc.logged_in() && acc.healed_at.is_none());
+        // De retour au menu, plus tard : la connexion qui n'est plus ouverte ramène au relais
+        // du compte, comme le refus du relais.
+        acc.error = None;
+        acc.game_events.clear();
+        acc.set_idle(true);
+        acc.refresh_servers(1);
+        tick(&mut acc, "retour au relais du compte (connexion fermée)", &|a| {
+            a.healed_at.is_some()
+        });
+        tick(&mut acc, "reconnecté (connexion fermée)", &|a| a.logged_in());
+        let rev = acc.servers_rev;
+        acc.refresh_servers(1);
+        tick(&mut acc, "la liste des mondes (connexion fermée)", &|a| a.servers_rev != rev);
+        assert!(!erreur(&acc) && acc.error.is_none(), "{:?}", acc.error);
+        drop(acc);
+        drop(home);
+        let _ = std::fs::remove_dir_all(root);
+        // Les deux refus reconnus sont bien ceux du client : « Session expirée » du relais, et
+        // la connexion pas (ou plus) ouverte. Et une connexion qui tombe au menu fait de même.
+        assert_eq!(
+            minelib_net::client::error_text(proto::ErrorCode::NotLoggedIn, ""),
+            "Session expirée : reconnecte-toi."
+        );
+        let client = include_str!("../../net/src/client.rs");
+        assert!(client.contains(&format!("anyhow!(\"{NOT_OPEN}\")")));
+        let src = include_str!("account.rs");
+        let poll = &src[src.find("    pub fn poll(&mut self) {").unwrap()..];
+        let poll = &poll[..poll.find("\n    }\n").unwrap()];
+        let perte = poll.find("                Event::Lost\n                    if self.account.is_some()").unwrap();
+        let sinon = poll.find("                Event::Lost => {\n").unwrap();
+        assert!(perte < sinon);
+        assert!(poll[perte..sinon].contains("self.heal(\"connexion perdue\", false);"));
+        assert!(poll[sinon..].starts_with(
+            "                Event::Lost => {\n                    if self.account.is_some() {\n                        self.relogin_at_rest = true;"
+        ));
+    }
+
+    /// (v481) Au menu, la connexion du compte tombe pour de vrai (relais relancé, réseau coupé
+    /// un instant ; ici, un passe-plat entre le jeu et le relais qui coupe ses connexions) :
+    /// la perte est dite comme avant, et le jeu revient tout seul au relais du compte, qui le
+    /// reconnecte ; la liste des mondes répond de nouveau, sans relancer le jeu. En partie,
+    /// rien ne change : la perte est dite, sans reconnexion (le jeu sort du monde).
+    #[test]
+    fn a_connection_lost_at_the_menu_comes_back_by_itself() {
+        let _seul = DOSSIER.lock().unwrap_or_else(|e| e.into_inner());
+        let (root, home, premier) = auto_setup("perte-au-menu", "Remi", true);
+        drop(premier);
+        type Ouvertes = std::sync::Arc<std::sync::Mutex<Vec<std::net::TcpStream>>>;
+        let ouvertes: Ouvertes = Default::default();
+        let porte = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let passe_plat = porte.local_addr().unwrap();
+        {
+            let ouvertes = ouvertes.clone();
+            let relais = home.addr;
+            std::thread::spawn(move || {
+                for jeu in porte.incoming() {
+                    let (Ok(jeu), Ok(rel)) = (jeu, std::net::TcpStream::connect(relais)) else {
+                        continue;
+                    };
+                    {
+                        let mut o = ouvertes.lock().unwrap();
+                        o.push(jeu.try_clone().unwrap());
+                        o.push(rel.try_clone().unwrap());
+                    }
+                    let aller = (jeu.try_clone().unwrap(), rel.try_clone().unwrap());
+                    for (mut de, mut vers) in [aller, (rel, jeu)] {
+                        std::thread::spawn(move || {
+                            let _ = std::io::copy(&mut de, &mut vers);
+                            let _ = vers.shutdown(std::net::Shutdown::Both);
+                        });
+                    }
+                }
+            });
+        }
+        let couper = || {
+            for s in ouvertes.lock().unwrap().drain(..) {
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }
+        };
+        let mut acc = Accounts::new(
+            passe_plat.to_string(),
+            &crypto::hex(&home.public),
+            root.join("joueur").join("relais"),
+            String::new(),
+        );
+        acc.auto_tried = true;
+        fn tick(acc: &mut Accounts, what: &str, f: &dyn Fn(&Accounts) -> bool) {
+            let t = std::time::Instant::now();
+            loop {
+                acc.poll();
+                if f(acc) {
+                    return;
+                }
+                assert!(t.elapsed() < Duration::from_secs(40), "{what} : délai dépassé");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let dites = |a: &Accounts| -> Vec<String> {
+            a.game_events
+                .iter()
+                .filter_map(|e| match e {
+                    Event::Error(m) => Some(m.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        // (Les demandes parties juste avant répondues : une coupure en pleine demande fait dire
+        // aussi son erreur, comme avant.)
+        fn settle(acc: &mut Accounts) {
+            for _ in 0..60 {
+                acc.poll();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        acc.read_auto_with(|dir| AutoLogin::read(&dir));
+        tick(&mut acc, "connecté", &|a| a.logged_in());
+        settle(&mut acc);
+        // Au menu : la connexion tombe.
+        acc.set_idle(true);
+        acc.game_events.clear();
+        couper();
+        tick(&mut acc, "retour au relais du compte", &|a| a.healed_at.is_some());
+        tick(&mut acc, "reconnecté", &|a| a.logged_in());
+        assert_eq!(dites(&acc), ["Connexion au relais perdue."], "la perte est dite, rien d'autre");
+        let rev = acc.servers_rev;
+        acc.refresh_servers(1);
+        tick(&mut acc, "la liste des mondes", &|a| a.servers_rev != rev);
+        assert_eq!(dites(&acc), ["Connexion au relais perdue."]);
+        // En partie : comme avant.
+        settle(&mut acc);
+        acc.healed_at = None;
+        acc.set_idle(false);
+        acc.game_events.clear();
+        couper();
+        tick(&mut acc, "la perte dite en partie", &|a| !a.logged_in());
+        settle(&mut acc);
+        assert!(acc.healed_at.is_none() && !acc.logged_in());
+        let d = dites(&acc);
+        assert_eq!(d.last().map(String::as_str), Some("Connexion au relais perdue."), "{d:?}");
+        assert!(!d.iter().any(|m| m.contains("n'avait plus ton compte")), "{d:?}");
+        // De retour au menu : il se reconnecte (pas pendant l'écran de chargement d'un monde).
+        assert!(acc.relogin_at_rest);
+        acc.set_idle(true);
+        acc.set_loading(true);
+        let t = std::time::Instant::now();
+        while t.elapsed() < REST_HOME + Duration::from_millis(500) {
+            acc.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!acc.logged_in() && acc.relogin_at_rest, "pas pendant le chargement");
+        acc.set_loading(false);
+        acc.game_events.clear();
+        let t = std::time::Instant::now();
+        tick(&mut acc, "reconnecté au menu", &|a| a.logged_in());
+        assert!(t.elapsed() >= REST_HOME, "au bout de {:?}", t.elapsed());
+        assert!(!acc.relogin_at_rest && acc.healed_at.is_some());
+        let rev = acc.servers_rev;
+        acc.refresh_servers(1);
+        tick(&mut acc, "la liste des mondes, de retour au menu", &|a| a.servers_rev != rev);
+        assert_eq!(dites(&acc), Vec::<String>::new());
+        drop(acc);
+        drop(home);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// (v481) Au menu, sans rien en cours, le compte resté sur le relais d'un autre PC (un
+    /// monde d'ami quitté, une entrée ratée après y être passé) revient sur le sien au bout de
+    /// quelques secondes, et s'y reconnecte : sa liste y montre tous ses mondes. Pas pendant le
+    /// chargement d'un monde, une entrée demandée ou une invitation acceptée, ni dans un lobby.
+    #[test]
+    fn the_account_comes_back_to_its_relay_at_rest() {
+        let _seul = DOSSIER.lock().unwrap_or_else(|e| e.into_inner());
+        let (root, home, mut acc) = auto_setup("au-repos", "Remi", true);
+        fn tick(acc: &mut Accounts, what: &str, f: &dyn Fn(&Accounts) -> bool) {
+            let t = std::time::Instant::now();
+            loop {
+                acc.poll();
+                if f(acc) {
+                    return;
+                }
+                assert!(t.elapsed() < Duration::from_secs(40), "{what} : délai dépassé");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        fn attendre(acc: &mut Accounts) {
+            let t = std::time::Instant::now();
+            while t.elapsed() < REST_HOME + Duration::from_millis(500) {
+                acc.poll();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        acc.read_auto_with(|dir| AutoLogin::read(&dir));
+        tick(&mut acc, "connecté", &|a| a.logged_in());
+        assert_eq!(acc.home_key, Some(home.public));
+        // Chez lui, au menu : rien ne bouge.
+        acc.set_idle(true);
+        attendre(&mut acc);
+        assert!(acc.logged_in() && acc.away.is_none() && acc.healed_at.is_none());
+        // (Comme s'il était resté sur le relais d'un ami après y avoir joué.)
+        let ami = [9u8; 32];
+        acc.away = Some(ami);
+        // En partie, pendant le chargement d'un monde, une entrée demandée, une invitation
+        // acceptée, un lobby : il reste.
+        acc.set_idle(false);
+        attendre(&mut acc);
+        assert_eq!(acc.away, Some(ami), "en partie");
+        acc.set_idle(true);
+        acc.set_loading(true);
+        attendre(&mut acc);
+        assert_eq!(acc.away, Some(ami), "pendant le chargement");
+        acc.set_loading(false);
+        acc.room(Cmd::Join(1));
+        attendre(&mut acc);
+        assert_eq!(acc.away, Some(ami), "une entrée demandée");
+        acc.room_at = None;
+        acc.room(Cmd::InviteReply {
+            from: "Ami".into(),
+            reply: proto::INVITE_ACCEPT,
+        });
+        attendre(&mut acc);
+        assert_eq!(acc.away, Some(ami), "une invitation acceptée");
+        acc.room_at = None;
+        acc.party.0 = 7;
+        attendre(&mut acc);
+        assert_eq!(acc.away, Some(ami), "dans un lobby");
+        acc.party.0 = 0;
+        // Au menu sans rien en cours : il revient sur son relais, et s'y reconnecte.
+        acc.error = None;
+        acc.game_events.clear();
+        let t = std::time::Instant::now();
+        tick(&mut acc, "retour au relais du compte", &|a| a.away.is_none());
+        assert!(t.elapsed() >= REST_HOME, "au bout de {:?}", t.elapsed());
+        tick(&mut acc, "reconnecté", &|a| a.logged_in());
+        let rev = acc.servers_rev;
+        acc.refresh_servers(1);
+        tick(&mut acc, "la liste des mondes", &|a| a.servers_rev != rev);
+        attendre(&mut acc);
+        assert!(acc.logged_in() && acc.away.is_none(), "une seule fois");
+        assert!(
+            acc.error.is_none() && !acc.game_events.iter().any(|e| matches!(e, Event::Error(_))),
+            "{:?}",
+            acc.error
+        );
+        drop(acc);
+        drop(home);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// (v478) Rejoindre le monde d'un ami ouvert sur son PC, avec la double authentification
