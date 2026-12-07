@@ -272,11 +272,14 @@ impl<'a> Ctx<'a> {
         let x = cx - w / 2.0;
         self.ui.text(x, y - 11.0 * s, s, GREY, label);
         self.frame(x, y, w, h);
+        let tapped = self.hovered(x, y, w, h) && self.click;
         if focused {
             self.ui.rect(x, y + h - s, w, s, GOLD);
-            // (v477) Sur téléphone : ce champ a la main, le clavier à l'écran s'ouvre.
-            minelib_platform::want_text_input();
         }
+        // (v477) Sur téléphone : le champ qui a la main ouvre le clavier à l'écran. (v484) Une
+        // tape hors des champs, ou « Retour », le referme, même si ce champ garde la main ; une
+        // tape sur un champ le rouvre.
+        minelib_platform::text_field(focused, tapped);
         let ty = y + (h - 8.0 * s) / 2.0;
         if value.is_empty() && !focused {
             self.ui.text(x + 5.0 * s, ty, s, GREY, placeholder);
@@ -287,7 +290,7 @@ impl<'a> Ctx<'a> {
                 self.ui.rect(cx + s, ty, s, 8.0 * s, WHITE);
             }
         }
-        self.hovered(x, y, w, h) && self.click
+        tapped
     }
 
     /// Ligne cliquable d'une liste. Renvoie vrai si cliquée.

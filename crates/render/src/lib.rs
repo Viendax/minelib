@@ -1418,7 +1418,13 @@ impl Renderer {
         desc: wgpu::InstanceDescriptor,
         prep: &Prep<'_>,
     ) -> Result<Self> {
-        let size = window.inner_size();
+        // (v484) iPhone : `inner_size` n'est que la zone sûre de l'écran (sans l'encoche ni le
+        // trait d'accueil) ; l'image couvre tout l'écran, comme la taille que donne `Resized`.
+        let size = if cfg!(target_os = "ios") {
+            window.outer_size()
+        } else {
+            window.inner_size()
+        };
         // (v420) Le temps de chaque étape de la préparation du rendu, pour gratter le lancement.
         let setup = std::time::Instant::now();
         // (v420) Les compilations du fil principal (ici, et plus tard en jeu) n'attendent pas de

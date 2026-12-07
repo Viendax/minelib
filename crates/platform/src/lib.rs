@@ -37,6 +37,64 @@ pub fn want_text_input() {
     TEXT_WANTED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// (v484) Téléphone : un champ de texte des menus a la main pendant cette image.
+static FIELD_FOCUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// (v484) Téléphone : un champ de texte des menus vient d'être touché.
+static FIELD_TAPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// (v484) Téléphone : le joueur a fermé le clavier à l'écran au-dessus d'un champ qui garde la
+/// main (voir `keyboard_closed_after`).
+static KEYBOARD_CLOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// (v484) À appeler en dessinant un champ de texte des menus : `focused`, il a la main (le
+/// clavier à l'écran s'ouvre, sauf si le joueur l'a fermé) ; `tapped`, le joueur vient de le
+/// toucher (le clavier se rouvre). Rien sur PC.
+pub fn text_field(focused: bool, tapped: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if tapped {
+        FIELD_TAPPED.store(true, Relaxed);
+    }
+    if focused {
+        FIELD_FOCUSED.store(true, Relaxed);
+        if !KEYBOARD_CLOSED.load(Relaxed) {
+            want_text_input();
+        }
+    }
+}
+
+/// (v484) « je suis bloqué dans le clavier dès que j'en ouvre un » (Viendax, sur iPhone) : dans
+/// les formulaires du compte, un champ a toujours la main, et le clavier à l'écran ne se fermait
+/// jamais (il couvre plus de la moitié de l'écran en paysage). Le joueur le ferme maintenant
+/// d'une tape hors des champs, ou par « Retour » (Entrée), même si le champ garde la main ; une
+/// tape sur un champ le rouvre. Dès qu'aucun champ n'a la main, c'est oublié : le prochain champ
+/// qui la prend ouvre le clavier, comme avant.
+fn keyboard_closed_after(
+    closed: bool,
+    field_focused: bool,
+    field_tapped: bool,
+    shown: bool,
+    tap: bool,
+    enter: bool,
+) -> bool {
+    if field_tapped || !field_focused {
+        false
+    } else if shown && (tap || enter) {
+        true
+    } else {
+        closed
+    }
+}
+
+/// (v484) Taille en pixels de ce que la fenêtre affiche. Sur iPhone, `inner_size` de winit
+/// n'est que la zone sûre (sans l'encoche ni le trait d'accueil), alors que l'image et les
+/// touchers couvrent tout l'écran (comme `Resized`) : `outer_size`.
+pub fn surface_size(w: &Window) -> winit::dpi::PhysicalSize<u32> {
+    if cfg!(target_os = "ios") {
+        w.outer_size()
+    } else {
+        w.inner_size()
+    }
+}
+
 /// (v477) Android : l'appli que winit pilote, donnée par `android_main` avant `run`.
 #[cfg(target_os = "android")]
 static ANDROID_APP: std::sync::OnceLock<winit::platform::android::activity::AndroidApp> =
@@ -891,8 +949,16 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
             .unwrap_or((1280.0, 720.0));
         let attrs = Window::default_attributes()
             .with_title(self.title.clone())
-            .with_inner_size(winit::dpi::LogicalSize::new(w, h))
             .with_visible(false);
+        // (v484) Téléphone : la fenêtre est l'écran entier. Sur iPhone, winit prenait la taille
+        // demandée telle quelle, en points : une fenêtre de 1280 × 720 points sur un écran de
+        // 844 × 390 (iPhone 13), l'interface centrée dans la fenêtre, donc coupée à droite et en
+        // bas (capture de Viendax, 7 décembre, v483). Android l'ignorait déjà.
+        let attrs = if MOBILE {
+            attrs
+        } else {
+            attrs.with_inner_size(winit::dpi::LogicalSize::new(w, h))
+        };
         // (v482) iPhone : en paysage seulement (comme Android), sans barre d'état ; un glissé
         // depuis un bord de l'écran (accueil, centre de contrôle, notifications) en demande un
         // deuxième, pour ne pas quitter le jeu en jouant. (v483) « la barre Apple pour partir du
@@ -915,6 +981,19 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
         );
         #[cfg(windows)]
         set_exe_icon(&window);
+        // (v484) Ce que l'iPhone donne : de quoi comprendre une image mal placée.
+        #[cfg(target_os = "ios")]
+        {
+            let (full, safe) = (window.outer_size(), window.inner_size());
+            log::info!(
+                "iPhone : écran de {} × {} pixels (échelle {}), zone sûre {} × {}",
+                full.width,
+                full.height,
+                window.scale_factor(),
+                safe.width,
+                safe.height
+            );
+        }
         if let Some(f) = filter_keys() {
             log::warn!("clavier : {f}");
         }
@@ -1125,7 +1204,7 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
                         .window
                         .as_ref()
                         .map(|w| {
-                            let s = w.inner_size();
+                            let s = surface_size(w);
                             (s.width.max(1) as f64, s.height.max(1) as f64)
                         })
                         .unwrap_or((1.0, 1.0));
@@ -1175,6 +1254,19 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
         self.last = now;
         let Some(w) = self.window.clone() else { return };
         let keep_running = self.game.on_frame(&w, &self.input, dt);
+        // (v484) Téléphone : le joueur ferme le clavier à l'écran (voir `keyboard_closed_after`).
+        if MOBILE {
+            use std::sync::atomic::Ordering::Relaxed;
+            let closed = keyboard_closed_after(
+                KEYBOARD_CLOSED.load(Relaxed),
+                FIELD_FOCUSED.swap(false, Relaxed),
+                FIELD_TAPPED.swap(false, Relaxed),
+                self.keyboard_shown,
+                self.input.mouse_pressed(Mouse::Left),
+                self.input.pressed(KeyCode::Enter),
+            );
+            KEYBOARD_CLOSED.store(closed, Relaxed);
+        }
         self.input.end_frame();
         // (v477) Téléphone : le clavier à l'écran suit les champs de texte (`want_text_input`,
         // appelé par le jeu pendant l'image qui vient d'être dessinée).
@@ -1188,8 +1280,9 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
         // Chargé (ou trop long) : la fenêtre apparaît, déjà dessinée.
         if !self.shown && (self.game.loaded() || self.created.elapsed() > SHOW_AFTER) {
             self.shown = true;
-            // Au centre de l'écran, sauf en plein écran (déjà posé sur l'écran).
-            if w.fullscreen().is_none() {
+            // Au centre de l'écran, sauf en plein écran (déjà posé sur l'écran) et sur téléphone
+            // (la fenêtre est l'écran).
+            if !MOBILE && w.fullscreen().is_none() {
                 center(&w);
             }
             w.set_visible(true);
@@ -1911,6 +2004,46 @@ mod tests {
         // Un caractère de contrôle n'écrit rien.
         i.soft_text("\u{7}");
         assert!(i.text.is_empty());
+    }
+
+    /// (v484) Le clavier à l'écran se ferme d'une tape hors des champs ou par « Retour », même
+    /// quand un champ garde la main (formulaires du compte), et se rouvre d'une tape sur un champ.
+    #[test]
+    fn le_joueur_ferme_le_clavier_meme_si_le_champ_garde_la_main() {
+        // (fermé, champ qui a la main, champ touché, clavier ouvert, tape, Entrée)
+        // Formulaire du compte : le champ a la main, le clavier est ouvert.
+        assert!(!keyboard_closed_after(
+            false, true, false, true, false, false
+        ));
+        // Tape ailleurs (bouton, fond) : fermé, et le reste tant que personne ne touche un champ.
+        assert!(keyboard_closed_after(false, true, false, true, true, false));
+        assert!(keyboard_closed_after(
+            true, true, false, false, false, false
+        ));
+        // « Retour » : fermé aussi.
+        assert!(keyboard_closed_after(false, true, false, true, false, true));
+        // Tape sur un champ : rouvert.
+        assert!(!keyboard_closed_after(true, true, true, false, true, false));
+        // Plus aucun champ n'a la main (autre page) : oublié, le prochain champ ouvre le clavier.
+        assert!(!keyboard_closed_after(
+            true, false, false, false, false, false
+        ));
+        // Clavier pas encore ouvert : la tape qui mène au formulaire ne le ferme pas d'avance.
+        assert!(!keyboard_closed_after(
+            false, true, false, false, true, false
+        ));
+
+        // Le champ des menus ne demande le clavier que s'il n'a pas été fermé.
+        use std::sync::atomic::Ordering::Relaxed;
+        TEXT_WANTED.store(false, Relaxed);
+        KEYBOARD_CLOSED.store(true, Relaxed);
+        text_field(true, false);
+        assert!(!TEXT_WANTED.swap(false, Relaxed));
+        KEYBOARD_CLOSED.store(false, Relaxed);
+        text_field(true, false);
+        assert!(TEXT_WANTED.swap(false, Relaxed));
+        assert!(FIELD_FOCUSED.swap(false, Relaxed));
+        assert!(!FIELD_TAPPED.swap(false, Relaxed));
     }
 
     #[test]
