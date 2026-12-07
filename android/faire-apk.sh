@@ -136,17 +136,25 @@ if grep -q 'BEGIN CERTIFICATE' "$cert"; then forme=PEM; else forme=DER; fi
 voulu=$(openssl x509 -in "$cert" -inform "$forme" -outform DER | sha256sum | cut -d' ' -f1)
 signer() {
   "$bt/zipalign" -f -P 16 4 "$1" "$t/aligne.apk"
+  rm -f "$t/signe.apk"
   "$bt/apksigner" sign --key "$cle" --cert "$cert" --min-sdk-version 26 \
-    --alignment-preserved --v4-signing-enabled false --out "$2" "$t/aligne.apk"
-  "$bt/zipalign" -c -P 16 4 "$2"
-  "$bt/apksigner" verify --min-sdk-version 26 "$2"
+    --alignment-preserved --v4-signing-enabled false --out "$t/signe.apk" "$t/aligne.apk"
+  "$bt/zipalign" -c -P 16 4 "$t/signe.apk"
+  "$bt/apksigner" verify --min-sdk-version 26 "$t/signe.apk"
+  # Toutes les empreintes de signataire que donne apksigner (« Signer #1 certificate SHA-256
+  # digest: … » jusqu'aux build-tools 36.1, « V3.0 Signer: certificate SHA-256 digest: … »
+  # depuis les 37) : il en faut une seule, celle du certificat.
   local vu
-  vu=$("$bt/apksigner" verify --print-certs "$2" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')
+  vu=$("$bt/apksigner" verify --print-certs "$t/signe.apk" \
+    | sed -n 's/.*[Cc]ertificate SHA-256 digest: *\([0-9a-fA-F:]*\).*/\1/p' \
+    | tr -d ':' | tr 'A-F' 'a-f' | sort -u)
   if [ "$vu" != "$voulu" ]; then
-    echo "$2 : signé par une autre clé que celle du certificat ($vu)" >&2
-    rm -f "$2"
+    echo "$2 : pas signé par la seule clé du certificat (${vu:-empreinte illisible}) ; apksigner dit :" >&2
+    "$bt/apksigner" verify --print-certs "$t/signe.apk" >&2 || true
     exit 1
   fi
+  # Dans le dossier de sortie seulement une fois tout vérifié : un APK raté n'y laisse rien.
+  mv "$t/signe.apk" "$2"
 }
 mkdir -p "$sortie"
 jeu=$sortie/minelib_v${n}_android.apk
