@@ -104,6 +104,9 @@ fn the_owner_acts_by_key_through_a_connection_that_names_no_account() {
 /// clé, par des actes du propriétaire ; une seconde fois, il n'y a plus rien à reprendre.
 #[test]
 fn the_owner_key_takes_over_what_the_account_did_in_his_name() {
+    // (v469) La clé du propriétaire est inscrite dans le jeu : cet essai rejoue le passage du
+    // pseudo à la clé, quand le compte certifiait encore à son nom.
+    minelib_net::proto::owner_by_pseudo_for_tests();
     minelib_net::client::GAME_VERSION.store(377, Ordering::Relaxed);
     let proprio = SigningKey::from_bytes(&[42; 32]);
     minelib_net::proto::add_owner_key_for_tests(proprio.verifying_key().to_bytes());

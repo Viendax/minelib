@@ -16784,6 +16784,442 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// (v469) Essais sur le vrai réseau : ce que des relais d'essai ont posé chez les vrais
+    /// gardiens (`depot::POINTS`), cherché par auteur (une clé par genre et par relais,
+    /// `depot::cle_nostr`, les 16 premiers genres), puis effacé par des demandes signées des mêmes
+    /// clés. Rend (objets trouvés, gardiens qui ont pris toutes les demandes, objets encore sans
+    /// demande d'effacement juste après).
+    fn effacer_chez_les_gardiens(graines: &[[u8; 32]]) -> (usize, usize, usize) {
+        use minelib_net::{depot as d, nostr};
+        use std::collections::BTreeSet;
+        let urls: Vec<String> = d::POINTS.iter().map(|p| p.url.to_string()).collect();
+        let cles: Vec<(String, nostr::Key)> = graines
+            .iter()
+            .flat_map(|g| (1..=16u8).map(move |genre| d::cle_nostr(genre, g)))
+            .map(|k| (k.public(), k))
+            .collect();
+        let auteurs: Vec<String> = cles.iter().map(|(a, _)| a.clone()).collect();
+        // (auteur, étiquette d) des objets, et les demandes d'effacement déjà là.
+        let chercher = || -> (BTreeSet<(String, String)>, Vec<nostr::Event>) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            for url in &urls {
+                let (tx, url, auteurs) = (tx.clone(), url.clone(), auteurs.clone());
+                std::thread::spawn(move || {
+                    let mut vus = Vec::new();
+                    if let Ok(mut w) = ws::connect(&url, Duration::from_secs(8)) {
+                        for lot in auteurs.chunks(16) {
+                            let f = serde_json::json!({ "authors": lot, "kinds": [nostr::KIND_APP, nostr::KIND_DELETE], "limit": 500 });
+                            if w.send(&nostr::frame_req("m", &f)).is_err() {
+                                break;
+                            }
+                            let fin = Instant::now() + Duration::from_secs(10);
+                            let mut fini = false;
+                            while let Ok(Some(m)) = w.recv(fin) {
+                                match nostr::parse(&m) {
+                                    nostr::Message::Event(_, ev) => vus.push(*ev),
+                                    nostr::Message::Eose(_) => {
+                                        fini = true;
+                                        break;
+                                    }
+                                    nostr::Message::Closed(..) => break,
+                                    _ => {}
+                                }
+                            }
+                            let _ = w.send(&nostr::frame_close("m"));
+                            if !fini {
+                                break;
+                            }
+                        }
+                        w.close();
+                    }
+                    let _ = tx.send(vus);
+                });
+            }
+            drop(tx);
+            let (mut objets, mut effacements) = (BTreeSet::new(), Vec::new());
+            for ev in rx.iter().flatten() {
+                if ev.kind == nostr::KIND_DELETE {
+                    effacements.push(ev);
+                } else if let Some(dt) = nostr::tag(&ev, "d") {
+                    objets.insert((ev.pubkey.clone(), dt.to_string()));
+                }
+            }
+            (objets, effacements)
+        };
+        let sans_demande = |objets: &BTreeSet<(String, String)>, effacements: &[nostr::Event]| -> Vec<(String, String)> {
+            objets
+                .iter()
+                .filter(|(a, dt)| !effacements.iter().any(|e| &e.pubkey == a && nostr::deletes(e, dt)))
+                .cloned()
+                .collect()
+        };
+        let (objets, effacements) = chercher();
+        let reste = sans_demande(&objets, &effacements);
+        let mut evs = Vec::new();
+        for (auteur, k) in &cles {
+            let ds: Vec<String> = reste.iter().filter(|(a, _)| a == auteur).map(|(_, dt)| dt.clone()).collect();
+            for lot in ds.chunks(32) {
+                let ev = nostr::deletion(k, unix_now(), lot);
+                let adresse = crypto::unhex(&lot[0]).and_then(|v| v.try_into().ok()).unwrap_or([0; 32]);
+                evs.push((adresse, ev.id.clone(), serde_json::to_string(&ev).unwrap_or_default()));
+            }
+        }
+        let pris = if evs.is_empty() { urls.len() } else { depot::poser_chez(&urls, &evs) };
+        let (objets2, effacements2) = chercher();
+        (objets.len(), pris, sans_demande(&objets2, &effacements2).len())
+    }
+
+    /// (v469) Essais sur le vrai réseau : les relais d'essai qui ont posé chez les vrais
+    /// gardiens. Tout ce qu'ils y ont posé est effacé par `fin`, ou en dernier recours quand il
+    /// disparaît (un essai qui échoue en route).
+    #[derive(Default)]
+    struct Menage(Mutex<Vec<[u8; 32]>>);
+
+    impl Menage {
+        fn ajoute(&self, h: &Handle) {
+            let g = h.state.lock().unwrap().id.sign_seed;
+            let mut v = self.0.lock().unwrap();
+            if !v.contains(&g) {
+                v.push(g);
+            }
+        }
+
+        fn fin(&self) -> (usize, usize, usize) {
+            let g = std::mem::take(&mut *self.0.lock().unwrap());
+            effacer_chez_les_gardiens(&g)
+        }
+    }
+
+    impl Drop for Menage {
+        fn drop(&mut self) {
+            let g = self.0.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
+            if !g.is_empty() {
+                let (trouves, pris, reste) = effacer_chez_les_gardiens(&g);
+                println!("ménage chez les gardiens : {trouves} objet(s) des relais d'essai, demandes d'effacement prises par {pris} gardien(s), {reste} encore sans demande");
+            }
+        }
+    }
+
+    /// (v469) Sur le vrai réseau, à la main (`--ignored --nocapture`), avec
+    /// `MINELIB_ESSAI_RACINE` : le dossier d'un essai arrêté net, avant d'avoir fait son ménage.
+    /// Tout ce que ses relais ont posé chez les vrais gardiens est effacé, puis le dossier.
+    #[test]
+    #[ignore]
+    fn real_network_clean_up_after_a_run_stopped_short() {
+        let racine = std::env::var("MINELIB_ESSAI_RACINE").expect("MINELIB_ESSAI_RACINE : le dossier de l'essai");
+        let menage = Menage::default();
+        for e in std::fs::read_dir(&racine).unwrap() {
+            if let Ok(b) = std::fs::read(e.unwrap().path().join("relay.key")) {
+                let id: Identity = postcard::from_bytes(&b).unwrap();
+                menage.0.lock().unwrap().push(id.sign_seed);
+            }
+        }
+        let n = menage.0.lock().unwrap().len();
+        let (trouves, pris, reste) = menage.fin();
+        println!("{n} relais d'essai : {trouves} objet(s) trouvé(s) chez les gardiens, demandes d'effacement prises par {pris} gardien(s), {reste} encore sans demande");
+        assert_eq!(reste, 0, "tout ce qui a été posé est effacé");
+        std::fs::remove_dir_all(&racine).unwrap();
+    }
+
+    /// (v469) Sur le vrai réseau, chez les vrais gardiens du dépôt (à lancer à la main avec
+    /// `--ignored --nocapture`) : l'essai `a_world_taken_over_after_a_crash_reaches_the_depot_…`
+    /// de la v466. Un monde public de B, rouvert, avec un relais de secours qui apprend d'où il
+    /// repart ; un bloc ; B tombe (son dossier d'à cet instant) ; le relais de secours reprend le
+    /// monde, un bloc ; sa suite part au dépôt par C (version 2) ; B revient et ne repose pas sa
+    /// copie ; A le rouvre sans attendre B, avec les deux blocs (version 3) ; B le rouvre, avec
+    /// les deux blocs (version 4). Puis tout ce qui a été posé est effacé. Pseudos au hasard.
+    #[test]
+    #[ignore]
+    fn real_network_a_world_taken_over_after_a_crash_reaches_the_real_guardians() {
+        use minelib_net::depot as d;
+        let t0 = Instant::now();
+        let say = |m: &str| println!("[{:6.1} s] {m}", t0.elapsed().as_secs_f32());
+        let n: u16 = rand::random();
+        let (foxy_name, viendax_name, fox_name) =
+            (format!("EssaiB{n:04x}"), format!("EssaiS{n:04x}"), format!("EssaiA{n:04x}"));
+        let root = std::env::temp_dir().join(format!("minelib-vrai-repris-{}", rand::random::<u32>()));
+        {
+            let mut st = stats::Store::open(root.join("B").join("stats")).unwrap();
+            st.get_mut(&viendax_name).games = 5;
+            st.get_mut(&viendax_name).certified_ms = 100 * 60_000;
+            st.save(&viendax_name);
+        }
+        // Ce que les relais d'essai posent chez les vrais gardiens est effacé à la fin, même si
+        // l'essai échoue en route.
+        let menage = Menage::default();
+        let relay = |name: &str| {
+            let h = start(Config {
+                dir: root.join(name),
+                bind: "127.0.0.1:0".into(),
+                pow_bits: 4,
+                name: format!("Relais d'essai {name}"),
+            })
+            .unwrap();
+            h.depot_outside_here(true);
+            menage.ajoute(&h);
+            h
+        };
+        let until = |what: &str, secs: u64, f: &dyn Fn() -> bool| {
+            let t = Instant::now();
+            while !f() {
+                assert!(t.elapsed() < Duration::from_secs(secs), "{what} : délai dépassé");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        };
+        let login = |h: &Handle, pseudo: &str, register: bool| {
+            let c = Client::spawn(h.addr.to_string(), Some(h.public));
+            if register {
+                c.send(Cmd::Register {
+                    pseudo: pseudo.into(),
+                    password: "motdepasse".into(),
+                });
+            } else {
+                c.send(Cmd::Login {
+                    pseudo: pseudo.into(),
+                    password: "motdepasse".into(),
+                    totp: None,
+                    backup: None,
+                    device: None,
+                });
+            }
+            wait(&c, |e| matches!(e, Event::LoggedIn { .. }));
+            c
+        };
+        let wake = |c: &Client, home: [u8; 32], world: &str| -> Result<String, String> {
+            let t = Instant::now();
+            loop {
+                c.send(Cmd::WakeStored {
+                    home,
+                    world: world.to_string(),
+                });
+                loop {
+                    match c.poll() {
+                        Some(Event::Joined { host, .. }) => return Ok(host),
+                        Some(Event::Error(m)) => return Err(m),
+                        Some(Event::Fetching { .. }) => break,
+                        Some(_) => {}
+                        None => std::thread::sleep(Duration::from_millis(5)),
+                    }
+                    assert!(t.elapsed() < Duration::from_secs(150), "réveil : délai dépassé");
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        };
+        let (pos, bloc, pos2, bloc2) = ([5, 20, 5], 42u16, [6, 20, 5], 43u16);
+        let blocks_in = |h: &Handle, key: &str| -> (Option<u16>, Option<u16>) {
+            let mut st = h.state.lock().unwrap();
+            let Some(room) = st.rooms.values_mut().find(|r| r.kind == 1 && r.server == key) else {
+                return (None, None);
+            };
+            (room.build.block_at(pos), room.build.block_at(pos2))
+        };
+        fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+            std::fs::create_dir_all(to).unwrap();
+            for e in std::fs::read_dir(from).unwrap() {
+                let e = e.unwrap();
+                let (p, t) = (e.path(), to.join(e.file_name()));
+                if p.is_dir() {
+                    copy_dir(&p, &t);
+                } else {
+                    let _ = std::fs::copy(&p, &t);
+                }
+            }
+        }
+        // B : un monde public, endormi (version 1 chez les vrais gardiens).
+        let hb = relay("B");
+        let b_key = hb.public;
+        let foxy = login(&hb, &foxy_name, true);
+        let map = game::MapPackage {
+            seed: 6,
+            generator: "flat".into(),
+            ..Default::default()
+        }
+        .to_bytes();
+        let sig = game::signature(&map);
+        foxy.send(Cmd::UploadMap {
+            sig,
+            name: "monde".into(),
+            bytes: map,
+            fps: false,
+        });
+        wait(&foxy, |e| matches!(e, Event::MapUploaded(_)));
+        foxy.send(Cmd::Host {
+            kind: 1,
+            name: format!("Monde d'essai {n:04x}"),
+            map: "monde".into(),
+            map_sig: sig,
+            max_players: 0,
+            seed: 6,
+            terrain: 0,
+        });
+        wait(&foxy, |e| matches!(e, Event::Hosted(_)));
+        let key = {
+            let st = hb.state.lock().unwrap();
+            st.rooms.values().find(|r| r.kind == 1).unwrap().server.clone()
+        };
+        foxy.send(Cmd::Leave);
+        until("version 1 posée par B", 120, &|| {
+            hb.state.lock().unwrap().stockes.mondes.get(&key).is_some_and(|m| m.version == 1 && m.posee > 0)
+        });
+        let v1 = hb.state.lock().unwrap().stockes.mondes.get(&key).map(|m| m.empreinte).unwrap();
+        say("B : version 1 posée chez les gardiens");
+        let (ha, hc) = (relay("A"), relay("C"));
+        let mut signes = Vec::new();
+        for h in [&hb, &ha, &hc] {
+            let k = minelib_net::client::relay_sign(&h.addr.to_string(), h.public).unwrap();
+            SIGNES.lock().unwrap().insert(h.public, k);
+            signes.push((h.public, k));
+        }
+        until("les relais apprennent les clés", 10, &|| {
+            [&ha, &hb, &hc].iter().all(|h| {
+                let st = h.state.lock().unwrap();
+                signes.iter().all(|(k, _)| *k == h.public || st.stockes.signes.contains_key(k))
+            })
+        });
+        // Rouvert sur B (bail posé), un second joueur, et le relais de secours de son jeu.
+        assert_eq!(wake(&foxy, [0; 32], &key).as_deref(), Ok(foxy_name.as_str()));
+        hb.set_standby_local(true);
+        let rid = {
+            let st = hb.state.lock().unwrap();
+            st.rooms.iter().find(|(_, r)| r.kind == 1 && r.server == key).map(|(&rid, _)| rid).unwrap()
+        };
+        let viendax = login(&hb, &viendax_name, true);
+        viendax.send(Cmd::Join(rid));
+        wait(&viendax, |e| matches!(e, Event::Joined { .. }));
+        let g = Client::spawn_garant(hb.addr.to_string(), hb.public);
+        g.send(Cmd::Login {
+            pseudo: viendax_name.clone(),
+            password: "motdepasse".into(),
+            totp: None,
+            backup: None,
+            device: None,
+        });
+        wait(&g, |e| matches!(e, Event::LoggedIn { .. }));
+        for c in hb.state.lock().unwrap().conns.values_mut() {
+            if c.pseudo.as_deref() == Some(viendax_name.as_str()) {
+                c.version = STANDBY_STORED_SINCE;
+            }
+        }
+        g.send(Cmd::GarantAvailable(true));
+        let (room, cert_root, info) = match wait(&g, |e| matches!(e, Event::StandbyTask { .. })) {
+            Event::StandbyTask { room, root, info } => (room, root, info),
+            _ => unreachable!(),
+        };
+        let hs = start(Config {
+            dir: root.join("secours"),
+            bind: "127.0.0.1:0".into(),
+            pow_bits: 4,
+            name: "Relais de secours".into(),
+        })
+        .unwrap();
+        hs.standby_begin(room, cert_root, info, &viendax_name);
+        {
+            let mut st = hb.state.lock().unwrap();
+            st.rooms.get_mut(&rid).unwrap().build.publish(pos, bloc, &foxy_name, &[]);
+        }
+        let t = Instant::now();
+        loop {
+            while let Some(e) = g.poll() {
+                if let Event::Replica(r) = e {
+                    hs.standby_feed(&r);
+                }
+            }
+            let ok = {
+                let mut st = hs.state.lock().unwrap();
+                let sb = st.standby.as_mut().unwrap();
+                sb.stored == Some((b_key, 1, v1)) && sb.build.as_mut().unwrap().block_at(pos) == Some(bloc)
+            };
+            if ok {
+                break;
+            }
+            assert!(t.elapsed() < Duration::from_secs(30), "copie et version du dépôt au relais de secours");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        say("relais de secours : la copie, et d'où le monde repart au dépôt (version 1)");
+        // B tombe en le servant.
+        let cert_key = {
+            let mut st = hb.state.lock().unwrap();
+            flush_kept(&mut st);
+            st.servers.save_positions_now();
+            st.bags.save_if_dirty();
+            copy_dir(&root.join("B"), &root.join("B-tombe"));
+            st.cert_key.clone()
+        };
+        hb.kill();
+        drop((foxy, viendax, g));
+        hb.stop();
+        say("B tombe");
+        assert!(hs.take_over());
+        let vkey = SigningKey::from_bytes(&rand::random::<[u8; 32]>());
+        let cert = sovereign::Cert::issue(&cert_key, room, &viendax_name, vkey.verifying_key().to_bytes(), now_secs() + 3600);
+        let vs = Client::spawn(hs.addr.to_string(), Some(hs.public));
+        vs.send(Cmd::Takeover {
+            cert,
+            key: vkey,
+            expect: None,
+        });
+        wait(&vs, |e| matches!(e, Event::TakenOver { .. }));
+        let resumed = hs.resumed().unwrap();
+        hs.state.lock().unwrap().rooms.get_mut(&resumed).unwrap().build.publish(pos2, bloc2, &viendax_name, &[]);
+        let r = hs.standby_export().expect("la suite du monde repris");
+        drop(vs);
+        hs.stop();
+        let t = Instant::now();
+        assert!(hc.adopt_taken(r));
+        until("version 2 posée par C", 150, &|| {
+            let st = hc.state.lock().unwrap();
+            st.stockes.mondes.get(&key).is_some_and(|m| m.version == 2 && m.posee > 0 && m.relay == hc.public)
+                && !st.stockes.repris.contains(&key)
+        });
+        say(&format!("C : la suite du relais de secours posée chez les gardiens (version 2) en {:.1} s", t.elapsed().as_secs_f32()));
+        // B revient : sa copie d'avant n'est pas reposée.
+        drop(hb);
+        let _ = std::fs::remove_dir_all(root.join("B"));
+        std::fs::rename(root.join("B-tombe"), root.join("B")).unwrap();
+        let hb2 = relay("B");
+        until("B a regardé sa copie d'avant", 150, &|| {
+            let st = hb2.state.lock().unwrap();
+            st.stockes.mondes.get(&key).is_some_and(|m| st.kept.meta(&key).is_some_and(|k| k.saved == m.copie))
+                && !st.stockes.en_pose.contains(&key)
+        });
+        assert_eq!(hb2.state.lock().unwrap().stockes.mondes.get(&key).map(|m| m.version), Some(1));
+        say("B revenu : sa copie d'avant reste chez lui");
+        // A le rouvre sans attendre B (son bail fini, couvert par la version 2).
+        std::thread::sleep(Duration::from_secs(stockes::BAIL_S + 1));
+        let fox = login(&ha, &fox_name, true);
+        let t = Instant::now();
+        assert_eq!(wake(&fox, b_key, &key).as_deref(), Ok(fox_name.as_str()));
+        assert_eq!(blocks_in(&ha, &key), (Some(bloc), Some(bloc2)));
+        say(&format!("A : rouvert depuis la version 2 en {:.1} s, avec les deux blocs", t.elapsed().as_secs_f32()));
+        fox.send(Cmd::Leave);
+        until("version 3 posée par A, bail rendu", 150, &|| {
+            let st = ha.state.lock().unwrap();
+            st.stockes.mondes.get(&key).is_some_and(|m| m.version == 3 && m.posee > 0) && !st.stockes.baux.contains_key(&key)
+        });
+        let foxy = login(&hb2, &foxy_name, false);
+        let t = Instant::now();
+        assert_eq!(wake(&foxy, [0; 32], &key).as_deref(), Ok(foxy_name.as_str()));
+        assert_eq!(blocks_in(&hb2, &key), (Some(bloc), Some(bloc2)));
+        say(&format!("B : rouvert chez lui depuis la version 3 en {:.1} s, avec les deux blocs", t.elapsed().as_secs_f32()));
+        foxy.send(Cmd::Leave);
+        until("version 4 posée par B", 150, &|| {
+            let st = hb2.state.lock().unwrap();
+            st.stockes.mondes.get(&key).is_some_and(|m| m.version >= 4 && m.posee > 0 && m.relay == hb2.public)
+                && !st.stockes.baux.contains_key(&key)
+        });
+        drop((fox, foxy));
+        hb2.stop();
+        ha.stop();
+        hc.stop();
+        let (trouves, pris, reste) = menage.fin();
+        say(&format!(
+            "effacé : {trouves} objet(s) des relais d'essai trouvé(s) chez les gardiens, demandes d'effacement prises par {pris} gardien(s) sur {}, {reste} encore sans demande",
+            d::POINTS.len()
+        ));
+        assert_eq!(reste, 0, "tout ce qui a été posé est effacé");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// (v434) Sur le vrai réseau (serveurs relais d'iroh ; à lancer à la main avec
     /// `--ignored --nocapture`) : deux relais servis chacun par un nœud du jeu sans transport IP.
     /// Sur B, un monde à liste d'invités où le compte de A est invité. Ce compte le voit dans sa
@@ -19473,6 +19909,8 @@ mod tests {
     /// liste FPS ; une carte certifiée passe en tête de la liste, avant les plus jouées.
     #[test]
     fn only_fox_certifies_maps_and_they_lead_the_list() {
+        // (v469) La clé du propriétaire est inscrite : ici, il est reconnu à son pseudo, comme avant.
+        minelib_net::proto::owner_by_pseudo_for_tests();
         let dir = std::env::temp_dir().join(format!("minelib-certif-{}", rand::random::<u32>()));
         ONE_FPS_PER_MACHINE.store(false, std::sync::atomic::Ordering::Relaxed);
         let h = start(Config {
@@ -25675,6 +26113,8 @@ mod tests {
     /// certification : B l'apprend.
     #[test]
     fn certified_maps_reach_every_relay_through_the_depot_even_with_the_certifiers_pc_off() {
+        // (v469) La clé du propriétaire est inscrite : ici, il est reconnu à son pseudo, comme avant.
+        minelib_net::proto::owner_by_pseudo_for_tests();
         use minelib_net::depot as d;
         let (gardiens, points) = faux_gardiens(3);
         let root = std::env::temp_dir().join(format!("minelib-certifs-{}", rand::random::<u32>()));

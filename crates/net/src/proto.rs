@@ -1730,7 +1730,13 @@ pub const CERTIFIER: &str = "Fox";
 /// ne se connecte : le relais ne voit pas quel compte les envoie, et les autres joueurs rien.
 /// Plusieurs clés : une par PC (une machine perdue n'emporte pas tout).
 /// Vide : aucune clé inscrite, le propriétaire est encore reconnu à son pseudo (`CERTIFIER`).
-pub const OWNER_KEYS: &[[u8; 32]] = &[];
+/// (v469) La clé du portable de Viendax : créée par le jeu tout seul (v464, `tend_owner`) le
+/// 7 décembre 2026 à 2 h 08, en « Fox » sur le relais de ce PC, et lue dans le fichier où il
+/// écrit sa clé publique (`bin\cle-proprietaire.txt`). Sa clé secrète n'a jamais quitté ce PC.
+pub const OWNER_KEYS: &[[u8; 32]] = &[[
+    0x12, 0x86, 0x06, 0xc1, 0xbf, 0x50, 0x35, 0x09, 0x65, 0xbc, 0x2b, 0x58, 0x52, 0xf5, 0x08, 0x5a, 0x02, 0x4c, 0xb8, 0x88,
+    0x8d, 0x00, 0xd0, 0xa3, 0x65, 0x83, 0xe0, 0x75, 0xc2, 0x73, 0x54, 0x3b,
+]];
 
 /// (Essais) Clés acceptées en plus de `OWNER_KEYS`, dans ce programme seulement.
 static EXTRA_OWNER_KEYS: std::sync::Mutex<Vec<[u8; 32]>> = std::sync::Mutex::new(Vec::new());
@@ -1760,7 +1766,19 @@ pub fn is_owner_key(key: &[u8; 32]) -> bool {
 /// (Propriétaire) Aucune clé du propriétaire n'est inscrite dans le jeu : il est encore
 /// reconnu à son pseudo (`CERTIFIER`), comme avant.
 pub fn owner_by_pseudo() -> bool {
-    OWNER_KEYS.is_empty()
+    OWNER_KEYS.is_empty() || BY_PSEUDO_FOR_TESTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// (Essais) Voir `owner_by_pseudo_for_tests`.
+static BY_PSEUDO_FOR_TESTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// (v469, essais) Dans ce programme seulement, le propriétaire reconnu à son pseudo
+/// (`CERTIFIER`) comme avant l'inscription de sa clé : pour les essais de ce qui ne dépend pas
+/// de la clé (inviter des passeurs, la liste des cartes certifiées), et pour celui du passage
+/// du pseudo à la clé. Le jeu ne l'appelle jamais.
+#[doc(hidden)]
+pub fn owner_by_pseudo_for_tests() {
+    BY_PSEUDO_FOR_TESTS.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// (Propriétaire) Ce qu'un acte du propriétaire fait faire au relais.
@@ -3671,5 +3689,13 @@ mod push_tests {
         assert_eq!(owner_by_pseudo(), OWNER_KEYS.is_empty());
         assert_eq!(can_certify("fox"), OWNER_KEYS.is_empty());
         assert!(!can_certify("Haumax"));
+        // (v469) Les clés inscrites sont de vraies clés publiques Ed25519, et une fois l'une
+        // d'elles inscrite, le pseudo ne certifie plus rien.
+        for k in OWNER_KEYS {
+            assert!(ed25519_dalek::VerifyingKey::from_bytes(k).is_ok(), "clé publique Ed25519");
+            assert!(is_owner_key(k));
+        }
+        assert!(!OWNER_KEYS.is_empty(), "la clé du portable de Viendax est inscrite");
+        assert!(!owner_by_pseudo() && !can_certify("Fox"));
     }
 }

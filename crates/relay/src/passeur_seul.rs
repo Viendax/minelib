@@ -352,6 +352,8 @@ mod tests {
     /// d'habitude. Relancé, il la redonne sans rien user de plus.
     #[test]
     fn a_headless_passeur_with_an_invitation_becomes_trusted() {
+        // (v469) La clé du propriétaire est inscrite : ici, il est reconnu à son pseudo, comme avant.
+        minelib_net::proto::owner_by_pseudo_for_tests();
         let dir =
             std::env::temp_dir().join(format!("minelib-passeur-invite-{}", rand::random::<u32>()));
         // (v346) L'invitation : par le seul compte qui invite (`proto::can_invite_forwarders`).

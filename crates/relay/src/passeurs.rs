@@ -3377,6 +3377,8 @@ mod tests {
     /// l'a plus.
     #[test]
     fn invited_passeurs_carry_fps_games_alongside_players_passeurs() {
+        // (v469) La clé du propriétaire est inscrite : ici, il est reconnu à son pseudo, comme avant.
+        minelib_net::proto::owner_by_pseudo_for_tests();
         let _turn = TURN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("minelib-invites-{}", rand::random::<u32>()));
         {
