@@ -277,18 +277,27 @@ fn fs_resolve(i: FsOut) -> @location(0) vec4<f32> {
     let cmax = h.cmax;
     let best_depth = h.best_depth;
     let best = h.best;
+    // Le mouvement de ce pixel du monde (lu ici, avant la couleur : un écran se reconnaît à
+    // lui, voir juste en dessous).
+    let mv_here = textureLoad(cur_motion, p, 0).xy;
     // Échelle réduite : couleur lue entre les pixels du monde, à l'endroit exact de ce pixel
     // d'écran (décalage sous-pixel annulé) ; sinon le pixel lui-même.
+    // (v480) Sauf sur un écran vidéo (`SCREEN_MOTION` de screen.wgsl : y très négatif) : il est
+    // dessiné sans le décalage. Relu ici à l'endroit décalé, sa vidéo bougeait du décalage
+    // d'une image à l'autre (jusqu'à un pixel du monde : deux pixels de l'écran à 50 %), sans
+    // historique pour l'adoucir. « La télé peut avoir des tremblements sur la carte intégrée »
+    // (Viendax, 7 décembre) : son échelle de rendu est à 50 % ; aussi toute carte réglée sous
+    // 100 %.
     var cur = center;
     if upscale {
-        let cur_uv = i.uv + params.jitter.xy / isize;
+        let own_video = mv_here.y < -10000.0;
+        let cur_uv = i.uv + select(params.jitter.xy / isize, vec2<f32>(0.0), own_video);
         cur = seen(textureSampleLevel(cur_color, lin_sampler, cur_uv, 0.0).rgb, d_cur);
     }
     // (v202) Un objet bouge tout près (joueur, PNJ qui marche, bras qui balance) : un des
     // neuf pixels bouge de plus d'un centième de pixel. (v204) Lu en quatre moyennes de
     // 2 × 2 pixels, aux quatre coins du pixel : un seul pixel qui bouge de 0,01 y compte
     // pour 0,0025.
-    let mv_here = textureLoad(cur_motion, p, 0).xy;
     // (v448) Allégé : le mouvement de ce pixel (et plus bas celui de son voisin le plus proche).
     var mmax = dot(mv_here, mv_here) * 0.0625;
     if !LIGHT {

@@ -1394,7 +1394,15 @@ fn vs_outline(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
         select(lo.y, hi.y, (c & 2u) != 0u),
         select(lo.z, hi.z, (c & 4u) != 0u),
     );
-    return g.view_proj * vec4<f32>(pos - g.cam_pos.xyz, 1.0);
+    // (v480) Le contour d'un écran vidéo (`sel_max.w`) : sans le décalage sous-pixel, comme
+    // l'écran (screen.wgsl, `vs_main`). Décalé, sa ligne passait d'une ligne de pixels à
+    // l'autre sur le bord de l'écran, qui n'a pas d'historique pour l'adoucir : le bord de la
+    // télé visée scintillait.
+    var vp = g.view_proj;
+    if g.sel_max.w > 0.5 {
+        vp = g.cur_view_proj;
+    }
+    return vp * vec4<f32>(pos - g.cam_pos.xyz, 1.0);
 }
 
 @fragment

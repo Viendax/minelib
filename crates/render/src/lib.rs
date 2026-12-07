@@ -770,6 +770,9 @@ pub struct FrameParams<'a> {
     pub fog_end: f32,
     /// Boîte (coins min, max, en coordonnées monde) du bloc visé.
     pub selected: Option<([f32; 3], [f32; 3])>,
+    /// (v480) Cette boîte est celle d'un écran vidéo : son contour est dessiné sans le décalage
+    /// sous-pixel de l'anticrénelage, comme l'écran (voir `vs_outline`).
+    pub selected_screen: bool,
     pub time: f32,
     /// Horloge du ciel (dérive des nuages) : n'avance que si l'heure avance.
     pub sky_time: f32,
@@ -4205,7 +4208,7 @@ impl Renderer {
         let proj = Mat4::perspective_infinite_reverse_rh(p.fov_y, self.aspect(), NEAR);
         let view_proj = proj * p.view;
         self.screen.update(&self.queue);
-        let (sel_min, sel_max) = selection(p.selected);
+        let (sel_min, sel_max) = selection(p.selected, p.selected_screen);
         self.outline = p.selected.is_some();
         let rg = ray_globals(p.ray_boxes, p.ray_light);
         let sg = shadow_globals(
@@ -4504,7 +4507,7 @@ impl Renderer {
             }
         }
         let mesh_marked = taa.marked;
-        let (sel_min, sel_max) = selection(p.selected);
+        let (sel_min, sel_max) = selection(p.selected, p.selected_screen);
         self.outline = p.selected.is_some();
         let rg = ray_globals(p.ray_boxes, p.ray_light);
         let sg = shadow_globals(
@@ -5217,9 +5220,14 @@ fn held_light(p: &FrameParams) -> ([f32; 4], [f32; 4]) {
 }
 
 /// Boîte du bloc visé pour les uniformes (w = 1 si un bloc est visé).
-fn selection(sel: Option<([f32; 3], [f32; 3])>) -> ([f32; 4], [f32; 4]) {
+/// Les uniformes du contour visé : `sel_min.w` 1 s'il y en a un ; (v480) `sel_max.w` 1 si c'est
+/// celui d'un écran vidéo (`screen`).
+fn selection(sel: Option<([f32; 3], [f32; 3])>, screen: bool) -> ([f32; 4], [f32; 4]) {
     match sel {
-        Some((a, b)) => ([a[0], a[1], a[2], 1.0], [b[0], b[1], b[2], 0.0]),
+        Some((a, b)) => (
+            [a[0], a[1], a[2], 1.0],
+            [b[0], b[1], b[2], if screen { 1.0 } else { 0.0 }],
+        ),
         None => ([0.0; 4], [0.0; 4]),
     }
 }
@@ -5914,6 +5922,28 @@ mod tests {
             fresh.len(),
             items.iter().filter(|(_, c, _)| c.count > 0).count()
         );
+    }
+
+    /// (v480) Le contour d'un écran vidéo est marqué (`sel_max.w`), celui d'un bloc non ; le
+    /// shader du contour prend alors la vue sans le décalage sous-pixel, comme l'écran.
+    #[test]
+    fn the_outline_of_a_screen_is_drawn_without_the_jitter() {
+        let b = Some(([0.0, 1.0, 2.0], [3.0, 4.0, 5.0]));
+        assert_eq!(
+            selection(b, true),
+            ([0.0, 1.0, 2.0, 1.0], [3.0, 4.0, 5.0, 1.0])
+        );
+        assert_eq!(
+            selection(b, false),
+            ([0.0, 1.0, 2.0, 1.0], [3.0, 4.0, 5.0, 0.0])
+        );
+        assert_eq!(selection(None, true), ([0.0; 4], [0.0; 4]));
+        let world = include_str!("shaders/world.wgsl");
+        let vs = world.split("fn vs_outline").nth(1).expect("vs_outline");
+        let vs = vs.split("\n}\n").next().unwrap_or(vs);
+        assert!(vs.contains("if g.sel_max.w > 0.5 {"), "{vs}");
+        assert!(vs.contains("vp = g.cur_view_proj;"));
+        assert!(vs.contains("return vp * vec4<f32>(pos - g.cam_pos.xyz, 1.0);"));
     }
 
     /// (v448) Des faces translucides hors de la vue (à côté, derrière) ne comptent pas pour

@@ -46,7 +46,13 @@ struct VOut {
 fn vs_main(v: VIn) -> VOut {
     var o: VOut;
     // (v254) Compté depuis la caméra (matrices du jeu sans sa translation).
-    o.clip = g.view_proj * vec4<f32>(v.pos - g.cam_pos.xyz, 1.0);
+    // (v480) Sans le décalage sous-pixel de l'anticrénelage (`cur_view_proj` ; sans
+    // anticrénelage, c'est la même matrice que `view_proj`) : un écran n'a pas d'historique
+    // (`SCREEN_MOTION`), rien n'y moyenne les décalages. Décalé, son bord passait d'une ligne
+    // de pixels à l'autre d'une image à l'autre (une ligne qui scintillait tout autour de la
+    // télé, même à 100 % sur une carte dédiée), et sa vidéo devait être relue à l'envers du
+    // décalage (`fs_taa_world`, v159). Son bord reste net (en marches d'un pixel), immobile.
+    o.clip = g.cur_view_proj * vec4<f32>(v.pos - g.cam_pos.xyz, 1.0);
     o.uv = v.uv;
     o.world = v.pos;
     o.reveal = v.reveal;
@@ -234,20 +240,21 @@ struct TaaOut {
 // L'image d'un écran change sans que l'écran bouge : l'anticrénelage temporel, qui garde
 // longtemps l'historique d'un pixel immobile, laisserait des images rémanentes. Un
 // mouvement « hors de l'écran » lui fait prendre l'image courante seule (aucun autre
-// passage ne lit les mouvements). Le décalage sous-pixel de l'anticrénelage (différence
-// entre `view_proj` et `cur_view_proj`) est annulé en lisant la vidéo : sans historique
-// pour le moyenner, elle tremblerait.
-const NO_HISTORY = vec2<f32>(30000.0, 30000.0);
+// passage ne lit les mouvements). (v480) L'écran est dessiné sans le décalage sous-pixel de
+// l'anticrénelage (`vs_main`) : sa vidéo est lue telle quelle, au pixel où elle est (avant,
+// elle était dessinée décalée et relue à l'envers du décalage, v159).
+// (v480) `y` négatif : c'est un écran, dessiné sans le décalage. À échelle de rendu réduite,
+// la passe de l'anticrénelage (`fs_resolve` de taa.wgsl) relit l'image du monde à l'endroit
+// décalé, sauf là : relue décalée, la vidéo bougeait du décalage d'une image à l'autre (« la
+// télé peut avoir des tremblements sur la carte intégrée », Viendax, 7 décembre). Toujours
+// hors de l'écran : l'image courante seule. Les ombres qui bougent ajoutent au mouvement en
+// `x` seulement (`fs_shadow_motion`) : le signe de `y` reste.
+const SCREEN_MOTION = vec2<f32>(30000.0, -30000.0);
 
 @fragment
 fn fs_taa_world(i: VOut) -> TaaOut {
     var o: TaaOut;
-    let p = vec4<f32>(i.world - g.cam_pos.xyz, 1.0);
-    let jit = g.view_proj * p;
-    let cur = g.cur_view_proj * p;
-    let off = (jit.xy / jit.w - cur.xy / cur.w) * vec2<f32>(0.5, -0.5) * g.screen.xy;
-    let uv = i.uv + dpdx(i.uv) * off.x + dpdy(i.uv) * off.y;
-    o.color = vec4<f32>(overlay(i, textureSampleLevel(vid, vid_s, uv, 0.0).rgb), 1.0);
-    o.motion = NO_HISTORY;
+    o.color = vec4<f32>(overlay(i, texel(i).rgb), 1.0);
+    o.motion = SCREEN_MOTION;
     return o;
 }

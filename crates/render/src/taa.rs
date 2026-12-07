@@ -1016,6 +1016,35 @@ mod tests {
         assert_eq!(body.matches("slope = slope_add(slope, d").count(), 9);
     }
 
+    /// (v480) Un écran vidéo est dessiné sans le décalage sous-pixel et se signale à
+    /// l'anticrénelage par un mouvement à `y` très négatif (`SCREEN_MOTION`) : à échelle de
+    /// rendu réduite, `fs_resolve` ne relit pas ses pixels à l'endroit décalé (relue décalée,
+    /// la télé tremblait). Les deux shaders s'accordent ; un objet sans image d'avant
+    /// (entity.wgsl : `y` positif) est toujours relu décalé, comme le reste du monde.
+    #[test]
+    fn a_screen_is_not_shifted_back_when_the_picture_is_scaled_up() {
+        let part = |src: &'static str, f: &str| -> &'static str {
+            let b = src.split(f).nth(1).expect(f);
+            b.split("\n}\n").next().unwrap_or(b)
+        };
+        let screen = include_str!("shaders/screen.wgsl");
+        let vs = part(screen, "fn vs_main");
+        assert!(vs.contains("o.clip = g.cur_view_proj * "), "{vs}");
+        assert!(!vs.contains("g.view_proj"));
+        assert!(screen.contains("const SCREEN_MOTION = vec2<f32>(30000.0, -30000.0);"));
+        let fs = part(screen, "fn fs_taa_world");
+        assert!(fs.contains("o.motion = SCREEN_MOTION;") && !fs.contains("view_proj"));
+        let body = part(include_str!("shaders/taa.wgsl"), "fn fs_resolve");
+        let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("{s}"));
+        let motion = at("let mv_here = textureLoad(cur_motion, p, 0).xy;");
+        let mark = at("let own_video = mv_here.y < -10000.0;");
+        let read = at("select(params.jitter.xy / isize, vec2<f32>(0.0), own_video)");
+        assert!(motion < mark && mark < read);
+        assert_eq!(body.matches("textureLoad(cur_motion, p, 0)").count(), 1);
+        let entity = include_str!("shaders/entity.wgsl");
+        assert!(entity.contains("var motion = vec2<f32>(30000.0, 30000.0);"));
+    }
+
     #[test]
     fn jitter_stays_inside_the_pixel_and_averages_to_zero() {
         let (mut sx, mut sy) = (0.0f32, 0.0f32);

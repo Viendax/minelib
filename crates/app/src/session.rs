@@ -16606,6 +16606,20 @@ impl Session {
         model.extend_from_slice(&self.machines.show.model);
         // (v290) Ce qui dit son mouvement : à la fin des entités.
         model.extend_from_slice(&moved);
+        // Le contour visé : en dehors du mode FPS, de l'éditeur de lumières et de l'interface
+        // masquée ; (v480) celui d'un écran à part (dessiné sans le décalage sous-pixel).
+        let outlined = grabbed
+            && self.game.mode != GameMode::Fps
+            && !self.light_editor.open
+            && !self.hud_off();
+        let screen_box = self
+            .screen_aim
+            .filter(|a| a.1 <= REACH)
+            .and_then(|a| self.shown.get(a.0))
+            .map(|s| {
+                let (a, b) = s.0.hitbox();
+                (a.to_array(), b.to_array())
+            });
         let params = FrameParams {
             ray_boxes: &ray_boxes,
             smokes: &smokes,
@@ -16663,19 +16677,9 @@ impl Session {
             },
             // Pas de contour du bloc visé en mode FPS (ni dans l'éditeur de lumières, ni
             // (v220) l'interface masquée).
-            selected: if grabbed
-                && self.game.mode != GameMode::Fps
-                && !self.light_editor.open
-                && !self.hud_off()
-            {
+            selected: if outlined {
                 // Hitbox de l'écran visé (à portée de main), sinon cadre, sinon bloc.
-                self.screen_aim
-                    .filter(|a| a.1 <= REACH)
-                    .and_then(|a| self.shown.get(a.0))
-                    .map(|s| {
-                        let (a, b) = s.0.hitbox();
-                        (a.to_array(), b.to_array())
-                    })
+                screen_box
                     .or_else(|| self.frame_aim.and_then(|i| self.frames.as_ref()?.bounds(i)))
                     .or_else(|| {
                         self.hit.map(|h| {
@@ -16690,6 +16694,8 @@ impl Session {
             } else {
                 None
             },
+            // (v480) Le contour d'un écran : sans le décalage sous-pixel, comme l'écran.
+            selected_screen: outlined && screen_box.is_some(),
             time,
             sky_time: self.sky_clock,
             daylight: self.daylight_shown,
