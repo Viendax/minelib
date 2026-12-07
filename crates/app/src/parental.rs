@@ -559,8 +559,14 @@ fn sid_valide(sid: &str) -> bool {
 
 // ---------------------------------------------------------------- Windows
 
+/// (v472) Ce que rend `win::lancer_eleve` quand on répond « Non » dans la fenêtre de Windows
+/// (le profil NVIDIA du jeu, `nvidia.rs`, ne redemande plus après ça).
 #[cfg(windows)]
-mod win {
+pub(crate) const REFUS_FENETRE: &str = "refusé dans la fenêtre de Windows";
+
+// (v472) `pub(crate)` : le profil NVIDIA du jeu se demande aussi par `lancer_eleve`.
+#[cfg(windows)]
+pub(crate) mod win {
     use super::{Palier, Verrou, Verrous};
     use windows::core::{HSTRING, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{
@@ -828,7 +834,7 @@ mod win {
         if let Err(e) = unsafe { ShellExecuteExW(&mut info) } {
             // ERROR_CANCELLED : « Non » dans la fenêtre de Windows.
             return Err(if e.code().0 as u32 == 0x8007_04C7 {
-                "refusé dans la fenêtre de Windows".into()
+                super::REFUS_FENETRE.into()
             } else {
                 format!("Windows : {e}")
             });

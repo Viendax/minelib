@@ -122,6 +122,9 @@ pub fn init() -> Result<Paths> {
 /// quatre fois moins.
 pub const IGPU_SCALE: f32 = 0.5;
 
+/// (v472) Les états du profil NVIDIA du jeu gardés dans `options.txt` (`Options::nvidia_profile`).
+pub const NVIDIA_PROFILE_STATES: [&str; 3] = ["ecrit", "refuse", "echec"];
+
 /// Options persistées (`clé=valeur` par ligne).
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -165,6 +168,12 @@ pub struct Options {
     /// anticrénelage allégé », « objectif 60 FPS minimum », Viendax, 5 décembre).
     /// `echelle_integree=0.5`.
     pub render_scale_igpu: f32,
+    /// (v472) Le profil NVIDIA du jeu (« profil nvidia pour pc fixe », Viendax, 7 décembre) : le
+    /// jeu l'écrit une fois, tout seul au lancement, quand les réglages généraux du pilote le
+    /// brident : vide, jamais fait ; `ecrit` ; `refuse` (« Non » dans la fenêtre administrateur
+    /// de Windows : plus jamais redemandé) ; `echec` (le pilote l'a refusé : pas redemandé non
+    /// plus). `profil_nvidia=ecrit`.
+    pub nvidia_profile: String,
     /// (v228) Dessiner avec la partie graphique intégrée au processeur plutôt qu'avec la carte
     /// la plus puissante (moins de chaleur et de batterie ; utile aussi quand l'écran est
     /// branché dessus). Non par défaut ; compte au prochain lancement.
@@ -298,6 +307,7 @@ impl Default for Options {
             light_rays: true,
             tear_free: true,
             render_scale_igpu: IGPU_SCALE,
+            nvidia_profile: String::new(),
             igpu: false,
             invisible: false,
             render_scale: 1.0,
@@ -366,6 +376,13 @@ impl Options {
                 .and_then(|v| v.parse::<f32>().ok())
             {
                 o.render_scale_igpu = v.clamp(0.5, 1.0);
+            }
+            // (v472) Seulement une des valeurs connues : le reste, comme jamais fait.
+            if let Some(v) = kv
+                .get("profil_nvidia")
+                .filter(|v| NVIDIA_PROFILE_STATES.contains(&v.as_str()))
+            {
+                o.nvidia_profile = v.clone();
             }
             if let Some(v) = kv.get("carte_integree") {
                 o.igpu = v == "true";
@@ -519,7 +536,7 @@ impl Options {
         fs::write(
             path,
             format!(
-                "resource_pack={}\nrender_distance={}\nreflex={}\nsensitivity={}\nreflets_raytracing={}\nrender_scale={}\ncpu_sharing={}\nfullscreen={}\nvolume={}\naudio_out={}\naudio_in={}\nvolume_mic={}\nvolume_tele={}\nvolume_voice={}\nfps_max={}\nrelay={}\nrelay_key={}\npseudo={}\ngarant={}\nsensitivity_fps={}\nfps_color={}\nlanguage={}\nmute_screens_menu={}\ntorches_ponctuelles={}\ncarte_integree={}\ninvisible={}\nvolume_meteo={}\nhote_direct={}\ninvitation={}\njournal_reseau={}\nrecevoir_journaux={}\npasseur={}\nequipe_fps={}\nplace_mondes_mo={}\npartage_cartes_mo={}\npartage_cartes_ko={}\ncouper_arriere_plan={}\npalier={}\ndepot_dehors={}\nreseau_local={}\nrayons_lumiere={}\nsans_dechirure={}\ncasque_bt_prioritaire={}\nechelle_integree={}\n",
+                "resource_pack={}\nrender_distance={}\nreflex={}\nsensitivity={}\nreflets_raytracing={}\nrender_scale={}\ncpu_sharing={}\nfullscreen={}\nvolume={}\naudio_out={}\naudio_in={}\nvolume_mic={}\nvolume_tele={}\nvolume_voice={}\nfps_max={}\nrelay={}\nrelay_key={}\npseudo={}\ngarant={}\nsensitivity_fps={}\nfps_color={}\nlanguage={}\nmute_screens_menu={}\ntorches_ponctuelles={}\ncarte_integree={}\ninvisible={}\nvolume_meteo={}\nhote_direct={}\ninvitation={}\njournal_reseau={}\nrecevoir_journaux={}\npasseur={}\nequipe_fps={}\nplace_mondes_mo={}\npartage_cartes_mo={}\npartage_cartes_ko={}\ncouper_arriere_plan={}\npalier={}\ndepot_dehors={}\nreseau_local={}\nrayons_lumiere={}\nsans_dechirure={}\ncasque_bt_prioritaire={}\nechelle_integree={}\nprofil_nvidia={}\n",
                 self.resource_pack, self.render_distance, self.low_latency, self.sensitivity, self.raytracing, self.render_scale, if self.cpu_uniform { "uniform" } else { "reserved" }, self.fullscreen,
                 self.volume,
                 self.audio_out.replace('\n', " "),
@@ -569,6 +586,7 @@ impl Options {
                 self.tear_free,
                 self.bt_first,
                 self.render_scale_igpu,
+                self.nvidia_profile,
             ),
         )?;
         Ok(())
@@ -1449,6 +1467,9 @@ mod tests {
         // (v448) Échelle de rendu de la partie graphique intégrée : 50 % par défaut, gardée.
         assert_eq!(o.render_scale_igpu, IGPU_SCALE);
         o.render_scale_igpu = 0.75;
+        // (v472) Le profil NVIDIA du jeu : jamais fait au départ, gardé ensuite.
+        assert_eq!(o.nvidia_profile, "");
+        o.nvidia_profile = "refuse".into();
         // (v234) Volume de la météo : 100 % par défaut, gardé ensuite.
         assert_eq!(o.volume_weather, 1.0);
         o.resource_pack = "Autre".into();
@@ -1463,7 +1484,16 @@ mod tests {
         assert!(!back.light_rays);
         assert!(!back.tear_free);
         assert_eq!(back.render_scale_igpu, 0.75);
+        assert_eq!(back.nvidia_profile, "refuse");
         assert_eq!(back.volume_weather, 0.35);
+        // Une valeur inconnue : comme jamais fait.
+        let text = fs::read_to_string(&paths.options).unwrap();
+        fs::write(
+            &paths.options,
+            text.replace("profil_nvidia=refuse", "profil_nvidia=oui"),
+        )
+        .unwrap();
+        assert_eq!(Options::load(&paths.options).nvidia_profile, "");
         let _ = fs::remove_dir_all(dir);
     }
 }

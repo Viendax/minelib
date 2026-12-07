@@ -134,6 +134,7 @@ mod mcimport;
 mod menu;
 mod multiplayer;
 mod netgame;
+mod nvidia;
 mod online_copies;
 mod parental;
 mod passkeys;
@@ -594,6 +595,8 @@ struct Game {
     /// Écran branché sur la carte qui dessine (pas de recopie Optimus) : le jeu s'y place.
     /// (dernière vérification, nom de l'écran où le jeu a été placé)
     direct_display: (Option<std::time::Instant>, Option<String>),
+    /// (v472) Le profil NVIDIA du jeu, écrit tout seul au lancement (`nvidia.rs`).
+    nvidia_profile: nvidia::Profile,
     /// Champ texte de la sensibilité (en cours de saisie ou non).
     sens_text: String,
     sens_focus: bool,
@@ -956,6 +959,7 @@ impl Game {
             ram_view_limit: session::ram_view_limit(),
             applied_fullscreen: None,
             direct_display: (None, None),
+            nvidia_profile: nvidia::Profile::default(),
             sens_text: String::new(),
             sens_focus: false,
             keys,
@@ -7244,6 +7248,21 @@ impl GameLoop for Game {
         if self.boot.account.is_none() && self.accounts.auto_settled() {
             self.boot.account = Some(boot_s());
         }
+        // (v472) Le profil NVIDIA du jeu, écrit tout seul au lancement quand les réglages
+        // généraux du pilote le brident ; une seule fois (`profil_nvidia` dans `options.txt`).
+        if let Some(o) = self.nvidia_profile.poll(&self.options.nvidia_profile) {
+            log::info!("{}", o.log_line());
+            self.options.nvidia_profile = o.state().into();
+            if let Err(e) = self.options.save(&self.paths.options) {
+                log::error!("options : {e:#}");
+            }
+            if let Some(m) = o.message() {
+                match &mut self.session {
+                    Some(s) => s.chat.say(m, chat::YELLOW),
+                    None => self.notify(m),
+                }
+            }
+        }
         // (v420) Moment où tous les shaders lancés au démarrage sont prêts (au journal, pour
         // mesurer le lancement) : DXC a fini ses compilations du démarrage (`dxc::finished`).
         if self.boot.shaders.is_none() {
@@ -7336,6 +7355,17 @@ impl GameLoop for Game {
                 .current_monitor()
                 .and_then(|m| m.refresh_rate_millihertz())
                 .map(|mhz| mhz as f32 / 1000.0);
+            // (v472) Au-delà de cette fréquence (ou de la limite d'images du joueur, si elle est
+            // plus basse), la réserve de la carte lisse les rayons de lumière (`lissage.rs` du
+            // rendu), puis va aux FPS.
+            let limit = self.fps_limit();
+            let rate = self
+                .refresh_hz
+                .filter(|h| *h >= 30.0)
+                .map(|h| limit.map_or(h, |l| l.min(h)));
+            if let Some(r) = self.renderer.as_mut() {
+                r.set_screen_rate(rate);
+            }
             if let Some(r) = &self.renderer {
                 let outputs = minelib_platform::gpu_output_names(&r.adapter_name);
                 target = window
@@ -8232,6 +8262,11 @@ fn main() -> anyhow::Result<()> {
     // (v370) Le jeu relancé élevé par la fenêtre administrateur de Windows (contrôle parental) :
     // il écrit le verrou de la machine et s'arrête, sans rien ouvrir d'autre.
     if let Some(code) = parental::aide(&std::env::args().collect::<Vec<_>>()) {
+        std::process::exit(code);
+    }
+    // (v472) Le jeu relancé élevé pour écrire son profil NVIDIA (`--profil-nvidia`, rien
+    // d'autre) : il l'écrit et s'arrête, sans rien ouvrir d'autre.
+    if let Some(code) = nvidia::aide(&std::env::args().collect::<Vec<_>>()) {
         std::process::exit(code);
     }
     // (v398) L'essai réel du plein écran des écrans (voir `screen::essai_plein_ecran`).

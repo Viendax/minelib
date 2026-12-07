@@ -27,9 +27,11 @@ pub mod compile_time;
 mod latency;
 mod lazy;
 mod lights;
+mod lissage;
 mod overlay;
 pub mod perf;
-mod pilote;
+// (v472) Public : le jeu écrit son profil NVIDIA (`pilote::write_profile`).
+pub mod pilote;
 mod planar;
 mod rain;
 pub mod rt;
@@ -1131,6 +1133,9 @@ pub struct Renderer {
     raytracing: bool,
     /// Qualité du raytracing ajustée au temps GPU mesuré.
     rt_quality: rt::RtQuality,
+    /// (v472) Les rayons de lumière lissés avec la réserve de la carte au-delà de la fréquence
+    /// de l'écran (`lissage.rs`).
+    lissage: lissage::Rays,
     pub adapter_name: String,
     /// Type de la carte qui dessine (dédiée, intégrée, logicielle…).
     pub device_type: wgpu::DeviceType,
@@ -1441,12 +1446,14 @@ impl Renderer {
             caps.present_modes
         );
         // (v443) Les réglages du pilote qui passent par-dessus ce choix (synchronisation
-        // verticale forcée, limite d'images…) : lus sur un fil à part, dits au journal.
+        // verticale forcée, limite d'images…) : lus sur un fil à part, dits au journal. (v472)
+        // Gardés pour le jeu, qui écrit son profil NVIDIA quand ils le brident (`pilote::last`).
         let _ = std::thread::Builder::new()
             .name("réglages du pilote".into())
             .spawn(|| {
-                if let Some(line) = pilote::report() {
-                    log::info!("{line}");
+                if let Some(r) = pilote::read() {
+                    log::info!("{}", r.line);
+                    pilote::keep(r);
                 }
             });
         // Image de la fenêtre lisible (captures d'écran) quand la carte le permet.
@@ -1992,6 +1999,7 @@ impl Renderer {
             mirror_count: 0,
             raytracing: false,
             rt_quality: rt::RtQuality::default(),
+            lissage: lissage::Rays::default(),
             backend,
             surface,
             device,
@@ -2465,6 +2473,8 @@ impl Renderer {
             let _ = self.warm_dyn_lights();
         }
         let ready = self.lit_pipes().is_some();
+        // (v472) Les rayons au niveau que permet la réserve de la carte (`lissage.rs`).
+        let settings = &self.lissage.apply(settings);
         // (v374) Ce qui change à l'image : autour des lumières modifiées seulement.
         match self.dyn_gpu.set(if ready { lights } else { &[] }, settings) {
             lights::LightChange::None => {}
@@ -3202,6 +3212,13 @@ impl Renderer {
         if let Some(t) = &mut self.taa {
             t.set_light(&self.device, self.aa_economy);
         }
+    }
+
+    /// (v472) La fréquence de l'écran où est la fenêtre (avec la limite d'images du joueur si
+    /// elle est plus basse) : au-delà, la réserve de la carte lisse les rayons (`lissage.rs`).
+    /// `None` : pas connue, les rayons restent aux réglages.
+    pub fn set_screen_rate(&mut self, hz: Option<f32>) {
+        self.lissage.set_rate(hz);
     }
 
     /// (v448) Anticrénelage allégé : le même calcul avec moitié moins de lectures par pixel
@@ -4989,7 +5006,18 @@ impl Renderer {
                     self.dyn_gpu
                         .note_light_gpu(g.lights + g.lights_half + g.water);
                 }
+                // (v472) La réserve de la carte pour lisser les rayons (`lissage.rs`) ; au bilan
+                // de 10 s, leur niveau quand il y en a à l'écran.
+                if let Some(line) = self.lissage.measure(&g) {
+                    log::info!("{line}");
+                }
+                if g.volumetric > 0.0 {
+                    perf::gauge("rayons : niveau de lissage", self.lissage.level() as f32);
+                }
                 perf::gpu(g);
+            }
+            if let Some(line) = self.lissage.summary() {
+                log::info!("{line}");
             }
             // (v321) Place de l'image suivante réservée dès maintenant, avec un horodatage
             // juste après cette présentation (`GpuTimer::open`).
