@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- (v477) Le jeu pour Android : une NativeActivity qui charge libminelib.so (`android_main`,
+     crates/app/src/mobile.rs). Installé et mis à jour par le lanceur (android/lanceur) : il n'a
+     pas d'icône à lui, c'est le lanceur qu'on ouvre. @VERSION@ est le VERSION du jeu
+     (crates/app/src/update.rs), posé par android/faire-apk.sh. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="io.github.viendax.minelib"
+    android:versionCode="@VERSION@"
+    android:versionName="v@VERSION@">
+
+    <!-- Android 8 et plus ; vise Android 16 : c'est ce que demande Android (jusqu'à la
+         version 17) pour que le lanceur le mette à jour sans appui. -->
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="36" />
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+
+    <!-- allowBackup : rien du dossier privé (comptes, clé du propriétaire) ne part dans une
+         sauvegarde. networkSecurityConfig : celle du vérificateur HTTPS du système
+         (rustls-platform-verifier), qui interdit le HTTP en clair sauf vers les listes de
+         révocation des autorités de certification. -->
+    <application
+        android:label="Minelib"
+        android:icon="@mipmap/ic_launcher"
+        android:hasCode="true"
+        android:extractNativeLibs="false"
+        android:allowBackup="false"
+        android:appCategory="game"
+        android:networkSecurityConfig="@xml/network_security_config">
+        <activity
+            android:name="android.app.NativeActivity"
+            android:label="Minelib"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|layoutDirection|locale"
+            android:windowSoftInputMode="adjustResize"
+            android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen">
+            <meta-data android:name="android.app.lib_name" android:value="minelib" />
+        </activity>
+    </application>
+</manifest>

@@ -274,6 +274,8 @@ impl<'a> Ctx<'a> {
         self.frame(x, y, w, h);
         if focused {
             self.ui.rect(x, y + h - s, w, s, GOLD);
+            // (v477) Sur téléphone : ce champ a la main, le clavier à l'écran s'ouvre.
+            minelib_platform::want_text_input();
         }
         let ty = y + (h - 8.0 * s) / 2.0;
         if value.is_empty() && !focused {

@@ -2,6 +2,19 @@
 name = "minelib"
 version.workspace = true
 edition.workspace = true
+# (v477) Le jeu est une bibliothèque (`main.rs`, gardé à sa place) que lance un petit programme
+# (`programme.rs` : `minelib.exe`) ; Android charge la bibliothèque directement (`mobile.rs`).
+autobins = false
+
+[lib]
+name = "minelib"
+path = "src/main.rs"
+# Pas une bibliothèque pour d'autres : ses commentaires ne sont pas des exemples à essayer.
+doctest = false
+
+[[bin]]
+name = "minelib"
+path = "src/programme.rs"
 
 [dependencies]
 sha2 = "0.10"
@@ -21,7 +34,6 @@ image = { workspace = true, features = ["jpeg"] }
 # Sons (tir, rechargement, lunette) : sortie audio et décodage Ogg Vorbis.
 cpal = "0.15"
 rodio = { version = "0.19", default-features = false, features = ["vorbis"] }
-arboard = { version = "3", default-features = false, features = ["image-data"] }
 minelib-platform = { path = "../platform" }
 minelib-render = { path = "../render" }
 minelib-world = { path = "../world" }
@@ -34,6 +46,18 @@ qrcode = { version = "0.14", default-features = false }
 # (v420) dxcompiler.dll (DXC), compressé dans le jeu (zstd) : décompressé au premier lancement
 # (MIT, déjà pris par le lanceur).
 ruzstd = "0.9"
+
+# Presse-papier (image de la dernière capture d'écran, copier / coller du tchat) : sur PC.
+# (v477) Pas de version pour téléphone : `mobile::arboard` en tient lieu (« pas disponible »).
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+arboard = { version = "3", default-features = false, features = ["image-data"] }
+
+# (v477) Android : le lancement (`mobile.rs`) — identifiant de l'appareil et vérificateur HTTPS
+# du système, par la machine Java d'Android.
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.22"
+ndk-context = "0.1"
+rustls-platform-verifier = "0.7"
 
 # Fenêtre « Ouvrir » de Windows pour choisir un skin (MIT).
 [target.'cfg(windows)'.dependencies]

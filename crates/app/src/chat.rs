@@ -21,6 +21,10 @@ use std::path::PathBuf;
 use minelib_platform::{Input, KeyCode, Mouse};
 use minelib_render::Ui;
 
+// (v477) Téléphone : pas de crate `arboard` ; `mobile::arboard` en tient lieu sous le même nom.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+use crate::mobile::arboard;
+
 const SHOWN_S: f32 = 10.0;
 const FADE_S: f32 = 1.5;
 const MAX_LINES: usize = 100;
@@ -892,6 +896,8 @@ impl Chat {
         let mut hits = self.hits.borrow_mut();
         hits.clear();
         if self.open {
+            // (v477) Sur téléphone : le clavier à l'écran reste ouvert tant que le tchat l'est.
+            minelib_platform::want_text_input();
             // (v236) Tchat ouvert : toutes les lignes, remontées avec la molette ; la
             // sélection en clair derrière le texte.
             let mut layout = self.build_layout(size);

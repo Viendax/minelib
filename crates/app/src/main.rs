@@ -75,8 +75,8 @@
 //!   MINELIB_EXPLOSION=<distance> mode FPS : (v372) grenade qui explose devant soi toutes les 6 s
 //!                               (MINELIB_EXPLOSION_AGE=<s> : une seule, figée à cet âge)
 
-// Windows : pas de fenêtre de console à côté du jeu (le journal va dans .minelib/logs).
-#![cfg_attr(windows, windows_subsystem = "windows")]
+// (v477) Ce fichier est la racine de la bibliothèque du jeu, lancée par `programme.rs` (qui
+// tient l'attribut « pas de fenêtre de console » de Windows) et chargée telle quelle sur Android.
 
 mod account;
 mod anticheat;
@@ -133,6 +133,8 @@ mod mic;
 mod pa;
 mod mcimport;
 mod menu;
+// (v477) Téléphones : le lancement Android (`android_main`) et le presse-papier de secours.
+mod mobile;
 mod multiplayer;
 mod netgame;
 mod nvidia;
@@ -163,6 +165,9 @@ mod weather;
 mod worldedit;
 mod zeus;
 
+// (v477) Téléphone : pas de crate `arboard` ; `mobile::arboard` en tient lieu sous le même nom.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+use mobile::arboard;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -8232,18 +8237,11 @@ fn prune(dir: &std::path::Path, prefix: &str, keep: usize) {
     }
 }
 
-/// Portables à deux cartes : demande aux pilotes NVIDIA (Optimus) et AMD (PowerXpress) de
-/// lancer le jeu sur la carte dédiée (exportés par `build.rs`).
-#[cfg(windows)]
-#[no_mangle]
-#[used]
-pub static NvOptimusEnablement: u32 = 1;
-#[cfg(windows)]
-#[no_mangle]
-#[used]
-pub static AmdPowerXpressRequestHighPerformance: u32 = 1;
+// (v477) `NvOptimusEnablement` et `AmdPowerXpressRequestHighPerformance` (carte dédiée des
+// portables) sont dans `programme.rs` : ils doivent être dans le programme lui-même.
 
-fn main() -> anyhow::Result<()> {
+/// Le jeu. Lancé par le programme (`programme.rs`) ou, sur Android, par `mobile::android_main`.
+pub fn main() -> anyhow::Result<()> {
     // (v409) Début du processus : les durées du démarrage en partent.
     let _ = boot_s();
     // (v420) Pile de 64 Mo (réservés, pris seulement s'ils servent) pour chaque fil du jeu,

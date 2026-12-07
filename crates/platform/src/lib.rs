@@ -13,13 +13,41 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use winit::application::ApplicationHandler;
-use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, WindowEvent};
+use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, Touch, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::PhysicalKey;
 use winit::window::{CursorGrabMode, Window, WindowId};
 
 pub use winit::keyboard::KeyCode;
 pub use winit::window::Window as PlatformWindow;
+
+/// (v477) Téléphone ou tablette (iOS, Android) : commandes tactiles, clavier à l'écran, pas de
+/// curseur à capturer. Sur PC rien de tout ça ne joue (les touchers d'un écran tactile de PC
+/// restent traités par Windows comme avant).
+const MOBILE: bool = cfg!(any(target_os = "android", target_os = "ios"));
+
+/// (v477) Un champ de texte a la main pendant cette image (le jeu l'appelle en le dessinant,
+/// voir `want_text_input`) : sur téléphone, le clavier à l'écran s'ouvre, et se ferme dès
+/// qu'aucun champ n'en veut plus.
+static TEXT_WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// (v477) À appeler en dessinant un champ de texte qui a la main (tchat, nom, mot de passe…) :
+/// sur téléphone, ouvre le clavier à l'écran pour cette image. Rien ailleurs.
+pub fn want_text_input() {
+    TEXT_WANTED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// (v477) Android : l'appli que winit pilote, donnée par `android_main` avant `run`.
+#[cfg(target_os = "android")]
+static ANDROID_APP: std::sync::OnceLock<winit::platform::android::activity::AndroidApp> =
+    std::sync::OnceLock::new();
+
+/// (v477) Android : donne à la plateforme l'appli reçue par `android_main` (à appeler avant
+/// `run`, une fois).
+#[cfg(target_os = "android")]
+pub fn set_android_app(app: winit::platform::android::activity::AndroidApp) {
+    let _ = ANDROID_APP.set(app);
+}
 
 /// (v250) Ctrl est tenu sans Alt : la touche appuyée est un raccourci (Ctrl+V…), pas du
 /// texte. Alt Gr arrive sous Windows comme Ctrl + Alt droit : c'est du texte.
@@ -451,6 +479,17 @@ pub trait GameLoop {
 const SHOW_AFTER: std::time::Duration = std::time::Duration::from_secs(25);
 
 pub fn run<G: GameLoop>(title: &str, game: G) -> anyhow::Result<()> {
+    // (v477) Android : winit pilote l'appli reçue par `android_main` (`set_android_app`).
+    #[cfg(target_os = "android")]
+    let event_loop = {
+        use winit::platform::android::EventLoopBuilderExtAndroid;
+        let app = ANDROID_APP
+            .get()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("Android : appli absente (set_android_app)"))?;
+        EventLoop::builder().with_android_app(app).build()?
+    };
+    #[cfg(not(target_os = "android"))]
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut app = App {
@@ -463,11 +502,206 @@ pub fn run<G: GameLoop>(title: &str, game: G) -> anyhow::Result<()> {
         shown: false,
         created: Instant::now(),
         exited: false,
+        touch: TouchControls::default(),
+        keyboard_shown: false,
     };
     // (Réglage du clavier laissé par un plantage : remis d'abord.)
     key_repeat::restore_leftover();
     event_loop.run_app(&mut app)?;
     Ok(())
+}
+
+/// (v477) Commandes tactiles (téléphone, tablette). La moitié gauche de l'écran est un
+/// joystick de déplacement (le doigt se pose où il veut, pousser autour fait avancer, etc.) ;
+/// la moitié droite tourne la vue au glissé et, d'une tape, tire ou casse. Tout est traduit
+/// en `Input` (touches tenues, `mouse_delta`, clic) que le jeu lit déjà : rien à changer dans
+/// le jeu lui-même. Le dessin du joystick et des boutons à l'écran, et les manettes,
+/// viendront à côté ; ici, la commande elle-même, à part et vérifiable sans appareil.
+#[derive(Default)]
+pub struct TouchControls {
+    /// Doigt du déplacement (moitié gauche) : identifiant et origine (où il s'est posé).
+    move_finger: Option<(u64, (f64, f64))>,
+    /// Doigt de la vue (moitié droite) : identifiant, dernière position, distance parcourue
+    /// depuis le poser (pour distinguer une tape d'un glissé de visée).
+    look_finger: Option<(u64, (f64, f64), f64)>,
+    /// Touches de déplacement tenues en ce moment : avant, arrière, gauche, droite.
+    move_keys: [bool; 4],
+    /// Celles que le tactile a posées dans `Input::held` (pour ne relâcher que celles-là).
+    applied: [bool; 4],
+    /// Dans une interface : le doigt qui fait la souris (bouton gauche tenu).
+    pointer: Option<u64>,
+    /// Dans une interface : le second doigt, qui fait défiler (identifiant, dernière hauteur).
+    scroller: Option<(u64, f64)>,
+}
+
+/// (v477) Ce qu'un toucher fait dans une interface (menus, inventaire, tchat…) : un doigt est
+/// la souris, un second fait défiler.
+#[derive(Default, PartialEq, Debug)]
+pub struct PointerOut {
+    /// Le curseur va ici (pixels physiques).
+    pub cursor: Option<(f64, f64)>,
+    /// Bouton gauche enfoncé (doigt posé).
+    pub press: bool,
+    /// Bouton gauche relâché (doigt levé).
+    pub release: bool,
+    /// Défilement, en crans de molette (vers le haut positif : le contenu suit le doigt).
+    pub scroll: f32,
+}
+
+/// Ce qu'un toucher produit, en plus des touches de déplacement tenues (`move_keys`).
+#[derive(Default, PartialEq, Debug)]
+pub struct TouchOut {
+    /// À ajouter à `mouse_delta` : la rotation de la vue.
+    pub look: (f64, f64),
+    /// Une tape sur la moitié droite : un clic gauche (tir, cassage) pour cette image.
+    pub tap: bool,
+}
+
+impl TouchControls {
+    /// Zone morte du joystick : en deçà de ce rayon (pixels physiques) depuis l'origine, pas
+    /// de déplacement ; au-delà, on pousse dans la direction.
+    const DEADZONE: f64 = 24.0;
+    /// Un doigt de la moitié droite qui a moins bougé que ça (pixels) du poser au lever est
+    /// une tape (un clic), pas un glissé de visée.
+    const TAP_TRAVEL: f64 = 16.0;
+
+    /// Traite un toucher (`size` : taille de la fenêtre en pixels physiques). Met à jour les
+    /// touches de déplacement tenues (`move_keys`) et renvoie la rotation de vue et la tape.
+    pub fn handle(
+        &mut self,
+        phase: TouchPhase,
+        pos: (f64, f64),
+        id: u64,
+        size: (f64, f64),
+    ) -> TouchOut {
+        let mut out = TouchOut::default();
+        let left_half = pos.0 < size.0 / 2.0;
+        match phase {
+            TouchPhase::Started => {
+                if left_half && self.move_finger.is_none() {
+                    self.move_finger = Some((id, pos));
+                    self.move_keys = [false; 4];
+                } else if !left_half && self.look_finger.is_none() {
+                    self.look_finger = Some((id, pos, 0.0));
+                }
+            }
+            TouchPhase::Moved => {
+                if let Some((fid, origin)) = self.move_finger {
+                    if fid == id {
+                        self.move_keys = stick_dirs(pos.0 - origin.0, pos.1 - origin.1);
+                    }
+                }
+                if let Some((fid, last, travel)) = self.look_finger {
+                    if fid == id {
+                        let d = (pos.0 - last.0, pos.1 - last.1);
+                        out.look = d;
+                        self.look_finger = Some((id, pos, travel + d.0.abs() + d.1.abs()));
+                    }
+                }
+            }
+            TouchPhase::Ended | TouchPhase::Cancelled => {
+                if self.move_finger.is_some_and(|(fid, _)| fid == id) {
+                    self.move_finger = None;
+                    self.move_keys = [false; 4];
+                }
+                if let Some((fid, _, travel)) = self.look_finger {
+                    if fid == id {
+                        if phase == TouchPhase::Ended && travel < Self::TAP_TRAVEL {
+                            out.tap = true;
+                        }
+                        self.look_finger = None;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Pixels de glissé à deux doigts pour un cran de molette.
+    const SCROLL_STEP: f64 = 40.0;
+
+    /// (v477) Dans une interface : le premier doigt posé est la souris (curseur + bouton
+    /// gauche), un second fait défiler. Les commandes de jeu (joystick, vue) cessent.
+    pub fn handle_ui(&mut self, phase: TouchPhase, pos: (f64, f64), id: u64) -> PointerOut {
+        let mut out = PointerOut::default();
+        self.move_finger = None;
+        self.look_finger = None;
+        self.move_keys = [false; 4];
+        match phase {
+            TouchPhase::Started => {
+                if self.pointer.is_none() {
+                    self.pointer = Some(id);
+                    out.cursor = Some(pos);
+                    out.press = true;
+                } else if self.scroller.is_none() {
+                    self.scroller = Some((id, pos.1));
+                }
+            }
+            TouchPhase::Moved => {
+                if self.pointer == Some(id) {
+                    out.cursor = Some(pos);
+                }
+                if let Some((sid, last_y)) = self.scroller {
+                    if sid == id {
+                        out.scroll = ((pos.1 - last_y) / Self::SCROLL_STEP) as f32;
+                        self.scroller = Some((id, pos.1));
+                    }
+                }
+            }
+            TouchPhase::Ended | TouchPhase::Cancelled => {
+                if self.pointer == Some(id) {
+                    self.pointer = None;
+                    out.cursor = Some(pos);
+                    out.release = true;
+                }
+                if self.scroller.is_some_and(|(sid, _)| sid == id) {
+                    self.scroller = None;
+                }
+            }
+        }
+        out
+    }
+
+    /// (v477) Sortie d'une interface pendant qu'un doigt y faisait la souris : il ne la fait
+    /// plus. Vrai s'il faut relâcher le bouton gauche.
+    fn drop_pointer(&mut self) -> bool {
+        self.scroller = None;
+        self.pointer.take().is_some()
+    }
+
+    /// (v477) Pose dans `held` les touches de déplacement du joystick qui ont changé, et
+    /// seulement celles-là : une touche tenue au clavier d'une tablette n'est pas relâchée par
+    /// le tactile.
+    fn sync_keys(&mut self, held: &mut HashSet<KeyCode>) {
+        for (i, (code, on)) in self.held_move_keys().into_iter().enumerate() {
+            if on != self.applied[i] {
+                if on {
+                    held.insert(code);
+                } else {
+                    held.remove(&code);
+                }
+                self.applied[i] = on;
+            }
+        }
+    }
+
+    /// Les touches de déplacement et si elles sont tenues : W/S/A/D **physiques** (c'est-à-dire
+    /// ZQSD sur un clavier AZERTY), les touches de déplacement par défaut du jeu.
+    fn held_move_keys(&self) -> [(KeyCode, bool); 4] {
+        [
+            (KeyCode::KeyW, self.move_keys[0]),
+            (KeyCode::KeyS, self.move_keys[1]),
+            (KeyCode::KeyA, self.move_keys[2]),
+            (KeyCode::KeyD, self.move_keys[3]),
+        ]
+    }
+}
+
+/// Direction du joystick (avant, arrière, gauche, droite) d'après l'écart à l'origine. L'axe
+/// vertical de l'écran descend : « vers le haut » (dy négatif) est « avant ».
+fn stick_dirs(dx: f64, dy: f64) -> [bool; 4] {
+    let z = TouchControls::DEADZONE;
+    [dy < -z, dy > z, dx < -z, dx > z]
 }
 
 struct App<G: GameLoop> {
@@ -482,6 +716,10 @@ struct App<G: GameLoop> {
     created: Instant,
     /// (v463) `on_exit` déjà appelé (voir `finish`).
     exited: bool,
+    /// (v477) Commandes tactiles (téléphone, tablette).
+    touch: TouchControls,
+    /// (v477) Clavier à l'écran ouvert (téléphone ; voir `want_text_input`).
+    keyboard_shown: bool,
 }
 
 impl<G: GameLoop> App<G> {
@@ -498,13 +736,17 @@ impl<G: GameLoop> App<G> {
 
     fn set_grab(&mut self, grab: bool) {
         let Some(w) = &self.window else { return };
-        if grab {
-            if !grab_cursor(w) {
-                log::warn!("impossible de capturer le curseur");
+        // (v477) Téléphone : pas de curseur à capturer ; « capturé » veut seulement dire que la
+        // vue suit le doigt (le jeu lit `mouse_delta`).
+        if !MOBILE {
+            if grab {
+                if !grab_cursor(w) {
+                    log::warn!("impossible de capturer le curseur");
+                }
+            } else {
+                let _ = w.set_cursor_grab(CursorGrabMode::None);
+                w.set_cursor_visible(true);
             }
-        } else {
-            let _ = w.set_cursor_grab(CursorGrabMode::None);
-            w.set_cursor_visible(true);
         }
         self.input.grabbed = grab;
     }
@@ -745,6 +987,56 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
                     winit::event::MouseScrollDelta::PixelDelta(p) => (p.y / 40.0) as f32,
                 };
             }
+            // (v477) Toucher (téléphone, tablette) → `Input`, par `TouchControls` : moitié
+            // gauche = joystick de déplacement (touches tenues), moitié droite = vue au glissé
+            // (`mouse_delta`) et clic gauche d'une tape.
+            // Seulement sur téléphone : sur PC, Windows fait déjà d'un toucher un clic.
+            WindowEvent::Touch(Touch {
+                phase, location, id, ..
+            }) if MOBILE => {
+                let pos = (location.x, location.y);
+                let left = Mouse::Left as usize;
+                if self.game.ui_open() {
+                    // Interface : un doigt est la souris, un second fait défiler.
+                    let out = self.touch.handle_ui(phase, pos, id);
+                    self.touch.sync_keys(&mut self.input.held);
+                    if let Some((x, y)) = out.cursor {
+                        self.input.cursor = Some((x as f32, y as f32));
+                    }
+                    if out.press {
+                        self.input.mouse_held[left] = true;
+                        self.input.mouse_pressed[left] = true;
+                    }
+                    if out.release {
+                        self.input.mouse_held[left] = false;
+                    }
+                    self.input.scroll += out.scroll;
+                } else {
+                    if self.touch.drop_pointer() {
+                        self.input.mouse_held[left] = false;
+                    }
+                    // Premier toucher après une perte de la main (autre appli, notification) :
+                    // la vue suit de nouveau le doigt, comme le premier clic sur PC.
+                    if phase == TouchPhase::Started && !self.input.grabbed {
+                        self.set_grab(true);
+                    }
+                    let size = self
+                        .window
+                        .as_ref()
+                        .map(|w| {
+                            let s = w.inner_size();
+                            (s.width.max(1) as f64, s.height.max(1) as f64)
+                        })
+                        .unwrap_or((1.0, 1.0));
+                    let out = self.touch.handle(phase, pos, id, size);
+                    self.touch.sync_keys(&mut self.input.held);
+                    self.input.mouse_delta.0 += out.look.0;
+                    self.input.mouse_delta.1 += out.look.1;
+                    if out.tap {
+                        self.input.mouse_pressed[left] = true;
+                    }
+                }
+            }
             // Les images ne passent plus par le message de dessin de Windows (WM_PAINT, traité
             // en dernier et regroupé) : voir `about_to_wait`.
             WindowEvent::RedrawRequested => {}
@@ -779,6 +1071,15 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
         let Some(w) = self.window.clone() else { return };
         let keep_running = self.game.on_frame(&w, &self.input, dt);
         self.input.end_frame();
+        // (v477) Téléphone : le clavier à l'écran suit les champs de texte (`want_text_input`,
+        // appelé par le jeu pendant l'image qui vient d'être dessinée).
+        if MOBILE {
+            let want = TEXT_WANTED.swap(false, std::sync::atomic::Ordering::Relaxed);
+            if want != self.keyboard_shown {
+                w.set_ime_allowed(want);
+                self.keyboard_shown = want;
+            }
+        }
         // Chargé (ou trop long) : la fenêtre apparaît, déjà dessinée.
         if !self.shown && (self.game.loaded() || self.created.elapsed() > SHOW_AFTER) {
             self.shown = true;
@@ -808,6 +1109,18 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
     /// ses affaires s'il ne l'a pas déjà fait.
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.finish();
+    }
+
+    /// (v477) Android : l'appli passe en arrière-plan (autre appli, écran verrouillé). Android
+    /// détruit alors la surface où l'on dessine ; tant que le rendu ne sait pas la refaire, le
+    /// jeu range ses mondes et se ferme proprement (comme à la croix) — au retour, il repart
+    /// d'un lancement neuf. Ailleurs rien ne change (PC : jamais appelé ; iPhone : à venir).
+    fn suspended(&mut self, event_loop: &ActiveEventLoop) {
+        if cfg!(target_os = "android") {
+            log::info!("Android : appli en arrière-plan, le jeu range ses mondes et se ferme");
+            self.finish();
+            event_loop.exit();
+        }
     }
 
     fn device_event(&mut self, _el: &ActiveEventLoop, id: DeviceId, event: DeviceEvent) {
@@ -1522,5 +1835,105 @@ mod tests {
         i.end_frame();
         assert!(i.early_press.contains_key(&KeyCode::KeyE));
         assert!(i.held(KeyCode::KeyE) && !i.pressed(KeyCode::KeyE));
+    }
+
+    /// (v477) Le joystick de gauche : pousser vers le haut fait avancer (W), vers le bas et la
+    /// droite fait reculer en allant à droite (S + D) ; lever le doigt arrête tout.
+    #[test]
+    fn le_joystick_gauche_tient_les_touches_de_deplacement() {
+        let mut t = TouchControls::default();
+        let size = (1000.0, 500.0);
+        let held = |t: &TouchControls| {
+            t.held_move_keys()
+                .iter()
+                .filter(|(_, h)| *h)
+                .map(|(k, _)| *k)
+                .collect::<HashSet<_>>()
+        };
+        // Doigt posé à gauche, puis poussé vers le haut : avancer.
+        t.handle(TouchPhase::Started, (200.0, 250.0), 1, size);
+        assert!(held(&t).is_empty(), "rien tant qu'on reste dans la zone morte");
+        t.handle(TouchPhase::Moved, (200.0, 200.0), 1, size);
+        assert_eq!(held(&t), HashSet::from([KeyCode::KeyW]));
+        // Poussé en bas à droite : reculer et aller à droite.
+        t.handle(TouchPhase::Moved, (260.0, 310.0), 1, size);
+        assert_eq!(held(&t), HashSet::from([KeyCode::KeyS, KeyCode::KeyD]));
+        // Doigt levé : plus rien.
+        t.handle(TouchPhase::Ended, (260.0, 310.0), 1, size);
+        assert!(held(&t).is_empty());
+    }
+
+    /// (v477) La moitié droite : un glissé tourne la vue (`look`), une tape (peu de
+    /// déplacement) donne un clic. Les deux doigts marchent en même temps.
+    #[test]
+    fn la_moitie_droite_vise_au_glisse_et_tire_a_la_tape() {
+        let mut t = TouchControls::default();
+        let size = (1000.0, 500.0);
+        // Glissé : la vue tourne du déplacement, pas de tape au lever (trop bougé).
+        t.handle(TouchPhase::Started, (800.0, 250.0), 2, size);
+        let o = t.handle(TouchPhase::Moved, (830.0, 240.0), 2, size);
+        assert_eq!(o.look, (30.0, -10.0));
+        assert!(!o.look.0.is_nan());
+        let end = t.handle(TouchPhase::Ended, (830.0, 240.0), 2, size);
+        assert!(!end.tap, "un glissé n'est pas une tape");
+        // Tape : posé et levé presque au même endroit → clic, aucune rotation.
+        t.handle(TouchPhase::Started, (820.0, 300.0), 3, size);
+        let tap = t.handle(TouchPhase::Ended, (823.0, 302.0), 3, size);
+        assert!(tap.tap && tap.look == (0.0, 0.0));
+    }
+
+    /// (v477) Un doigt à gauche et un à droite en même temps : déplacement et vue à la fois
+    /// (chacun garde son identifiant).
+    #[test]
+    fn deux_doigts_a_la_fois() {
+        let mut t = TouchControls::default();
+        let size = (1000.0, 500.0);
+        t.handle(TouchPhase::Started, (200.0, 250.0), 10, size);
+        t.handle(TouchPhase::Started, (800.0, 250.0), 11, size);
+        t.handle(TouchPhase::Moved, (200.0, 180.0), 10, size); // gauche : avancer
+        let o = t.handle(TouchPhase::Moved, (820.0, 250.0), 11, size); // droite : viser
+        assert!(t.held_move_keys()[0].1, "avance (W) tenu");
+        assert_eq!(o.look, (20.0, 0.0));
+    }
+
+    /// (v477) Dans une interface, un doigt est la souris : posé = curseur là et bouton enfoncé,
+    /// glissé = le curseur suit, levé = bouton relâché.
+    #[test]
+    fn dans_une_interface_un_doigt_est_la_souris() {
+        let mut t = TouchControls::default();
+        let down = t.handle_ui(TouchPhase::Started, (300.0, 120.0), 1);
+        assert_eq!((down.cursor, down.press, down.release), (Some((300.0, 120.0)), true, false));
+        let mv = t.handle_ui(TouchPhase::Moved, (310.0, 125.0), 1);
+        assert_eq!((mv.cursor, mv.press, mv.release), (Some((310.0, 125.0)), false, false));
+        let up = t.handle_ui(TouchPhase::Ended, (310.0, 125.0), 1);
+        assert!(up.release && !up.press);
+    }
+
+    /// (v477) Un second doigt fait défiler : 80 px vers le bas = deux crans vers le haut (le
+    /// contenu suit le doigt).
+    #[test]
+    fn deux_doigts_font_defiler_les_listes() {
+        let mut t = TouchControls::default();
+        t.handle_ui(TouchPhase::Started, (300.0, 300.0), 1);
+        t.handle_ui(TouchPhase::Started, (400.0, 300.0), 2);
+        let s = t.handle_ui(TouchPhase::Moved, (400.0, 380.0), 2);
+        assert_eq!(s.scroll, 2.0);
+        assert!(s.cursor.is_none(), "le second doigt ne bouge pas le curseur");
+    }
+
+    /// (v477) Le tactile ne relâche que les touches qu'il a lui-même posées : une touche tenue
+    /// au clavier d'une tablette (ici S) reste tenue quand le joystick est lâché.
+    #[test]
+    fn le_tactile_ne_relache_que_ses_touches() {
+        let mut t = TouchControls::default();
+        let mut held = HashSet::from([KeyCode::KeyS]);
+        let size = (1000.0, 500.0);
+        t.handle(TouchPhase::Started, (200.0, 250.0), 1, size);
+        t.handle(TouchPhase::Moved, (200.0, 190.0), 1, size);
+        t.sync_keys(&mut held);
+        assert!(held.contains(&KeyCode::KeyW) && held.contains(&KeyCode::KeyS));
+        t.handle(TouchPhase::Ended, (200.0, 190.0), 1, size);
+        t.sync_keys(&mut held);
+        assert_eq!(held, HashSet::from([KeyCode::KeyS]));
     }
 }

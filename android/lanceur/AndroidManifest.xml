@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- (v477) Le lanceur de Minelib pour Android : l'icône qu'on ouvre. Il va chercher la dernière
+     version du jeu sur les Releases GitHub, l'installe ou la met à jour, puis lance le jeu.
+     Son numéro (versionCode) est le sien : à monter seulement quand le lanceur change. Chaque
+     Release le publie (Minelib-Launcher-Android.version) ; un lanceur installé plus ancien se
+     remplace tout seul (Lanceur.java). -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="io.github.viendax.minelib.launcher"
+    android:versionCode="1"
+    android:versionName="1">
+
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="36" />
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Installer le jeu (une autorisation donnée une fois par le joueur : « applis inconnues »). -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- Ses mises à jour sans appui (Android 12 et plus), puisque c'est lui qui l'a installé. -->
+    <uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION" />
+    <!-- Propriétaire des mises à jour du jeu (Android 14 et plus) : un autre magasin qui voudrait
+         le remplacer doit le demander au joueur. -->
+    <uses-permission android:name="android.permission.ENFORCE_UPDATE_OWNERSHIP" />
+
+    <!-- Voir le jeu installé (sa version) et le lancer (Android 11 et plus). -->
+    <queries>
+        <package android:name="io.github.viendax.minelib" />
+    </queries>
+
+    <application
+        android:label="Minelib"
+        android:icon="@mipmap/ic_launcher"
+        android:allowBackup="false"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+        <activity
+            android:name=".Lanceur"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <!-- Fin d'une installation (réponse de PackageInstaller). Pas exporté : aucune autre
+             appli ne peut lui envoyer une fausse réponse. -->
+        <receiver
+            android:name=".Lanceur$Fin"
+            android:exported="false" />
+    </application>
+</manifest>

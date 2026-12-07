@@ -400,8 +400,28 @@ def write_icns(path):
         f.write(b"icns" + struct.pack(">I", 8 + len(body)) + body)
 
 
+# (v477) Icônes Android (`mipmap-<densité>/ic_launcher.png`) : la taille de l'icône pour chaque
+# densité d'écran (48 px à la densité de base).
+ANDROID_DENSITIES = [("mdpi", 48), ("hdpi", 72), ("xhdpi", 96), ("xxhdpi", 144), ("xxxhdpi", 192)]
+
+
+def write_android(res):
+    """Icônes de l'appli Android (le jeu et son lanceur) : la même icône que le `.ico`, cube
+    et fusil, de 48 à 192 px."""
+    import os
+
+    for density, n in ANDROID_DENSITIES:
+        folder = os.path.join(res, f"mipmap-{density}")
+        os.makedirs(folder, exist_ok=True)
+        icon_frame(n).save(os.path.join(folder, "ic_launcher.png"), optimize=True)
+
+
 if __name__ == "__main__":
     out = sys.argv[1]
+    # (v477) `--android` : seulement les icônes de l'appli Android (`out` : son dossier `res`).
+    if "--android" in sys.argv[2:]:
+        write_android(out)
+        sys.exit(0)
     # (v463) `--icns` : seulement l'icône du Mac (les deux autres fichiers restent tels quels).
     if "--icns" not in sys.argv[2:]:
         write_ico(f"{out}/minelib.ico")

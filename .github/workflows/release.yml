@@ -4,6 +4,7 @@
 # voient et se mettent à jour tout seuls. (v342) Puis le relais pour Linux, joint à la même
 # Release : les serveurs installés par deploiement/relais-linux se mettent à jour de même.
 # (v463) Et le jeu pour Mac (puce Apple et Intel) avec le lanceur pour Mac, joints de même.
+# (v477) Et le jeu pour Android avec son lanceur, signés par la clé de Minelib.
 name: Release
 
 on:
@@ -287,3 +288,131 @@ jobs:
           gh release upload "v$n" "${files[@]}" --repo "${{ github.repository }}" --clobber
         env:
           GH_TOKEN: ${{ github.token }}
+
+  # (v477) Le jeu pour Android (Android 8 ou plus, processeur ARM 64 bits) et son lanceur,
+  # joints à la même Release après le jeu pour Windows : `minelib_vNN_android.apk` (le jeu,
+  # installé et tenu à jour par le lanceur) et sa version compressée `.gz`,
+  # `Minelib-Launcher-Android.apk` (toujours le même nom :
+  # releases/latest/download/Minelib-Launcher-Android.apk), leurs empreintes, et
+  # `Minelib-Launcher-Android.version` (le numéro du lanceur). Faits par android/faire-apk.sh,
+  # sans Gradle. Signés par la clé de Minelib (son empreinte est inscrite dans l'Android
+  # Developer Console) : secret ANDROID_SIGNING_KEY, le fichier de la clé (cle.pk8) en base64 ;
+  # son certificat est android/signature/certificat.pem. Sans ce secret, rien n'est publié
+  # pour Android. Ne bloque jamais la publication du jeu pour Windows.
+  android:
+    needs: release
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    steps:
+      - name: Code
+        shell: bash
+        run: |
+          git init -q .
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
+          git fetch -q --depth 1 origin "${{ github.sha }}"
+          git checkout -q FETCH_HEAD
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Numéro de version
+        id: v
+        shell: bash
+        run: |
+          n=$(grep -oE 'pub const VERSION: u32 = [0-9]+' crates/app/src/update.rs | grep -oE '[0-9]+$')
+          echo "n=$n" >> "$GITHUB_OUTPUT"
+          # Rien sans la clé, sans Release (le travail pour Windows n'a rien publié), ni si
+          # elle a déjà le jeu pour Android.
+          if [ -z "$ANDROID_SIGNING_KEY" ]; then
+            echo "::notice::pas de clé de signature Android (secret ANDROID_SIGNING_KEY) : rien n'est publié pour Android"
+            echo "todo=0" >> "$GITHUB_OUTPUT"
+          elif ! names=$(gh release view "v$n" --repo "${{ github.repository }}" --json assets --jq '.assets[].name'); then
+            echo "todo=0" >> "$GITHUB_OUTPUT"
+          elif echo "$names" | grep -qx "minelib_v${n}_android.apk"; then
+            echo "todo=0" >> "$GITHUB_OUTPUT"
+          else
+            echo "todo=1" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ANDROID_SIGNING_KEY: ${{ secrets.ANDROID_SIGNING_KEY }}
+
+      - name: Rust
+        if: steps.v.outputs.todo == '1'
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-linux-android
+
+      # Le SDK Android est déjà sur les machines de GitHub ; il n'y manque parfois que la
+      # plateforme 36 (android.jar) ou des build-tools assez récents (35 ou plus : zipalign -P).
+      - name: Outils Android
+        if: steps.v.outputs.todo == '1'
+        shell: bash
+        run: |
+          sdk=${ANDROID_HOME:-$ANDROID_SDK_ROOT}
+          sm=$sdk/cmdline-tools/latest/bin/sdkmanager
+          if [ ! -f "$sdk/platforms/android-36/android.jar" ]; then
+            yes | "$sm" --install "platforms;android-36" > /dev/null
+          fi
+          bt=$(ls -d "$sdk"/build-tools/* 2>/dev/null | sort -V | tail -1)
+          case "$(basename "${bt:-0}")" in
+            3[5-9].* | [4-9][0-9].*) ;;
+            *) yes | "$sm" --install "build-tools;36.0.0" > /dev/null ;;
+          esac
+          ndk=${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}
+          if [ -z "$ndk" ] || [ ! -d "$ndk" ]; then
+            yes | "$sm" --install "ndk;27.2.12479018" > /dev/null
+            ndk=$sdk/ndk/27.2.12479018
+          fi
+          echo "NDK=$ndk" >> "$GITHUB_ENV"
+
+      - name: Mémoire de compilation
+        if: steps.v.outputs.todo == '1'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: release-android-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            release-android-
+
+      # Une bibliothèque (cdylib) que charge la NativeActivity, alignée sur des pages de 16 Ko
+      # (exigé par Android 15 et plus), symboles retirés.
+      - name: Compilation
+        if: steps.v.outputs.todo == '1'
+        shell: bash
+        run: |
+          tool=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin
+          export CC_aarch64_linux_android=$tool/aarch64-linux-android26-clang
+          export CXX_aarch64_linux_android=$tool/aarch64-linux-android26-clang++
+          export AR_aarch64_linux_android=$tool/llvm-ar
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$tool/aarch64-linux-android26-clang
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+          export ANDROID_NDK_HOME=$NDK ANDROID_NDK_ROOT=$NDK
+          export CARGO_PROFILE_RELEASE_STRIP=symbols
+          cargo rustc --release --target aarch64-linux-android -p minelib --lib --crate-type cdylib
+
+      # La clé n'existe sur la machine que le temps de signer (lisible par ce seul compte).
+      - name: Publication
+        if: steps.v.outputs.todo == '1'
+        shell: bash
+        run: |
+          n=${{ steps.v.outputs.n }}
+          cle=$RUNNER_TEMP/cle.pk8
+          trap 'rm -f "$cle"' EXIT
+          (umask 077 && printf '%s' "$ANDROID_SIGNING_KEY" | base64 -d > "$cle")
+          bash android/faire-apk.sh "$n" target/aarch64-linux-android/release/libminelib.so apk "$cle"
+          rm -f "$cle"
+          gh release upload "v$n" \
+            "apk/minelib_v${n}_android.apk" "apk/minelib_v${n}_android.apk.sha256" \
+            "apk/minelib_v${n}_android.apk.gz" \
+            apk/Minelib-Launcher-Android.apk apk/Minelib-Launcher-Android.apk.sha256 \
+            apk/Minelib-Launcher-Android.version \
+            --repo "${{ github.repository }}" --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ANDROID_SIGNING_KEY: ${{ secrets.ANDROID_SIGNING_KEY }}
