@@ -151,8 +151,9 @@ const OUR_BITE: usize = 4;
 /// (v290) « Il doit avoir autant de vie que le joueur […] on le tue en 5 morsures » : sa vie
 /// (celle d'un joueur, `save::MAX_HEALTH`), et ce que lui retire chacune de nos bouchées.
 /// (Avant : mort quand on avait mangé la moitié de son corps, ou les quatre cinquièmes de sa
-/// tête.)
-pub const LIFE: u8 = crate::save::MAX_HEALTH;
+/// tête.) (v468) « 2 fois plus de vie sur L'Évidé » (Viendax, 7 décembre) : deux fois celle
+/// d'un joueur, on le tue en 10 bouchées.
+pub const LIFE: u8 = 2 * crate::save::MAX_HEALTH;
 pub const OUR_BITE_HURTS: u8 = 4;
 /// (v299) Sa fin : mort, il tombe, puis fond dès qu'il ne bouge plus (au plus tard après
 /// `MELT_WAIT` secondes) : sa chair en `MELT_S` secondes, puis ses veines en `VEIN_S` ; au
@@ -3921,9 +3922,18 @@ mod tests {
             );
         }
         assert_eq!(theirs.list[0].health(), LIFE - OUR_BITE_HURTS);
-        // Mangé jusqu'à sa mort : le pantin meurt et tombe aussi.
-        for part in [LEG_L, LEG_R, ARM_L, ARM_R] {
-            assert!(ours.list[0].eaten_at(part, [0, 0, 0], from).is_some());
+        // Mangé jusqu'à sa mort : le pantin meurt et tombe aussi. (v468) Neuf bouchées de plus
+        // (dix en tout), aux deux bouts de ses jambes, de ses bras, puis à sa tête.
+        let more = usize::from(LIFE / OUR_BITE_HURTS) - 1;
+        let spots: Vec<(usize, [usize; 3])> = [LEG_L, LEG_R, ARM_L, ARM_R, HEAD]
+            .into_iter()
+            .flat_map(|part| [[0, 0, 0], [0, dims[part][1] - 1, 0]].map(|cell| (part, cell)))
+            .take(more)
+            .collect();
+        assert_eq!(spots.len(), more);
+        for (part, cell) in spots {
+            assert!(!ours.list[0].is_dying());
+            assert!(ours.list[0].eaten_at(part, cell, from).is_some());
         }
         assert!(ours.list[0].is_dying());
         pass(&ours, &mut theirs);
@@ -3984,7 +3994,7 @@ mod tests {
         let mut eaten = 0.0;
         let mut dead = false;
         let mut bites = 0;
-        assert_eq!(e.health(), crate::save::MAX_HEALTH, "autant de vie qu'un joueur");
+        assert_eq!(e.health(), 2 * crate::save::MAX_HEALTH, "(v468) deux fois la vie d'un joueur");
         for n in 0..400 {
             // On vise le milieu de chacun de ses pavés, tour à tour.
             let (xf, lo, hi) = parts(e.pos, e.yaw, &e.anim)[n % PARTS];
@@ -4006,8 +4016,8 @@ mod tests {
                 }
             }
         }
-        // (v290) « On le tue en 5 morsures. »
-        assert!(dead && bites == 5, "{bites} bouchées, mangé à {eaten}");
+        // (v290) « On le tue en 5 morsures. » (v468) Deux fois plus de vie : en 10.
+        assert!(dead && bites == 10, "{bites} bouchées, mangé à {eaten}");
         assert!(e.aimed(eye, Vec3::NEG_Z, 6.0).is_none());
         // (v299) Mort, il tombe et se fige : couché au sol (son corps ne dépasse plus un
         // bloc et demi), pas dessous ; puis il fond en gelée, ses veines ensuite, en gouttes

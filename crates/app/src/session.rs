@@ -56,8 +56,9 @@ const NET_CATCHUP_S: f32 = 0.5;
 /// (v269) Une morsure de L'Évidé : points de vie perdus (sur 20) ; temps entre deux de nos
 /// bouchées (s) ; au-delà de cette distance (blocs) il n'est plus dessiné. (v290) « Faire 2x
 /// moins mal quand il croque, arrondis un truc cool » : 2 (un cœur) au lieu de 3, la moitié
-/// de ce que lui retire une de nos bouchées (`evide::OUR_BITE_HURTS`).
-const EVIDE_BITE: u8 = 2;
+/// de ce que lui retire une de nos bouchées (`evide::OUR_BITE_HURTS`). (v468) « 2 fois moins
+/// de dégâts » (Viendax, 7 décembre) : 1 (un demi-cœur), aux joueurs comme aux PNJ.
+const EVIDE_BITE: u8 = 1;
 /// (v312) En ligne : les Évidés qu'on mène sont dits au relais tous les tant de secondes ;
 /// les règles que le relais surveille sont celles du jeu.
 const EVIDE_EVERY: f32 = 0.05;

@@ -183,7 +183,8 @@ impl Flesh {
     }
 
     /// Part du corps mangée (0 … 1), `dims` : la grille de chaque pavé. (v290) Pour les
-    /// essais : L'Évidé ne meurt plus de la part mangée, mais de nos cinq bouchées.
+    /// essais : L'Évidé ne meurt plus de la part mangée, mais de nos bouchées ((v468) dix,
+    /// cinq avant).
     #[cfg(test)]
     pub fn eaten(&self, dims: &[[usize; 3]; PARTS]) -> f32 {
         let all: usize = dims.iter().map(|d| d[0] * d[1] * d[2]).sum();

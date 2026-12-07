@@ -21,16 +21,23 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-/// Monstres au plus par meneur, taille d'un paquet d'états (octets).
+/// Monstres au plus par meneur, taille d'un paquet d'états (octets). (v468) Le paquet le plus
+/// gros : seize monstres, chacun avec tous les morceaux qu'on peut lui manger (`LIFE /
+/// EAT_HURTS`, quatre octets chacun) ; 1 024 quand cinq bouchées le tuaient.
 pub const MAX_PER_OWNER: usize = 16;
-pub const MAX_BYTES: usize = 1024;
+pub const MAX_BYTES: usize = 1 + MAX_PER_OWNER * (MOB_BYTES + 4 * (LIFE / EAT_HURTS) as usize);
+/// (v468) Octets d'un monstre dans un paquet (`pack`), sans ses morceaux mangés : numéro,
+/// place, cap, taille, posture, drapeaux, vie, nombre de morceaux.
+const MOB_BYTES: usize = 2 + 3 * 8 + 1 + 1 + POSE + 1 + 1 + 1;
 /// Octets de la posture d'un monstre (voir le jeu : `evide::Anim`).
 pub const POSE: usize = 10;
 /// Sa vie (celle d'un joueur), ce qu'une de nos bouchées lui en retire, ce que sa morsure
-/// nous en retire.
-pub const LIFE: u8 = 20;
+/// nous en retire. (v468) « 2 fois plus de vie sur L'Évidé et 2 fois moins de dégâts »
+/// (Viendax, 7 décembre) : 40, deux fois la vie d'un joueur (dix bouchées pour le tuer au lieu
+/// de cinq) ; sa morsure, 1 (un demi-cœur) au lieu de 2.
+pub const LIFE: u8 = 40;
 pub const EAT_HURTS: u8 = 4;
-pub const BITE_HURTS: u8 = 2;
+pub const BITE_HURTS: u8 = 1;
 /// Publié aux joueurs à tant de chunks du meneur au plus ; pas publié s'il est à plus de tant
 /// de blocs (à plat) de son meneur.
 pub const CHUNKS: i32 = 8;
@@ -498,6 +505,15 @@ mod tests {
         // Pas plus de seize par paquet.
         let many: Vec<Mob> = (0..20).map(|i| mob(i, [0.0; 3])).collect();
         assert_eq!(unpack(&pack(&many)).unwrap().len(), MAX_PER_OWNER);
+        // (v468) Le plus gros : seize monstres, chacun avec tous ses morceaux mangés (mort).
+        let eaten: Vec<[u8; 4]> = (0..LIFE / EAT_HURTS).map(|k| [k % 7, k, 0, 0]).collect();
+        let full: Vec<Mob> = (0..16)
+            .map(|i| Mob { health: 0, flags: DYING, bites: eaten.clone(), ..mob(i, [0.0; 3]) })
+            .collect();
+        let data = pack(&full);
+        assert_eq!(data.len(), MAX_BYTES);
+        assert_eq!(unpack(&data).unwrap().len(), MAX_PER_OWNER);
+        assert_eq!(unpack(&[data, vec![0]].concat()), None, "un octet de plus : refusé");
     }
 
     /// Le relais tient sa place : un monstre que son meneur déplace d'un coup n'avance, pour
@@ -556,17 +572,18 @@ mod tests {
         assert!(!w.bite("op", 1, [6.5, 64.0, 0.5], 4.0));
     }
 
-    /// Sa vie et ce qu'on lui mange : au relais. Cinq bouchées le tuent ; pas deux fois le
-    /// même morceau, pas de trop loin ; le meneur a beau l'annoncer entier, le paquet publié
-    /// dit ce que le relais a compté.
+    /// Sa vie et ce qu'on lui mange : au relais. (v468) Dix bouchées le tuent (cinq avant) ;
+    /// pas deux fois le même morceau, pas de trop loin ; le meneur a beau l'annoncer entier,
+    /// le paquet publié dit ce que le relais a compté.
     #[test]
     fn the_relay_keeps_its_life_and_what_was_eaten() {
+        assert_eq!((LIFE / EAT_HURTS, LIFE % EAT_HURTS), (10, 0), "dix bouchées, la dernière le tue");
         let mut w = Watch::default();
         let lead = [0.0, 64.0, 0.0];
         let at = [5.0, 64.0, 0.0];
         w.states("op", lead, 0.0, &pack(&[mob(1, at)]));
         let me = [6.0, 64.0, 1.0];
-        assert_eq!(w.eat("op", 1, 2, [1, 2, 3], me, 0.1), Some(16));
+        assert_eq!(w.eat("op", 1, 2, [1, 2, 3], me, 0.1), Some(LIFE - EAT_HURTS));
         // Le même morceau ; un pavé impossible ; de trop loin ; un monstre inconnu.
         assert_eq!(w.eat("op", 1, 2, [1, 2, 3], me, 0.2), None);
         assert_eq!(w.eat("op", 1, 7, [0, 0, 0], me, 0.2), None);
@@ -575,23 +592,24 @@ mod tests {
         assert_eq!(w.eat("op", 7, 2, [0, 0, 0], me, 0.2), None);
         // Le meneur l'annonce entier : le relais publie sa vie à lui, et le morceau.
         let out = unpack(&w.states("op", lead, 0.3, &pack(&[mob(1, at)])).unwrap()).unwrap();
-        assert_eq!((out[0].health, &out[0].bites), (16, &vec![[2, 1, 2, 3]]));
+        assert_eq!((out[0].health, &out[0].bites), (LIFE - EAT_HURTS, &vec![[2, 1, 2, 3]]));
         assert_eq!(out[0].flags & DYING, 0);
-        for (k, want) in [(1u8, 12u8), (2, 8), (3, 4), (4, 0)] {
+        for k in 1..LIFE / EAT_HURTS {
+            let want = LIFE - EAT_HURTS * (k + 1);
             assert_eq!(w.eat("op", 1, 0, [k, 0, 0], me, 0.3 + k as f64 * 0.01), Some(want));
         }
         // Mort : plus rien à manger, plus de morsure ; publié mourant.
         assert_eq!(w.eat("op", 1, 1, [0, 0, 0], me, 0.5), None);
         assert!(!w.bite("op", 1, me, 5.0));
         let out = unpack(&w.states("op", lead, 0.6, &pack(&[mob(1, at)])).unwrap()).unwrap();
-        assert_eq!((out[0].health, out[0].bites.len()), (0, 5));
+        assert_eq!((out[0].health, out[0].bites.len()), (0, 10));
         assert_ne!(out[0].flags & DYING, 0);
         // Un monstre qui arrive déjà entamé (son meneur entre avec lui) : cru, sa vie s'en
         // déduit.
         let mut old = mob(4, at);
         old.bites = vec![[1, 0, 0, 0], [1, 1, 0, 0]];
         let out = unpack(&w.states("zoe", lead, 1.0, &pack(&[old])).unwrap()).unwrap();
-        assert_eq!((out[0].health, out[0].bites.len()), (12, 2));
+        assert_eq!((out[0].health, out[0].bites.len()), (LIFE - 2 * EAT_HURTS, 2));
     }
 
     /// (v462) Un Évidé au repos possible ; ceux que le relais suit, lâchés par leur jeu ou au
@@ -612,7 +630,8 @@ mod tests {
             Repos { yaw: f32::INFINITY, ..ok.clone() },
             Repos { bites: vec![[7, 0, 0, 0]], ..ok.clone() },
             Repos { bites: vec![[1, 0, 0, 0], [1, 0, 0, 0]], ..ok.clone() },
-            Repos { bites: vec![[1, 0, 0, 0], [1, 1, 0, 0], [1, 2, 0, 0], [1, 3, 0, 0], [1, 4, 0, 0]], ..ok.clone() },
+            // (v468) Tous les morceaux qui le tuent (dix) : il serait mort.
+            Repos { bites: (0..LIFE / EAT_HURTS).map(|k| [1, k, 0, 0]).collect(), ..ok.clone() },
         ] {
             assert!(!repos_sane(&bad), "{bad:?}");
         }
@@ -623,15 +642,15 @@ mod tests {
         w.states("eve", lead, 0.0, &pack(&[m, mob(2, [6.0, 64.0, 0.0]), mob(3, [7.0, 64.0, 0.0])]));
         // Il dit une autre place : le relais ne la fait avancer que de ce qu'il pouvait faire.
         w.states("eve", lead, 0.1, &pack(&[mob(1, [50.0, 64.0, 0.0])]));
-        assert_eq!(w.eat("eve", 2, 1, [0, 0, 0], [6.0, 64.0, 0.0], 0.1), Some(16));
+        assert_eq!(w.eat("eve", 2, 1, [0, 0, 0], [6.0, 64.0, 0.0], 0.1), Some(LIFE - EAT_HURTS));
         assert_eq!(w.led("eve"), 3);
         assert!(w.knows("eve", 1) && !w.knows("eve", 9));
         let r = w.let_go("eve", 1, false).unwrap();
         assert!(r.pos[0] < 7.0 && !r.wild && r.crawling, "{r:?}");
         assert_eq!(w.let_go("eve", 1, false), None, "plus suivi");
         assert!(!w.knows("eve", 1));
-        // Mort : rien.
-        for k in 0..5u8 {
+        // Mort : rien. (v468) Dix bouchées.
+        for k in 0..LIFE / EAT_HURTS {
             w.eat("eve", 3, 0, [k, 0, 0], [7.0, 64.0, 0.0], 0.2);
         }
         assert!(w.knows("eve", 3));
