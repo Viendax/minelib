@@ -336,11 +336,93 @@ impl<C, K: PartialEq + Copy> Sent<C, K> {
     }
 }
 
+/// (v475) Une cadence : `k` mises à jour tous les 16 pas (le jeu fait 256 pas par seconde :
+/// `16 k` mises à jour par seconde). De 256 à 128 (`k` de 16 à 8), par paliers de 16 mises à
+/// jour par seconde : « un tick variable, jamais en dessous de 128, jusqu'à 256, par 1, 2, 4,
+/// 8 ou 16 ticks, le meilleur pour nos besoins » (Viendax, 7 décembre 2026). Un palier de 16
+/// coûte environ 2 Ko/s par joueur : assez fin pour prendre la place qu'il y a, sans changer
+/// sans cesse. En dessous de 128, la moitié à chaque palier (64, 32, 16), comme avant. Un jeu
+/// d'avant ne connaît que 256, 128, 64, 32 et 16 (`coarse`).
+pub const FULL: u8 = 16;
+/// La cadence la plus lente (16 mises à jour par seconde).
+pub const SLOWEST: u8 = 1;
+/// 128 mises à jour par seconde.
+pub const HALF: u8 = 8;
+
+/// (v475) Le palier du dessous (`fine` : le jeu en face connaît les paliers de 16).
+pub fn slower(k: u8, fine: bool) -> u8 {
+    if k > HALF {
+        if fine {
+            k - 1
+        } else {
+            HALF
+        }
+    } else {
+        (k / 2).max(SLOWEST)
+    }
+}
+
+/// (v475) Le palier du dessus.
+pub fn faster(k: u8, fine: bool) -> u8 {
+    if k >= HALF {
+        if fine {
+            (k + 1).min(FULL)
+        } else {
+            FULL
+        }
+    } else {
+        (k * 2).min(HALF)
+    }
+}
+
+/// (v475) Le palier le plus proche en dessous que connaît un jeu d'avant (16, 8, 4, 2, 1).
+pub fn coarse(k: u8) -> u8 {
+    let k = k.clamp(SLOWEST, FULL);
+    1 << (7 - k.leading_zeros())
+}
+
+/// (v475) Une mise à jour part-elle au pas `t`, à la cadence `k`, une sur `per` ? Les pas où
+/// elle part sont répartis aussi également que possible (un ou deux pas d'écart à 192 par
+/// seconde). Aux cadences d'avant (16, 8, 4, 2, 1), exactement les mêmes pas qu'avant : `t`
+/// multiple de `16 / k` (de `per · 16 / k` une sur `per`).
+pub fn cadence_due(t: u32, k: u8, per: u32) -> bool {
+    let (k, d) = (u64::from(k.clamp(SLOWEST, FULL)), 16 * u64::from(per.max(1)));
+    let t = u64::from(t);
+    t == 0 || t * k / d != (t - 1) * k / d
+}
+
+/// (v475) Le pas de la mise à jour qui précède celle qui part au pas `t` (cadence `k`, une sur
+/// `per`) ; 0 s'il n'y en a pas.
+pub fn cadence_prev(t: u32, k: u8, per: u32) -> u32 {
+    let (k, d) = (u64::from(k.clamp(SLOWEST, FULL)), 16 * u64::from(per.max(1)));
+    let j = u64::from(t) * k / d;
+    if j == 0 {
+        return 0;
+    }
+    ((j - 1) * d).div_ceil(k) as u32
+}
+
+/// (v475) Combien de mises à jour partent du pas `a` au pas `b` compris (cadence `k`, une sur
+/// `per`).
+pub fn cadence_count(a: u32, b: u32, k: u8, per: u32) -> u32 {
+    if b < a {
+        return 0;
+    }
+    let (k, d) = (u64::from(k.clamp(SLOWEST, FULL)), 16 * u64::from(per.max(1)));
+    // (Celles des pas 1 à `t`.)
+    let upto = |t: u64| t * k / d;
+    let n = match a {
+        0 => upto(u64::from(b)) + 1,
+        _ => upto(u64::from(b)) - upto(u64::from(a) - 1),
+    };
+    n as u32
+}
+
 /// (v452) Le plan de l'hôte d'une partie pour ses invités joints par les serveurs relais
-/// d'iroh : la cadence de chacun (une mise à jour tous les tant de pas : 1 → 256 par seconde,
-/// 2 → 128, 4 → 64, 8 → 32, 16 → 16) pour que tout ce que ce PC envoie par ces serveurs
-/// tienne dans `USABLE`. Décision de Viendax du 5 décembre : « juste la vraie limite d'iroh
-/// dans le jeu, simple pour les joueurs ».
+/// d'iroh : la cadence de chacun pour que tout ce que ce PC envoie par ces serveurs tienne
+/// dans `USABLE`. Décision de Viendax du 5 décembre : « juste la vraie limite d'iroh dans le
+/// jeu, simple pour les joueurs ». (v475) Par paliers de 16 mises à jour par seconde entre 256
+/// et 128 (`FULL`, `slower`, `faster`).
 ///
 /// Avant, chaque invité partait à 256 mises à jour par seconde et ne descendait qu'en voyant
 /// son retard monter, puis réessayait plus haut toutes les minutes. Maintenant l'hôte reçoit
@@ -359,8 +441,8 @@ pub struct Plan {
     /// Par invité : ce que coûterait son lien à 256 mises à jour par seconde (octets par
     /// seconde, tout compris), d'après ce qu'il coûte à sa cadence du moment.
     cost: HashMap<u64, f64>,
-    /// La cadence plancher de ceux que le plan ralentit.
-    every: HashMap<u64, u8>,
+    /// La cadence plafond de ceux que le plan ralentit.
+    cadence: HashMap<u64, u8>,
     /// Ce que ce PC envoie d'autre par ces serveurs (monte tout de suite, redescend lissé).
     other: f64,
     /// Mesures à attendre avant de relever une cadence.
@@ -376,20 +458,23 @@ pub struct PlanGuest {
     pub id: u64,
     /// Ce que son lien a coûté à ce PC pendant la seconde mesurée (octets par seconde).
     pub rate: f64,
-    /// La cadence qu'il demande lui-même, et celle qu'il a eue pendant cette seconde.
+    /// (v475) La cadence qu'il demande lui-même (au plus), et celle qu'il a eue pendant cette
+    /// seconde (`k`, voir `FULL`).
     pub asked: u8,
     pub served: u8,
+    /// (v475) Son jeu connaît les paliers de 16 (sinon : 256, 128, 64, 32, 16).
+    pub fine: bool,
 }
 
-/// La cadence la plus lente.
-pub const SLOWEST: u8 = 16;
 /// Pour relever une cadence, il faut tenir dans cette part de ce qui est disponible (pas
 /// d'aller-retour au bord de la limite), et attendre `PLAN_HOLD` mesures (une par seconde)
-/// après un ralentissement ou une arrivée, `PLAN_HOLD_UP` après avoir relevé (si c'était
-/// trop, la mesure suivante le dit et on ralentit tout de suite).
+/// après un ralentissement ou une arrivée, `PLAN_HOLD_UP` après avoir relevé d'un palier de
+/// 16 (`PLAN_HOLD_UP_COARSE` d'un palier d'avant, qui double la cadence ; si c'était trop,
+/// la mesure suivante le dit et on ralentit tout de suite).
 const PLAN_RAISE: f64 = 0.9;
 const PLAN_HOLD: u8 = 10;
-const PLAN_HOLD_UP: u8 = 3;
+const PLAN_HOLD_UP: u8 = 1;
+const PLAN_HOLD_UP_COARSE: u8 = 3;
 /// Quand la mesure dépasse ce qu'on peut envoyer, le plan vise plus bas que le dépassement,
 /// de cette part en plus : ralentir un lien ne rend que ce qui dépend de sa cadence, pas ce
 /// qui lui part d'autre (la voix). Mesuré sur le vrai réseau : sans ça, quand quelqu'un se
@@ -401,25 +486,31 @@ pub const COST_DEFAULT: f64 = 37_400.0;
 
 /// (v452) La cadence de chaque invité pour que le total tienne dans `avail` (octets par
 /// seconde). `guests` : son numéro, ce que coûte son lien à 256 mises à jour par seconde, la
-/// cadence qu'il demande et celle qu'il a. Tant que ça ne tient pas, le plus rapide ralentit
-/// d'un palier : tous passent à 128 avant qu'un seul passe à 64. Entre deux aussi rapides :
-/// d'abord celui qui est déjà plus lent que ça (rien ne change pour lui), puis le dernier
-/// arrivé (le choix ne change pas d'une mesure à l'autre).
-pub fn fit(guests: &[(u64, f64, u8, u8)], avail: f64) -> Vec<(u64, u8)> {
-    let mut plan: Vec<(u64, f64, u8, u8)> =
-        guests.iter().map(|g| (g.0, g.1, g.2.max(1), g.3)).collect();
+/// cadence qu'il demande (au plus), celle qu'il a, et (v475) s'il connaît les paliers de 16.
+/// Tant que ça ne tient pas, le plus rapide ralentit d'un palier : tous passent à 128 avant
+/// qu'un seul passe en dessous. Entre deux aussi rapides : d'abord celui qui a déjà moins que
+/// ça (rien ne change pour lui), puis le dernier arrivé (le choix ne change pas d'une mesure à
+/// l'autre).
+pub fn fit(guests: &[(u64, f64, u8, u8, bool)], avail: f64) -> Vec<(u64, u8)> {
+    let mut plan: Vec<(u64, f64, u8, u8, bool)> = guests
+        .iter()
+        .map(|g| {
+            let cap = g.2.clamp(SLOWEST, FULL);
+            (g.0, g.1, if g.4 { cap } else { coarse(cap) }, g.3, g.4)
+        })
+        .collect();
     loop {
-        let sum: f64 = plan.iter().map(|g| g.1 / f64::from(g.2)).sum();
+        let sum: f64 = plan.iter().map(|g| g.1 * f64::from(g.2) / f64::from(FULL)).sum();
         if sum <= avail {
             break;
         }
-        let next = plan.iter_mut().filter(|g| g.2 < SLOWEST).min_by(|a, b| {
+        let next = plan.iter_mut().filter(|g| g.2 > SLOWEST).max_by(|a, b| {
             a.2.cmp(&b.2)
-                .then((b.3 > b.2).cmp(&(a.3 > a.2)))
-                .then(b.0.cmp(&a.0))
+                .then((a.3 < a.2).cmp(&(b.3 < b.2)))
+                .then(a.0.cmp(&b.0))
         });
         match next {
-            Some(g) => g.2 *= 2,
+            Some(g) => g.2 = slower(g.2, g.4),
             None => break,
         }
     }
@@ -427,9 +518,9 @@ pub fn fit(guests: &[(u64, f64, u8, u8)], avail: f64) -> Vec<(u64, u8)> {
 }
 
 impl Plan {
-    /// La cadence plancher de cet invité (1 : le plan ne le ralentit pas).
-    pub fn every(&self, id: u64) -> u8 {
-        self.every.get(&id).copied().unwrap_or(1)
+    /// (v475) La cadence plafond de cet invité (`FULL` : le plan ne le ralentit pas).
+    pub fn cadence(&self, id: u64) -> u8 {
+        self.cadence.get(&id).copied().unwrap_or(FULL)
     }
 
     /// Ce que ce PC envoie d'autre par ces serveurs, d'après les dernières mesures.
@@ -450,14 +541,14 @@ impl Plan {
     /// Une mesure (`measured` ; `total` : tout ce que ce PC envoie par ces serveurs ;
     /// `guests` : ceux de la partie qui y passent, et ce que leur lien a coûté), ou, entre deux
     /// mesures, un invité de plus (les mêmes chiffres qu'à la dernière mesure). Un nouveau
-    /// venu a sa cadence tout de suite, d'après ce que coûtent les autres. Pour les autres,
-    /// un palier à la fois : ralentir se fait tout de suite ; relever attend une mesure qui
-    /// tienne avec de la marge, et `PLAN_HOLD` mesures sans ralentissement. Vrai si une
-    /// cadence a changé.
+    /// venu a sa cadence tout de suite, d'après ce que coûtent les autres. Pour les autres :
+    /// ralentir se fait tout de suite, jusqu'à ce qui tient (v475 : d'un coup, plusieurs
+    /// paliers s'il le faut) ; relever, d'un palier, attend une mesure qui tienne avec de la
+    /// marge, et `PLAN_HOLD` mesures sans ralentissement. Vrai si une cadence a changé.
     pub fn step(&mut self, total: f64, guests: &[PlanGuest], measured: bool) -> bool {
         let here = |id: &u64| guests.iter().any(|g| g.id == *id);
         self.cost.retain(|id, _| here(id));
-        self.every.retain(|id, _| here(id));
+        self.cadence.retain(|id, _| here(id));
         if guests.is_empty() {
             self.clear();
             return false;
@@ -475,7 +566,7 @@ impl Plan {
         for g in guests {
             match self.cost.get_mut(&g.id) {
                 Some(cost) if measured && g.rate > 500.0 && !self.skip.contains(&g.id) => {
-                    let x = g.rate * f64::from(g.served.max(1));
+                    let x = g.rate * f64::from(FULL) / f64::from(g.served.clamp(SLOWEST, FULL));
                     *cost = x.max(0.5 * *cost + 0.5 * x);
                 }
                 Some(_) => {}
@@ -497,48 +588,49 @@ impl Plan {
         }
         let avail = avail.max(0.0);
         // (Un nouveau venu compte comme le plus lent : il ralentit avant ceux qui sont là.)
-        let mut costs: Vec<(u64, f64, u8, u8)> = guests
+        let mut costs: Vec<(u64, f64, u8, u8, bool)> = guests
             .iter()
             .map(|g| {
-                let asked = g.asked.max(1);
+                let asked = g.asked.clamp(SLOWEST, FULL);
                 let has = if new.contains(&g.id) {
                     SLOWEST
                 } else {
-                    asked.max(self.every(g.id))
+                    asked.min(self.cadence(g.id))
                 };
-                (g.id, self.cost[&g.id], asked, has)
+                (g.id, self.cost[&g.id], asked, has, g.fine)
             })
             .collect();
         costs.sort_by_key(|c| c.0);
         let tight = fit(&costs, avail);
         let loose = fit(&costs, avail * PLAN_RAISE);
-        let (mut slowed, mut raised) = (false, false);
+        let (mut slowed, mut raised, mut coarse_up) = (false, false, false);
         for ((c, (_, must)), (_, may)) in costs.iter().zip(&tight).zip(&loose) {
-            let (id, asked, now) = (c.0, c.2, c.3);
+            let (id, asked, now, fine) = (c.0, c.2, c.3, c.4);
             let next = if new.contains(&id) {
                 *must
-            } else if now < *must {
+            } else if now > *must {
                 slowed = true;
-                now * 2
-            } else if measured && now > *may && self.hold == 0 {
+                *must
+            } else if measured && now < *may && self.hold == 0 {
                 raised = true;
-                now / 2
+                coarse_up |= !fine;
+                faster(now, fine).min(*may)
             } else {
                 now
             };
             if !measured && (next != now || new.contains(&id)) {
                 self.skip.push(id);
             }
-            if next > asked {
-                self.every.insert(id, next);
+            if next < asked {
+                self.cadence.insert(id, next);
             } else {
-                self.every.remove(&id);
+                self.cadence.remove(&id);
             }
         }
         if slowed || !new.is_empty() {
             self.hold = PLAN_HOLD;
         } else if raised {
-            self.hold = PLAN_HOLD_UP;
+            self.hold = if coarse_up { PLAN_HOLD_UP_COARSE } else { PLAN_HOLD_UP };
         } else if measured {
             self.hold = self.hold.saturating_sub(1);
         }
@@ -698,61 +790,124 @@ mod tests {
         );
     }
 
-    /// (v452) Le calcul du plan : tous à 128 avant qu'un seul passe à 64 ; qui demande moins
-    /// garde sa demande ; qui est déjà ralenti le reste plutôt qu'un autre.
+    /// (v452, v475) Le calcul du plan : tous à 128 avant qu'un seul passe en dessous ; entre
+    /// 256 et 128, par paliers de 16 ; qui demande moins garde sa demande ; qui est déjà
+    /// ralenti le reste plutôt qu'un autre ; un jeu d'avant n'a que 256, 128, 64, 32 et 16.
     #[test]
     fn the_plan_slows_everyone_to_128_before_anyone_to_64() {
-        let fresh = |n: u64| -> Vec<(u64, f64, u8, u8)> {
-            (1..=n).map(|i| (i, COST_DEFAULT, 1, 1)).collect()
+        let fresh = |n: u64| -> Vec<(u64, f64, u8, u8, bool)> {
+            (1..=n).map(|i| (i, COST_DEFAULT, FULL, FULL, true)).collect()
         };
         let tiers = |plan: &[(u64, u8)]| -> Vec<u8> { plan.iter().map(|g| g.1).collect() };
-        // D'après le coût de départ (mesuré sur le vrai réseau) : 3 invités tiennent à 256,
-        // 6 à 128 ; 4 : deux à 256 et deux à 128 ; 9 : 3 à 128 et 6 à 64 (les derniers
-        // arrivés ralentissent).
-        assert_eq!(tiers(&fit(&fresh(3), USABLE)), vec![1, 1, 1]);
-        assert_eq!(tiers(&fit(&fresh(4), USABLE)), vec![1, 1, 2, 2]);
-        assert_eq!(tiers(&fit(&fresh(6), USABLE)), vec![2; 6]);
+        let sum = |plan: &[(u64, u8)]| -> f64 {
+            plan.iter().map(|g| COST_DEFAULT * f64::from(g.1) / f64::from(FULL)).sum()
+        };
+        // D'après le coût de départ (mesuré sur le vrai réseau) : 3 invités tiennent à 256 ;
+        // 4 : un à 208 et trois à 192 ; 6 : un à 144 et cinq à 128 ; 9 : 3 à 128 et 6 à 64
+        // (les derniers arrivés ralentissent). Entre 256 et 128, presque toute la place est
+        // prise (moins d'un palier de reste).
+        assert_eq!(tiers(&fit(&fresh(3), USABLE)), vec![16, 16, 16]);
+        assert_eq!(tiers(&fit(&fresh(4), USABLE)), vec![13, 12, 12, 12]);
+        assert_eq!(tiers(&fit(&fresh(6), USABLE)), vec![9, 8, 8, 8, 8, 8]);
+        for n in [4, 6] {
+            let s = sum(&fit(&fresh(n), USABLE));
+            assert!(s <= USABLE && s > USABLE - COST_DEFAULT / f64::from(FULL), "{n} : {s}");
+        }
         let nine = fit(&fresh(9), USABLE);
-        assert_eq!(tiers(&nine), vec![2, 2, 2, 4, 4, 4, 4, 4, 4]);
-        let sum: f64 = nine.iter().map(|g| COST_DEFAULT / f64::from(g.1)).sum();
-        assert!(sum <= USABLE && sum > USABLE * 0.9, "{sum}");
+        assert_eq!(tiers(&nine), vec![8, 8, 8, 4, 4, 4, 4, 4, 4]);
+        assert!(sum(&nine) <= USABLE && sum(&nine) > USABLE * 0.9, "{}", sum(&nine));
         // Qui demande moins garde sa demande, et laisse sa place aux autres.
         let mut asked = fresh(9);
         for g in &mut asked[..3] {
-            g.2 = 8;
+            g.2 = 2;
         }
-        assert_eq!(tiers(&fit(&asked, USABLE)), vec![8, 8, 8, 2, 2, 2, 2, 4, 4]);
+        assert_eq!(tiers(&fit(&asked, USABLE)), vec![2, 2, 2, 8, 8, 8, 8, 4, 4]);
         // Qui est déjà ralenti le reste, plutôt qu'un autre : le plan ne tourne pas.
+        let just = COST_DEFAULT * 63.0 / f64::from(FULL);
+        assert_eq!(tiers(&fit(&fresh(4), just)), vec![16, 16, 16, 15]);
         let mut slowed = fresh(4);
-        slowed[1].3 = 2;
-        assert_eq!(tiers(&fit(&slowed, USABLE)), vec![1, 2, 1, 2]);
+        slowed[1].3 = 8;
+        assert_eq!(tiers(&fit(&slowed, just)), vec![16, 15, 16, 16]);
+        // Un jeu d'avant (le troisième) : 128 plutôt qu'un palier de 16 ; les autres prennent
+        // la place qui reste, par paliers de 16.
+        let mut old = fresh(4);
+        old[2].4 = false;
+        assert_eq!(tiers(&fit(&old, USABLE)), vec![14, 14, 8, 13]);
         // Rien de disponible : au plus lent, sans tourner sans fin.
         assert!(fit(&fresh(9), 0.0).iter().all(|g| g.1 == SLOWEST));
         assert!(fit(&[], 0.0).is_empty());
     }
 
-    /// (v452) Le plan au fil des mesures. Les invités qui arrivent ont leur cadence tout de
-    /// suite, sans passer par 256 ; il se relève quand les mesures montrent que ça tient avec
-    /// de la marge, pas avant dix mesures, d'un palier ; il se resserre tout de suite quand
-    /// la mesure dépasse, et vise plus bas que le dépassement ; un invité de plus entre deux
-    /// mesures prend sa place d'après ce que coûtent les autres ; un invité parti est oublié.
+    /// (v475) Les pas où partent les mises à jour : aux cadences d'avant, exactement les mêmes
+    /// qu'avant ; entre deux, répartis (un ou deux pas d'écart), un état complet sur deux.
+    /// Et les paliers.
+    #[test]
+    fn updates_go_out_on_evenly_spread_steps() {
+        for k in [16u8, 8, 4, 2, 1] {
+            let every = u32::from(FULL / k);
+            for t in 1..2000u32 {
+                assert_eq!(cadence_due(t, k, 1), t % every == 0, "k {k} t {t}");
+                assert_eq!(cadence_due(t, k, 2), t % (2 * every) == 0, "k {k} t {t}");
+            }
+        }
+        for k in HALF..=FULL {
+            let due: Vec<u32> = (1..=1600).filter(|t| cadence_due(*t, k, 1)).collect();
+            assert_eq!(due.len() as u32, 100 * u32::from(k), "k {k}");
+            assert!(due.windows(2).all(|w| w[1] - w[0] <= 2), "k {k}");
+            let full: Vec<u32> = (1..=1600).filter(|t| cadence_due(*t, k, 2)).collect();
+            assert_eq!(full.len() as u32, 50 * u32::from(k), "k {k}");
+            assert!(full.iter().all(|t| cadence_due(*t, k, 1)), "k {k}");
+        }
+        // La mise à jour d'avant, et combien partent entre deux pas.
+        for k in [16u8, 15, 12, 9, 8, 4, 2, 1] {
+            for per in [1u32, 2] {
+                let due: Vec<u32> = (0..3000).filter(|t| cadence_due(*t, k, per)).collect();
+                for w in due.windows(2) {
+                    assert_eq!(cadence_prev(w[1], k, per), w[0], "k {k} per {per}");
+                }
+                for (a, b) in [(1u32, 255u32), (37, 1000), (0, 63), (512, 512), (9, 8)] {
+                    let n = (a..=b).filter(|t| cadence_due(*t, k, per)).count() as u32;
+                    assert_eq!(cadence_count(a, b, k, per), n, "k {k} per {per} [{a}, {b}]");
+                }
+            }
+        }
+        assert_eq!(
+            [slower(16, true), slower(9, true), slower(8, true), slower(4, true), slower(1, true)],
+            [15, 8, 4, 2, 1]
+        );
+        assert_eq!([slower(16, false), slower(12, false)], [8, 8]);
+        assert_eq!([faster(8, true), faster(15, true), faster(16, true), faster(4, true)], [9, 16, 16, 8]);
+        assert_eq!([faster(8, false), faster(2, false)], [16, 4]);
+        assert_eq!(
+            [coarse(16), coarse(15), coarse(9), coarse(8), coarse(5), coarse(3), coarse(1), coarse(0)],
+            [16, 8, 8, 8, 4, 2, 1, 1]
+        );
+    }
+
+    /// (v452, v475) Le plan au fil des mesures. Les invités qui arrivent ont leur cadence tout
+    /// de suite, sans passer par 256 ; il se relève quand les mesures montrent que ça tient
+    /// avec de la marge, pas avant dix mesures, d'un palier de 16 à la fois ; il se resserre
+    /// tout de suite quand la mesure dépasse, d'un coup jusqu'à ce qui tient, et vise plus bas
+    /// que le dépassement ; un invité de plus entre deux mesures prend sa place d'après ce que
+    /// coûtent les autres ; un invité parti est oublié.
     #[test]
     fn the_plan_follows_what_is_measured() {
         let mut plan = Plan::default();
-        let tiers = |plan: &Plan, n: u64| -> Vec<u8> { (1..=n).map(|i| plan.every(i)).collect() };
+        let tiers = |plan: &Plan, n: u64| -> Vec<u8> { (1..=n).map(|i| plan.cadence(i)).collect() };
         // Ce que chaque lien coûte vraiment : 50 octets par mise à jour et `fixed` octets par
         // seconde qui ne dépendent pas de la cadence (avec 1 Ko/s : 13,8 Ko/s à 256, 7,4 à
         // 128, 4,2 à 64).
         let measure = |plan: &Plan, n: u64, fixed: f64, asked: &[(u64, u8)]| {
             let guests: Vec<PlanGuest> = (1..=n)
                 .map(|id| {
-                    let asked = asked.iter().find(|a| a.0 == id).map_or(1, |a| a.1);
-                    let served = asked.max(plan.every(id));
+                    let asked = asked.iter().find(|a| a.0 == id).map_or(FULL, |a| a.1);
+                    let served = asked.min(plan.cadence(id));
                     PlanGuest {
                         id,
-                        rate: 256.0 * 50.0 / f64::from(served) + fixed,
+                        rate: 16.0 * 50.0 * f64::from(served) + fixed,
                         asked,
                         served,
+                        fine: true,
                     }
                 })
                 .collect();
@@ -764,79 +919,83 @@ mod tests {
             .map(|id| PlanGuest {
                 id,
                 rate: 100.0,
-                asked: 1,
-                served: 1,
+                asked: FULL,
+                served: FULL,
+                fine: true,
             })
             .collect();
         assert!(plan.step(900.0, &arriving, true));
         assert!(plan.knows(9) && !plan.knows(10));
-        assert_eq!(tiers(&plan, 9), vec![2, 2, 2, 4, 4, 4, 4, 4, 4]);
-        // Les mesures arrivent : les liens coûtent bien moins que le coût de départ (trois à
-        // 256 et six à 128 tiendraient avec de la marge : 86 Ko/s). Rien ne se relève avant
-        // dix mesures, puis d'un palier pour chacun.
-        let mut raised = None;
-        for n in 1..=16 {
+        let start = vec![8, 8, 8, 4, 4, 4, 4, 4, 4];
+        assert_eq!(tiers(&plan, 9), start);
+        // Les mesures arrivent : les liens coûtent bien moins que le coût de départ. Rien ne
+        // se relève avant dix mesures ; puis d'un palier à la fois (de 16 entre 128 et 256),
+        // une mesure sur deux, jusqu'à prendre la place qu'il y a, sans jamais dépasser.
+        let mut raised = Vec::new();
+        let mut before = tiers(&plan, 9);
+        for n in 1..=60 {
             let (total, guests) = measure(&plan, 9, 1000.0, &[]);
+            assert!(total <= USABLE, "mesure {n} : {total}");
             if plan.step(total, &guests, true) {
-                raised = Some(n);
-                break;
+                raised.push(n);
+                let now = tiers(&plan, 9);
+                for (b, a) in before.iter().zip(&now) {
+                    assert!(*a == *b || *a == faster(*b, true), "mesure {n} : {before:?} → {now:?}");
+                }
+                before = now;
             }
-            assert_eq!(tiers(&plan, 9), vec![2, 2, 2, 4, 4, 4, 4, 4, 4], "mesure {n}");
         }
-        assert!(raised.is_some_and(|n| n > 10), "{raised:?}");
-        assert_eq!(tiers(&plan, 9), vec![1, 1, 1, 2, 2, 2, 2, 2, 2]);
+        assert!(raised.first().is_some_and(|n| *n > 10), "{raised:?}");
+        assert!(raised.windows(2).all(|w| w[1] - w[0] >= 2), "{raised:?}");
+        let settled = tiers(&plan, 9);
+        assert!(settled.iter().all(|k| *k > HALF), "{settled:?}");
+        let (total, _) = measure(&plan, 9, 1000.0, &[]);
+        assert!(total > USABLE * 0.8, "la place est prise : {total} ({settled:?})");
         // Quelqu'un se met à parler : 6 Ko/s de plus pour chacun, qui ne dépendent pas de la
-        // cadence (140 Ko/s en tout). Le plan se resserre à la mesure suivante, d'un palier,
-        // et vise plus bas que le dépassement : en deux mesures, ça tient.
+        // cadence. Le plan se resserre à la mesure suivante, d'un coup, et vise plus bas que le
+        // dépassement : la mesure d'après tient.
         let (total, guests) = measure(&plan, 9, 7000.0, &[]);
         assert!(total > LIMIT, "{total}");
         assert!(plan.step(total, &guests, true));
-        assert_eq!(tiers(&plan, 9), vec![2, 2, 2, 2, 2, 2, 2, 4, 4]);
         let (total, guests) = measure(&plan, 9, 7000.0, &[]);
-        assert!(total > USABLE * 0.9 && total <= USABLE, "après une mesure : {total}");
+        assert!(total <= USABLE, "après une mesure : {total} ({:?})", tiers(&plan, 9));
         assert!(!plan.step(total, &guests, true), "ça tient : plus rien ne bouge");
-        // Il se tait : rien ne se relève avant dix mesures depuis le ralentissement (une de
-        // faite) ; puis un palier pour ceux qui peuvent, un autre quatre mesures après (si
-        // c'était trop, la mesure le dirait et on ralentirait tout de suite), et plus rien :
-        // le reste ne tiendrait pas avec de la marge.
-        let mut steps = Vec::new();
-        for n in 1..=24 {
+        // Il se tait : rien ne se relève avant dix mesures depuis le ralentissement.
+        let squeezed = tiers(&plan, 9);
+        for n in 1..=9 {
             let (total, guests) = measure(&plan, 9, 1000.0, &[]);
-            if plan.step(total, &guests, true) {
-                steps.push(n);
-            }
-            assert!(total <= USABLE, "mesure {n} : {total}");
+            assert!(!plan.step(total, &guests, true), "mesure {n}");
         }
-        assert_eq!(steps, vec![10, 14], "{:?}", tiers(&plan, 9));
-        assert_eq!(tiers(&plan, 9), vec![1, 1, 1, 1, 1, 2, 2, 2, 2]);
+        assert_eq!(tiers(&plan, 9), squeezed);
         // L'invité 3 demande 64 de lui-même : sa demande suffit, le plan ne lui impose rien.
         let (total, guests) = measure(&plan, 9, 1000.0, &[(3, 4)]);
         plan.step(total, &guests, true);
-        assert_eq!(plan.every(3), 1);
+        assert_eq!(plan.cadence(3), FULL);
         // Un dixième arrive entre deux mesures : sa cadence tout de suite, d'après ce que
         // coûte le plus cher des autres (pas le coût de départ) ; les autres ne bougent pas.
         let (total, mut guests) = measure(&plan, 9, 1000.0, &[(3, 4)]);
         guests.push(PlanGuest {
             id: 10,
             rate: 0.0,
-            asked: 1,
-            served: 1,
+            asked: FULL,
+            served: FULL,
+            fine: true,
         });
         let before = tiers(&plan, 9);
         assert!(plan.step(total, &guests, false));
-        assert_eq!(plan.every(10), 2, "pas 256 : ça ne tiendrait pas");
+        assert!(plan.cadence(10) < FULL, "pas 256 : ça ne tiendrait pas ({})", plan.cadence(10));
         assert_eq!(tiers(&plan, 9), before);
         // Sa première mesure, à cheval sur son arrivée, ne dit pas ce que coûte son lien.
         let before = plan.cost[&10];
         guests[9].rate = 900.0;
-        guests[9].served = 2;
+        guests[9].served = HALF;
         plan.step(total + 900.0, &guests, true);
         assert_eq!(plan.cost[&10], before);
         // Les invités 1 à 8 partent : oubliés ; plus personne : plus de plan.
         let left: Vec<PlanGuest> = guests.iter().filter(|g| g.id > 8).copied().collect();
         plan.step(20_000.0, &left, true);
-        assert!(!plan.knows(1) && plan.every(1) == 1 && plan.knows(9));
+        assert!(!plan.knows(1) && plan.cadence(1) == FULL && plan.knows(9));
         assert!(!plan.step(0.0, &[], true));
-        assert!(!plan.knows(9) && plan.every(9) == 1 && plan.other() == 0.0);
+        assert!(!plan.knows(9) && plan.cadence(9) == FULL && plan.other() == 0.0);
     }
 }

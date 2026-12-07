@@ -637,6 +637,11 @@ pub enum ToHost {
         ms: u16,
         turn: bool,
     },
+    /// (v475) Ce jeu comprend les cadences par paliers de 16 mises à jour par seconde
+    /// (`ToPeer::Cadence`) : l'hôte peut lui en donner une entre 128 et 256 autre que 128 ou
+    /// 256. Dit à chaque `ToPeer::Welcome`. Hors des règles : le vérificateur n'a rien à
+    /// rejouer. Un hôte d'avant ne le lit pas : il n'envoie que 256, 128, 64, 32 ou 16.
+    Cadences,
 }
 
 /// Messages d'un monde de construction en ligne (passent par les zones du relais).
@@ -1281,6 +1286,13 @@ pub enum ToPeer {
         n: u16,
         turn: bool,
         host_ms: u16,
+    },
+    /// (v475) La cadence à laquelle l'hôte envoie à ce joueur ses positions et ses états
+    /// complets : `k` mises à jour tous les 16 pas (16 : 256 par seconde ; 8 : 128 ; 1 : 16),
+    /// aux pas que donne `minelib_p2p::cadence_due` (un état complet sur deux). Seulement à un
+    /// joueur qui a dit `ToHost::Cadences`, et quand elle change. Par le relais.
+    Cadence {
+        k: u8,
     },
 }
 

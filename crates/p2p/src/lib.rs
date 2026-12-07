@@ -576,7 +576,13 @@ type SentWatch = debit::Sent<iroh::endpoint::WeakConnectionHandle, iroh::endpoin
 static SENT: std::sync::Mutex<SentWatch> = std::sync::Mutex::new(debit::Sent::new());
 
 pub use debit::Load as IrohLoad;
-pub use debit::{Plan as IrohPlan, PlanGuest as IrohGuest, SLOWEST as IROH_SLOWEST};
+pub use debit::{Plan as IrohPlan, PlanGuest as IrohGuest};
+/// (v475) Les cadences des mises à jour d'une partie FPS (`k` tous les 16 pas, de 1 à 16 :
+/// `debit::FULL`), leurs paliers et les pas où elles partent.
+pub use debit::{
+    cadence_count, cadence_due, cadence_prev, coarse as coarse_cadence, FULL as CADENCE_FULL,
+    HALF as CADENCE_HALF, SLOWEST as CADENCE_SLOWEST,
+};
 
 /// (v452) Une connexion iroh de plus à suivre (`iroh_load`), du nœud d'ici `local` ; `node` :
 /// le nœud de l'autre bout, tel que le relais d'ici le connaît. (Une poignée faible : la
@@ -2810,9 +2816,10 @@ mod tests {
         let avant = std::env::var("MINELIB_ESSAI_ACCUSES").is_ok_and(|v| v == "avant");
         ACKS_AS_BEFORE.store(avant, Ordering::Relaxed);
         eprintln!("RESEAU accusés de réception : {}", if avant { "comme avant" } else { "moins (v465)" });
-        // La cadence de chaque invité (une mise à jour tous les tant de pas), et ce que
+        // La cadence de chaque invité (v475 : `k` mises à jour tous les 16 pas), et ce que
         // l'hôte envoie d'autre à chacun (octets par seconde).
-        let every: Arc<Vec<AtomicU8>> = Arc::new((0..n).map(|_| AtomicU8::new(1)).collect());
+        let every: Arc<Vec<AtomicU8>> =
+            Arc::new((0..n).map(|_| AtomicU8::new(CADENCE_FULL)).collect());
         let other = Arc::new(AtomicU32::new(0));
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let local = server.local_addr().unwrap();
@@ -2858,8 +2865,7 @@ mod tests {
                                     break;
                                 }
                             }
-                            let e = u32::from(every[i].load(Ordering::Relaxed).max(1));
-                            if tick % e != 0 {
+                            if !cadence_due(tick, every[i].load(Ordering::Relaxed), 1) {
                                 continue;
                             }
                             // Chaque mise à jour porte l'heure où elle devait partir.
@@ -2897,16 +2903,17 @@ mod tests {
             .map(|i| IrohGuest {
                 id: i as u64 + 1,
                 rate: 0.0,
-                asked: 1,
-                served: 1,
+                asked: CADENCE_FULL,
+                served: CADENCE_FULL,
+                fine: true,
             })
             .collect();
         plan.step(0.0, &entering, true);
         for (i, e) in every.iter().enumerate() {
-            e.store(plan.every(i as u64 + 1), Ordering::Relaxed);
+            e.store(plan.cadence(i as u64 + 1), Ordering::Relaxed);
         }
         let tiers = |every: &[AtomicU8]| -> Vec<u32> {
-            every.iter().map(|e| 256 / u32::from(e.load(Ordering::Relaxed))).collect()
+            every.iter().map(|e| 16 * u32::from(e.load(Ordering::Relaxed))).collect()
         };
         eprintln!("RESEAU départ : cadences {:?}", tiers(&every));
         let runs: Vec<_> = tunnels
@@ -2952,7 +2959,7 @@ mod tests {
                         if let Some(wait) = due.checked_sub(started.elapsed()) {
                             std::thread::sleep(wait);
                         }
-                        let grouped = every[i].load(Ordering::Relaxed) > 1;
+                        let grouped = every[i].load(Ordering::Relaxed) < CADENCE_FULL;
                         if grouped && due.saturating_sub(last) < Duration::from_micros(15_625) {
                             continue;
                         }
@@ -2985,15 +2992,16 @@ mod tests {
                     Some(IrohGuest {
                         id: i as u64 + 1,
                         rate,
-                        asked: 1,
+                        asked: CADENCE_FULL,
                         served: every[i].load(Ordering::Relaxed),
+                        fine: true,
                     })
                 })
                 .collect();
             let before = tiers(&every);
             plan.step(l.total, &measured, true);
             for (i, e) in every.iter().enumerate() {
-                e.store(plan.every(i as u64 + 1), Ordering::Relaxed);
+                e.store(plan.cadence(i as u64 + 1), Ordering::Relaxed);
             }
             seen.push((before, l.total, plan.other()));
         }

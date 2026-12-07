@@ -110,7 +110,14 @@ const TURN_INPUTS_GAP: f32 = 2.0;
 
 /// (v452) La vraie limite des serveurs relais d'iroh : le plan de l'hôte
 /// (`minelib_p2p::IrohPlan`, `Host::plan_iroh`) compte dans les mêmes paliers que le jeu.
-const _: () = assert!(MAX_EVERY == minelib_p2p::IROH_SLOWEST);
+/// (v475) En cadences : `k` mises à jour tous les 16 pas (`minelib_p2p::cadence_due`), de 16
+/// (256 par seconde) à 1 (16 par seconde), par paliers de 16 par seconde entre 128 et 256. La
+/// plus lente est celle du palier le plus bas d'un invité (`MAX_EVERY`) ; par TURN, 128 au
+/// plus (`TURN_CADENCE`).
+const CADENCE_FULL: u8 = minelib_p2p::CADENCE_FULL;
+const TURN_CADENCE: u8 = CADENCE_FULL / TURN_EVERY;
+const _: () = assert!(CADENCE_FULL / MAX_EVERY == minelib_p2p::CADENCE_SLOWEST);
+const _: () = assert!(TURN_CADENCE == minelib_p2p::CADENCE_HALF);
 /// Réserve du quota TURN : l'invité mesure l'aller-retour avec l'hôte par le relais tous
 /// les… (`ToHost::RelayPing`). La voie rapide ne prend le chemin par TURN que si cette
 /// valeur (et celle des passeurs) dépasse 120 ms, et ne le rend que sous 100 ms
@@ -1695,20 +1702,28 @@ pub struct Host {
     /// qu'il les décode), et les derniers qu'il a confirmés : bases des différences par la
     /// voie rapide.
     fast_sent: std::sync::Mutex<HashMap<u64, SentLog>>,
+    /// (v333) Ce que demande un invité dont le lien ne suit pas (`ToHost::Rate`) ; (v475) en
+    /// cadence (`k` mises à jour tous les 16 pas, au plus).
     low_rate: HashMap<u64, u8>,
     /// (v449) Les joueurs joints par une liaison directe ami par ami avec ce PC (pseudos en
     /// minuscules, `set_direct_guests`) : en partie classée, ils ne sont pas servis plus
-    /// vite que le mieux servi des autres (`fair_every`).
+    /// vite que le mieux servi des autres (`fair_cadence`).
     direct: Vec<String>,
     /// (v452) La cadence réglée d'avance pour les invités joints par les serveurs relais
     /// d'iroh (`plan_iroh`) ; la dernière mesure reçue et son numéro (`set_iroh_load`) ; les
-    /// invités prêts au dernier calcul ; et ce qui a été dit au journal (combien à 256, à
-    /// 128, à 64, plus lents).
+    /// invités prêts au dernier calcul ; et ce qui a été dit au journal ((v475) leurs
+    /// cadences, des plus rapides aux plus lentes).
     iroh: minelib_p2p::IrohPlan,
     iroh_stamp: u32,
     iroh_load: Option<minelib_relay::IrohPlayers>,
     iroh_members: Vec<u64>,
-    iroh_said: [usize; 4],
+    iroh_said: Vec<u8>,
+    /// (v475) Les invités qui comprennent les cadences par paliers de 16
+    /// (`ToHost::Cadences`), la dernière cadence dite à chacun, et celle de chaque invité
+    /// prêt à ce pas (`tell_cadences`).
+    fine: HashSet<u64>,
+    told: HashMap<u64, u8>,
+    cadences: HashMap<u64, u8>,
 }
 
 pub struct Guest {
@@ -1817,13 +1832,16 @@ pub struct Guest {
     ping_best: Option<f32>,
     low_strikes: u8,
     rate: (u8, f32),
-    /// (v452) Le palier auquel l'hôte envoie vraiment (une mise à jour tous les tant de pas,
-    /// d'après la seconde écoulée : `RateWindow::step`). Il peut être plus lent que le palier
-    /// demandé : l'hôte règle d'avance ce que les serveurs relais d'iroh peuvent porter
-    /// (`Host::plan_iroh`). Les entrées par le relais suivent ce palier. Et celui qui a été
-    /// dit au journal.
-    host_every: u8,
-    host_every_said: u8,
+    /// (v452) Combien de mises à jour par seconde l'hôte envoie vraiment : (v475) ce qu'il
+    /// dit (`ToPeer::Cadence`), sinon d'après la seconde écoulée (`RateWindow::step` : un
+    /// hôte d'avant). Il peut envoyer moins que demandé : il règle d'avance ce que les
+    /// serveurs relais d'iroh peuvent porter (`Host::plan_iroh`). Les entrées par le relais
+    /// suivent. Et ce qui a été dit au journal.
+    host_rate: u32,
+    host_rate_said: u32,
+    /// (v475) La cadence que dit l'hôte (`ToPeer::Cadence` : `k` mises à jour tous les 16
+    /// pas) ; rien : un hôte d'avant, ou pas encore dite.
+    host_k: Option<u8>,
     /// (v334) Mises à jour reçues pendant la seconde en cours (`RateWindow`), attente avant
     /// de remonter d'un palier, et temps depuis la dernière remontée (secondes).
     window: RateWindow,
@@ -1870,7 +1888,9 @@ fn next_every(every: u8, at: f32, hold: f32, strikes: u8, fresh: bool, trouble: 
 
 /// (v334) Ce qui est arrivé de l'hôte en une seconde : pas nouveaux, premier et dernier,
 /// écarts d'un pas au suivant. L'écart ordinaire dit à quel palier l'hôte envoie (1, 2 ou 4
-/// pas), le nombre reçu sur ce qu'il en a envoyé dit si le lien suit.
+/// pas), le nombre reçu sur ce qu'il en a envoyé dit si le lien suit. (v475) Quand l'hôte dit
+/// sa cadence (`ToPeer::Cadence`), ce qu'il a envoyé se compte d'après elle : entre deux
+/// paliers d'avant, les écarts sont d'un pas et de deux.
 #[derive(Default, Clone, Copy, Debug)]
 struct RateWindow {
     got: u32,
@@ -1915,11 +1935,16 @@ impl RateWindow {
     }
 
     /// (Reçues, envoyées selon l'écart ordinaire) pour la seconde écoulée, et on repart à
-    /// zéro. Rien si trop peu est arrivé pour juger.
-    fn take(&mut self) -> Option<(u32, u32)> {
+    /// zéro. Rien si trop peu est arrivé pour juger. (v475) `k` : la cadence que dit l'hôte
+    /// (les pas où il a envoyé, entre le premier et le dernier reçus).
+    fn take(&mut self, k: Option<u8>) -> Option<(u32, u32)> {
         let w = std::mem::take(self);
-        let step = w.step()?;
-        let sent = w.last.wrapping_sub(w.first?) / step + 1;
+        let first = w.first?;
+        let sent = match k {
+            Some(k) if w.pairs >= 8 => minelib_p2p::cadence_count(first, w.last, k, 1),
+            Some(_) => return None,
+            None => w.last.wrapping_sub(first) / w.step()? + 1,
+        };
         Some((w.got, sent.max(w.got)))
     }
 }
@@ -2177,7 +2202,10 @@ impl NetGame {
             iroh_stamp: 0,
             iroh_load: None,
             iroh_members: Vec::new(),
-            iroh_said: [0; 4],
+            iroh_said: Vec::new(),
+            fine: HashSet::new(),
+            told: HashMap::new(),
+            cadences: HashMap::new(),
         };
         h.events(ev, &mut out);
         h.out = out;
@@ -2643,8 +2671,9 @@ impl NetGame {
             ping_best: None,
             low_strikes: 0,
             rate: (1, 0.0),
-            host_every: 1,
-            host_every_said: 1,
+            host_rate: 256,
+            host_rate_said: 256,
+            host_k: None,
             window: RateWindow::default(),
             rate_hold: LOW_RATE_FOR,
             rate_up: None,
@@ -2808,7 +2837,7 @@ impl NetGame {
     /// Voie rapide (`minelib_net::fast`) : le bout que le relais vient de donner à ce jeu
     /// pour cette partie (rien : voie fermée, tout repasse par le relais).
     /// (v449) Les joueurs joints par une liaison directe ami par ami avec ce PC (pseudos en
-    /// minuscules), redits par le jeu : voir `Host::fair_every`.
+    /// minuscules), redits par le jeu : voir `Host::fair_cadence`.
     pub fn set_direct_guests(&mut self, pseudos: Vec<String>) {
         if let NetGame::Host(h) = self {
             h.direct = pseudos;
@@ -2922,6 +2951,8 @@ impl NetGame {
             let player = Player::new(h.spawn);
             h.relay_base.lock().unwrap().remove(&peer);
             h.fast_sent.lock().unwrap().remove(&peer);
+            h.fine.remove(&peer);
+            h.told.remove(&peer);
             h.peers.insert(
                 peer,
                 Remote {
@@ -2945,6 +2976,8 @@ impl NetGame {
         if let NetGame::Host(h) = self {
             h.relay_base.lock().unwrap().remove(&peer);
             h.fast_sent.lock().unwrap().remove(&peer);
+            h.fine.remove(&peer);
+            h.told.remove(&peer);
             if let Some(r) = h.peers.remove(&peer) {
                 h.record(peer, Move::Rule(Rule::Leave));
                 h.burns.remove(&peer);
@@ -3174,7 +3207,7 @@ impl NetGame {
                 // d'iroh peuvent porter), les entrées partent regroupées comme au palier de
                 // 128. Mesuré sur le vrai réseau : image par image, elles coûtent 2,5 Ko/s de
                 // plus à l'hôte par invité, en accusés de réception, sur une limite de 123.
-                let due = (!healthy && g.rate.0 == 1 && g.host_every == 1)
+                let due = (!healthy && g.rate.0 == 1 && g.host_rate >= 256)
                     || g.outbox.len() >= every
                     || usize::from(g.held_frames) >= every;
                 if !g.outbox.is_empty() && !due {
@@ -3498,7 +3531,10 @@ impl NetGame {
             iroh_stamp: 0,
             iroh_load: None,
             iroh_members: Vec::new(),
-            iroh_said: [0; 4],
+            iroh_said: Vec::new(),
+            fine: HashSet::new(),
+            told: HashMap::new(),
+            cadences: HashMap::new(),
         }));
         if let NetGame::Host(h) = self {
             h.playing = h.m.players.contains_key(&0);
@@ -4847,12 +4883,18 @@ impl Host {
             // (v337, v338) Défaites plus haut.
             ToHost::InputsPacked { .. } | ToHost::InputsFastPacked { .. } => {}
             ToHost::Rate { every } => {
-                // (v336) 2, 4, 8 ou 16 ; autre chose : tout.
+                // (v336) 2, 4, 8 ou 16 ; autre chose : tout. (v475) Gardé en cadence.
                 if matches!(every, 2 | 4 | 8 | 16) {
-                    self.low_rate.insert(peer, every);
+                    self.low_rate.insert(peer, CADENCE_FULL / every);
                 } else {
                     self.low_rate.remove(&peer);
                 }
+            }
+            // (v475) Il comprend les cadences par paliers de 16 : la sienne lui sera dite
+            // (`tell_cadences`).
+            ToHost::Cadences => {
+                self.fine.insert(peer);
+                self.told.remove(&peer);
             }
             ToHost::Throw { nade, pos, vel } => {
                 let alive = self.m.players.get(&peer).is_some_and(|p| p.alive);
@@ -5031,11 +5073,12 @@ impl Host {
             self.history.pop_front();
         }
         if self.tick.is_multiple_of(MOVES_EVERY) && !self.solo {
-            self.snapshots(local, world, self.tick.is_multiple_of(SNAPSHOT_EVERY));
+            self.tell_cadences();
+            self.snapshots(local, world);
         }
         // (v337) Garant dont le lien ne suit pas (palier de 64 ou moins) : une copie toutes
         // les 2 secondes ; le journal des coups y est entier, seul l'état se répète moins.
-        let slow = |id: Option<u64>| id.is_some_and(|b| self.every_of(b) >= 4);
+        let slow = |id: Option<u64>| id.is_some_and(|b| self.cadence_of(b) <= 4);
         let every = if slow(self.backup) {
             BACKUP_EVERY * 2
         } else {
@@ -5053,7 +5096,7 @@ impl Host {
         }
         // (v337) La moitié des joueurs au moins au palier de 64 ou moins : le tableau des
         // scores une fois par seconde (deux sinon).
-        let deep = self.peers.keys().filter(|p| self.every_of(**p) >= 4).count() * 2
+        let deep = self.peers.keys().filter(|p| self.cadence_of(**p) <= 4).count() * 2
             >= self.peers.len().max(1);
         let board = if deep {
             SCOREBOARD_EVERY * 2
@@ -5139,17 +5182,53 @@ impl Host {
         }
     }
 
-    /// La cadence d'un invité (une mise à jour tous les tant de pas) : ce qu'il demande
-    /// (`ToHost::Rate`), 128 au plus par TURN, et (v452) pas plus que ce que les serveurs
-    /// relais d'iroh laissent à ce PC (`plan_iroh`).
-    fn every_of(&self, id: u64) -> u8 {
+    /// La cadence d'un invité ((v475) `k` mises à jour tous les 16 pas : de 16, 256 par
+    /// seconde, à 1, 16 par seconde) : ce qu'il demande (`ToHost::Rate`), 128 au plus par TURN,
+    /// et (v452) pas plus que ce que les serveurs relais d'iroh laissent à ce PC
+    /// (`plan_iroh`). Un jeu d'avant (sans `ToHost::Cadences`) n'a que les paliers d'avant
+    /// (256, 128, 64, 32, 16) : celui du dessous.
+    fn cadence_of(&self, id: u64) -> u8 {
         let turn = self.fast.as_ref().is_some_and(|f| f.on_turn(id));
-        self.low_rate
+        let k = self
+            .low_rate
             .get(&id)
             .copied()
-            .unwrap_or(1)
-            .max(if turn { TURN_EVERY } else { 1 })
-            .max(self.iroh.every(id))
+            .unwrap_or(CADENCE_FULL)
+            .min(if turn { TURN_CADENCE } else { CADENCE_FULL })
+            .min(self.iroh.cadence(id));
+        self.for_guest(id, k)
+    }
+
+    /// (v475) La cadence `k` telle qu'un invité peut la recevoir : la même s'il comprend les
+    /// paliers de 16 (`ToHost::Cadences`), sinon le palier d'avant du dessous.
+    fn for_guest(&self, id: u64, k: u8) -> u8 {
+        if self.fine.contains(&id) {
+            k
+        } else {
+            minelib_p2p::coarse_cadence(k)
+        }
+    }
+
+    /// (v475) À chaque pas : la cadence de chaque invité prêt (`cadence_of`, puis l'équité :
+    /// `fair_cadence`), celle de ses mises à jour à ce pas (`snapshots`) ; dite par le relais
+    /// quand elle change à qui comprend les paliers de 16 (`ToHost::Cadences`,
+    /// `ToPeer::Cadence`) : il compte ainsi ce qui lui arrive sur ce qui part vraiment
+    /// (`RateWindow`).
+    fn tell_cadences(&mut self) {
+        let mut now = std::mem::take(&mut self.cadences);
+        now.clear();
+        for (&id, r) in &self.peers {
+            if r.ready {
+                now.insert(id, self.fair_cadence(id, self.cadence_of(id)));
+            }
+        }
+        for (&id, &k) in &now {
+            if self.fine.contains(&id) && self.told.get(&id) != Some(&k) {
+                self.told.insert(id, k);
+                self.send_to(id, &ToPeer::Cadence { k });
+            }
+        }
+        self.cadences = now;
     }
 
     /// (v452) La vraie limite des serveurs relais d'iroh, côté hôte. Quand ce PC sert sa
@@ -5187,34 +5266,44 @@ impl Host {
                     guests.push(minelib_p2p::IrohGuest {
                         id,
                         rate: *rate,
-                        asked: self.low_rate.get(&id).copied().unwrap_or(1),
-                        served: self.every_of(id),
+                        asked: self.low_rate.get(&id).copied().unwrap_or(CADENCE_FULL),
+                        served: self.cadence_of(id),
+                        fine: self.fine.contains(&id),
                     });
                 }
             }
         }
         if guests.is_empty() {
             self.iroh.clear();
-            self.iroh_said = [0; 4];
+            self.iroh_said.clear();
             return;
         }
         self.iroh.step(total, &guests, measured);
-        let mut count = [0usize; 4];
-        for g in &guests {
-            let every = g.asked.max(self.iroh.every(g.id));
-            count[(every.trailing_zeros() as usize).min(3)] += 1;
-        }
-        if count != self.iroh_said {
-            self.iroh_said = count;
+        // (v475) Les cadences, des plus rapides aux plus lentes, en mises à jour par seconde.
+        let mut said: Vec<u8> = guests
+            .iter()
+            .map(|g| self.for_guest(g.id, g.asked.min(self.iroh.cadence(g.id))))
+            .collect();
+        said.sort_unstable_by(|a, b| b.cmp(a));
+        if said != self.iroh_said {
+            let mut groups: Vec<(u8, usize)> = Vec::new();
+            for k in &said {
+                match groups.last_mut() {
+                    Some((g, n)) if g == k => *n += 1,
+                    _ => groups.push((*k, 1)),
+                }
+            }
+            let line: Vec<String> = groups
+                .iter()
+                .map(|(k, n)| format!("{} ×{n}", 16 * u32::from(*k)))
+                .collect();
+            self.iroh_said = said;
             log::info!(
-                "réseau (FPS) : serveurs relais d'iroh — {} invité(s) par ce chemin : {} à 256, \
-                 {} à 128, {} à 64, {} plus lents (ce PC y envoie {:.0} Ko/s en tout, dont \
-                 {:.0} hors de leurs liens ; limite {:.0} Ko/s)",
+                "réseau (FPS) : serveurs relais d'iroh — {} invité(s) par ce chemin, en mises à \
+                 jour par seconde : {} (ce PC y envoie {:.0} Ko/s en tout, dont {:.0} hors de \
+                 leurs liens ; limite {:.0} Ko/s)",
                 guests.len(),
-                count[0],
-                count[1],
-                count[2],
-                count[3],
+                line.join(", "),
                 total / 1000.0,
                 self.iroh.other() / 1000.0,
                 minelib_p2p::IROH_LIMIT / 1000.0,
@@ -5224,29 +5313,29 @@ impl Host {
 
     /// (v449) Équité d'une partie classée (à 10) servie par ce PC : un joueur joint par une
     /// liaison directe ami par ami n'est pas servi plus vite que le mieux servi des joueurs
-    /// qui n'en ont pas. `every` : sa cadence sans cette règle (une mise à jour tous les
-    /// `every` pas). Sans autre joueur que des amis en liaison directe, ou hors partie
-    /// classée : rien ne change.
-    fn fair_every(&self, id: u64, every: u8) -> u8 {
+    /// qui n'en ont pas. `k` : sa cadence sans cette règle ((v475) `k` mises à jour tous les
+    /// 16 pas). Sans autre joueur que des amis en liaison directe, ou hors partie classée :
+    /// rien ne change.
+    fn fair_cadence(&self, id: u64, k: u8) -> u8 {
         if self.direct.is_empty()
             || u16::from(self.m.map.players()) != minelib_net::proto::FPS_PLAYERS
         {
-            return every;
+            return k;
         }
         let direct = |p: u64| self.direct.contains(&self.pseudo_of(p).to_ascii_lowercase());
         if !direct(id) {
-            return every;
+            return k;
         }
         let best_other = self
             .peers
             .iter()
             .filter(|(p, r)| r.ready && !direct(**p))
-            .map(|(p, _)| self.every_of(*p))
-            .min();
-        best_other.map_or(every, |o| every.max(o))
+            .map(|(p, _)| self.cadence_of(*p))
+            .max();
+        self.for_guest(id, best_other.map_or(k, |o| k.min(o)))
     }
 
-    fn snapshots(&self, local: &Player, world: &World, full: bool) {
+    fn snapshots(&self, local: &Player, world: &World) {
         let me = self
             .playing
             .then(|| self.net_player(0, &self.shown_of(0), local, 255));
@@ -5266,19 +5355,33 @@ impl Host {
             if !r.ready {
                 continue;
             }
-            // (v333) Lien qui ne suit pas : une mise à jour tous les `every` pas (128 par
-            // seconde, ou 64). (v334) Par la voie rapide aussi, et 128 au plus quand elle
-            // passe par TURN. Les états complets suivent : un sur `every` (128, 64 ou 32 par
-            // seconde), des positions entre eux.
-            // (v452) Et pas plus que ce que les serveurs relais d'iroh laissent à ce PC.
-            let every = self.every_of(id);
-            // (v449) Équité : pas d'avantage pour un ami en liaison directe.
-            let every = self.fair_every(id, every);
-            let snap_due = full && self.tick.is_multiple_of(SNAPSHOT_EVERY * u32::from(every));
+            // Ce joueur reçoit plus vite par le relais : une sonde de temps en temps par les
+            // passeurs, pour qu'il dise quand ce n'est plus vrai.
+            if self.tick % FAST_PING_EVERY == 1 {
+                if let Some(f) = self.fast.as_ref().filter(|f| f.slow(id)) {
+                    f.send_any(id, &game::encode(&ToPeer::FastPing { tick: self.tick }));
+                }
+            }
+            // (v333) Lien qui ne suit pas : moins de mises à jour (128 par seconde, ou 64).
+            // (v334) Par la voie rapide aussi, et 128 au plus quand elle passe par TURN. (v452)
+            // Et pas plus que ce que les serveurs relais d'iroh laissent à ce PC. (v449)
+            // Équité : pas d'avantage pour un ami en liaison directe. (v475) `k` mises à jour
+            // tous les 16 pas, aux pas que donne `cadence_due` (répartis) : un état complet sur
+            // deux, des positions entre eux.
+            let k = match self.cadences.get(&id) {
+                Some(k) => *k,
+                None => self.fair_cadence(id, self.cadence_of(id)),
+            };
+            if !minelib_p2p::cadence_due(self.tick, k, 1) {
+                continue;
+            }
+            let snap_due = minelib_p2p::cadence_due(self.tick, k, SNAPSHOT_EVERY);
             let mp = self.m.players.get(&id);
             let eye = r.player.eye();
             let my_team = team(id);
-            // Qui voit qui : recalculé avec chaque état complet, gardé entre deux.
+            // Qui voit qui : recalculé avec chaque état complet de ce joueur, gardé entre deux.
+            // (v475) Seulement pour ce qui part à ce pas : moins de calcul pour qui reçoit
+            // moins de mises à jour.
             let visible = |o: u64, p: &NetPlayer| {
                 if team(o) == my_team || !p.alive {
                     return true;
@@ -5287,17 +5390,20 @@ impl Host {
                 // clignotement au bord d'un mur).
                 let mut seen = self.seen.borrow_mut();
                 let last = seen.get(&(id, o)).copied();
-                if full {
-                    let recent = last.is_some_and(|t| self.tick.wrapping_sub(t) < 64);
-                    if recent || self.sees(world, eye, r.player.vel, o, Vec3::from(p.pos)) {
-                        if !recent {
-                            seen.insert((id, o), self.tick);
-                        }
-                        return true;
-                    }
-                    false
+                if last.is_some_and(|t| self.tick.wrapping_sub(t) < 64) {
+                    return true;
+                }
+                // (v475) Entre deux états complets, revu seulement s'il était vu à l'instant
+                // (sa cadence a pu changer : le quart de seconde peut finir entre deux).
+                if !snap_due && last.is_none() {
+                    return false;
+                }
+                if self.sees(world, eye, r.player.vel, o, Vec3::from(p.pos)) {
+                    seen.insert((id, o), self.tick);
+                    true
                 } else {
-                    last.is_some_and(|t| self.tick.wrapping_sub(t) < 64)
+                    seen.remove(&(id, o));
+                    false
                 }
             };
             let mut players = Vec::new();
@@ -5312,31 +5418,22 @@ impl Host {
                     .map(|(_, p)| p.clone()),
             );
             if !snap_due {
-                if self.tick.is_multiple_of(u32::from(every)) {
-                    let you = r.player.net_state();
-                    let moves = ToPeer::Moves {
-                        tick: self.tick,
-                        ack: r.ack,
-                        you,
-                        players: players.iter().map(|p| game::Pose::of(p, you.pos)).collect(),
-                    };
-                    // Par un passeur si la voie rapide vers ce joueur est ouverte (un paquet
-                    // perdu est remplacé par le suivant, 4 ms après), sinon par le relais.
-                    // (v338) Par différence avec une base confirmée par le joueur.
-                    let fast = self
-                        .fast
-                        .as_ref()
-                        .is_some_and(|f| f.send_one(id, &self.fast_bytes(id, self.tick, &moves)));
-                    if !fast {
-                        self.send_state(id, self.tick, &moves);
-                    }
-                }
-                // Ce joueur reçoit plus vite par le relais : une sonde de temps en temps par
-                // les passeurs, pour qu'il dise quand ce n'est plus vrai.
-                if self.tick % FAST_PING_EVERY == 1 {
-                    if let Some(f) = self.fast.as_ref().filter(|f| f.slow(id)) {
-                        f.send_any(id, &game::encode(&ToPeer::FastPing { tick: self.tick }));
-                    }
+                let you = r.player.net_state();
+                let moves = ToPeer::Moves {
+                    tick: self.tick,
+                    ack: r.ack,
+                    you,
+                    players: players.iter().map(|p| game::Pose::of(p, you.pos)).collect(),
+                };
+                // Par un passeur si la voie rapide vers ce joueur est ouverte (un paquet perdu
+                // est remplacé par le suivant, 4 ms après), sinon par le relais. (v338) Par
+                // différence avec une base confirmée par le joueur.
+                let fast = self
+                    .fast
+                    .as_ref()
+                    .is_some_and(|f| f.send_one(id, &self.fast_bytes(id, self.tick, &moves)));
+                if !fast {
+                    self.send_state(id, self.tick, &moves);
                 }
                 continue;
             }
@@ -5366,13 +5463,15 @@ impl Host {
                 .is_some_and(|f| f.send_one(id, &self.fast_bytes(id, self.tick, &state)));
             // (v331) Parti par la voie rapide (elle est ouverte, et pas plus lente que le
             // relais) : par le relais, seulement un sur huit. (v333) Un sur seize quand
-            // elle passe par TURN.
+            // elle passe par TURN. (v475) Le premier depuis chaque multiple de ce nombre de
+            // pas : entre deux paliers d'avant, les états complets ne tombent pas tous dessus.
             let every = if self.fast.as_ref().is_some_and(|f| f.on_turn(id)) {
                 RELAY_SNAPSHOT_EVERY_TURN
             } else {
                 RELAY_SNAPSHOT_EVERY
             };
-            if !fast || self.tick.is_multiple_of(every) {
+            let prev = minelib_p2p::cadence_prev(self.tick, k, SNAPSHOT_EVERY);
+            if !fast || prev / every != self.tick / every {
                 self.send_state(id, self.tick, &state);
                 self.named
                     .lock()
@@ -5776,22 +5875,25 @@ impl Guest {
     /// mises à jour envoyées qui arrivent (le lien de l'hôte, partagé par tous ses joueurs,
     /// ou le sien, est plein) : un palier de moins. 128 tient tant que le lien les porte.
     fn watch_rate(&mut self) {
-        // (v452) Le palier auquel l'hôte a envoyé pendant la seconde écoulée ; le même deux
-        // secondes de suite et pas celui du journal : une ligne.
-        if let Some(step) = self.window.step() {
-            let step = step as u8;
-            if step == self.host_every && step != self.host_every_said {
-                self.host_every_said = step;
+        // (v452) Ce que l'hôte a envoyé pendant la seconde écoulée : (v475) ce qu'il dit,
+        // sinon d'après l'écart ordinaire entre deux mises à jour ; le même deux secondes de
+        // suite et pas celui du journal : une ligne.
+        let rate = match self.host_k {
+            Some(k) => Some(16 * u32::from(k)),
+            None => self.window.step().map(|step| 256 / step),
+        };
+        if let Some(rate) = rate {
+            if rate == self.host_rate && rate != self.host_rate_said {
+                self.host_rate_said = rate;
                 log::info!(
-                    "réseau (FPS) : l'hôte envoie {} mises à jour par seconde (demandé : {})",
-                    256 / u32::from(step),
+                    "réseau (FPS) : l'hôte envoie {rate} mises à jour par seconde (demandé : {})",
                     256 / u32::from(self.rate.0)
                 );
             }
-            self.host_every = step;
+            self.host_rate = rate;
         }
         // (v334) Ce que la seconde écoulée a apporté, sur ce que l'hôte a envoyé.
-        let window = self.window.take();
+        let window = self.window.take(self.host_k);
         let Some(ms) = self.ping else { return };
         let best = match self.ping_best {
             // (Il remonte d'une milliseconde par seconde : un chemin qui change ne laisse pas
@@ -5966,6 +6068,10 @@ impl Guest {
             }),
             ToPeer::Welcome { you, tick, map_ok } => {
                 self.hello_timer = f32::INFINITY;
+                // (v475) Cet hôte peut nous donner une cadence entre deux paliers d'avant : il
+                // la dira (`ToPeer::Cadence`) ; d'ici là, d'après ce qui arrive.
+                self.host_k = None;
+                self.to_host(&ToHost::Cadences);
                 self.you = Some(you);
                 self.clock = tick as f32;
                 self.seen_tick = None;
@@ -6074,6 +6180,10 @@ impl Guest {
                 self.acked(ack);
             }
             ToPeer::FastPing { tick } => self.fast_vote(tick, true),
+            // (v475) La cadence de l'hôte pour ce joueur.
+            ToPeer::Cadence { k } => {
+                self.host_k = (1..=CADENCE_FULL).contains(&k).then_some(k);
+            }
             ToPeer::RelayPong { n, turn, host_ms } => self.relay_pong(n, turn, host_ms),
             // (v337) Déjà refaites plus haut.
             ToPeer::MovesDelta { .. }
@@ -7780,7 +7890,8 @@ mod tests {
                         bots[i - 1].id = peer;
                         host.peer_joined(peer, pseudo);
                         if let (Some(e), NetGame::Host(h)) = (every, &mut host) {
-                            h.low_rate.insert(peer, e);
+                            // (v475) Gardé en cadence, comme `ToHost::Rate`.
+                            h.low_rate.insert(peer, CADENCE_FULL / e);
                             // Le joueur aussi s'y tient (entrées regroupées comme à ce
                             // palier), sans essayer d'en remonter.
                             if let NetGame::Guest(g) = &mut bots[i - 1].net {
@@ -8493,10 +8604,12 @@ mod tests {
         let mut world = World::new(0);
         h.peer_joined(9, "Invite".into());
         let rate = |every: u8| game::encode(&ToHost::Rate { every });
+        // (v475) Gardé en cadence : `k` mises à jour tous les 16 pas (64 par seconde : 4 ; 16
+        // par seconde : 1).
         h.receive(Some(9), &rate(4), &mut world);
         assert_eq!(host(&mut h).low_rate.get(&9), Some(&4));
         h.receive(Some(9), &rate(16), &mut world);
-        assert_eq!(host(&mut h).low_rate.get(&9), Some(&16));
+        assert_eq!(host(&mut h).low_rate.get(&9), Some(&1));
         h.receive(Some(9), &rate(1), &mut world);
         assert!(host(&mut h).low_rate.is_empty());
         h.receive(Some(9), &rate(3), &mut world);
@@ -8514,12 +8627,12 @@ mod tests {
             w.note(t);
         }
         assert_eq!(w.step(), Some(1));
-        assert_eq!(w.take(), Some((256, 256)));
+        assert_eq!(w.take(None), Some((256, 256)));
         for t in (2000..2256).step_by(2) {
             w.note(t);
         }
         assert_eq!(w.step(), Some(2), "(v452) l'hôte envoie à 128");
-        assert_eq!(w.take(), Some((128, 128)), "128 envoyées, toutes là");
+        assert_eq!(w.take(None), Some((128, 128)), "128 envoyées, toutes là");
         // La moitié perdue, au hasard (le même tirage à chaque essai).
         let mut x = 0x2545_f491_4f6c_dd1du64;
         for t in 3000..3256 {
@@ -8530,7 +8643,7 @@ mod tests {
                 w.note(t);
             }
         }
-        let (got, sent) = w.take().unwrap();
+        let (got, sent) = w.take(None).unwrap();
         assert!(got * 100 < sent * STARVED_PERCENT, "{got} sur {sent}");
         assert!(sent > 230, "envoyées : {sent}");
         // Une perte au hasard d'un sur dix ne suffit pas à descendre.
@@ -8539,24 +8652,56 @@ mod tests {
                 w.note(t);
             }
         }
-        let (got, sent) = w.take().unwrap();
+        let (got, sent) = w.take(None).unwrap();
         assert!(got * 100 >= sent * STARVED_PERCENT, "{got} sur {sent}");
         // (v336) Une tous les 16 pas (16 par seconde), et une sur trois perdue à 32.
         for t in (6000..6256).step_by(16) {
             w.note(t);
         }
-        assert_eq!(w.take(), Some((16, 16)));
+        assert_eq!(w.take(None), Some((16, 16)));
         for (i, t) in (7000..7256).step_by(8).enumerate() {
             if i % 3 != 1 {
                 w.note(t);
             }
         }
         // (La dernière est perdue : la fenêtre s'arrête à celle d'avant.)
-        assert_eq!(w.take(), Some((21, 31)), "une tous les 8 pas");
+        assert_eq!(w.take(None), Some((21, 31)), "une tous les 8 pas");
         w.note(5000);
         w.note(5001);
-        assert_eq!(w.take(), None, "trop peu pour juger");
-        assert_eq!(w.take(), None);
+        assert_eq!(w.take(None), None, "trop peu pour juger");
+        assert_eq!(w.take(None), None);
+        // (v475) L'hôte dit sa cadence : 144 par seconde (k = 9, des écarts d'un pas et de
+        // deux). Tout est là. Puis une sur dix perdue au hasard : d'après les seuls écarts, on
+        // croirait qu'il envoie tout (256) et qu'il en manque près de la moitié, et le lien
+        // passerait pour plein ; d'après ce qu'il dit, ça ne suffit pas à descendre. Une sur
+        // deux perdue, oui.
+        let due = |k: u8, from: u32| {
+            (from..from + 256).filter(move |t| minelib_p2p::cadence_due(*t, k, 1))
+        };
+        for t in due(9, 8000) {
+            w.note(t);
+        }
+        assert_eq!(w.step(), Some(1), "les écarts seuls : une à chaque pas");
+        assert_eq!(w.take(Some(9)), Some((144, 144)));
+        for (i, t) in due(9, 9000).enumerate() {
+            if i % 10 != 3 {
+                w.note(t);
+            }
+        }
+        let mut alone = w;
+        let (got, sent) = alone.take(None).unwrap();
+        assert!(got * 100 < sent * STARVED_PERCENT, "sans la cadence : {got} sur {sent}");
+        let (got, sent) = w.take(Some(9)).unwrap();
+        assert!(got * 100 >= sent * STARVED_PERCENT && sent >= 143, "{got} sur {sent}");
+        for (i, t) in due(12, 10_000).enumerate() {
+            if i % 2 == 1 {
+                w.note(t);
+            }
+        }
+        let (got, sent) = w.take(Some(12)).unwrap();
+        assert!(got * 100 < sent * STARVED_PERCENT, "{got} sur {sent}");
+        w.note(5000);
+        assert_eq!(w.take(Some(9)), None, "trop peu pour juger");
     }
 
     /// (v334) Les paliers : un de moins après deux secondes de souci, jamais sous 64 ; un de
@@ -9121,22 +9266,31 @@ mod tests {
         };
         let (mut h, _rx) = start(FpsMap::default());
         let mut world = World::new(0);
+        // (v475) En cadences : `k` mises à jour tous les 16 pas (16 : 256 par seconde).
         // Sans liaison directe : chacun sa cadence.
         h.receive(Some(10), &rate(2), &mut world);
-        assert_eq!(host(&mut h).fair_every(9, 1), 1);
+        assert_eq!(host(&mut h).fair_cadence(9, 16), 16);
         // L'ami est en liaison directe, l'autre à 128 : l'ami aussi.
         h.set_direct_guests(vec!["ami".into()]);
-        assert_eq!(host(&mut h).fair_every(9, 1), 2);
-        assert_eq!(host(&mut h).fair_every(10, 2), 2, "les autres ne changent pas");
+        assert_eq!(host(&mut h).fair_cadence(9, 16), 8);
+        assert_eq!(host(&mut h).fair_cadence(10, 8), 8, "les autres ne changent pas");
         // L'autre repasse à 256 : l'ami aussi.
         h.receive(Some(10), &rate(1), &mut world);
-        assert_eq!(host(&mut h).fair_every(9, 1), 1);
+        assert_eq!(host(&mut h).fair_cadence(9, 16), 16);
         // L'ami demande moins de lui-même : gardé.
         h.receive(Some(10), &rate(2), &mut world);
-        assert_eq!(host(&mut h).fair_every(9, 4), 4);
+        assert_eq!(host(&mut h).fair_cadence(9, 4), 4);
+        // (v475) L'autre est servi à 192 (le plan de l'hôte, entre deux paliers d'avant) :
+        // l'ami aussi s'il comprend ces paliers, sinon 128 (celui d'avant du dessous).
+        host(&mut h).low_rate.insert(10, 12);
+        h.receive(Some(10), &game::encode(&ToHost::Cadences), &mut world);
+        assert_eq!(host(&mut h).fair_cadence(9, 16), 8, "un jeu d'avant");
+        h.receive(Some(9), &game::encode(&ToHost::Cadences), &mut world);
+        assert_eq!(host(&mut h).fair_cadence(9, 16), 12);
+        assert_eq!(host(&mut h).fair_cadence(9, 9), 9);
         // Que des amis en liaison directe : rien ne change.
         h.set_direct_guests(vec!["ami".into(), "autre".into()]);
-        assert_eq!(host(&mut h).fair_every(9, 1), 1);
+        assert_eq!(host(&mut h).fair_cadence(9, 16), 16);
         // Partie entre amis (carte à 4, pas classée) : rien ne change.
         let (mut h, _rx) = start(FpsMap {
             max_players: 4,
@@ -9144,7 +9298,7 @@ mod tests {
         });
         h.receive(Some(10), &rate(2), &mut world);
         h.set_direct_guests(vec!["ami".into()]);
-        assert_eq!(host(&mut h).fair_every(9, 1), 1);
+        assert_eq!(host(&mut h).fair_cadence(9, 16), 16);
     }
 
     /// (v452) Les entrées d'un invité suivent la cadence que l'hôte envoie vraiment : image
@@ -9183,7 +9337,7 @@ mod tests {
                 g.end_frame(&world, Vec::new(), 255, NadeOut::default(), dt);
             }
         };
-        let heard = |g: &mut NetGame, ticks: &mut dyn Iterator<Item = u32>| -> u8 {
+        let heard = |g: &mut NetGame, ticks: &mut dyn Iterator<Item = u32>| -> u32 {
             let NetGame::Guest(gs) = g else { unreachable!() };
             for t in ticks {
                 gs.window.note(t);
@@ -9191,25 +9345,42 @@ mod tests {
             gs.ping = Some(40.0);
             gs.watch_rate();
             assert_eq!(gs.rate.0, 1, "l'invité n'a rien demandé");
-            gs.host_every
+            gs.host_rate
         };
         // L'hôte envoie tout : image par image.
-        assert_eq!(heard(&mut g, &mut (1000..1256)), 1);
+        assert_eq!(heard(&mut g, &mut (1000..1256)), 256);
         frames(&mut g, 64);
         assert_eq!(inputs(&rx), 64);
         // L'hôte n'envoie plus qu'un pas sur deux (128) : regroupées par 4.
-        assert_eq!(heard(&mut g, &mut (2000..2256).step_by(2)), 2);
+        assert_eq!(heard(&mut g, &mut (2000..2256).step_by(2)), 128);
         frames(&mut g, 64);
         assert_eq!(inputs(&rx), 16);
         // Un pas sur quatre (64) : par 4 aussi (pas plus : l'invité n'a rien demandé, son
         // lien suit).
-        assert_eq!(heard(&mut g, &mut (3000..3256).step_by(4)), 4);
+        assert_eq!(heard(&mut g, &mut (3000..3256).step_by(4)), 64);
         frames(&mut g, 64);
         assert_eq!(inputs(&rx), 16);
         // Une seconde sans rien : le dernier palier connu reste.
-        assert_eq!(heard(&mut g, &mut (0..0)), 4);
+        assert_eq!(heard(&mut g, &mut (0..0)), 64);
         // L'hôte renvoie tout : image par image de nouveau.
-        assert_eq!(heard(&mut g, &mut (4000..4256)), 1);
+        assert_eq!(heard(&mut g, &mut (4000..4256)), 256);
+        frames(&mut g, 64);
+        assert_eq!(inputs(&rx), 64);
+        // (v475) L'hôte dit sa cadence : 240 par seconde (k = 15), moins que tout : regroupées
+        // par 4 ; 256 : image par image de nouveau.
+        let mut scratch = World::new(0);
+        let told = |g: &mut NetGame, k: u8, world: &mut World| {
+            g.receive(None, &game::encode(&ToPeer::Cadence { k }), world);
+        };
+        told(&mut g, 15, &mut scratch);
+        let due = |k: u8, from: u32| {
+            (from..from + 256).filter(move |t| minelib_p2p::cadence_due(*t, k, 1))
+        };
+        assert_eq!(heard(&mut g, &mut due(15, 5000)), 240);
+        frames(&mut g, 64);
+        assert_eq!(inputs(&rx), 16);
+        told(&mut g, 16, &mut scratch);
+        assert_eq!(heard(&mut g, &mut due(16, 6000)), 256);
         frames(&mut g, 64);
         assert_eq!(inputs(&rx), 64);
     }
@@ -9235,12 +9406,15 @@ mod tests {
             join(&mut h, p);
         }
         let mut world = World::new(0);
+        // (v475) En cadences : `k` mises à jour tous les 16 pas (16 : 256 par seconde ; 8 :
+        // 128 ; 4 : 64). Ces invités sont des jeux d'avant (ils n'ont pas dit
+        // `ToHost::Cadences`) : seulement les paliers d'avant, comme à la v452.
         let tiers = |h: &mut NetGame, n: u64| -> Vec<u8> {
-            (1..=n).map(|p| host(h).every_of(p)).collect()
+            (1..=n).map(|p| host(h).cadence_of(p)).collect()
         };
         // La partie n'est pas servie par ce PC : chacun sa cadence, comme avant.
         h.set_iroh_load(1, None);
-        assert_eq!(tiers(&mut h, 9), vec![1; 9]);
+        assert_eq!(tiers(&mut h, 9), vec![16; 9]);
         // Servie par ce PC, les neuf par les serveurs d'iroh (et un dixième joueur du relais,
         // pas encore dans la partie). Ce que chaque lien coûte vraiment : 50 octets par mise
         // à jour et 1 Ko/s qui ne dépend pas de la cadence (13,8 Ko/s à 256, 7,4 à 128, 4,2 à
@@ -9248,8 +9422,8 @@ mod tests {
         let measure = |h: &mut NetGame, other: f64| -> (f64, Vec<(String, f64)>) {
             let mut v: Vec<(String, f64)> = (1..=9u64)
                 .map(|p| {
-                    let every = f64::from(host(h).every_of(p));
-                    (format!("invite{p}"), 256.0 * 50.0 / every + 1000.0)
+                    let k = f64::from(host(h).cadence_of(p));
+                    (format!("invite{p}"), 16.0 * 50.0 * k + 1000.0)
                 })
                 .collect();
             v.push(("invite10".into(), 300.0));
@@ -9260,10 +9434,10 @@ mod tests {
         let first: (f64, Vec<(String, f64)>) =
             (900.0, (1..=9u64).map(|p| (format!("invite{p}"), 100.0)).collect());
         h.set_iroh_load(2, Some(&first));
-        assert_eq!(tiers(&mut h, 9), vec![2, 2, 2, 4, 4, 4, 4, 4, 4]);
+        assert_eq!(tiers(&mut h, 9), vec![8, 8, 8, 4, 4, 4, 4, 4, 4]);
         // La même mesure relue à l'image suivante : rien ne bouge.
         h.set_iroh_load(2, Some(&first));
-        assert_eq!(tiers(&mut h, 9), vec![2, 2, 2, 4, 4, 4, 4, 4, 4]);
+        assert_eq!(tiers(&mut h, 9), vec![8, 8, 8, 4, 4, 4, 4, 4, 4]);
         // Les mesures arrivent : les liens coûtent bien moins que le coût de départ (trois à
         // 256 et six à 128 tiendraient avec de la marge : 86 Ko/s). Le plan ne se relève pas
         // avant dix mesures, puis d'un palier pour chacun.
@@ -9273,16 +9447,16 @@ mod tests {
             stamp += 1;
             let m = measure(&mut h, 0.0);
             h.set_iroh_load(stamp, Some(&m));
-            if tiers(&mut h, 9) == vec![1, 1, 1, 2, 2, 2, 2, 2, 2] {
+            if tiers(&mut h, 9) == vec![16, 16, 16, 8, 8, 8, 8, 8, 8] {
                 raised = Some(n);
                 break;
             }
-            assert_eq!(tiers(&mut h, 9), vec![2, 2, 2, 4, 4, 4, 4, 4, 4], "mesure {n}");
+            assert_eq!(tiers(&mut h, 9), vec![8, 8, 8, 4, 4, 4, 4, 4, 4], "mesure {n}");
         }
         assert!(raised.is_some_and(|n| n > 10), "{raised:?}");
         // Un invité demande 64 de lui-même : gardé.
         h.receive(Some(3), &rate(4), &mut world);
-        assert_eq!(host(&mut h).every_of(3), 4);
+        assert_eq!(host(&mut h).cadence_of(3), 4);
         // Ce PC se met à envoyer 60 Ko/s d'autre chose par ces serveurs (une carte donnée à
         // un autre joueur) : le plan se resserre à la mesure suivante, sans attendre le
         // retard des invités, et ce qui part alors tient.
@@ -9291,7 +9465,7 @@ mod tests {
         assert!(m.0 > minelib_p2p::IROH_LIMIT, "{}", m.0);
         h.set_iroh_load(stamp, Some(&m));
         let squeezed = tiers(&mut h, 9);
-        assert!(squeezed.iter().all(|e| *e >= 2) && squeezed.contains(&4), "{squeezed:?}");
+        assert!(squeezed.iter().all(|k| *k <= 8) && squeezed.contains(&4), "{squeezed:?}");
         let mut last = measure(&mut h, 60_000.0);
         assert!(last.0 < minelib_p2p::IROH_USABLE, "{}", last.0);
         // Ça s'arrête : rien ne se relève avant dix mesures.
@@ -9305,13 +9479,127 @@ mod tests {
         // donc dans la dernière mesure) : sa cadence dès l'image suivante, pas 256 ; les
         // autres ne bougent pas.
         join(&mut h, 10);
-        assert_eq!(host(&mut h).every_of(10), 1, "(avant l'image suivante)");
+        assert_eq!(host(&mut h).cadence_of(10), 16, "(avant l'image suivante)");
         h.set_iroh_load(stamp, Some(&last));
-        assert!(host(&mut h).every_of(10) >= 2);
+        assert!(host(&mut h).cadence_of(10) <= 8);
         assert_eq!(tiers(&mut h, 9), squeezed);
         // La partie n'est plus servie par ce PC (ou plus personne par ces serveurs) : plus
         // de plan, seulement ce que chacun demande.
         h.set_iroh_load(stamp + 1, None);
-        assert_eq!(tiers(&mut h, 10), vec![1, 1, 4, 1, 1, 1, 1, 1, 1, 1]);
+        assert_eq!(tiers(&mut h, 10), vec![16, 16, 4, 16, 16, 16, 16, 16, 16, 16]);
+    }
+
+    /// (v475) Le tick variable : des invités qui comprennent les paliers de 16
+    /// (`ToHost::Cadences`) sont servis entre 128 et 256 par ces paliers, avec ce que les
+    /// serveurs relais d'iroh laissent à ce PC ; un jeu d'avant n'a que les paliers d'avant.
+    /// Chacun apprend sa cadence (`ToPeer::Cadence`) quand elle change ; ses mises à jour
+    /// partent à cette cadence, un état complet sur deux.
+    #[test]
+    fn fine_guests_are_served_by_steps_of_16_between_128_and_256() {
+        let (htx, hrx) = std::sync::mpsc::channel();
+        let mut h = NetGame::host(htx, "Hote".into(), FpsMap::default(), [0; 32], Vec3::ZERO);
+        let mut world = World::new(0);
+        for p in 1..=9u64 {
+            h.peer_joined(p, format!("Invite{p}"));
+            host(&mut h).peers.get_mut(&p).unwrap().ready = true;
+            // (Le neuvième est un jeu d'avant.)
+            if p < 9 {
+                h.receive(Some(p), &game::encode(&ToHost::Cadences), &mut world);
+            }
+        }
+        let tiers = |h: &mut NetGame| -> Vec<u8> { (1..=9).map(|p| host(h).cadence_of(p)).collect() };
+        // Ce que chaque lien coûte vraiment : 50 octets par mise à jour et 1 Ko/s qui ne
+        // dépend pas de la cadence.
+        let measure = |h: &mut NetGame| -> (f64, Vec<(String, f64)>) {
+            let v: Vec<(String, f64)> = (1..=9u64)
+                .map(|p| {
+                    let k = f64::from(host(h).cadence_of(p));
+                    (format!("invite{p}"), 16.0 * 50.0 * k + 1000.0)
+                })
+                .collect();
+            (v.iter().map(|x| x.1).sum(), v)
+        };
+        // Ils entrent, pas encore mesurés : d'après le coût de départ, comme avant.
+        let first: (f64, Vec<(String, f64)>) =
+            (900.0, (1..=9u64).map(|p| (format!("invite{p}"), 100.0)).collect());
+        h.set_iroh_load(1, Some(&first));
+        assert_eq!(tiers(&mut h), vec![8, 8, 8, 4, 4, 4, 4, 4, 4]);
+        // Les mesures arrivent : le plan se relève par paliers de 16 (le jeu d'avant, d'un
+        // palier d'avant), sans jamais dépasser, jusqu'à prendre la place qu'il y a.
+        for stamp in 2..80 {
+            let m = measure(&mut h);
+            assert!(m.0 <= minelib_p2p::IROH_USABLE, "mesure {stamp} : {} ({:?})", m.0, tiers(&mut h));
+            h.set_iroh_load(stamp, Some(&m));
+            let t = tiers(&mut h);
+            assert!(matches!(t[8], 1 | 2 | 4 | 8 | 16), "le jeu d'avant : {t:?}");
+        }
+        let t = tiers(&mut h);
+        assert!(t[..8].iter().all(|k| *k > 8), "tous au-dessus de 128 : {t:?}");
+        assert!(t[..8].iter().any(|k| *k < 16), "{t:?}");
+        let (total, _) = measure(&mut h);
+        assert!(total > minelib_p2p::IROH_USABLE * 0.8, "la place est prise : {total} ({t:?})");
+        // Un pas de jeu : chacun de ceux qui comprennent apprend sa cadence, une fois ; le jeu
+        // d'avant, rien.
+        while hrx.try_recv().is_ok() {}
+        let me = Player::new(Vec3::new(0.5, 80.0, 0.5));
+        let idle = MoveInput {
+            fps: true,
+            ..Default::default()
+        };
+        let dt = 1.0 / 256.0;
+        // Ce qui est parti vers chaque invité : (cadences dites, positions, états complets).
+        let sent = |hrx: &std::sync::mpsc::Receiver<Inbound>| -> HashMap<u64, (Vec<u8>, u32, u32)> {
+            let mut out: HashMap<u64, (Vec<u8>, u32, u32)> = HashMap::new();
+            while let Ok(m) = hrx.try_recv() {
+                let Inbound::Push(bytes) = m else { continue };
+                let Some(Request::ToPeer { peer, data }) = game::decode::<Request>(&bytes) else {
+                    continue;
+                };
+                let e = out.entry(peer).or_default();
+                match game::decode::<ToPeer>(&data) {
+                    Some(ToPeer::Cadence { k }) => e.0.push(k),
+                    Some(ToPeer::Moves { .. } | ToPeer::MovesDelta { .. }) => e.1 += 1,
+                    Some(ToPeer::Snapshot { .. } | ToPeer::SnapDelta { .. }) => e.2 += 1,
+                    _ => {}
+                }
+            }
+            out
+        };
+        h.on_tick(&world, &me, &idle, dt);
+        let got = sent(&hrx);
+        for p in 1..=8u64 {
+            assert_eq!(got.get(&p).map(|g| g.0.clone()), Some(vec![t[p as usize - 1]]), "invité {p}");
+        }
+        assert!(got.get(&9).is_none_or(|g| g.0.is_empty()), "le jeu d'avant : rien");
+        // Une seconde de jeu : `16 k` mises à jour pour chacun, dont la moitié d'états
+        // complets ; plus rien de dit (rien n'a changé).
+        for _ in 0..256 {
+            h.on_tick(&world, &me, &idle, dt);
+        }
+        let got = sent(&hrx);
+        for p in 1..=9u64 {
+            let k = u32::from(t[p as usize - 1]);
+            let g = &got[&p];
+            assert!(g.0.is_empty(), "invité {p} : {:?}", g.0);
+            assert_eq!(g.1 + g.2, 16 * k, "invité {p} à {}", 16 * k);
+            assert_eq!(g.2, 8 * k, "invité {p} : un état complet sur deux");
+        }
+        // Le plan resserre (ce PC envoie 60 Ko/s d'autre chose par ces serveurs) : la nouvelle
+        // cadence est dite au pas suivant.
+        let (total, links) = measure(&mut h);
+        h.set_iroh_load(80, Some(&(total + 60_000.0, links)));
+        let squeezed = tiers(&mut h);
+        assert_ne!(squeezed, t);
+        h.on_tick(&world, &me, &idle, dt);
+        let got = sent(&hrx);
+        for p in 1..=8u64 {
+            let k = squeezed[p as usize - 1];
+            let said = got.get(&p).map(|g| g.0.clone()).unwrap_or_default();
+            if k != t[p as usize - 1] {
+                assert_eq!(said, vec![k], "invité {p}");
+            } else {
+                assert!(said.is_empty(), "invité {p} : {said:?}");
+            }
+        }
     }
 }
