@@ -892,6 +892,9 @@ pub struct Session {
     /// comme si c'était soi qui jouait (`Fps::mirror`).
     spec_fps: crate::fps::Fps,
     spectate_idx: usize,
+    /// (v474) Mort sans personne de son équipe à regarder, la bombe posée : la caméra de haut,
+    /// qui tourne à la souris (`deathcam`). Gardée jusqu'à la manche suivante.
+    death_cam: Option<crate::deathcam::DeathCam>,
     pub dir: PathBuf,
     pub meta: WorldMeta,
     pub world: World,
@@ -1641,6 +1644,7 @@ impl Session {
             spectating: None,
             spec_fps: crate::fps::Fps::new(),
             spectate_idx: 0,
+            death_cam: None,
             voice: None,
             voice_volumes: HashMap::new(),
             voice_dirty: false,
@@ -3076,8 +3080,12 @@ impl Session {
                 };
                 let k = (CS_DEGREES_PER_COUNT * sens).to_radians() * (fov / FOV);
                 // Éditeur de lumières avec la caméra libre : c'est elle qui tourne.
+                let overhead = self.overhead_cam().is_some();
                 if editing && self.light_editor.free_cam.is_some() {
                     free_turn = (dx as f32 * k, dy as f32 * k);
+                } else if let Some(c) = self.death_cam.as_mut().filter(|_| overhead) {
+                    // (v474) La caméra de haut : la souris la fait glisser (`deathcam`).
+                    c.turn(dx as f32 * k, dy as f32 * k);
                 } else {
                     self.player.rotate(dx as f32 * k, dy as f32 * k);
                 }
@@ -3640,7 +3648,12 @@ impl Session {
                     // seconde au début, moins de sept à la fin, pas plus), le voyant
                     // s'allume à chaque bip ; puis l'explosion, qu'on entend de loin.
                     let at = Vec3::from(hud.bomb_pos);
-                    let eye = self.player.eye();
+                    // (v474) Avec la caméra de haut (`deathcam`), on entend la bombe de là où
+                    // est la caméra.
+                    let eye = match &self.death_cam {
+                        Some(c) if self.net_dead && self.spectating.is_none() => c.view().0,
+                        _ => self.player.eye(),
+                    };
                     if hud.bomb == bomb::PLANTED {
                         self.bomb_beep -= dt;
                         if self.bomb_beep <= 0.0 {
@@ -3723,7 +3736,23 @@ impl Session {
                         .collect();
                     if mates.is_empty() {
                         self.spectating = None;
+                        // (v474) Le dernier mort de son équipe, la bombe posée : la caméra de
+                        // haut, au-dessus de la bombe (`deathcam`), jusqu'à la manche suivante
+                        // (la bombe explosée ou désamorcée comprise).
+                        let bomb_at = Vec3::from(hud.bomb_pos);
+                        if hud.bomb == minelib_net::game::bomb::PLANTED
+                            && self.death_cam.is_none_or(|c| !c.over(bomb_at))
+                        {
+                            self.death_cam = Some(crate::deathcam::DeathCam::over_bomb(
+                                self.player.yaw,
+                                bomb_at,
+                            ));
+                        }
+                        if let Some(c) = &mut self.death_cam {
+                            c.update(&self.world, dt);
+                        }
                     } else {
+                        self.death_cam = None;
                         if input.grabbed && self.keys.pressed(input, Action::FpsFire) {
                             self.spectate_idx += 1;
                         }
@@ -3760,6 +3789,7 @@ impl Session {
                     }
                 } else {
                     self.spectating = None;
+                    self.death_cam = None;
                 }
                 // Poser (touche Utiliser ou Bombe maintenue) / désamorcer (Utiliser).
                 let free = input.grabbed && !typing && !self.net_dead;
@@ -3796,6 +3826,8 @@ impl Session {
                 }
             }
             self.apply_net(net_locals);
+            // (v474) Vu de la caméra de haut : ni viseur ni arme en main.
+            self.fps.overhead = self.overhead_cam().is_some();
             drop(net_scope);
             let voice_scope = perf::detail("jeu : dont voix et sono");
             self.update_voice(input, dt, typing);
@@ -8645,9 +8677,33 @@ impl Session {
 
     /// Position de la caméra libre de l'éditeur de lumières, sinon les yeux du joueur.
     fn camera_pos(&self) -> Vec3 {
+        if self.light_editor.free_cam.is_none() {
+            // (v474) La caméra de haut (`deathcam`) : là où elle est.
+            if let Some(c) = self.overhead_cam() {
+                return c.view().0;
+            }
+        }
         self.light_editor
             .free_cam
             .map_or_else(|| self.player.eye(), |c| c.pos)
+    }
+
+    /// (v474) La caméra de haut (`deathcam`), quand elle sert : mort dans une partie FPS,
+    /// personne de son équipe à regarder.
+    fn overhead_cam(&self) -> Option<&crate::deathcam::DeathCam> {
+        self.death_cam.as_ref().filter(|_| {
+            self.game.mode == GameMode::Fps
+                && self.net.is_some()
+                && self.net_dead
+                && self.spectating.is_none()
+        })
+    }
+
+    /// (v474) Le haut de la minimap : là où il regarde, ou le haut de l'écran de la caméra de
+    /// haut (la minimap tourne comme l'image).
+    fn radar_look(&self) -> Vec3 {
+        self.overhead_cam()
+            .map_or_else(|| self.player.look_dir(), |c| c.screen_up_flat())
     }
 
     /// Caméra de l'image : (position, vue, direction du regard). Caméra libre de l'éditeur,
@@ -8708,6 +8764,10 @@ impl Session {
     fn view_camera(&self) -> (Vec3, Mat4, Vec3) {
         if let Some(c) = self.light_editor.free_cam {
             return (c.pos, c.view(), c.look());
+        }
+        // (v474) Mort sans personne à regarder, la bombe posée : la caméra de haut.
+        if let Some(c) = self.overhead_cam() {
+            return c.view();
         }
         let fps_mode = self.game.mode == GameMode::Fps;
         let third = if fps_mode { 0 } else { self.perspective };
@@ -9523,6 +9583,7 @@ impl Session {
         self.banner = None;
         self.game_over = None;
         self.spectating = None;
+        self.death_cam = None;
     }
 
     /// (v243) `/start`, `/bot …`, `/restart` sur un serveur de construction : la partie FPS du
@@ -9730,6 +9791,7 @@ impl Session {
         self.banner = None;
         self.game_over = None;
         self.spectating = None;
+        self.death_cam = None;
     }
 
     /// Mode FPS : ouvre ou ferme la porte / trappe visée (l'hôte en décide en ligne).
@@ -11750,6 +11812,10 @@ impl Session {
     /// ((v209) en spectateur, celle du joueur regardé).
     fn frame_fov(&self) -> f32 {
         let fps_mode = self.game.mode == GameMode::Fps;
+        // (v474) La caméra de haut : le champ de vision de base.
+        if self.overhead_cam().is_some() {
+            return self.fov;
+        }
         if fps_mode && self.spectating.is_some() {
             self.spec_fps.scope_fov().unwrap_or(self.fov)
         } else if fps_mode {
@@ -13827,6 +13893,17 @@ impl Session {
                 ui.text(x + 5.0 * s, y + 4.0 * s + i as f32 * 11.0 * s, s, col, l);
             }
         }
+        // (v474) La caméra de haut : ce que fait la souris.
+        if self.overhead_cam().is_some() {
+            let t = "Caméra au-dessus de la bombe : la souris la fait tourner autour";
+            ui.text(
+                cx - Ui::text_width(t, s) / 2.0,
+                size.1 * 0.8,
+                s,
+                [1.0, 1.0, 1.0, 1.0],
+                t,
+            );
+        }
         // Mort : qui on suit.
         if let Some(name) = &self.spectating {
             // (v209) Partie solo : on peut prendre la place du bot regardé.
@@ -13953,7 +14030,7 @@ impl Session {
                 6.0 * s,
                 radar_size,
                 s,
-                (self.player.pos, self.player.look_dir(), my_color),
+                (self.player.pos, self.radar_look(), my_color),
                 hud.carrying && !self.net_dead,
                 &mates,
                 &enemies,
@@ -15628,6 +15705,10 @@ impl Session {
                 .collect();
         }
         let visible = self.game.mode != GameMode::Spectator;
+        // (v474) Mort dans une partie FPS, sans personne à regarder : plus de corps, donc ni
+        // ombre, ni reflet, ni place dans les rayons de lumière (vue de la caméra de haut, son
+        // ombre restait debout là où il était tombé).
+        let own_gone = fps_mode && self.net.is_some() && self.net_dead && self.spectating.is_none();
         // (v290) Ce qui dit son mouvement à l'anticrénelage (sa place à l'image d'avant,
         // sommet par sommet) : le corps du joueur local en F5, les Évidés. Mis à la fin des
         // entités de l'image (`entities_moved`).
@@ -15706,7 +15787,7 @@ impl Session {
         let mut scratch = std::mem::take(&mut *self.scratch.borrow_mut());
         let mut shadows = std::mem::take(&mut scratch.shadows);
         shadows.clear();
-        if visible && self.spectating.is_none() {
+        if visible && self.spectating.is_none() && !own_gone {
             // (v273) « Mon ombre au soleil n'est plus la bonne par rapport à mon joueur » : à la
             // première personne (hors mode FPS), son corps est dessiné reculé
             // (`first_person_feet`, v267) ; son ombre l'est aussi, sous les pieds qu'il voit.
@@ -16151,7 +16232,7 @@ impl Session {
         }
         // (v190) À la première personne, seuls les miroirs montrent le joueur : son modèle
         // (avec son skin) et ce qu'il tient. (En F5, il est déjà dans la scène.)
-        let mirror_me = third == 0 && visible && self.spectating.is_none();
+        let mirror_me = third == 0 && visible && self.spectating.is_none() && !own_gone;
         let mirror_self = mirror_me.then(|| {
             let layer = layers.layer(pose.skin.as_ref(), renderer);
             crate::player_model::instance(&pose, layer, &crate::player_model::Prev::still(&pose))
@@ -16239,7 +16320,7 @@ impl Session {
             .as_ref()
             .map_or(0, |s| std::sync::Arc::as_ptr(s) as usize);
         renderer.set_skin(key, || skin.as_ref().map(|s| s.rgba()));
-        let ray_boxes = if visible {
+        let ray_boxes = if visible && !own_gone {
             crate::player_model::ray_boxes(&seen_pose)
         } else {
             Vec::new()
@@ -16326,9 +16407,15 @@ impl Session {
             let mut v = self.fps.viewmodel(renderer.aspect(), self.hand_light);
             let proj =
                 Mat4::perspective_infinite_reverse_rh(fov.to_radians(), renderer.aspect(), 0.05);
+            // (v474) Vues de la caméra de haut : tournées vers elle.
+            let fx_eye = if self.overhead_cam().is_some() {
+                cam
+            } else {
+                self.player.eye()
+            };
             v.extend(
                 self.fps
-                    .world_fx(proj * view, self.player.eye(), &self.world, self.daylight),
+                    .world_fx(proj * view, fx_eye, &self.world, self.daylight),
             );
             v
         } else {

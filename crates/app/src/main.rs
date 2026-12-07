@@ -94,6 +94,7 @@ mod crowdlink;
 mod cs;
 mod daytime;
 mod debug;
+mod deathcam;
 mod drops;
 mod dxc;
 mod edge;

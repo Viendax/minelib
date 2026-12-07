@@ -387,6 +387,9 @@ pub struct Fps {
     pub blasts: Vec<(Vec3, u64)>,
     /// Armes lâchées à cette image (partie en ligne : elles vont au sol).
     pub dropped: Vec<u8>,
+    /// (v474) La caméra de haut (`deathcam` : mort, personne de son équipe à regarder, la
+    /// bombe posée) : ni viseur ni arme en main.
+    pub overhead: bool,
 }
 
 impl Default for Fps {
@@ -450,6 +453,7 @@ impl Fps {
             throws: Vec::new(),
             blasts: Vec::new(),
             dropped: Vec::new(),
+            overhead: false,
         }
     }
 
@@ -2010,6 +2014,10 @@ impl Fps {
     /// Arme en main (triangles projetés), éclairée par `light` (couleur linéaire).
     pub fn viewmodel(&self, aspect: f32, light: [f32; 3]) -> Vec<VmVertex> {
         let mut out = Vec::new();
+        // (v474) Vu de la caméra de haut : pas d'arme en main à l'écran.
+        if self.overhead {
+            return out;
+        }
         // Arme qui sort : elle remonte du bas de l'écran en pivotant pendant `DEPLOY_S`.
         let k = (self.deploy / DEPLOY_S).clamp(0.0, 1.0);
         let k = k * k;
@@ -2800,7 +2808,7 @@ impl Fps {
     /// écartés selon l'imprécision du moment (course, saut). Aucun viseur avec les fusils
     /// de précision (AWP, SSG 08, G3SG1, SCAR-20) : on vise à la lunette ou au jugé.
     fn draw_crosshair(&self, ui: &mut Ui, size: (f32, f32), s: f32) {
-        if self.sniper_scope() || self.scope_mag().is_some() || self.buy_open {
+        if self.overhead || self.sniper_scope() || self.scope_mag().is_some() || self.buy_open {
             return;
         }
         let (cx, cy) = ((size.0 / 2.0).round(), (size.1 / 2.0).round());
