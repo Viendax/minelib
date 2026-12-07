@@ -205,7 +205,7 @@ Les mots peuvent être dans n'importe quel ordre (`/fps set ct spawn` marche aus
 - **Partie graphique intégrée au processeur** (v448) : le jeu y démarre à 50 % d'**échelle de rendu** (*Échap → Paramètres graphiques*), avec un anticrénelage allégé (moitié moins de lectures par pixel) ; l'échelle choisie sur cette carte est gardée à part de celle de la carte dédiée (`echelle_integree` dans `options.txt`).
 - **Casque Bluetooth à deux appareils** (Paramètres → Son, « Casque Bluetooth prioritaire », non par défaut ; Windows) : au lancement du jeu, et quand on le met à oui, le jeu coupe puis refait la liaison Bluetooth de sa sortie son, comme *Déconnecter* puis *Connecter* dans le panneau Son de Windows : un casque relié aussi à un téléphone repasse au son du PC, sans être redémarré. Le son des autres programmes passe 1 à 3 s par la sortie suivante ; aucun réglage de Windows n'est changé, et la suite dépend du casque.
 - **Paramètres graphiques** sur deux colonnes, qui tiennent dans toute fenêtre : dans une fenêtre étroite, boutons et curseurs rétrécissent (leur texte aussi) ; quand ils dépassent de l'écran, ils défilent (molette, ou barre à droite comme celle de l'inventaire créatif) ; la liste d'amis défile de même.
-- **Chat vocal chiffré de bout en bout** : à ton équipe en FPS, aux joueurs proches en construction. Ni le relais, ni l'hôte ne peuvent écouter.
+- **Chat vocal chiffré de bout en bout** : à ton équipe en FPS, aux joueurs proches en construction. Ni le relais, ni l'hôte ne peuvent écouter. (v473) Le micro s'ouvre à part, au premier appui sur Parler : le jeu ne se fige plus le temps de l'ouvrir (un tiers de seconde ou plus avec un casque Bluetooth).
 
 ---
 

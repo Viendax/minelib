@@ -6,7 +6,7 @@
 //! les garants ne peuvent écouter.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
@@ -61,10 +61,87 @@ pub struct MicState {
 }
 
 /// Micro ouvert (échantillons mono, à la fréquence du périphérique).
+///
+/// (v473) Il s'ouvre et se ferme sur un fil à lui (« micro ») : l'ouvrir peut prendre un tiers
+/// de seconde et plus (un casque Bluetooth passe en mains libres : 352 ms chez Viendax le
+/// 7 décembre, l'image figée d'autant à son premier appui sur Parler et les touches en retard
+/// ensuite), le fermer aussi. Le jeu ne l'attend jamais : il lit ce que le micro a reçu.
 struct Mic {
-    _stream: cpal::Stream,
-    buf: Arc<Mutex<Vec<f32>>>,
-    rate: u32,
+    shared: Arc<MicShared>,
+    /// Lâché (le micro n'est plus voulu), le fil du micro ferme le flux et s'arrête.
+    _keep: Sender<()>,
+}
+
+/// Ce que le fil du micro partage avec le jeu.
+#[derive(Default)]
+struct MicShared {
+    /// Échantillons reçus (2 s au plus en attente).
+    buf: Mutex<Vec<f32>>,
+    /// Fréquence du micro : 0 tant qu'il s'ouvre.
+    rate: AtomicU32,
+    /// Il n'a pas pu s'ouvrir.
+    failed: AtomicBool,
+}
+
+/// Ouvre le micro, sur le fil du micro : ce qui le garde ouvert (lâché sur ce fil quand le
+/// micro n'est plus voulu) et sa fréquence. (Essais : un micro lent à s'ouvrir ou à se fermer.)
+type MicOpener = fn(&Arc<MicShared>) -> Option<(Box<dyn std::any::Any>, u32)>;
+
+impl Mic {
+    /// Lance l'ouverture sur le fil du micro et rend la main aussitôt (`None` : le fil n'a pas
+    /// pu partir).
+    fn start(open: MicOpener) -> Option<Mic> {
+        let shared = Arc::new(MicShared::default());
+        let (keep, released) = std::sync::mpsc::channel::<()>();
+        let theirs = shared.clone();
+        std::thread::Builder::new()
+            .name("micro".into())
+            .spawn(move || {
+                let t = std::time::Instant::now();
+                let opened = open(&theirs).filter(|o| o.1 > 0);
+                let Some((stream, rate)) = opened else {
+                    theirs.failed.store(true, Ordering::Release);
+                    log::warn!(
+                        "aucun micro utilisable (su en {} ms, sur le fil du micro)",
+                        t.elapsed().as_millis()
+                    );
+                    return;
+                };
+                theirs.rate.store(rate, Ordering::Release);
+                log::info!(
+                    "micro ouvert ({rate} Hz) en {} ms, sur son fil : le jeu ne l'a pas attendu",
+                    t.elapsed().as_millis()
+                );
+                // Ouvert tant que le jeu garde son `Mic` (rien n'est envoyé : seule la fin compte).
+                let _ = released.recv();
+                let t = std::time::Instant::now();
+                drop(stream);
+                log::info!("micro fermé en {} ms, sur son fil", t.elapsed().as_millis());
+            })
+            .ok()?;
+        Some(Mic {
+            shared,
+            _keep: keep,
+        })
+    }
+
+    /// Fréquence du micro (0 : il s'ouvre encore).
+    fn rate(&self) -> u32 {
+        self.shared.rate.load(Ordering::Acquire)
+    }
+
+    fn failed(&self) -> bool {
+        self.shared.failed.load(Ordering::Acquire)
+    }
+
+    /// Ce que le micro a reçu depuis la dernière fois.
+    fn take(&self) -> Vec<f32> {
+        self.shared
+            .buf
+            .lock()
+            .map(|mut b| std::mem::take(&mut *b))
+            .unwrap_or_default()
+    }
 }
 
 /// Micro choisi (nom du périphérique ; vide : celui par défaut du système), changements
@@ -100,7 +177,8 @@ fn mic_gain() -> f32 {
     f32::from_bits(MIC_GAIN.load(Ordering::Relaxed))
 }
 
-fn open_mic() -> Option<Mic> {
+/// Le vrai micro (voir `MicOpener`) : jamais sur le fil des images.
+fn open_mic(shared: &Arc<MicShared>) -> Option<(Box<dyn std::any::Any>, u32)> {
     let host = cpal::default_host();
     let name = INPUT.lock().map(|i| i.clone()).unwrap_or_default();
     let chosen = (!name.is_empty())
@@ -120,11 +198,10 @@ fn open_mic() -> Option<Mic> {
     let cfg = dev.default_input_config().ok()?;
     let channels = cfg.channels() as usize;
     let rate = cfg.sample_rate().0;
-    let buf = Arc::new(Mutex::new(Vec::new()));
     let push = {
-        let buf = buf.clone();
+        let shared = shared.clone();
         move |mono: &mut dyn Iterator<Item = f32>| {
-            if let Ok(mut b) = buf.lock() {
+            if let Ok(mut b) = shared.buf.lock() {
                 b.extend(mono);
                 // Pas plus de 2 s en attente.
                 let max = rate as usize * 2;
@@ -182,12 +259,7 @@ fn open_mic() -> Option<Mic> {
     }
     .ok()?;
     stream.play().ok()?;
-    log::info!("micro ouvert ({rate} Hz)");
-    Some(Mic {
-        _stream: stream,
-        buf,
-        rate,
-    })
+    Some((Box::new(stream), rate))
 }
 
 /// Rééchantillonne vers 16 kHz (interpolation linéaire).
@@ -262,6 +334,8 @@ pub struct Voice {
     since_talk: f32,
     mic: Option<Mic>,
     mic_failed: bool,
+    /// (v473) Ce qui ouvre le micro, sur son fil (`open_mic` ; essais : un faux micro).
+    mic_open: MicOpener,
     /// Choix du micro pour lequel `mic` a été ouvert (voir `set_input`).
     mic_gen: u32,
     pending: Vec<f32>,
@@ -326,6 +400,7 @@ impl Voice {
             since_talk: f32::MAX,
             mic: None,
             mic_failed: false,
+            mic_open: open_mic,
             mic_gen: INPUT_GEN.load(Ordering::Relaxed),
             pending: Vec::new(),
             phase: 0.0,
@@ -537,36 +612,43 @@ impl Voice {
                 self.given.insert(l);
             }
         }
-        // Un autre micro choisi : rouvert au prochain appui.
+        // Un autre micro choisi : rouvert au prochain appui (l'ancien se ferme sur son fil).
         let gen = INPUT_GEN.load(Ordering::Relaxed);
         if gen != self.mic_gen {
             self.mic_gen = gen;
             self.mic = None;
             self.mic_failed = false;
         }
-        // Micro : ouvert au premier appui.
+        // Micro : ouvert au premier appui, (v473) sur son fil : le jeu ne l'attend pas.
         if ptt && self.mic.is_none() && !self.mic_failed {
-            self.mic = open_mic();
+            self.mic = Mic::start(self.mic_open);
             self.mic_failed = self.mic.is_none();
             if self.mic_failed {
-                log::warn!("aucun micro utilisable");
+                log::warn!("aucun micro utilisable (son fil n'a pas pu partir)");
             }
+        }
+        // (Il n'a pas pu s'ouvrir : plus rien à en attendre jusqu'au choix d'un autre micro.)
+        if self.mic.as_ref().is_some_and(Mic::failed) {
+            self.mic = None;
+            self.mic_failed = true;
         }
         let Some(mic) = &self.mic else {
             self.talking = false;
             return;
         };
-        let raw: Vec<f32> = mic
-            .buf
-            .lock()
-            .map(|mut b| std::mem::take(&mut *b))
-            .unwrap_or_default();
+        let rate = mic.rate();
+        if rate == 0 {
+            // (v473) Il s'ouvre encore : rien à envoyer, l'icône dit déjà qu'on parle.
+            self.talking = ptt;
+            self.pending.clear();
+            return;
+        }
+        let raw = mic.take();
         self.talking = ptt;
         if !ptt {
             self.pending.clear();
             return;
         }
-        let rate = mic.rate;
         let mut phase = self.phase;
         let resampled = resample(&raw, rate, &mut phase);
         self.phase = phase;
@@ -903,5 +985,156 @@ mod tests {
         let mut phase = 0.0;
         let out = resample(&input, 48_000, &mut phase);
         assert!((out.len() as i32 - 1600).abs() <= 1, "{}", out.len());
+    }
+
+    /// (v473) Paquets de voix envoyés.
+    fn frames(rx: &std::sync::mpsc::Receiver<Inbound>) -> usize {
+        rx.try_iter()
+            .filter_map(|m| match m {
+                Inbound::Push(b) | Inbound::Loose(b, _) => minelib_net::game::decode::<Request>(&b),
+                _ => None,
+            })
+            .filter(|r| match r {
+                Request::Voice { data, .. } => matches!(
+                    minelib_net::game::decode::<VoiceMsg>(data),
+                    Some(VoiceMsg::Frame { .. })
+                ),
+                _ => false,
+            })
+            .count()
+    }
+
+    /// (v473) Attend `done` 20 s au plus.
+    fn wait_for(mut done: impl FnMut() -> bool) -> bool {
+        let t = std::time::Instant::now();
+        while !done() && t.elapsed().as_secs() < 20 {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        done()
+    }
+
+    /// (v473) Un micro lent à s'ouvrir (un casque Bluetooth qui passe en mains libres : 352 ms
+    /// chez Viendax, l'image figée d'autant) : le jeu ne l'attend pas. Tant qu'il s'ouvre, rien
+    /// ne part et l'icône dit déjà qu'on parle ; ouvert, la voix part.
+    #[test]
+    fn le_jeu_n_attend_pas_un_micro_lent_a_s_ouvrir() {
+        static PORTE: AtomicBool = AtomicBool::new(false);
+        static OUVERT: AtomicBool = AtomicBool::new(false);
+        fn lent(shared: &Arc<MicShared>) -> Option<(Box<dyn std::any::Any>, u32)> {
+            wait_for(|| PORTE.load(Ordering::Acquire));
+            // Ce qu'il a déjà entendu en s'ouvrant (0,1 s à 48 kHz).
+            shared
+                .buf
+                .lock()
+                .unwrap()
+                .extend(std::iter::repeat_n(0.1, 4_800));
+            OUVERT.store(true, Ordering::Release);
+            Some((Box::new(()), 48_000))
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut v = Voice::new(tx);
+        v.mic_open = lent;
+        // Un auditeur : sa clé publique, puis ma clé de voix pour lui.
+        let pubkey = Identity::new().public;
+        v.receive(
+            7,
+            None,
+            &minelib_net::game::encode(&VoiceMsg::Hello { pubkey }),
+            1.0,
+        );
+        v.update(0.01, &[7], &[7], false);
+        assert!(v.given.contains(&7));
+        // Premier appui : le micro s'ouvre à part, le jeu continue.
+        v.update(0.01, &[7], &[7], true);
+        assert!(
+            !OUVERT.load(Ordering::Acquire),
+            "le jeu a attendu l'ouverture du micro"
+        );
+        assert!(v.talking, "l'icône dit qu'on parle pendant l'ouverture");
+        for _ in 0..5 {
+            v.update(0.01, &[7], &[7], true);
+        }
+        assert!(!OUVERT.load(Ordering::Acquire));
+        assert_eq!(frames(&rx), 0, "rien ne part avant l'ouverture");
+        // Ouvert : la voix part, ce qu'il a entendu en s'ouvrant compris.
+        PORTE.store(true, Ordering::Release);
+        let mut sent = 0;
+        assert!(wait_for(|| {
+            v.update(0.01, &[7], &[7], true);
+            sent += frames(&rx);
+            sent >= 5
+        }));
+        assert!(v.talking);
+        // Touche lâchée : plus rien ne part.
+        v.update(0.01, &[7], &[7], false);
+        v.mic
+            .as_ref()
+            .unwrap()
+            .shared
+            .buf
+            .lock()
+            .unwrap()
+            .extend([0.1; 4_800]);
+        v.update(0.01, &[7], &[7], false);
+        assert_eq!(frames(&rx), 0);
+        assert!(!v.talking);
+    }
+
+    /// (v473) Fermer le micro (la partie quittée, un autre micro choisi) ne fait pas attendre
+    /// le jeu non plus : le flux se ferme sur le fil du micro.
+    #[test]
+    fn le_jeu_n_attend_pas_la_fermeture_du_micro() {
+        static PORTE: AtomicBool = AtomicBool::new(false);
+        static FERME: AtomicBool = AtomicBool::new(false);
+        struct Flux;
+        impl Drop for Flux {
+            fn drop(&mut self) {
+                wait_for(|| PORTE.load(Ordering::Acquire));
+                FERME.store(true, Ordering::Release);
+            }
+        }
+        fn ouvre(_: &Arc<MicShared>) -> Option<(Box<dyn std::any::Any>, u32)> {
+            Some((Box::new(Flux), 48_000))
+        }
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut v = Voice::new(tx);
+        v.mic_open = ouvre;
+        v.update(0.01, &[], &[], true);
+        let ouvert = |v: &Voice| v.mic.as_ref().is_some_and(|m| m.rate() == 48_000);
+        assert!(wait_for(|| ouvert(&v)));
+        drop(v);
+        assert!(
+            !FERME.load(Ordering::Acquire),
+            "le jeu a attendu la fermeture du micro"
+        );
+        PORTE.store(true, Ordering::Release);
+        assert!(
+            wait_for(|| FERME.load(Ordering::Acquire)),
+            "le flux est fermé, sur le fil du micro"
+        );
+    }
+
+    /// (v473) Un micro qui ne s'ouvre pas : l'icône le dit (« Aucun micro ») et il n'est pas
+    /// réessayé à chaque image.
+    #[test]
+    fn un_micro_qui_ne_s_ouvre_pas() {
+        static ESSAIS: AtomicU32 = AtomicU32::new(0);
+        fn aucun(_: &Arc<MicShared>) -> Option<(Box<dyn std::any::Any>, u32)> {
+            ESSAIS.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut v = Voice::new(tx);
+        v.mic_open = aucun;
+        assert!(wait_for(|| {
+            v.update(0.01, &[], &[], true);
+            v.mic_failed
+        }));
+        for _ in 0..10 {
+            v.update(0.01, &[], &[], true);
+        }
+        assert!(!v.talking, "l'icône dit « Aucun micro »");
+        // (Pas réessayé à chaque image.)
+        assert_eq!(ESSAIS.load(Ordering::Relaxed), 1);
     }
 }
