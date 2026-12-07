@@ -23,6 +23,7 @@ pub mod passeur;
 pub mod portmap;
 pub mod rendezvous;
 pub mod turn;
+pub mod voie;
 pub mod voix;
 
 use anyhow::{anyhow, Result};
@@ -287,8 +288,18 @@ static OWN_IN_USE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// d'iroh (60 ms d'aller-retour), un accusé pour trois ou quatre entrées. Un paquet reçu dans le
 /// désordre (un autre est perdu) est accusé sans attendre, comme avant : une perte se voit
 /// aussi vite.
-const ACK_AFTER: u32 = 8;
-const ACK_DELAY: Duration = Duration::from_millis(50);
+/// (v485) Un accusé par aller-retour au plus (QUIC ne laisse pas attendre plus) : 24 paquets
+/// ou 250 ms, ramenés à l'aller-retour. Les invités envoient leurs entrées 128 fois par
+/// seconde par la voie iroh : à 8 paquets, un accusé de l'hôte toutes les 62 ms à chacun, plus
+/// qu'il n'en faut par des serveurs relais à 80 ms d'aller-retour ; chacun coûte 67 octets de
+/// ce que ces serveurs laissent à l'hôte.
+const ACK_AFTER: u32 = 24;
+const ACK_DELAY: Duration = Duration::from_millis(250);
+
+/// (Essais) Les accusés de réception de la v465 (8 paquets, 50 ms) : la mesure « avant »
+/// (`MINELIB_ESSAI_ACCUSES=v465`), pour les nœuds lancés ensuite.
+#[doc(hidden)]
+pub static ACKS_V465: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// (Essais) Les accusés de réception comme avant la v465 (la mesure « avant » :
 /// `MINELIB_ESSAI_ACCUSES=avant`), pour les nœuds lancés ensuite.
@@ -303,8 +314,13 @@ fn transport() -> iroh::endpoint::QuicTransportConfig {
         return b.build();
     }
     let mut ack = iroh::endpoint::AckFrequencyConfig::default();
-    ack.ack_eliciting_threshold(iroh::endpoint::VarInt::from_u32(ACK_AFTER))
-        .max_ack_delay(Some(ACK_DELAY));
+    let (after, delay) = if ACKS_V465.load(std::sync::atomic::Ordering::Relaxed) {
+        (8, Duration::from_millis(50))
+    } else {
+        (ACK_AFTER, ACK_DELAY)
+    };
+    ack.ack_eliciting_threshold(iroh::endpoint::VarInt::from_u32(after))
+        .max_ack_delay(Some(delay));
     b.ack_frequency_config(Some(ack)).build()
 }
 
@@ -504,8 +520,15 @@ fn is_public_v4(ip: std::net::Ipv4Addr) -> bool {
 static TUNNELS: std::sync::Mutex<Vec<([u8; 32], iroh::endpoint::Connection)>> =
     std::sync::Mutex::new(Vec::new());
 
-fn remember_tunnel(local: [u8; 32], remote: [u8; 32], conn: &iroh::endpoint::Connection) {
+fn remember_tunnel(
+    rt: &tokio::runtime::Handle,
+    local: [u8; 32],
+    remote: [u8; 32],
+    conn: &iroh::endpoint::Connection,
+) {
     watch_sent(local, remote, conn);
+    // (v485) Et la voie iroh des parties FPS : ses datagrammes, dans la même connexion.
+    voie::watch(rt, local, remote, conn);
     let mut t = TUNNELS.lock().unwrap();
     t.retain(|(_, c)| c.close_reason().is_none());
     t.push((remote, conn.clone()));
@@ -817,6 +840,14 @@ async fn accept_all(
                 conn.close(0u32.into(), b"pas de relais ici");
                 return;
             };
+            // (v485) La voie iroh des parties FPS : les datagrammes de ce joueur, dans la même
+            // connexion (sous son nœud, celui que la connexion prouve).
+            voie::watch(
+                &tokio::runtime::Handle::current(),
+                here,
+                *conn.remote_id().as_bytes(),
+                &conn,
+            );
             while let Ok((send, recv)) = conn.accept_bi().await {
                 // (v449) Par une liaison directe, le relais ne reçoit pas l'adresse IP de l'ami
                 // (elle n'a pas à servir de clé ni à paraître dans un journal) : son nœud,
@@ -1171,7 +1202,7 @@ impl Node {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             anyhow::Ok((conn, listener))
         })?;
-        remember_tunnel(self.id(), remote, &conn);
+        remember_tunnel(self.rt.handle(), self.id(), remote, &conn);
         let local = listener.local_addr()?;
         remember_link(local, &conn, &self.passeurs);
         self.rt.spawn(async move {
@@ -1224,6 +1255,8 @@ impl Node {
     pub fn serve(&self, local: SocketAddr) {
         // (v352) Les connexions sont reçues par `accept_all`.
         *self.local.lock().unwrap() = Some(local);
+        // (v485) Ses joueurs peuvent y prendre la voie iroh (`voie`).
+        voie::serving(self.id());
     }
 
     /// (v320) Tunnel vers le nœud `remote` qui ne s'ouvre que par une route de passeurs, et
@@ -1288,7 +1321,7 @@ impl Node {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             anyhow::Ok((conn, listener, route))
         })?;
-        remember_tunnel(self.id(), remote, &conn);
+        remember_tunnel(self.rt.handle(), self.id(), remote, &conn);
         log::info!("tunnel : lien vers le relais ouvert par des passeurs");
         let local = listener.local_addr()?;
         remember_link(local, &conn, &self.passeurs);
@@ -1343,7 +1376,7 @@ impl Node {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             anyhow::Ok((conn, listener))
         })?;
-        remember_tunnel(self.id(), remote, &conn);
+        remember_tunnel(self.rt.handle(), self.id(), remote, &conn);
         log::info!("tunnel : liaison directe ouverte avec un ami");
         let local = listener.local_addr()?;
         remember_link(local, &conn, &self.passeurs);
@@ -1397,7 +1430,12 @@ impl Node {
                         return;
                     }
                 };
-            remember_tunnel(*ep.id().as_bytes(), remote, &conn);
+            remember_tunnel(
+                &tokio::runtime::Handle::current(),
+                *ep.id().as_bytes(),
+                remote,
+                &conn,
+            );
             remember_link(addr, &conn, &passeurs);
             // (Journal : ni adresse ni nœud, seulement par où passe le tunnel.)
             match route {
@@ -1799,6 +1837,67 @@ mod tests {
         // (Ici, l'aller-retour est nul : le délai est ramené à 25 ms. Par les serveurs d'iroh,
         // moins encore.)
         assert!(a1 * 3 < a0 * 2, "avant {a0} accusés, maintenant {a1}");
+    }
+
+    /// (v485) La voie iroh : des datagrammes dans la connexion du tunnel d'un joueur vers le
+    /// relais d'un PC, dans les deux sens, chacun sous le nœud qui l'envoie (celui que la
+    /// connexion prouve) ; un message trop long ne part pas ; rien n'est pris qui n'est pas
+    /// demandé.
+    #[test]
+    fn the_iroh_way_carries_datagrams_in_the_tunnel_connection() {
+        use std::io::Read;
+        let _serial = serial();
+        let net = LocalNet::new();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = server.local_addr().unwrap();
+        std::thread::spawn(move || {
+            while let Ok((mut s, _)) = server.accept() {
+                std::thread::spawn(move || {
+                    let mut b = [0u8; 4096];
+                    while s.read(&mut b).is_ok_and(|n| n > 0) {}
+                });
+            }
+        });
+        let host = Node::start_local(&net).unwrap();
+        host.serve(at);
+        assert!(voie::serving_nodes().contains(&host.id()));
+        let guest = Node::start_local(&net).unwrap();
+        let (h, g) = (host.id(), guest.id());
+        assert!(!voie::open(h), "pas encore de connexion");
+        let t = guest.tunnel_checked(h, Duration::from_secs(10)).unwrap();
+        let _c = std::net::TcpStream::connect(t).unwrap();
+        let until = |what: &str, f: &dyn Fn() -> bool| {
+            let t0 = std::time::Instant::now();
+            while !f() {
+                assert!(t0.elapsed() < Duration::from_secs(10), "{what}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        until("les deux bouts ont la connexion", &|| {
+            voie::open(h) && voie::open(g)
+        });
+        let got = |from: [u8; 32], tag: u8| -> Vec<Vec<u8>> {
+            let t0 = std::time::Instant::now();
+            loop {
+                let v = voie::take(&|_, r, d| *r == from && d.first() == Some(&tag));
+                if !v.is_empty() || t0.elapsed() > Duration::from_secs(5) {
+                    return v.into_iter().map(|(_, d)| d).collect();
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        // De l'invité vers l'hôte, puis de l'hôte vers l'invité.
+        assert!(voie::send(h, b"\xd1entrees"));
+        assert_eq!(got(g, 0xd1), vec![b"\xd1entrees".to_vec()]);
+        assert!(voie::send(g, b"\xd2etat"));
+        assert_eq!(got(h, 0xd2), vec![b"\xd2etat".to_vec()]);
+        // Ce qui n'est pas demandé reste dans la boîte ; un message trop long ne part pas.
+        assert!(voie::send(h, b"\xd3autre"));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(voie::take(&|_, r, d| *r == g && d.first() == Some(&0xd4)).is_empty());
+        assert_eq!(got(g, 0xd3).len(), 1);
+        assert!(!voie::send(h, &vec![0u8; voie::MAX + 1]));
+        assert!(!voie::send([9; 32], b"\xd1"), "personne");
     }
 
     /// (v317) Un jeu en veille au fond d'un pays n'a plus de lien avec le relais du monde.
@@ -2813,10 +2912,58 @@ mod tests {
         let size = var("MINELIB_ESSAI_OCTETS", 62, 12, 1200);
         let secs = var("MINELIB_ESSAI_SECONDES", 20, 6, 30) as u32;
         let extra = var("MINELIB_ESSAI_AUTRE", 0, 0, 60_000) as u32;
-        // (v465) `MINELIB_ESSAI_ACCUSES=avant` : les accusés de réception d'avant.
-        let avant = std::env::var("MINELIB_ESSAI_ACCUSES").is_ok_and(|v| v == "avant");
+        // (v465) `MINELIB_ESSAI_ACCUSES=avant` : les accusés de réception d'avant. (v485)
+        // `=v465` : ceux de la v465.
+        let accuses = std::env::var("MINELIB_ESSAI_ACCUSES").unwrap_or_default();
+        let avant = accuses == "avant";
         ACKS_AS_BEFORE.store(avant, Ordering::Relaxed);
-        eprintln!("RESEAU accusés de réception : {}", if avant { "comme avant" } else { "moins (v465)" });
+        ACKS_V465.store(accuses == "v465", Ordering::Relaxed);
+        eprintln!(
+            "RESEAU accusés de réception : {}",
+            match accuses.as_str() {
+                "avant" => "comme avant",
+                "v465" => "comme la v465",
+                _ => "un par aller-retour",
+            }
+        );
+        // (v485) `MINELIB_ESSAI_VOIE=1` : comme le jeu avec la voie iroh (`voie`). Les mises à
+        // jour en datagrammes, chacune seule, à son pas : `MINELIB_ESSAI_OCTETS` (positions) et
+        // `MINELIB_ESSAI_OCTETS_ETAT` (un état complet sur deux), en-tête de la voie compris. Par
+        // le tunnel, ce que le relais envoie d'autre à chaque invité, mesuré dans une partie
+        // d'essai à 10 : deux états complets par seconde (`..._RELAIS` octets), 9 messages par
+        // seconde de 40 octets (tirs, pas, le reste), le tableau des scores (290 octets, 0,6
+        // fois par seconde) ; et au premier invité la copie du garant (`..._COPIE` octets, une
+        // par seconde). Les entrées de chaque invité : par la voie 128 fois par seconde (30
+        // octets), par le tunnel 16 fois (40 octets).
+        let voie_on = std::env::var("MINELIB_ESSAI_VOIE").is_ok_and(|v| v == "1");
+        let snap_size = var("MINELIB_ESSAI_OCTETS_ETAT", size, 8, 1100);
+        let relay_copy = var("MINELIB_ESSAI_OCTETS_RELAIS", 72, 16, 1200);
+        let guarantor = var("MINELIB_ESSAI_OCTETS_COPIE", 1650, 16, 60_000);
+        // (v485) Par le tunnel, par seconde et par invité : `MINELIB_ESSAI_ETATS_RELAIS` états
+        // complets (2 par défaut), `MINELIB_ESSAI_MESSAGES` dixièmes de message de 40 octets
+        // (90 par défaut : 9 par seconde ; avec les tirs, pas, touches et éliminations dans les
+        // datagrammes de la voie, il en reste 1,5 dans la partie d'essai).
+        let states_per_s = var("MINELIB_ESSAI_ETATS_RELAIS", 2, 0, 16) as u32;
+        let events_tenths = var("MINELIB_ESSAI_MESSAGES", 90, 0, 1000) as u32;
+        // (v485) `MINELIB_ESSAI_ENTREES` : entrées par seconde de chaque invité par la voie
+        // (128 comme le jeu). Les invités de l'essai sont sur cette machine : ce qu'ils
+        // envoient passe par la même connexion que l'hôte (dans le jeu, chacun la sienne).
+        let inputs_gap =
+            Duration::from_micros(1_000_000 / var("MINELIB_ESSAI_ENTREES", 128, 1, 256) as u64);
+        eprintln!(
+            "RESEAU mises à jour : {}",
+            if voie_on {
+                format!(
+                    "voie iroh, {size} et {snap_size} octets ; par le tunnel, états {relay_copy} \
+                     octets, copie du garant {guarantor}"
+                )
+            } else {
+                format!("par le tunnel, {size} octets")
+            }
+        );
+        // (v485) Les nœuds (hôte, invités), connus des fils une fois lancés.
+        type Nodes = ([u8; 32], Vec<[u8; 32]>);
+        let nodes: Arc<OnceLock<Nodes>> = Arc::new(OnceLock::new());
         // La cadence de chaque invité (v475 : `k` mises à jour tous les 16 pas), et ce que
         // l'hôte envoie d'autre à chacun (octets par seconde).
         let every: Arc<Vec<AtomicU8>> =
@@ -2825,10 +2972,10 @@ mod tests {
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let local = server.local_addr().unwrap();
         {
-            let (every, other) = (every.clone(), other.clone());
+            let (every, other, nodes) = (every.clone(), other.clone(), nodes.clone());
             std::thread::spawn(move || {
                 while let Ok((mut s, _)) = server.accept() {
-                    let (every, other) = (every.clone(), other.clone());
+                    let (every, other, nodes) = (every.clone(), other.clone(), nodes.clone());
                     std::thread::spawn(move || {
                         let mut head = [0u8; 5];
                         if s.read_exact(&mut head).is_err() {
@@ -2866,12 +3013,56 @@ mod tests {
                                     break;
                                 }
                             }
-                            if !cadence_due(tick, every[i].load(Ordering::Relaxed), 1) {
+                            // (v485) Par le tunnel, ce que le relais envoie d'autre (voir plus
+                            // haut), marqué d'un pas impossible.
+                            if voie_on {
+                                let mut sizes = Vec::new();
+                                if states_per_s > 0
+                                    && tick % (256 / states_per_s) == 64 % (256 / states_per_s)
+                                {
+                                    sizes.push(relay_copy);
+                                }
+                                // (Un message de 40 octets aux pas où leur compte passe un entier.)
+                                if events_tenths > 0
+                                    && (tick + 1) * events_tenths / 2560
+                                        != tick * events_tenths / 2560
+                                {
+                                    sizes.push(40);
+                                }
+                                if tick % 427 == 11 {
+                                    sizes.push(290);
+                                }
+                                if i == 0 && tick % 256 == 7 {
+                                    sizes.push(guarantor);
+                                }
+                                for len in sizes {
+                                    let len = len.max(16);
+                                    let mut c = vec![0u8; len];
+                                    c[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+                                    c[12..16].copy_from_slice(&(len as u32).to_le_bytes());
+                                    if s.write_all(&c).is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                            let k = every[i].load(Ordering::Relaxed);
+                            if !cadence_due(tick, k, 1) {
                                 continue;
                             }
+                            let snap = cadence_due(tick, k, 2);
                             // Chaque mise à jour porte l'heure où elle devait partir.
                             let at =
                                 (started + due).saturating_duration_since(t0).as_micros() as u64;
+                            if voie_on {
+                                // (Par la voie : l'heure en µs sur 4 octets, le pas sur 4.)
+                                let len = if snap { snap_size } else { size }.max(8);
+                                let mut m = vec![0u8; len];
+                                m[..4].copy_from_slice(&(at as u32).to_le_bytes());
+                                m[4..8].copy_from_slice(&tick.to_le_bytes());
+                                let (h, ids) = nodes.get().unwrap();
+                                let _ = voie::send_from(*h, ids[i], &m);
+                                continue;
+                            }
                             let len = size.max(16);
                             let mut m = vec![0u8; len];
                             m[..8].copy_from_slice(&at.to_le_bytes());
@@ -2891,6 +3082,14 @@ mod tests {
         let remote = host.id();
         let guests: Vec<Node> = (0..n).map(|_| Node::start_private().unwrap()).collect();
         let ids: Vec<[u8; 32]> = guests.iter().map(|g| g.id()).collect();
+        let _ = nodes.set((remote, ids.clone()));
+        // (v485) Les entrées reçues par la voie : prises et jetées, comme l'hôte du jeu.
+        if voie_on {
+            std::thread::spawn(move || loop {
+                let _ = voie::take(&|l, _, _| *l == remote);
+                std::thread::sleep(Duration::from_millis(5));
+            });
+        }
         let tunnels: Vec<SocketAddr> = guests.iter().map(|g| g.tunnel(remote).unwrap()).collect();
         let t = std::time::Instant::now();
         while TUNNELS.lock().unwrap().iter().filter(|(x, _)| *x == remote).count() < n {
@@ -2910,8 +3109,16 @@ mod tests {
             })
             .collect();
         plan.step(0.0, &entering, true);
+        // (v485) `MINELIB_ESSAI_CADENCE=k` : tous à `k` mises à jour tous les 16 pas, sans le
+        // plan (8 : 128 par seconde).
+        let forced = std::env::var("MINELIB_ESSAI_CADENCE")
+            .ok()
+            .and_then(|v| v.parse::<u8>().ok())
+            .map(|k| k.clamp(1, CADENCE_FULL));
+        let cadence =
+            |plan: &IrohPlan, i: usize| forced.unwrap_or_else(|| plan.cadence(i as u64 + 1));
         for (i, e) in every.iter().enumerate() {
-            e.store(plan.cadence(i as u64 + 1), Ordering::Relaxed);
+            e.store(cadence(&plan, i), Ordering::Relaxed);
         }
         let tiers = |every: &[AtomicU8]| -> Vec<u32> {
             every.iter().map(|e| 16 * u32::from(e.load(Ordering::Relaxed))).collect()
@@ -2922,12 +3129,38 @@ mod tests {
             .enumerate()
             .map(|(i, &t)| {
                 let every = every.clone();
+                let me = ids[i];
                 std::thread::spawn(move || {
                     let mut c = std::net::TcpStream::connect(t).unwrap();
                     c.set_nodelay(true).unwrap();
                     c.set_read_timeout(Some(Duration::from_secs(40))).unwrap();
                     c.write_all(&(i as u32).to_le_bytes()).unwrap();
                     let mut back = c.try_clone().unwrap();
+                    // (v485) Par la voie : les mises à jour arrivent en datagrammes.
+                    let datagrams = voie_on.then(|| {
+                        std::thread::spawn(move || {
+                            let mut late = Vec::new();
+                            let end = t0.elapsed() + Duration::from_secs(u64::from(secs) + 8);
+                            while t0.elapsed() < end {
+                                let got = voie::take(&|l, r, _| *l == me && *r == remote);
+                                let now = t0.elapsed().as_micros() as u64;
+                                for (_, d) in got {
+                                    if d.len() < 8 {
+                                        continue;
+                                    }
+                                    let at = u32::from_le_bytes(d[..4].try_into().unwrap());
+                                    let tick = u32::from_le_bytes(d[4..8].try_into().unwrap());
+                                    let gap = (now as u32).wrapping_sub(at);
+                                    late.push((tick, Duration::from_micros(u64::from(gap))));
+                                }
+                                if late.last().is_some_and(|(t, _)| t + 16 >= 256 * secs) {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_micros(500));
+                            }
+                            late
+                        })
+                    });
                     let reader = std::thread::spawn(move || {
                         // (Pas, retard) de chaque mise à jour reçue.
                         let mut late = Vec::new();
@@ -2960,6 +3193,18 @@ mod tests {
                         if let Some(wait) = due.checked_sub(started.elapsed()) {
                             std::thread::sleep(wait);
                         }
+                        if voie_on {
+                            // Par la voie, 128 par seconde au plus (comme le jeu) ; par le
+                            // tunnel, 16 par seconde.
+                            if frame % 9 == 0 && c.write_all(&[7u8; 40]).is_err() {
+                                break;
+                            }
+                            if due.saturating_sub(last) >= inputs_gap {
+                                last = due;
+                                let _ = voie::send_from(me, remote, &[7u8; 30]);
+                            }
+                            continue;
+                        }
                         let grouped = every[i].load(Ordering::Relaxed) < CADENCE_FULL;
                         if grouped && due.saturating_sub(last) < Duration::from_micros(15_625) {
                             continue;
@@ -2969,14 +3214,26 @@ mod tests {
                             break;
                         }
                     }
-                    reader.join().unwrap()
+                    match datagrams {
+                        Some(d) => {
+                            let _ = c.shutdown(std::net::Shutdown::Both);
+                            let _ = reader.join();
+                            d.join().unwrap()
+                        }
+                        None => reader.join().unwrap(),
+                    }
                 })
             })
             .collect();
         // Chaque seconde, comme le jeu : le vrai compte, puis le plan.
         let mut seen: Vec<(Vec<u32>, f64, f64)> = Vec::new();
+        // (v485) Ce que l'hôte envoie, paquet par paquet (depuis la deuxième seconde).
+        let mut sent0 = None;
         for s in 0..secs {
             std::thread::sleep(Duration::from_secs(1));
+            if s == 1 {
+                sent0 = Some((std::time::Instant::now(), voie::sent_by(remote)));
+            }
             if extra > 0 {
                 let on = (secs / 2..secs / 2 + 6).contains(&(s + 1));
                 other.store(if on { extra / n as u32 } else { 0 }, Ordering::Relaxed);
@@ -3002,7 +3259,7 @@ mod tests {
             let before = tiers(&every);
             plan.step(l.total, &measured, true);
             for (i, e) in every.iter().enumerate() {
-                e.store(plan.cadence(i as u64 + 1), Ordering::Relaxed);
+                e.store(cadence(&plan, i), Ordering::Relaxed);
             }
             seen.push((before, l.total, plan.other()));
         }
@@ -3029,6 +3286,19 @@ mod tests {
                 at(0.5),
                 at(0.95),
                 at(1.0),
+            );
+        }
+        if let Some((t, a)) = sent0 {
+            let b = voie::sent_by(remote);
+            let d = t.elapsed().as_secs_f64();
+            let per = |x: u64, y: u64| (y - x) as f64 / d;
+            eprintln!(
+                "RESEAU paquets de l'hôte : {:.0}/s ; trames d'accusés {:.0}/s, datagrammes {:.0}/s, \
+                 morceaux de flux {:.0}/s",
+                per(a.0, b.0),
+                per(a.1, b.1),
+                per(a.2, b.2),
+                per(a.3, b.3)
             );
         }
         let (relay, paths) = paths_of(remote, 0);

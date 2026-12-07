@@ -1584,6 +1584,12 @@ impl Worker {
                 let made = Endpoint::start(
                     dir,
                     Box::new(move |peer, data| {
+                        // (v485) Seulement ce que cette voie porte (`game::quick_ok`) : une
+                        // demande (tir, achat…) ne passe que par le relais, qui la montre au
+                        // garant caché de la partie.
+                        if !crate::game::quick_ok(dir == TO_HOST, &data) {
+                            return;
+                        }
                         let _ = out.send(if dir == TO_HOST {
                             Event::FromHost(data)
                         } else {

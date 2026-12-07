@@ -43,8 +43,10 @@ const SNAPSHOT_EVERY: u32 = 2;
 /// Entre deux états complets, les positions partent à chaque pas (un pas sur deux : 128
 /// par seconde).
 const MOVES_EVERY: u32 = 1;
-/// Tableau des scores : toutes les demi-secondes.
+/// Tableau des scores : toutes les demi-secondes. (v485) S'il a changé (le ping mis à part),
+/// sinon toutes les `BOARD_PING_EVERY` pas (deux secondes).
 const SCOREBOARD_EVERY: u32 = 128;
+const BOARD_PING_EVERY: u32 = 512;
 /// Voie rapide (`minelib_net::fast`) : pas d'entrées répétés dans chaque paquet (les
 /// derniers, déjà partis par le relais). Un paquet perdu est ainsi couvert par le suivant.
 const FAST_INPUTS: usize = 8;
@@ -65,6 +67,46 @@ const RELAY_SNAPSHOT_EVERY_TURN: u32 = 64;
 /// (v333) Voie rapide par TURN en bon état : les entrées partent par le relais tous les
 /// tant de pas (16 par seconde à 256 images ; elles arrivent par TURN entre-temps).
 const RELAY_INPUTS_EVERY_TURN: usize = 16;
+/// (v485) Voie iroh en bon état vers un joueur (`crate::voie`) : ses positions et états
+/// complets lui arrivent par elle ; par le relais, plus qu'un état complet tous les 256 pas
+/// (un par seconde), de quoi garder une référence sûre sans presque rien coûter à la
+/// connexion de l'hôte aux serveurs relais d'iroh.
+const RELAY_SNAPSHOT_EVERY_WAY: u32 = 256;
+/// (v485) Voie iroh en bon état vers l'hôte : les entrées partent par elle 128 fois par
+/// seconde au plus (`WAY_INPUTS_GAP` pas entre deux), chacune avec les `FAST_INPUTS`
+/// derniers pas ; par le relais, toutes les `RELAY_INPUTS_EVERY_TURN` images seulement.
+const WAY_INPUTS_GAP: f32 = 2.0;
+/// (v485) Premier octet de ce qui part par la voie iroh vers un joueur (`Host::way_bytes`) :
+/// un message entier ; des positions, un état complet par différence (`game::way_delta`) ;
+/// `WAY_BACK` : avec l'écart du second message de la prédiction.
+const WAY_FULL: u8 = 0;
+const WAY_MOVES: u8 = 1;
+const WAY_SNAP: u8 = 2;
+const WAY_BACK: u8 = 4;
+/// (v485) Âge (pas) au-delà duquel une base ne sert plus par la voie iroh : le joueur la
+/// retrouve par les 8 bits du bas de son pas, parmi les messages qu'il a reçus.
+const WAY_BASE_AGE: u32 = 192;
+
+fn put_way_var(out: &mut Vec<u8>, mut v: u32) {
+    while v >= 0x80 {
+        out.push(v as u8 | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+fn get_way_var(inp: &mut &[u8]) -> Option<u32> {
+    let mut v = 0u32;
+    for shift in (0..35).step_by(7) {
+        let (&b, rest) = inp.split_first()?;
+        *inp = rest;
+        v |= u32::from(b & 0x7F).checked_shl(shift)?;
+        if b < 0x80 {
+            return Some(v);
+        }
+    }
+    None
+}
 /// (v333) Lien qui ne suit pas : pas de voie rapide, et un ping par le relais au-dessus
 /// du double du meilleur vu (et de 80 ms de plus au moins) pendant deux secondes. Le joueur
 /// descend d'un palier (`ToHost::Rate` : 256, puis 128, puis 64 mises à jour par seconde,
@@ -99,7 +141,9 @@ const DELTA_MISS_GAP: f32 = 0.5;
 /// sortir de ce que l'invité garde (la voie rapide en apporte jusqu'à 256 par seconde).
 /// (v338) 128 : une demi-seconde de positions à 256 par seconde, assez pour qu'une base
 /// confirmée par la voie rapide (un aller-retour plus tôt) y soit encore.
-const DELTA_KEEP: usize = 128;
+/// (v485) 256 : un état complet par le relais n'en part plus qu'un par seconde quand la voie
+/// iroh porte, et sert de base au suivant (jusqu'à 128 par seconde de chaque genre).
+const DELTA_KEEP: usize = 256;
 const DELTA_BASE_AGE: u32 = 32;
 /// (v334) Par TURN, l'hôte envoie au plus 128 mises à jour par seconde (une tous les deux
 /// pas) et l'invité 128 paquets d'entrées : chaque octet par TURN passe deux fois par le
@@ -123,6 +167,10 @@ const _: () = assert!(TURN_CADENCE == minelib_p2p::CADENCE_HALF);
 /// valeur (et celle des passeurs) dépasse 120 ms, et ne le rend que sous 100 ms
 /// (`minelib_net::fast`).
 const RELAY_PING_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
+/// (v485) Sans voie rapide, quand la voie iroh porte : une mesure toutes les deux secondes
+/// suffit (elle ne sert qu'à la voie rapide, qui viendrait plus tard). Chaque réponse de
+/// l'hôte part par le relais.
+const RELAY_PING_EVERY_WAY: std::time::Duration = std::time::Duration::from_secs(2);
 /// Ce qu'une mesure par le relais peut attendre dans les deux jeux sans que ce soit du réseau :
 /// le message est lu à l'image suivante de l'hôte, sa réponse à l'image suivante du joueur
 /// (une trentaine de millisecondes à 60 images par seconde, 50 à 40). Une mesure qui tarde ne
@@ -467,7 +515,195 @@ fn pack_backup(b: &Backup) -> Vec<u8> {
     e.finish().unwrap_or(raw)
 }
 
-/// (v337) Une copie, compressée ou non.
+/// (v485) Premier octet d'une copie au journal serré (`pack_backup_log`).
+const BACKUP_PACKED_LOG: u8 = 0xB8;
+/// (v485) Sa compression : plus forte (le journal serré est six fois plus court à compresser
+/// que l'ancien).
+const BACKUP_LEVEL: u32 = 9;
+
+/// (v485) La copie pour un garant qui la lit (`game::KNOWS_BACKUP_LOG`) : le journal écrit
+/// serré (`pack_log`) à la suite du reste, le tout compressé. Mesuré à 10 joueurs à 128 mises
+/// à jour par seconde : 1,6 Ko au lieu de 10,8 chaque seconde, sur ce que les serveurs relais
+/// d'iroh laissent au PC de l'hôte.
+fn pack_backup_log(mut b: Backup) -> Vec<u8> {
+    use std::io::Write;
+    let log = std::mem::take(&mut b.log);
+    let mut raw = game::encode(&b);
+    raw.extend_from_slice(&pack_log(&log));
+    let mut e = flate2::write::DeflateEncoder::new(
+        vec![BACKUP_PACKED_LOG],
+        flate2::Compression::new(BACKUP_LEVEL),
+    );
+    if e.write_all(&raw).is_err() {
+        b.log = log;
+        return pack_backup(&b);
+    }
+    match e.finish() {
+        Ok(v) => v,
+        Err(_) => {
+            b.log = log;
+            pack_backup(&b)
+        }
+    }
+}
+
+/// (v485) Genres de coups du journal serré (`pack_log`), sur les 3 bits du bas.
+const LOG_INPUT: u64 = 0;
+const LOG_OWN: u64 = 1;
+const LOG_TICK: u64 = 2;
+const LOG_FRAME: u64 = 3;
+const LOG_OTHER: u64 = 4;
+/// Joueurs différents d'un journal serré, au plus (contre une copie piégée).
+const LOG_PLAYERS: usize = 256;
+
+/// (v485) Le journal d'une copie, serré : pour chaque coup, l'écart de son pas avec le
+/// précédent ; la place de son joueur dans la liste de ceux déjà vus (et son identifiant s'il
+/// est nouveau) avec le genre du coup ; puis les entrées par différence avec les précédentes
+/// du même joueur (son numéro d'entrée par écart avec le suivant attendu), l'état de l'hôte de
+/// même, le pas d'une image par écart ; le reste tel quel. Un journal de 10 joueurs : six fois
+/// plus court, et bien plus facile à compresser (ce qui ne change pas ne coûte presque rien).
+fn pack_log(log: &[(u32, u64, Move)]) -> Vec<u8> {
+    use game::words;
+    let mut out = Vec::with_capacity(log.len() * 4);
+    words::put_var(&mut out, log.len() as u64);
+    let mut ids: Vec<u64> = Vec::new();
+    let mut last_tick = 0u32;
+    // Par joueur (sa place) : dernier numéro d'entrée, dernières entrées, dernier état.
+    let mut last: Vec<(u32, [u32; 6], [u32; 13])> = Vec::new();
+    for (tick, who, mv) in log {
+        words::put_gap(&mut out, last_tick, *tick);
+        last_tick = *tick;
+        let kind = match mv {
+            Move::Input(..) => LOG_INPUT,
+            Move::Own(..) => LOG_OWN,
+            Move::Rule(Rule::Tick) => LOG_TICK,
+            Move::Rule(Rule::Frame(_)) => LOG_FRAME,
+            _ => LOG_OTHER,
+        };
+        let k = match ids.iter().position(|x| x == who) {
+            Some(k) => k,
+            None => {
+                ids.push(*who);
+                last.push((0, [0; 6], [0; 13]));
+                ids.len() - 1
+            }
+        };
+        words::put_var(&mut out, (k as u64) << 3 | kind);
+        let l = &mut last[k];
+        match mv {
+            Move::Input(seq, i) => {
+                words::put_gap(&mut out, l.0.wrapping_add(1), *seq);
+                let w = words::input(i);
+                words::put(&mut out, &l.1, &w);
+                l.0 = *seq;
+                l.1 = w;
+            }
+            Move::Own(i, st) => {
+                let (w, sw) = (words::input(i), words::sim(st));
+                words::put(&mut out, &l.1, &w);
+                words::put(&mut out, &l.2, &sw);
+                l.1 = w;
+                l.2 = sw;
+            }
+            Move::Rule(Rule::Tick) => {}
+            Move::Rule(Rule::Frame(t)) => words::put_gap(&mut out, *tick, *t),
+            other => {
+                let e = game::encode(other);
+                words::put_var(&mut out, e.len() as u64);
+                out.extend_from_slice(&e);
+            }
+        }
+    }
+    words::put_var(&mut out, ids.len() as u64);
+    for id in &ids {
+        words::put_var(&mut out, *id);
+    }
+    out
+}
+
+/// (v485) Le journal écrit par `pack_log` ; rien s'il est abîmé.
+fn unpack_log(data: &[u8]) -> Option<Vec<(u32, u64, Move)>> {
+    use game::words;
+    let mut inp = data;
+    let n = usize::try_from(words::get_var(&mut inp)?).ok()?;
+    if n > 1_000_000 {
+        return None;
+    }
+    // D'abord les coups, avec la place de leur joueur ; les identifiants sont à la fin.
+    let mut moves: Vec<(u32, usize, Move)> = Vec::with_capacity(n.min(1 << 16));
+    let mut last: Vec<(u32, [u32; 6], [u32; 13])> = Vec::new();
+    let mut last_tick = 0u32;
+    for _ in 0..n {
+        let tick = words::get_gap(&mut inp, last_tick)?;
+        last_tick = tick;
+        let head = words::get_var(&mut inp)?;
+        let (k, kind) = (usize::try_from(head >> 3).ok()?, head & 7);
+        if k > last.len() || k >= LOG_PLAYERS {
+            return None;
+        }
+        if k == last.len() {
+            last.push((0, [0; 6], [0; 13]));
+        }
+        let l = &mut last[k];
+        let mv = match kind {
+            LOG_INPUT => {
+                let seq = words::get_gap(&mut inp, l.0.wrapping_add(1))?;
+                let w = words::get(&mut inp, &l.1)?;
+                let i = words::input_from(&w)?;
+                l.0 = seq;
+                l.1.copy_from_slice(&w);
+                Move::Input(seq, i)
+            }
+            LOG_OWN => {
+                let w = words::get(&mut inp, &l.1)?;
+                let sw = words::get(&mut inp, &l.2)?;
+                let (i, st) = (words::input_from(&w)?, words::sim_from(&sw)?);
+                l.1.copy_from_slice(&w);
+                l.2.copy_from_slice(&sw);
+                Move::Own(i, st)
+            }
+            LOG_TICK => Move::Rule(Rule::Tick),
+            LOG_FRAME => Move::Rule(Rule::Frame(words::get_gap(&mut inp, tick)?)),
+            LOG_OTHER => {
+                let len = usize::try_from(words::get_var(&mut inp)?).ok()?;
+                if inp.len() < len {
+                    return None;
+                }
+                let (e, rest) = inp.split_at(len);
+                inp = rest;
+                let mv = game::decode::<Move>(e)?;
+                if matches!(
+                    mv,
+                    Move::Input(..) | Move::Own(..) | Move::Rule(Rule::Tick | Rule::Frame(_))
+                ) {
+                    return None;
+                }
+                mv
+            }
+            _ => return None,
+        };
+        moves.push((tick, k, mv));
+    }
+    let count = usize::try_from(words::get_var(&mut inp)?).ok()?;
+    if count != last.len() {
+        return None;
+    }
+    let mut ids = Vec::with_capacity(count);
+    for _ in 0..count {
+        ids.push(words::get_var(&mut inp)?);
+    }
+    if !inp.is_empty() {
+        return None;
+    }
+    Some(
+        moves
+            .into_iter()
+            .map(|(t, k, mv)| (t, ids[k], mv))
+            .collect(),
+    )
+}
+
+/// (v337) Une copie, compressée ou non. (v485) Ou au journal serré.
 fn unpack_backup(data: &[u8]) -> Option<Backup> {
     use std::io::Read;
     match data.split_first() {
@@ -478,6 +714,19 @@ fn unpack_backup(data: &[u8]) -> Option<Backup> {
                 .read_to_end(&mut raw)
                 .ok()?;
             game::decode::<Backup>(&raw)
+        }
+        Some((&BACKUP_PACKED_LOG, rest)) => {
+            let mut raw = Vec::new();
+            flate2::read::DeflateDecoder::new(rest)
+                .take(BACKUP_MAX)
+                .read_to_end(&mut raw)
+                .ok()?;
+            let (mut b, log) = game::decode_head::<Backup>(&raw)?;
+            if !b.log.is_empty() {
+                return None;
+            }
+            b.log = unpack_log(log)?;
+            Some(b)
         }
         _ => game::decode::<Backup>(data),
     }
@@ -1605,6 +1854,9 @@ pub const STRIDE: f32 = crate::player::FPS_SPRINT * 0.34;
 /// Portée des bruits de pas (blocs).
 pub const HEARD_STEPS: f32 = 32.0;
 
+/// (v485) Le dernier tableau des scores envoyé à tous : pas, lignes, manches.
+type BoardSent = (u32, Vec<ScoreRow>, Vec<(u8, u8)>);
+
 pub struct Host {
     link: Sender<Inbound>,
     pseudo: String,
@@ -1724,6 +1976,15 @@ pub struct Host {
     fine: HashSet<u64>,
     told: HashMap<u64, u8>,
     cadences: HashMap<u64, u8>,
+    /// (v485) La voie iroh (`crate::voie`) : chaque invité, son secret et son nœud ; le
+    /// transport (`voie::Iroh` dans le jeu) ; ce qui a été dit au journal (invités, quand).
+    ways: std::sync::Mutex<crate::voie::HostWays>,
+    way_link: std::sync::Arc<dyn crate::voie::Link>,
+    ways_said: std::cell::Cell<(usize, Option<std::time::Instant>)>,
+    /// (v485) Le dernier tableau des scores envoyé à tous.
+    board_sent: Option<BoardSent>,
+    /// (v485) Ce que comprend le jeu de chaque joueur (`ToHost::Knows`).
+    knows: HashMap<u64, u32>,
 }
 
 pub struct Guest {
@@ -1860,6 +2121,11 @@ pub struct Guest {
     deltas: (u32, u32),
     /// (v338) De même pour celles venues par la voie rapide.
     fast_deltas: (u32, u32),
+    /// (v485) La voie iroh vers l'hôte (`crate::voie`), son transport, et l'horloge (pas) du
+    /// dernier envoi d'entrées par elle.
+    way: Option<crate::voie::GuestWay>,
+    way_link: std::sync::Arc<dyn crate::voie::Link>,
+    way_inputs_at: Option<f32>,
     /// Essais : pas des positions et états complets reçus (entiers ou refaits).
     #[cfg(test)]
     got_ticks: Vec<u32>,
@@ -1949,6 +2215,15 @@ impl RateWindow {
     }
 }
 
+/// (v485) Par où sont partis des positions ou un état complet (`Host::quick_send`) : ni par
+/// un passeur ni par la voie iroh (à envoyer par le relais), par un passeur, par la voie iroh.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Quick {
+    None,
+    Fast,
+    Way,
+}
+
 /// (v337) Bases des différences d'un joueur (`Host::relay_base`) : (pas, message entier).
 #[derive(Default)]
 struct RelayBase {
@@ -1965,7 +2240,13 @@ struct SentLog {
     moves: VecDeque<(u32, ToPeer)>,
     snaps: VecDeque<(u32, ToPeer)>,
     acked: (Option<u32>, Option<u32>),
+    /// (v485) Les pas confirmés avant, de chaque genre (les plus récents à la fin) : de quoi
+    /// prédire ce qui bouge (`way_bytes`).
+    acked_before: (VecDeque<u32>, VecDeque<u32>),
 }
+
+/// (v485) Pas confirmés gardés de chaque genre (`SentLog::acked_before`).
+const ACKED_KEEP: usize = 32;
 
 /// (v338) Messages bâtis gardés par l'hôte pour chaque joueur, de chaque genre.
 const FAST_SENT_KEEP: usize = 128;
@@ -2206,6 +2487,11 @@ impl NetGame {
             fine: HashSet::new(),
             told: HashMap::new(),
             cadences: HashMap::new(),
+            ways: Default::default(),
+            way_link: std::sync::Arc::new(crate::voie::Iroh),
+            ways_said: std::cell::Cell::new((0, None)),
+            board_sent: None,
+            knows: HashMap::new(),
         };
         h.events(ev, &mut out);
         h.out = out;
@@ -2683,6 +2969,9 @@ impl NetGame {
             miss_at: None,
             deltas: (0, 0),
             fast_deltas: (0, 0),
+            way: None,
+            way_link: std::sync::Arc::new(crate::voie::Iroh),
+            way_inputs_at: None,
             #[cfg(test)]
             got_ticks: Vec::new(),
             predicted: VecDeque::new(),
@@ -2931,6 +3220,78 @@ impl NetGame {
         }
     }
 
+    /// (v485) Ce qui est arrivé par la voie iroh (`crate::voie`), à donner à `receive` comme ce
+    /// qui arrive par le relais : (joueur, message) chez l'hôte, (rien, message) chez un
+    /// invité. Et son entretien (secret redit, datagramme d'entretien). À chaque image.
+    pub fn take_way(&mut self) -> Vec<(Option<u64>, Vec<u8>)> {
+        match self {
+            NetGame::Host(h) => {
+                if h.solo {
+                    return Vec::new();
+                }
+                let link = h.way_link.clone();
+                let (got, n, late) = {
+                    let mut ways = h.ways.lock().unwrap();
+                    let got = ways.poll(&*link);
+                    ways.keep(&*link);
+                    (got, ways.count(), ways.overdue())
+                };
+                // (Des messages sûrs qui tardaient : par le relais, numérotés.)
+                for (peer, first, msgs) in late {
+                    h.send_to(peer, &ToPeer::WayEvents { first, msgs });
+                }
+                // Au journal quand le nombre change (toutes les 10 s au plus).
+                let (said, at) = h.ways_said.get();
+                if n != said && at.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(10))
+                {
+                    h.ways_said.set((n, Some(std::time::Instant::now())));
+                    log::info!(
+                        "réseau (FPS) : voie iroh ouverte avec {n} invité(s) (positions et états \
+                         en datagrammes dans leurs connexions iroh)"
+                    );
+                }
+                // Des entrées seulement (`game::quick_ok`).
+                got.into_iter()
+                    .filter(|(_, d)| game::quick_ok(false, d))
+                    .map(|(p, d)| (Some(p), d))
+                    .collect()
+            }
+            NetGame::Guest(g) => {
+                let link = g.way_link.clone();
+                let Some(w) = g.way.as_mut() else {
+                    return Vec::new();
+                };
+                w.tick(&*link);
+                let got = w.poll(&*link);
+                // (Les messages sûrs : tirs, pas, touches, éliminations.)
+                let events = w.take_reliable();
+                // Des positions et des états seulement.
+                let mut out: Vec<(Option<u64>, Vec<u8>)> = got
+                    .into_iter()
+                    .filter_map(|d| g.way_message(&d))
+                    .filter(|d| game::quick_ok(true, d))
+                    .map(|d| (None, d))
+                    .collect();
+                out.extend(
+                    events
+                        .into_iter()
+                        .filter(|d| game::way_event_ok(d))
+                        .map(|d| (None, d)),
+                );
+                out
+            }
+        }
+    }
+
+    /// (v485) Essais : la voie iroh par un autre transport.
+    #[cfg(test)]
+    pub fn set_way_link(&mut self, link: std::sync::Arc<dyn crate::voie::Link>) {
+        match self {
+            NetGame::Host(h) => h.way_link = link,
+            NetGame::Guest(g) => g.way_link = link,
+        }
+    }
+
     /// Lobby de l'hôte lui-même (ses amis le rejoindront dans son équipe).
     pub fn set_own_party(&mut self, party: u64) {
         if let NetGame::Host(h) = self {
@@ -2953,6 +3314,8 @@ impl NetGame {
             h.fast_sent.lock().unwrap().remove(&peer);
             h.fine.remove(&peer);
             h.told.remove(&peer);
+            h.knows.remove(&peer);
+            h.ways.lock().unwrap().forget(peer);
             h.peers.insert(
                 peer,
                 Remote {
@@ -2978,6 +3341,8 @@ impl NetGame {
             h.fast_sent.lock().unwrap().remove(&peer);
             h.fine.remove(&peer);
             h.told.remove(&peer);
+            h.knows.remove(&peer);
+            h.ways.lock().unwrap().forget(peer);
             if let Some(r) = h.peers.remove(&peer) {
                 h.record(peer, Move::Rule(Rule::Leave));
                 h.burns.remove(&peer);
@@ -3192,10 +3557,13 @@ impl NetGame {
                 // image.
                 g.held_frames = g.held_frames.saturating_add(1);
                 let healthy = !g.fast_slow && g.fast.as_ref().is_some_and(|f| f.open(0));
+                // (v485) Ou la voie iroh porte : les entrées y partent (`fast_inputs`).
+                let way = !healthy && g.way.as_ref().is_some_and(|w| w.open());
                 // (v333) Par TURN, 16 par seconde suffisent ; et un lien qui ne suit pas
                 // (`low`) les reçoit regroupées par 4, même sans voie rapide. (v337) Par 8
-                // aux paliers de 64 et moins (32 messages par seconde).
-                let every = if healthy && g.fast.as_ref().is_some_and(|f| f.on_turn(0)) {
+                // aux paliers de 64 et moins (32 messages par seconde). (v485) Par la voie
+                // iroh, comme par TURN.
+                let every = if (healthy && g.fast.as_ref().is_some_and(|f| f.on_turn(0))) || way {
                     RELAY_INPUTS_EVERY_TURN
                 } else if g.rate.0 >= 4 {
                     RELAY_INPUTS_DEEP
@@ -3207,7 +3575,7 @@ impl NetGame {
                 // d'iroh peuvent porter), les entrées partent regroupées comme au palier de
                 // 128. Mesuré sur le vrai réseau : image par image, elles coûtent 2,5 Ko/s de
                 // plus à l'hôte par invité, en accusés de réception, sur une limite de 123.
-                let due = (!healthy && g.rate.0 == 1 && g.host_rate >= 256)
+                let due = (!healthy && !way && g.rate.0 == 1 && g.host_rate >= 256)
                     || g.outbox.len() >= every
                     || usize::from(g.held_frames) >= every;
                 if !g.outbox.is_empty() && !due {
@@ -3535,6 +3903,11 @@ impl NetGame {
             fine: HashSet::new(),
             told: HashMap::new(),
             cadences: HashMap::new(),
+            ways: Default::default(),
+            way_link: std::sync::Arc::new(crate::voie::Iroh),
+            ways_said: std::cell::Cell::new((0, None)),
+            board_sent: None,
+            knows: HashMap::new(),
         }));
         if let NetGame::Host(h) = self {
             h.playing = h.m.players.contains_key(&0);
@@ -3946,6 +4319,11 @@ impl Host {
     /// derniers du même genre partis par lui à ce joueur, s'il y en a (et un message entier
     /// tous les `DELTA_KEY_EVERY`). Le joueur refait le message exact.
     fn send_state(&self, peer: u64, tick: u32, msg: &ToPeer) {
+        self.send_state_aged(peer, tick, msg, DELTA_BASE_AGE);
+    }
+
+    /// (v485) `send_state`, sur une base jusqu'à `max_age` pas (`DELTA_BASE_AGE` d'habitude).
+    fn send_state_aged(&self, peer: u64, tick: u32, msg: &ToPeer, max_age: u32) {
         if self.solo {
             return;
         }
@@ -3957,7 +4335,7 @@ impl Host {
             let base = if snap { &b.snap } else { &b.moves };
             let d = base
                 .as_ref()
-                .filter(|(bt, _)| !key && tick.wrapping_sub(*bt) <= DELTA_BASE_AGE)
+                .filter(|(bt, _)| !key && tick.wrapping_sub(*bt) <= max_age)
                 .and_then(|(bt, base)| game::delta(*bt, base, msg));
             b.since = if d.is_some() { b.since + 1 } else { 0 };
             // La base suivante : ce message tel que le joueur l'aura.
@@ -3967,6 +4345,157 @@ impl Host {
             d
         };
         self.send_to(peer, out.as_ref().unwrap_or(msg));
+    }
+
+    /// (v485) Positions ou état complet par un passeur si la voie rapide vers ce joueur est
+    /// ouverte, sinon par la voie iroh si elle porte (`crate::voie`) : dans les deux cas par
+    /// différence avec une base qu'il a confirmée (`fast_bytes`). `Quick::None` : ni l'un ni
+    /// l'autre (à envoyer par le relais). Une voie iroh liée qui ne porte plus reçoit aussi le
+    /// message de temps en temps (`HostWays::probe`) : le joueur dira quand il l'entend.
+    fn quick_send(&self, id: u64, msg: &ToPeer) -> Quick {
+        let (way, probe) = {
+            let w = self.ways.lock().unwrap();
+            (w.open(id), w.wants_probe(id))
+        };
+        if self.fast.is_none() && !way && !probe {
+            return Quick::None;
+        }
+        if let Some(f) = &self.fast {
+            if f.send_one(id, &self.fast_bytes(id, self.tick, msg)) {
+                return Quick::Fast;
+            }
+        } else {
+            self.quick_log(id, self.tick, msg);
+        }
+        let bytes = self.way_bytes(id, self.tick, msg);
+        let mut w = self.ways.lock().unwrap();
+        if way && w.send(&*self.way_link, id, &bytes) {
+            return Quick::Way;
+        }
+        if probe {
+            w.probe(&*self.way_link, id, &bytes);
+        }
+        Quick::None
+    }
+
+    /// (v485) Ce message tel que le joueur le refera (encodé puis relu), gardé pour servir de
+    /// base aux suivants quand il l'aura confirmé (`FAST_SENT_KEEP` de chaque genre).
+    fn quick_log(&self, peer: u64, tick: u32, msg: &ToPeer) {
+        let snap = matches!(msg, ToPeer::Snapshot { .. });
+        let Some(w) = game::decode::<ToPeer>(&game::encode(msg)) else {
+            return;
+        };
+        let mut logs = self.fast_sent.lock().unwrap();
+        let log = logs.entry(peer).or_default();
+        let list = if snap { &mut log.snaps } else { &mut log.moves };
+        list.push_back((tick, w));
+        while list.len() > FAST_SENT_KEEP {
+            list.pop_front();
+        }
+    }
+
+    /// (v485) Ce qui part par la voie iroh pour ces positions ou cet état complet (déjà gardé :
+    /// `quick_log`) : par différence (`game::way_delta`) avec le dernier du même genre que le
+    /// joueur a confirmé, et prédit d'après un confirmé plus ancien (au moins autant de pas
+    /// avant lui, et 8) ; sans base, le message entier. `WAY_MOVES` ou `WAY_SNAP`, les 16 bits
+    /// du bas du pas de la base, l'écart du second (0 : aucun), la différence ; ou `WAY_FULL`
+    /// et le message.
+    fn way_bytes(&self, peer: u64, tick: u32, msg: &ToPeer) -> Vec<u8> {
+        let snap = matches!(msg, ToPeer::Snapshot { .. });
+        let logs = self.fast_sent.lock().unwrap();
+        let made = logs.get(&peer).and_then(|log| {
+            let (acked, before, list) = if snap {
+                (log.acked.1, &log.acked_before.1, &log.snaps)
+            } else {
+                (log.acked.0, &log.acked_before.0, &log.moves)
+            };
+            let bt = acked.filter(|&bt| tick.wrapping_sub(bt) < WAY_BASE_AGE)?;
+            let find = |t: u32| list.iter().rev().find(|(x, _)| *x == t).map(|(_, m)| m);
+            let base = find(bt)?;
+            let new = find(tick)?;
+            let gap = tick.wrapping_sub(bt).max(8);
+            let b2 = before
+                .iter()
+                .rev()
+                .filter(|&&t| bt.wrapping_sub(t) >= gap && bt.wrapping_sub(t) < WAY_BASE_AGE)
+                .find_map(|&t| find(t).map(|m| (t, m)));
+            let data = game::way_delta((bt, base), b2, (tick, new))?;
+            let mut out = Vec::with_capacity(data.len() + 4);
+            let kind = if snap { WAY_SNAP } else { WAY_MOVES };
+            out.push(kind | if b2.is_some() { WAY_BACK } else { 0 });
+            out.push(bt as u8);
+            if let Some((t, _)) = b2 {
+                put_way_var(&mut out, bt.wrapping_sub(t));
+            }
+            out.extend_from_slice(&data);
+            Some(out)
+        });
+        made.unwrap_or_else(|| {
+            let mut out = vec![WAY_FULL];
+            out.extend_from_slice(&game::encode(msg));
+            out
+        })
+    }
+
+    /// (v485) La voie iroh vers `peer` : les nœuds de ce PC qui servent un relais, et son
+    /// secret, par le relais. Rien sans nœud (aucun relais servi par ce PC), ni en solo.
+    fn offer_way(&mut self, peer: u64) {
+        if self.solo {
+            return;
+        }
+        let nodes = self.way_link.serving();
+        if nodes.is_empty() {
+            return;
+        }
+        let (token, first) = {
+            let mut w = self.ways.lock().unwrap();
+            (w.token(peer), w.first(peer))
+        };
+        self.send_to(
+            peer,
+            &ToPeer::Way {
+                nodes,
+                token,
+                first,
+            },
+        );
+    }
+
+    /// (v485) Un tir, un pas, une touche, une élimination pour `peer` : en message sûr par la
+    /// voie iroh si elle porte (dans le prochain datagramme : pas de paquet à lui), sinon par
+    /// le relais.
+    fn send_event(&self, peer: u64, msg: &ToPeer) {
+        if self.solo {
+            return;
+        }
+        if !self.ways.lock().unwrap().queue(peer, game::encode(msg)) {
+            self.send_to(peer, msg);
+        }
+    }
+
+    /// (v485) `send_event` à tous les joueurs ; à tous par le relais d'un coup si aucun n'a la
+    /// voie.
+    fn broadcast_event(&self, msg: &ToPeer) {
+        if self.solo {
+            return;
+        }
+        let bytes = game::encode(msg);
+        let mut w = self.ways.lock().unwrap();
+        if !self.peers.keys().any(|&p| w.open(p)) {
+            drop(w);
+            self.broadcast(msg);
+            return;
+        }
+        let relay: Vec<u64> = self
+            .peers
+            .keys()
+            .copied()
+            .filter(|&p| !w.queue(p, bytes.clone()))
+            .collect();
+        drop(w);
+        for p in relay {
+            self.send_to(p, msg);
+        }
     }
 
     /// (v338) Ce qui part par la voie rapide pour ces positions ou cet état complet : la
@@ -3980,20 +4509,17 @@ impl Host {
             return game::encode(msg);
         }
         let snap = matches!(msg, ToPeer::Snapshot { .. });
-        let mut logs = self.fast_sent.lock().unwrap();
-        let log = logs.entry(peer).or_default();
-        let acked = if snap { log.acked.1 } else { log.acked.0 };
-        let list = if snap { &mut log.snaps } else { &mut log.moves };
-        let d = acked
-            .and_then(|a| list.iter().rev().find(|(t, _)| *t == a))
-            .and_then(|(bt, b)| game::delta(*bt, b, msg))
-            .map(game::fast_delta);
-        if let Some(w) = game::decode::<ToPeer>(&game::encode(msg)) {
-            list.push_back((tick, w));
-            while list.len() > FAST_SENT_KEEP {
-                list.pop_front();
-            }
-        }
+        let d = {
+            let mut logs = self.fast_sent.lock().unwrap();
+            let log = logs.entry(peer).or_default();
+            let acked = if snap { log.acked.1 } else { log.acked.0 };
+            let list = if snap { &log.snaps } else { &log.moves };
+            acked
+                .and_then(|a| list.iter().rev().find(|(t, _)| *t == a))
+                .and_then(|(bt, b)| game::delta(*bt, b, msg))
+                .map(game::fast_delta)
+        };
+        self.quick_log(peer, tick, msg);
         game::encode(d.as_ref().unwrap_or(msg))
     }
 
@@ -4101,7 +4627,7 @@ impl Host {
                     if id == 0 {
                         out.push(Local::Step(pos, kind));
                     } else {
-                        self.send_to(id, &msg);
+                        self.send_event(id, &msg);
                     }
                 }
             }
@@ -4328,7 +4854,16 @@ impl Host {
             self.backup = Some(b);
             send(&self.link, &Request::SetBackup { peer: b });
         }
-        let data = pack_backup(&self.make_backup(local));
+        // (v485) Au journal serré pour un garant qui le lit.
+        let data = if self
+            .knows
+            .get(&b)
+            .is_some_and(|k| k & game::KNOWS_BACKUP_LOG != 0)
+        {
+            pack_backup_log(self.make_backup(local))
+        } else {
+            pack_backup(&self.make_backup(local))
+        };
         let parts: Vec<&[u8]> = data.chunks(BACKUP_PART).collect();
         let of = parts.len() as u16;
         for (i, p) in parts.into_iter().enumerate() {
@@ -4462,7 +4997,7 @@ impl Host {
                     let team = |id: u64| self.m.players.get(&id).map_or(255, |p| p.team);
                     let teams = [killer.map_or(255, team), team(victim)];
                     let flags = self.kill_flags;
-                    self.broadcast(&ToPeer::Kill {
+                    self.broadcast_event(&ToPeer::Kill {
                         killer: k.clone(),
                         victim: v.clone(),
                         weapon,
@@ -4588,7 +5123,7 @@ impl Host {
             // autres l'entendent quand même.
             let alive = self.m.players.get(&who).is_some_and(|p| p.alive);
             if weapon >= KNIFE_HEAVY && alive && self.m.frozen() && present {
-                self.broadcast(&ToPeer::Shot {
+                self.broadcast_event(&ToPeer::Shot {
                     who,
                     weapon,
                     pos: origin.to_array(),
@@ -4647,10 +5182,20 @@ impl Host {
                         old.is_none_or(|o| new.wrapping_sub(o) < u32::MAX / 2)
                     };
                     if moves != 0 && newer(log.acked.0, moves) {
-                        log.acked.0 = Some(moves);
+                        if let Some(old) = log.acked.0.replace(moves) {
+                            log.acked_before.0.push_back(old);
+                            if log.acked_before.0.len() > ACKED_KEEP {
+                                log.acked_before.0.pop_front();
+                            }
+                        }
                     }
                     if snap != 0 && newer(log.acked.1, snap) {
-                        log.acked.1 = Some(snap);
+                        if let Some(old) = log.acked.1.replace(snap) {
+                            log.acked_before.1.push_back(old);
+                            if log.acked_before.1.len() > ACKED_KEEP {
+                                log.acked_before.1.pop_front();
+                            }
+                        }
                     }
                 }
                 match game::unpack_inputs(&data) {
@@ -4687,6 +5232,8 @@ impl Host {
                 );
                 if ok {
                     self.resync.remove(&peer);
+                    // (v485) La voie iroh : les nœuds de ce PC et un secret pour ce joueur.
+                    self.offer_way(peer);
                     self.send_guns(peer);
                     self.send_to(
                         peer,
@@ -4895,6 +5442,10 @@ impl Host {
             ToHost::Cadences => {
                 self.fine.insert(peer);
                 self.told.remove(&peer);
+            }
+            // (v485) Ce que son jeu comprend aussi.
+            ToHost::Knows(bits) => {
+                self.knows.insert(peer, bits);
             }
             ToHost::Throw { nade, pos, vel } => {
                 let alive = self.m.players.get(&peer).is_some_and(|p| p.alive);
@@ -5105,10 +5656,29 @@ impl Host {
         };
         if self.tick.is_multiple_of(board) {
             self.fast_want();
-            self.broadcast(&ToPeer::Scoreboard {
-                rows: self.rows(),
-                history: self.m.history.clone(),
+            // (v485) Seulement s'il a changé (le ping mis à part), ou toutes les
+            // `BOARD_PING_EVERY` (le ping) : d'habitude rien d'autre n'y bouge d'une
+            // demi-seconde à l'autre, et il part vers chaque joueur (270 octets à 10 : 5 Ko/s
+            // de ce que les serveurs relais d'iroh laissent au PC de l'hôte).
+            let rows = self.rows();
+            let history = self.m.history.clone();
+            let no_ping = |r: &[ScoreRow]| -> Vec<ScoreRow> {
+                r.iter()
+                    .map(|r| ScoreRow {
+                        ping: 0,
+                        ..r.clone()
+                    })
+                    .collect()
+            };
+            let same = self.board_sent.as_ref().is_some_and(|(t, r, h)| {
+                self.tick.wrapping_sub(*t) < BOARD_PING_EVERY
+                    && *h == history
+                    && no_ping(r) == no_ping(&rows)
             });
+            if !same {
+                self.board_sent = Some((self.tick, rows.clone(), history.clone()));
+                self.broadcast(&ToPeer::Scoreboard { rows, history });
+            }
         }
     }
 
@@ -5426,13 +5996,10 @@ impl Host {
                     players: players.iter().map(|p| game::Pose::of(p, you.pos)).collect(),
                 };
                 // Par un passeur si la voie rapide vers ce joueur est ouverte (un paquet perdu
-                // est remplacé par le suivant, 4 ms après), sinon par le relais. (v338) Par
-                // différence avec une base confirmée par le joueur.
-                let fast = self
-                    .fast
-                    .as_ref()
-                    .is_some_and(|f| f.send_one(id, &self.fast_bytes(id, self.tick, &moves)));
-                if !fast {
+                // est remplacé par le suivant, 4 ms après), (v485) sinon par la voie iroh si
+                // elle porte, sinon par le relais. (v338) Par différence avec une base
+                // confirmée par le joueur.
+                if self.quick_send(id, &moves) == Quick::None {
                     self.send_state(id, self.tick, &moves);
                 }
                 continue;
@@ -5457,22 +6024,27 @@ impl Host {
             // (v274) Aussi par un passeur quand la voie rapide est ouverte : le premier
             // arrivé compte (un canal du relais qui cale ne fige plus la vie, l'arme et le
             // tableau de bord). Trop long pour un paquet : il ne part que par le relais.
-            let fast = self
-                .fast
-                .as_ref()
-                .is_some_and(|f| f.send_one(id, &self.fast_bytes(id, self.tick, &state)));
+            let quick = self.quick_send(id, &state);
             // (v331) Parti par la voie rapide (elle est ouverte, et pas plus lente que le
             // relais) : par le relais, seulement un sur huit. (v333) Un sur seize quand
             // elle passe par TURN. (v475) Le premier depuis chaque multiple de ce nombre de
             // pas : entre deux paliers d'avant, les états complets ne tombent pas tous dessus.
-            let every = if self.fast.as_ref().is_some_and(|f| f.on_turn(id)) {
-                RELAY_SNAPSHOT_EVERY_TURN
-            } else {
-                RELAY_SNAPSHOT_EVERY
+            // (v485) Par la voie iroh : deux par seconde.
+            let every = match quick {
+                Quick::Way => RELAY_SNAPSHOT_EVERY_WAY,
+                _ if self.fast.as_ref().is_some_and(|f| f.on_turn(id)) => RELAY_SNAPSHOT_EVERY_TURN,
+                _ => RELAY_SNAPSHOT_EVERY,
             };
             let prev = minelib_p2p::cadence_prev(self.tick, k, SNAPSHOT_EVERY);
-            if !fast || prev / every != self.tick / every {
-                self.send_state(id, self.tick, &state);
+            if quick == Quick::None || prev / every != self.tick / every {
+                // (v485) Celui d'avant par le relais, une seconde plus tôt quand la voie iroh
+                // porte, sert encore de base s'il l'a gardé (sinon il le dit : `DeltaMiss`, et
+                // le suivant part entier). Avant : toujours entier, 350 octets.
+                let max_age = match quick {
+                    Quick::Way => RELAY_SNAPSHOT_EVERY_WAY + DELTA_BASE_AGE,
+                    _ => DELTA_BASE_AGE,
+                };
+                self.send_state_aged(id, self.tick, &state, max_age);
                 self.named
                     .lock()
                     .unwrap()
@@ -5501,7 +6073,7 @@ impl Host {
         let damage = shot(&self.m, &frame, shooter, weapon, origin, dirs, world);
         // Tout le monde entend le tir et voit le sang des touches.
         let hits: Vec<Vec3> = damage.values().flatten().map(|t| t.point).collect();
-        self.broadcast(&ToPeer::Shot {
+        self.broadcast_event(&ToPeer::Shot {
             who: shooter,
             weapon,
             pos: origin.to_array(),
@@ -5524,7 +6096,7 @@ impl Host {
                 out.push(Local::Hit { head });
             } else {
                 let total: u32 = hits.iter().map(|h| h.damage).sum();
-                self.send_to(
+                self.send_event(
                     shooter,
                     &ToPeer::Hit {
                         damage: total.min(255) as u8,
@@ -5614,9 +6186,14 @@ impl Guest {
     /// chaque image la voie rapide apprend ce que vaut ce chemin.
     fn relay_probe(&mut self) {
         let now = std::time::Instant::now();
+        let every = if self.fast.is_none() && self.way.as_ref().is_some_and(|w| w.open()) {
+            RELAY_PING_EVERY_WAY
+        } else {
+            RELAY_PING_EVERY
+        };
         if self
             .relay_at
-            .is_none_or(|t| now.duration_since(t) >= RELAY_PING_EVERY)
+            .is_none_or(|t| now.duration_since(t) >= every)
         {
             self.relay_at = Some(now);
             self.relay_turn.0 = crate::account::world_link_turn();
@@ -5670,11 +6247,86 @@ impl Guest {
         }
     }
 
+    /// (v485) Un message arrivé par la voie iroh (`Host::way_bytes`), refait en entier : ses
+    /// octets, comme ceux d'un message du relais. Rien si sa base (ou le second message de la
+    /// prédiction) n'est plus là : rien à redemander, la confirmation suivante en donne une
+    /// autre.
+    fn way_message(&mut self, d: &[u8]) -> Option<Vec<u8>> {
+        let (&head, mut inp) = d.split_first()?;
+        let snap = match head & !WAY_BACK {
+            WAY_FULL if head == WAY_FULL => return Some(inp.to_vec()),
+            WAY_MOVES => false,
+            WAY_SNAP => true,
+            _ => return None,
+        };
+        let (&lo, rest) = inp.split_first()?;
+        inp = rest;
+        let back = if head & WAY_BACK != 0 {
+            get_way_var(&mut inp).filter(|&b| b > 0 && b < WAY_BASE_AGE)?
+        } else {
+            0
+        };
+        let of_kind = |m: &ToPeer| match m {
+            ToPeer::Moves { .. } => !snap,
+            ToPeer::Snapshot { .. } => snap,
+            _ => false,
+        };
+        let full = {
+            let find = |want: &dyn Fn(u32) -> bool| {
+                self.recent
+                    .iter()
+                    .rev()
+                    .find(|(t, m)| want(*t) && of_kind(m))
+                    .map(|(t, m)| (*t, m))
+            };
+            // La base : le plus récent reçu de ce genre aux 8 bits du bas de son pas (l'hôte
+            // ne s'appuie que sur une base de moins de `WAY_BASE_AGE` pas).
+            find(&|t| t as u8 == lo).and_then(|(bt, b)| {
+                let b2 = match back {
+                    0 => None,
+                    back => Some(find(&|t| t == bt.wrapping_sub(back))?),
+                };
+                game::way_undelta((bt, b), b2, inp)
+            })
+        };
+        match full {
+            Some(m) => {
+                self.fast_deltas.0 += 1;
+                Some(game::encode(&m))
+            }
+            None => {
+                self.fast_deltas.1 += 1;
+                None
+            }
+        }
+    }
+
+    /// (v485) Des messages de l'hôte peuvent arriver par un autre chemin que le relais (la voie
+    /// rapide des passeurs, ou la voie iroh), donc dans le désordre.
+    fn quick(&self) -> bool {
+        self.fast.is_some() || self.way.is_some()
+    }
+
     /// Voie rapide : les derniers pas d'entrées (jusqu'à `FAST_INPUTS`, tous déjà partis par
-    /// le relais) par chaque passeur. L'hôte n'en garde que ce qui lui manque.
-    fn fast_inputs(&self, weapon: u8) {
-        let Some(f) = &self.fast else { return };
-        let turn = f.on_turn(0);
+    /// le relais) par chaque passeur. L'hôte n'en garde que ce qui lui manque. (v485) Voie
+    /// rapide fermée et voie iroh qui porte : par elle, 128 fois par seconde au plus.
+    fn fast_inputs(&mut self, weapon: u8) {
+        let by_way = !self.fast.as_ref().is_some_and(|f| f.open(0))
+            && self.way.as_ref().is_some_and(|w| w.open());
+        if by_way {
+            let now = self.clock;
+            if self
+                .way_inputs_at
+                .is_some_and(|t| (now - t).abs() < WAY_INPUTS_GAP)
+            {
+                return;
+            }
+            self.way_inputs_at = Some(now);
+        }
+        let turn = !by_way && self.fast.as_ref().is_some_and(|f| f.on_turn(0));
+        if !by_way && self.fast.is_none() {
+            return;
+        }
         // (v334) Par TURN, 128 paquets par seconde au plus (au-delà de 128 images par
         // seconde, chaque paquet porte les entrées de deux images ; toutes partent aussi par
         // le relais).
@@ -5722,7 +6374,15 @@ impl Guest {
                 weapon,
             }
         };
-        f.send_all(0, &game::encode(&msg));
+        let bytes = game::encode(&msg);
+        if by_way {
+            let link = self.way_link.clone();
+            if let Some(w) = self.way.as_mut() {
+                w.send(&*link, &bytes);
+            }
+        } else if let Some(f) = &self.fast {
+            f.send_all(0, &bytes);
+        }
     }
 
     /// Une image de plus ; bloquée si les nouvelles de l'hôte ont trop de retard. Dit au
@@ -5902,7 +6562,8 @@ impl Guest {
             None => ms,
         };
         self.ping_best = Some(best);
-        let carried = !self.fast_slow && self.fast.as_ref().is_some_and(|f| f.open(0));
+        let carried = (!self.fast_slow && self.fast.as_ref().is_some_and(|f| f.open(0)))
+            || self.way.as_ref().is_some_and(|w| w.open());
         let behind = ms > (best * 2.0).max(best + 80.0);
         // (v334) Voie rapide : elle ne laisse passer qu'une part de ce qui part (le lien de
         // l'hôte, ou le sien, est plein) : le palier du dessous en recevrait plus.
@@ -6068,10 +6729,14 @@ impl Guest {
             }),
             ToPeer::Welcome { you, tick, map_ok } => {
                 self.hello_timer = f32::INFINITY;
+                // (v485) Un hôte (peut-être un nouveau) : sa voie iroh, s'il en a une, suit.
+                self.way = None;
                 // (v475) Cet hôte peut nous donner une cadence entre deux paliers d'avant : il
                 // la dira (`ToPeer::Cadence`) ; d'ici là, d'après ce qui arrive.
                 self.host_k = None;
                 self.to_host(&ToHost::Cadences);
+                // (v485) Et la copie du garant au journal serré.
+                self.to_host(&ToHost::Knows(game::KNOWS_BACKUP_LOG));
                 self.you = Some(you);
                 self.clock = tick as f32;
                 self.seen_tick = None;
@@ -6124,7 +6789,7 @@ impl Guest {
                     (false, Some(l)) => self.latest = Some((l.0, l.1, hp, alive)),
                     // Dépassé par des positions venues par la voie rapide, et déjà prises
                     // en compte : il ne reste à en retenir que sa vie.
-                    (false, None) if self.fast.is_some() => self.died |= !alive,
+                    (false, None) if self.quick() => self.died |= !alive,
                     _ => {
                         self.own_tick = Some(tick);
                         self.latest = Some((ack, you, hp, alive));
@@ -6169,7 +6834,7 @@ impl Guest {
                         // Voie rapide : ces positions peuvent arriver avant l'état complet
                         // de leur image. En vie, on se corrige quand même, avec la vie du
                         // dernier état complet.
-                        (None, Some((hp, true))) if self.fast.is_some() => Some((hp, true)),
+                        (None, Some((hp, true))) if self.quick() => Some((hp, true)),
                         _ => None,
                     };
                     if let Some((hp, alive)) = vitals {
@@ -6183,6 +6848,38 @@ impl Guest {
             // (v475) La cadence de l'hôte pour ce joueur.
             ToPeer::Cadence { k } => {
                 self.host_k = (1..=CADENCE_FULL).contains(&k).then_some(k);
+            }
+            // (v485) La voie iroh : les nœuds du PC de l'hôte, et notre secret.
+            ToPeer::Way {
+                nodes,
+                token,
+                first,
+            } => {
+                self.way = crate::voie::GuestWay::new(&*self.way_link, &nodes, token, first);
+                if self.way.is_some() {
+                    log::info!(
+                        "réseau (FPS) : voie iroh vers l'hôte (datagrammes dans la connexion \
+                         iroh déjà ouverte avec son PC)"
+                    );
+                }
+            }
+            // (v485) Des messages sûrs de la voie qui y tardaient : chacun une fois, dans
+            // l'ordre (sans voie : tels quels).
+            ToPeer::WayEvents { first, msgs } => {
+                let ready = match self.way.as_mut() {
+                    Some(w) => {
+                        w.deliver(first, msgs);
+                        w.take_reliable()
+                    }
+                    None => msgs,
+                };
+                for m in ready {
+                    if game::way_event_ok(&m) {
+                        if let Some(msg) = game::decode::<ToPeer>(&m) {
+                            out.extend(self.receive(msg));
+                        }
+                    }
+                }
             }
             ToPeer::RelayPong { n, turn, host_ms } => self.relay_pong(n, turn, host_ms),
             // (v337) Déjà refaites plus haut.
@@ -7624,6 +8321,124 @@ mod tests {
         );
     }
 
+    /// (v485) Le journal serré de la copie du garant : tous les genres de coups refaits à
+    /// l'identique (un joueur qui arrive en cours de route, des numéros d'entrée qui sautent,
+    /// des demandes), la copie entière aussi ; abîmé, il ne refait rien, sans planter.
+    #[test]
+    fn the_guarantor_copy_log_is_rebuilt_exactly() {
+        let input = |k: u32| NetInput {
+            forward: (k % 3) as i8 - 1,
+            strafe: if k % 7 < 3 { 1 } else { -1 },
+            jump: k.is_multiple_of(11),
+            jump_pressed: k.is_multiple_of(13),
+            walk: k.is_multiple_of(5),
+            duck: k % 17 < 2,
+            yaw: 1.2 + k as f32 * 0.001,
+            pitch: -0.2,
+            carry: 230,
+        };
+        let mut log: Vec<(u32, u64, Move)> = Vec::new();
+        for t in 5000..5300u32 {
+            log.push((t, 0, Move::Rule(Rule::Tick)));
+            log.push((t, 0, Move::Rule(Rule::Frame(t - (t % 3)))));
+            let st = SimState {
+                pos: [10.0 + t as f32 * 0.01, 64.0, -3.0],
+                vel: [2.56, 0.0, 0.0],
+                on_ground: true,
+                carry: 230,
+                ..Default::default()
+            };
+            log.push((t, 0, Move::Own(input(t), st)));
+            for p in [17u64, 900_000_000_123, 23] {
+                // Le troisième arrive en cours de route ; des numéros sautent.
+                if p == 23 && t < 5100 {
+                    continue;
+                }
+                let seq = t * 2 + u32::from(t % 50 == 0) * 3;
+                log.push((t, p, Move::Input(seq, input(t + p as u32))));
+            }
+            if t % 97 == 0 {
+                log.push((t, 17, Move::Rule(Rule::Msg(ToHost::Buy(3)))));
+                log.push((t, 23, Move::Set(SimState::default())));
+                log.push((
+                    t,
+                    0,
+                    Move::Rule(Rule::Nades {
+                        blasts: vec![([1.0, 2.0, 3.0], 17)],
+                        fires: Vec::new(),
+                        dt: 0.004,
+                    }),
+                ));
+            }
+        }
+        log.push((5300, 23, Move::Rule(Rule::Leave)));
+        let packed = pack_log(&log);
+        let back = unpack_log(&packed).expect("refait");
+        assert_eq!(back, log);
+        assert!(
+            packed.len() * 3 < game::encode(&log).len(),
+            "serré : {} octets, {} avant",
+            packed.len(),
+            game::encode(&log).len()
+        );
+        for k in 0..packed.len() {
+            assert!(unpack_log(&packed[..k]).is_none(), "coupé à {k}");
+            let mut bad = packed.clone();
+            bad[k] ^= 0x55;
+            let _ = unpack_log(&bad);
+        }
+        assert!(unpack_log(&[]).is_none());
+        // Une copie entière : refaite à l'identique, l'ancienne écriture se lit toujours.
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let spawn = Vec3::new(8.5, 11.0, 8.5);
+        let mut g = NetGame::host(tx, "Hote".into(), FpsMap::default(), [0; 32], spawn);
+        let local = Player::new(spawn);
+        let h = host(&mut g);
+        h.log = log.clone();
+        let copy = pack_backup_log(h.make_backup(&local));
+        h.log = log.clone();
+        let old = pack_backup(&h.make_backup(&local));
+        let (a, b) = (unpack_backup(&copy).unwrap(), unpack_backup(&old).unwrap());
+        assert_eq!(game::encode(&a), game::encode(&b));
+        assert_eq!(a.log, log);
+        assert!(copy.len() < old.len());
+    }
+
+    /// (v485) La même partie, positions, états et entrées aussi par la voie iroh (en mémoire,
+    /// un datagramme sur dix perdu) : elle va au bout, le vérificateur est d'accord, toutes
+    /// les différences sont refaites. Par la voie, presque toutes les mises à jour ; par le
+    /// relais, presque plus de positions, et deux états complets par seconde vers chaque
+    /// joueur.
+    #[test]
+    fn ten_players_play_a_whole_match_through_the_iroh_way() {
+        let run = ten_players_match_with(None, false, Some(10));
+        // Par la voie : refaites sur une base confirmée par le joueur, toutes ou presque (une
+        // base trop vieille, gardée par le joueur, peut manquer). Par le relais : toutes.
+        assert!(
+            run.fast_deltas.0 > 10_000 && run.fast_deltas.1 <= run.fast_deltas.0 / 1000,
+            "différences par la voie, refaites et sans base : {:?}",
+            run.fast_deltas
+        );
+        assert_eq!(
+            run.deltas.1, 0,
+            "par le relais, toutes refaites : {:?}",
+            run.deltas
+        );
+        let t = run.traffic.lock().unwrap();
+        let per_s = |k: &str| t.get(k).map_or(0.0, |v| v.0 as f32 / run.seconds);
+        let moves = per_s("positions entières") + per_s("positions (différences)");
+        let snaps = per_s("états entiers") + per_s("états (différences)");
+        let way = (run.way.0 .0 + run.way.1 .0) as f32 / run.seconds;
+        eprintln!(
+            "VOIE IROH : {way:.0} datagrammes/s ({:.1} Ko/s) ; par le relais, {moves:.1} \
+             positions/s et {snaps:.1} états/s",
+            (run.way.0 .1 + run.way.1 .1) as f32 / 1024.0 / run.seconds
+        );
+        assert!(way > 9.0 * 64.0, "par la voie : {:?}", run.way);
+        assert!(moves < 9.0 * 4.0, "positions par le relais : {moves:.1}/s");
+        assert!(snaps < 9.0 * 4.0, "états par le relais : {snaps:.1}/s");
+    }
+
     /// (v337) Mesure du pire chemin : la même partie à 10, chaque joueur au palier de 64
     /// mises à jour par seconde (sans voie rapide, tout par le relais). Ce que l'hôte dépose
     /// pour le relais, par genre, par seconde de jeu ; et ce que le relais envoie aux 9
@@ -7642,10 +8457,61 @@ mod tests {
         ten_players_through_the_relay(2);
     }
 
+    /// (v485) Mesure : la même partie à 10, chacun au palier de 128 mises à jour par seconde,
+    /// tout le monde bouge sans arrêt ; positions, états et entrées par la voie iroh (en
+    /// mémoire, sans perte). Ce qui part par la voie de l'hôte et des joueurs (octets par
+    /// datagramme), ce qui part encore par le relais, par genre, et la copie du garant.
+    #[test]
+    #[ignore = "mesure (partie entière, longue)"]
+    fn ten_players_at_128_a_second_through_the_iroh_way() {
+        let run = ten_players_match_with(Some(2), true, Some(0));
+        let k = |b: u64| b as f32 / 1024.0 / run.seconds;
+        let n = |c: u64| c as f32 / run.seconds;
+        let ((hc, hb), (gc, gb)) = run.way;
+        eprintln!(
+            "VOIE À 128 : {:.0} s de jeu ; de l'hôte {:.0} datagrammes/s ({:.1} Ko/s, {:.1} \
+             octets chacun) ; des 9 joueurs {:.0}/s ({:.1} Ko/s, {:.1} octets chacun)",
+            run.seconds,
+            n(u64::from(hc)),
+            k(hb),
+            hb as f32 / hc.max(1) as f32,
+            n(u64::from(gc)),
+            k(gb),
+            gb as f32 / gc.max(1) as f32,
+        );
+        let t = run.traffic.lock().unwrap();
+        let mut kinds: Vec<_> = t.iter().collect();
+        kinds.sort_by_key(|(_, v)| std::cmp::Reverse(v.2));
+        for (kind, (c, bytes, out)) in &kinds {
+            eprintln!(
+                "  relais : {kind:<28} {:>7.1} messages/s  {:>6.2} Ko/s de l'hôte  {:>6.2} Ko/s \
+                 du relais",
+                n(*c),
+                k(*bytes),
+                k(*out)
+            );
+        }
+        let g = run.guests.lock().unwrap();
+        for (kind, (c, bytes, _)) in g.iter() {
+            eprintln!(
+                "  relais : {kind:<28} {:>7.1} messages/s  {:>6.2} Ko/s des 9 joueurs",
+                n(*c),
+                k(*bytes)
+            );
+        }
+        if !run.copies.is_empty() {
+            eprintln!(
+                "  copies du garant : {:.0} octets en moyenne ({} relevées)",
+                run.copies.iter().map(Vec::len).sum::<usize>() as f32 / run.copies.len() as f32,
+                run.copies.len()
+            );
+        }
+    }
+
     fn ten_players_through_the_relay(every: u8) {
         // Tout le monde se déplace sans arrêt (de côté, en changeant de sens toutes les
         // deux secondes) et vise l'adversaire le plus proche.
-        let run = ten_players_match_with(Some(every), true);
+        let run = ten_players_match_with(Some(every), true, None);
         let t = run.traffic.lock().unwrap();
         let mut kinds: Vec<_> = t.iter().collect();
         kinds.sort_by_key(|(_, v)| std::cmp::Reverse(v.2));
@@ -7696,10 +8562,16 @@ mod tests {
     struct TenRun {
         /// Ce que dépose l'hôte (les octets que le relais envoie : aux joueurs).
         traffic: Traffic,
+        /// (v485) Datagrammes et octets partis par la voie iroh : de l'hôte, des joueurs.
+        way: ((u32, u64), (u32, u64)),
+        /// (v485) Copies reçues par le garant de secours, relevées de même (compressées).
+        copies: Vec<Vec<u8>>,
         /// De même pour ce que déposent les 9 joueurs (le relais le fait suivre à l'hôte).
         guests: Traffic,
         /// Différences refaites par les joueurs, et sans base.
         deltas: (u32, u32),
+        /// (v485) De même pour celles de la voie rapide ou de la voie iroh.
+        fast_deltas: (u32, u32),
         /// Secondes de jeu (pas de l'hôte).
         seconds: f32,
     }
@@ -7724,6 +8596,12 @@ mod tests {
                         Some(ToPeer::Backup { .. }) => "copie du garant",
                         Some(ToPeer::Scoreboard { .. }) => "tableau des scores",
                         Some(ToPeer::Shot { .. }) => "tirs",
+                        Some(ToPeer::Hit { .. }) => "touches",
+                        Some(ToPeer::Kill { .. }) => "éliminations",
+                        Some(ToPeer::Ground { .. }) => "armes au sol",
+                        Some(ToPeer::RelayPong { .. }) => "mesures du relais",
+                        Some(ToPeer::Guns { .. } | ToPeer::Give { .. }) => "armes et achats",
+                        Some(ToPeer::Throw { .. }) => "grenades",
                         _ => "autres",
                     };
                     let (kind, copies, inner) = match game::decode::<Request>(bytes) {
@@ -7758,13 +8636,15 @@ mod tests {
     }
 
     fn ten_players_match(every: Option<u8>) -> TenRun {
-        ten_players_match_with(every, false)
+        ten_players_match_with(every, false, None)
     }
 
     /// Une vraie partie à 10 par le relais (essais ci-dessus) ; `every` : palier imposé à
     /// chaque joueur (le pire chemin : 4, 64 mises à jour par seconde) ; `busy` : tout le
     /// monde se déplace sans arrêt.
-    fn ten_players_match_with(every: Option<u8>, busy: bool) -> TenRun {
+    /// (v485) `way` : positions, états et entrées aussi par une voie iroh (en mémoire), qui
+    /// perd un datagramme sur `way` (0 : aucun).
+    fn ten_players_match_with(every: Option<u8>, busy: bool, way: Option<u32>) -> TenRun {
         let dir = std::env::temp_dir().join(format!("minelib-dix-{}", rand_u32()));
         let guests_traffic: Traffic = Default::default();
         // Tous les joueurs simulés sont sur cette machine.
@@ -7808,6 +8688,20 @@ mod tests {
         let hash = [1u8; 32];
         let spawn = Vec3::new(8.5, 11.0, 8.5);
         let mut host = NetGame::host(hl, "Hote".into(), FpsMap::default(), hash, spawn);
+        // (v485) La voie iroh en mémoire : le nœud de l'hôte, un par joueur, reliés. Sans
+        // `way`, aucun nœud : tout par le relais.
+        const HOST_NODE: [u8; 32] = [200; 32];
+        let way_net = std::sync::Arc::new(crate::voie::tests::Memory::default());
+        if let Some(lose) = way {
+            let mut m = way_net.inner.lock().unwrap();
+            m.serving = vec![HOST_NODE];
+            m.links = (1..10u8).map(|i| ([i; 32], HOST_NODE)).collect();
+            m.lose_one_in = lose;
+        }
+        host.set_way_link(std::sync::Arc::new(crate::voie::tests::End {
+            me: HOST_NODE,
+            net: way_net.clone(),
+        }));
         let mut host_p = Player::new(spawn);
         struct Bot {
             c: Client,
@@ -7841,6 +8735,10 @@ mod tests {
                 });
             }
             let mut net = NetGame::guest(link, hash);
+            net.set_way_link(std::sync::Arc::new(crate::voie::tests::End {
+                me: [i as u8; 32],
+                net: way_net.clone(),
+            }));
             if let NetGame::Guest(g) = &mut net {
                 // Chacun vérifie les copies s'il en reçoit (seul le garant de secours en reçoit).
                 g.auditor = true;
@@ -7867,6 +8765,7 @@ mod tests {
         // (Par le relais, un joueur a couramment une ou deux images de retard, 4 à 8 pas :
         // la pause ne s'allonge qu'au-delà de 8 images, quand le réseau ne suit plus.)
         let mut pace = Pace::new(0.25, 32.0);
+        let mut copies: Vec<Vec<u8>> = Vec::new();
         // Après la fin chez tous, encore un peu de temps (dernière copie au vérificateur).
         let mut after = 0;
         while after < 300 {
@@ -7874,6 +8773,16 @@ mod tests {
                 after += 1;
             }
             frame += 1;
+            if frame.is_multiple_of(500) {
+                // La dernière copie reçue par le garant de secours.
+                let NetGame::Host(h) = &host else {
+                    unreachable!()
+                };
+                let auditor = bots.iter().find(|b| Some(b.id) == h.backup);
+                if let Some(NetGame::Guest(g)) = auditor.map(|b| &b.net) {
+                    copies.extend(g.backup.clone());
+                }
+            }
             // (v294) La limite est en images de jeu, pas en temps : une machine chargée met
             // plus longtemps, pas plus d'images (25 000 d'habitude). Le temps ne sert plus
             // que de garde-fou contre un blocage complet.
@@ -7917,15 +8826,31 @@ mod tests {
                     _ => {}
                 }
             }
+            // (v485) Ce qui arrive par la voie iroh, comme le reste.
+            for (peer, data) in host.take_way() {
+                for l in host.receive(peer, &data, &mut world) {
+                    match l {
+                        Local::Started => started = true,
+                        Local::GameOver(s) => host_over = Some(s),
+                        Local::Thrown { owner, .. } => accepted.push(owner),
+                        _ => {}
+                    }
+                }
+            }
             for b in &mut bots {
+                let mut got: Vec<Vec<u8>> = Vec::new();
                 while let Some(e) = b.c.poll() {
                     if let Event::FromHost(data) = e {
-                        for l in b.net.receive(None, &data, &mut world) {
-                            match l {
-                                Local::Respawn { state, .. } => b.p.set_net_state(&state),
-                                Local::GameOver(_) => b.over = true,
-                                _ => {}
-                            }
+                        got.push(data);
+                    }
+                }
+                got.extend(b.net.take_way().into_iter().map(|(_, d)| d));
+                for data in got {
+                    for l in b.net.receive(None, &data, &mut world) {
+                        match l {
+                            Local::Respawn { state, .. } => b.p.set_net_state(&state),
+                            Local::GameOver(_) => b.over = true,
+                            _ => {}
                         }
                     }
                 }
@@ -7935,6 +8860,15 @@ mod tests {
                 if let (Some(e), NetGame::Guest(g)) = (every, &mut b.net) {
                     if b.id != 0 {
                         g.rate = (e, 0.0);
+                    }
+                }
+            }
+            // (v485) Et l'hôte aussi (un joueur que la voie iroh porte demande tout : refusé
+            // ici, c'est le palier qu'on mesure).
+            if let (Some(e), NetGame::Host(h)) = (every, &mut host) {
+                for b in &bots {
+                    if b.id != 0 {
+                        h.low_rate.insert(b.id, CADENCE_FULL / e);
                     }
                 }
             }
@@ -8100,6 +9034,9 @@ mod tests {
                         b.net.receive(None, &data, &mut world);
                     }
                 }
+                for (_, data) in b.net.take_way() {
+                    b.net.receive(None, &data, &mut world);
+                }
                 conflicts.extend(b.net.take_conflicts());
             }
             std::thread::sleep(Duration::from_millis(2));
@@ -8111,6 +9048,21 @@ mod tests {
             eprintln!("aucune HE lancée pendant cette partie d'essai");
         }
         let summary = host_over.expect("fin de partie chez l'hôte");
+        eprintln!(
+            "DIX JOUEURS : {:?} en {} manches, {} éliminations, {} tirs mortels à la tête",
+            summary.score,
+            summary.rounds,
+            summary
+                .players
+                .iter()
+                .map(|p| u32::from(p.kills))
+                .sum::<u32>(),
+            summary
+                .players
+                .iter()
+                .map(|p| u32::from(p.headshots))
+                .sum::<u32>()
+        );
         assert!(
             summary.score[0] >= 13 || summary.score[1] >= 13,
             "{:?}",
@@ -8133,7 +9085,13 @@ mod tests {
         // Aucune preuve contre l'hôte honnête ; un soupçon isolé (décalage d'une image sous
         // forte charge) est toléré, jamais plus de quelques-uns.
         let proofs: Vec<_> = conflicts.iter().filter(|c| c.proof).collect();
-        assert!(proofs.is_empty(), "aucune preuve : {proofs:?}");
+        let soft: Vec<_> = conflicts.iter().filter(|c| !c.proof).take(12).collect();
+        assert!(
+            proofs.is_empty(),
+            "aucune preuve : {} preuves, la première {:?} ; soupçons : {soft:?}",
+            proofs.len(),
+            proofs.first()
+        );
         assert!(
             conflicts.len() <= 3,
             "presque aucun soupçon : {conflicts:?}"
@@ -8144,19 +9102,29 @@ mod tests {
             "le vérificateur trouve le même résultat"
         );
         let _ = std::fs::remove_dir_all(dir);
-        let mut deltas = (0, 0);
+        let (mut deltas, mut fast_deltas) = ((0, 0), (0, 0));
         for b in &bots {
             if let NetGame::Guest(g) = &b.net {
                 deltas.0 += g.deltas.0;
                 deltas.1 += g.deltas.1;
+                fast_deltas.0 += g.fast_deltas.0;
+                fast_deltas.1 += g.fast_deltas.1;
             }
         }
         // (Les derniers comptes des joueurs.)
         std::thread::sleep(Duration::from_millis(500));
+        let way = {
+            let m = way_net.inner.lock().unwrap();
+            let host = m.by.get(&HOST_NODE).copied().unwrap_or_default();
+            (host, (m.sent - host.0, m.bytes - host.1))
+        };
         TenRun {
             traffic,
+            way,
+            copies,
             guests: guests_traffic,
             deltas,
+            fast_deltas,
             seconds: h.tick as f32 / 256.0,
         }
     }
@@ -9191,7 +10159,11 @@ mod tests {
         let spawn = Vec3::new(0.5, 11.0, 0.5);
         let mut g = bots_only(&w, map, spawn, false);
         let (mut kills, mut rounds, mut shots) = (0, 0, 0);
-        run_bots(&mut g, &w, 240.0, |_, out| {
+        // (v485) 400 s au plus (fini dès la deuxième manche) : en 240 s, deux manches allées
+        // jusqu'au bout du temps (115 s chacune, plus les attentes) n'y tenaient pas, et le
+        // test échouait parfois (« 1 manches finies », 3 fois sur 48 quand plusieurs tournent
+        // à la fois) alors que les bots s'étaient battus.
+        run_bots(&mut g, &w, 400.0, |_, out| {
             for l in out {
                 match l {
                     Local::Kill(_) => kills += 1,

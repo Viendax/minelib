@@ -642,6 +642,9 @@ pub enum ToHost {
     /// 256. Dit à chaque `ToPeer::Welcome`. Hors des règles : le vérificateur n'a rien à
     /// rejouer. Un hôte d'avant ne le lit pas : il n'envoie que 256, 128, 64, 32 ou 16.
     Cadences,
+    /// (v485) Ce que comprend aussi le jeu de ce joueur (bits `KNOWS_…`) : dit une fois, à
+    /// l'arrivée, avec `Cadences`. Un hôte d'avant n'en fait rien.
+    Knows(u32),
 }
 
 /// Messages d'un monde de construction en ligne (passent par les zones du relais).
@@ -1294,6 +1297,26 @@ pub enum ToPeer {
     Cadence {
         k: u8,
     },
+    /// (v485) La voie iroh (`minelib_p2p::voie`) : les nœuds du PC de l'hôte, et un secret tiré
+    /// au hasard pour ce joueur. S'il est relié à l'un de ces nœuds, son jeu lui renvoie le
+    /// secret dans un datagramme ; l'hôte le lie alors à son nœud, et lui envoie ses positions
+    /// et états par là (comme par la voie rapide des passeurs). Par le relais, à chaque
+    /// joueur prêt.
+    ///
+    /// `first` : le numéro du premier message sûr de la voie qu'il n'a pas encore (des tirs, des
+    /// pas, des touches, des éliminations : ils partent dans les datagrammes de la voie, sans
+    /// paquet à eux).
+    Way {
+        nodes: Vec<[u8; 32]>,
+        token: [u8; 16],
+        first: u32,
+    },
+    /// (v485) Des messages sûrs de la voie iroh qui y tardaient (ou elle ne porte plus), par le
+    /// relais : numérotés à partir de `first`, le joueur ne garde que ceux qu'il n'a pas déjà.
+    WayEvents {
+        first: u32,
+        msgs: Vec<Vec<u8>>,
+    },
 }
 
 /// (v338) La différence `d` (de `delta`), pour la voie rapide.
@@ -1302,6 +1325,45 @@ pub fn fast_delta(d: ToPeer) -> ToPeer {
         ToPeer::MovesDelta { base, data } => ToPeer::FastMovesDelta { base, data },
         ToPeer::SnapDelta { base, data } => ToPeer::FastSnapDelta { base, data },
         other => other,
+    }
+}
+
+/// (v485) `ToHost::Knows` : il lit la copie du garant au journal serré.
+pub const KNOWS_BACKUP_LOG: u32 = 1;
+
+/// (v485) Ce qui part en messages sûrs dans les datagrammes de la voie iroh (`ToPeer::Way`) :
+/// tirs, pas, touches, éliminations. Rien d'autre n'en est cru.
+pub fn way_event_ok(data: &[u8]) -> bool {
+    matches!(
+        decode::<ToPeer>(data),
+        Some(ToPeer::Shot { .. } | ToPeer::Step { .. } | ToPeer::Hit { .. } | ToPeer::Kill { .. })
+    )
+}
+
+/// (v485) Ce que la voie rapide des passeurs et la voie iroh portent : de l'hôte
+/// (`from_host`), des positions et des états complets, entiers ou par différence, et les
+/// sondes de la voie rapide (`FastPing`) ; d'un joueur, ses entrées. Rien d'autre n'en est cru : le reste ne passe que par le relais, qui
+/// en donne une copie au garant caché de la partie quand c'est une demande (tir, achat…).
+/// Sans ce tri, un joueur pouvait envoyer une demande à l'hôte par la voie rapide : l'hôte la
+/// traitait, le garant ne l'avait pas vue passer, et il tenait l'hôte honnête pour l'avoir
+/// inventée (une preuve, qui peut mener au bannissement).
+pub fn quick_ok(from_host: bool, data: &[u8]) -> bool {
+    if from_host {
+        matches!(
+            decode::<ToPeer>(data),
+            Some(
+                ToPeer::Moves { .. }
+                    | ToPeer::Snapshot { .. }
+                    | ToPeer::FastMovesDelta { .. }
+                    | ToPeer::FastSnapDelta { .. }
+                    | ToPeer::FastPing { .. }
+            )
+        )
+    } else {
+        matches!(
+            decode::<ToHost>(data),
+            Some(ToHost::InputsFast { .. } | ToHost::InputsFastPacked { .. })
+        )
     }
 }
 
@@ -1653,23 +1715,87 @@ pub fn unpack_inputs(data: &[u8]) -> Option<Vec<NetInput>> {
     let mut prev = [0u32; 6];
     for _ in 0..n {
         let w = get_words(&mut inp, &prev)?;
-        if w[4] > 15 {
-            return None;
-        }
-        v.push(NetInput {
-            yaw: f32::from_bits(w[0]),
-            pitch: f32::from_bits(w[1]),
-            forward: u8::try_from(w[2]).ok()? as i8,
-            strafe: u8::try_from(w[3]).ok()? as i8,
-            jump: w[4] & 1 != 0,
-            jump_pressed: w[4] & 2 != 0,
-            walk: w[4] & 4 != 0,
-            duck: w[4] & 8 != 0,
-            carry: u8::try_from(w[5]).ok()?,
-        });
+        v.push(input_from(&w)?);
         prev.copy_from_slice(&w);
     }
     inp.is_empty().then_some(v)
+}
+
+fn input_from(w: &[u32]) -> Option<NetInput> {
+    if w.len() != 6 || w[4] > 15 {
+        return None;
+    }
+    Some(NetInput {
+        yaw: f32::from_bits(w[0]),
+        pitch: f32::from_bits(w[1]),
+        forward: u8::try_from(w[2]).ok()? as i8,
+        strafe: u8::try_from(w[3]).ok()? as i8,
+        jump: w[4] & 1 != 0,
+        jump_pressed: w[4] & 2 != 0,
+        walk: w[4] & 4 != 0,
+        duck: w[4] & 8 != 0,
+        carry: u8::try_from(w[5]).ok()?,
+    })
+}
+
+/// (v485) L'écriture serrée par mots des différences, pour d'autres écritures du jeu (le
+/// journal de la copie du garant, dans `netgame`) : entiers en 7 bits par octet, mots qui
+/// changent derrière un masque, entrées et états de déplacement en mots (exacts).
+pub mod words {
+    use super::{NetInput, SimState};
+
+    pub fn put_var(out: &mut Vec<u8>, v: u64) {
+        super::put_var(out, v);
+    }
+
+    pub fn get_var(inp: &mut &[u8]) -> Option<u64> {
+        super::get_var(inp)
+    }
+
+    /// Un écart (sur 32 bits) en zigzag : petit dans un sens ou dans l'autre, petit nombre.
+    pub fn put_gap(out: &mut Vec<u8>, from: u32, to: u32) {
+        super::put_var(
+            out,
+            u64::from(super::zz(i64::from(to.wrapping_sub(from) as i32))),
+        );
+    }
+
+    pub fn get_gap(inp: &mut &[u8], from: u32) -> Option<u32> {
+        let z = u32::try_from(super::get_var(inp)?).ok()?;
+        Some(from.wrapping_add(super::unzz(z) as i32 as u32))
+    }
+
+    pub fn put(out: &mut Vec<u8>, base: &[u32], new: &[u32]) {
+        super::put_words(out, base, new);
+    }
+
+    pub fn get(inp: &mut &[u8], base: &[u32]) -> Option<Vec<u32>> {
+        super::get_words(inp, base)
+    }
+
+    pub fn input(i: &NetInput) -> [u32; 6] {
+        super::input_words(i)
+    }
+
+    pub fn input_from(w: &[u32]) -> Option<NetInput> {
+        super::input_from(w)
+    }
+
+    pub fn sim(s: &SimState) -> [u32; 13] {
+        super::sim_words(s)
+    }
+
+    pub fn sim_from(w: &[u32]) -> Option<SimState> {
+        if w.len() != 13 {
+            return None;
+        }
+        super::sim_from(w)
+    }
+}
+
+/// (v485) Un message en tête de `b`, et ce qui le suit.
+pub fn decode_head<'a, T: Deserialize<'a>>(b: &'a [u8]) -> Option<(T, &'a [u8])> {
+    postcard::take_from_bytes(b).ok()
 }
 
 /// `base` sur le pas `tick` et `new` ensuite : la différence, ou rien si ce ne sont pas deux
@@ -1864,9 +1990,829 @@ pub fn undelta(base: &ToPeer, d: &ToPeer) -> Option<ToPeer> {
     }
 }
 
+// ───────────── (v485) Différences de la voie iroh ─────────────
+//
+// Par la voie iroh, chaque mise à jour part seule, dans son datagramme (`way_delta`), par
+// différence avec un message du même genre que le joueur a confirmé (sa base). Deux choses
+// de plus que par la voie rapide des passeurs (`delta`) :
+// - un bit par joueur de la liste dit s'il a changé ; un joueur qui n'a pas changé ne coûte
+//   rien de plus (avant : un masque, et pour un état complet un octet de pseudo, chacun) ;
+// - ce qui bouge est prédit d'après un second message confirmé, plus ancien (`back` pas
+//   avant la base) : ce qui a bougé de lui à la base continue de bouger de même jusqu'au
+//   nouveau message (un joueur qui court, le temps de la manche qui s'écoule). Ne coûte
+//   alors que l'écart à la prédiction. Les calculs se font en entiers, sur les mots du fil :
+//   l'hôte et le joueur trouvent la même prédiction, et le message refait est exact.
+
+/// Mots d'une position courte pour la voie iroh : la position en unités (`POSE_UNIT`) plus
+/// l'ancre de celui qui reçoit, les angles sur 16 bits (ils font le tour), accroupi, vitesse.
+fn way_pose_words(p: &Pose, a: [u32; 3]) -> [u32; 7] {
+    [
+        (p.rel[0] as u32).wrapping_add(a[0]),
+        (p.rel[1] as u32).wrapping_add(a[1]),
+        (p.rel[2] as u32).wrapping_add(a[2]),
+        u32::from(p.yaw as u16),
+        u32::from(p.pitch as u16),
+        u32::from(p.crouch),
+        u32::from(p.speed),
+    ]
+}
+
+fn way_pose_from(id: u64, w: &[u32], a: [u32; 3]) -> Option<Pose> {
+    Some(Pose {
+        id,
+        rel: [
+            w[0].wrapping_sub(a[0]) as i32,
+            w[1].wrapping_sub(a[1]) as i32,
+            w[2].wrapping_sub(a[2]) as i32,
+        ],
+        yaw: u16::try_from(w[3]).ok()? as i16,
+        pitch: u16::try_from(w[4]).ok()? as i16,
+        crouch: u8::try_from(w[5]).ok()?,
+        speed: u8::try_from(w[6]).ok()?,
+    })
+}
+
+/// Mots d'un joueur d'un état complet pour la voie iroh : comme `player_words`, les angles
+/// sur 16 bits.
+fn way_player_words(p: &NetPlayer) -> [u32; 14] {
+    let mut w = player_words(p);
+    let turn = |a: f32| (a / std::f32::consts::TAU * 65536.0).round() as i64 as i16;
+    w[3] = u32::from(turn(p.yaw) as u16);
+    w[4] = u32::from(turn(p.pitch) as u16);
+    w
+}
+
+fn way_player_from(id: u64, pseudo: String, w: &[u32]) -> Option<NetPlayer> {
+    let mut v = w.to_vec();
+    v[3] = u32::from(u16::try_from(w[3]).ok()?);
+    v[4] = zz(i64::from(u16::try_from(w[4]).ok()? as i16));
+    player_from(id, pseudo, &v)
+}
+
+/// Les mots de la base `b`, prédits d'après `b2` (le même, `den` pas plus tôt) pour un message
+/// `num` pas après la base : `lin`, des mots sur 32 bits qui avancent en ligne droite (une
+/// position, les bits d'un flottant : ils croissent avec lui) ; `turn`, des angles sur 16 bits.
+/// Les autres comme dans la base.
+fn way_predict<const N: usize>(
+    b: [u32; N],
+    b2: Option<[u32; N]>,
+    (num, den): (i64, i64),
+    lin: &[usize],
+    turn: &[usize],
+) -> [u32; N] {
+    let mut out = b;
+    let Some(b2) = b2 else { return out };
+    if num <= 0 || den <= 0 {
+        return out;
+    }
+    for &i in lin {
+        let d = i64::from(b[i].wrapping_sub(b2[i]) as i32);
+        out[i] = b[i].wrapping_add((d.saturating_mul(num) / den) as i32 as u32);
+    }
+    for &i in turn {
+        let d = i64::from((b[i] as u16).wrapping_sub(b2[i] as u16) as i16);
+        out[i] = u32::from((b[i] as u16).wrapping_add((d * num / den) as i16 as u16));
+    }
+    out
+}
+
+/// Les mots `new` tels qu'ils s'écrivent contre la prédiction `pred` : un angle (`turn`)
+/// par son plus court chemin depuis elle (le joueur le replie sur 16 bits).
+fn way_turned<const N: usize>(pred: &[u32; N], mut new: [u32; N], turn: &[usize]) -> [u32; N] {
+    for &i in turn {
+        let d = (new[i] as u16).wrapping_sub(pred[i] as u16) as i16;
+        new[i] = pred[i].wrapping_add(d as i32 as u32);
+    }
+    new
+}
+
+fn way_unturned<const N: usize>(mut w: Vec<u32>, turn: &[usize]) -> Vec<u32> {
+    for &i in turn {
+        w[i] = u32::from(w[i] as u16);
+    }
+    w
+}
+
+/// Mots de soi qui avancent en ligne droite (la position).
+const WAY_SIM_LIN: [usize; 3] = [0, 1, 2];
+/// Positions et angles des autres.
+const WAY_POS_LIN: [usize; 3] = [0, 1, 2];
+const WAY_TURN: [usize; 2] = [3, 4];
+
+/// Une liste de joueurs pour la voie iroh. La même que celle de la base (mêmes joueurs, même
+/// ordre : le plus souvent ; vrai rendu) : un bit par joueur, puis ceux qui ont changé ; sinon
+/// leur nombre, puis chacun avec sa place dans la base (plus un), ou 0 et son identifiant.
+#[allow(clippy::too_many_arguments)]
+fn put_way_list<T, const N: usize>(
+    out: &mut Vec<u8>,
+    base: &[T],
+    new: &[T],
+    id: impl Fn(&T) -> u64,
+    pred: impl Fn(&T) -> [u32; N],
+    words: impl Fn(&T) -> [u32; N],
+    same_extra: impl Fn(&T, &T) -> bool,
+    extra: impl Fn(&mut Vec<u8>, Option<&T>, &T),
+) -> bool {
+    let same = base.len() == new.len() && base.iter().zip(new).all(|(b, n)| id(b) == id(n));
+    if same {
+        let mut bits = vec![0u8; new.len().div_ceil(8)];
+        let mut body = Vec::new();
+        for (i, (b, n)) in base.iter().zip(new).enumerate() {
+            let p = pred(b);
+            let w = way_turned(&p, words(n), &WAY_TURN);
+            if p == w && same_extra(b, n) {
+                continue;
+            }
+            bits[i / 8] |= 1 << (i % 8);
+            put_words(&mut body, &p, &w);
+            extra(&mut body, Some(b), n);
+        }
+        out.extend_from_slice(&bits);
+        out.extend_from_slice(&body);
+        return true;
+    }
+    put_var(out, new.len() as u64);
+    for e in new {
+        match base.iter().position(|b| id(b) == id(e)) {
+            Some(j) => {
+                put_var(out, j as u64 + 1);
+                let p = pred(&base[j]);
+                put_words(out, &p, &way_turned(&p, words(e), &WAY_TURN));
+                extra(out, Some(&base[j]), e);
+            }
+            None => {
+                put_var(out, 0);
+                put_var(out, id(e));
+                put_words(out, &[0; N], &words(e));
+                extra(out, None, e);
+            }
+        }
+    }
+    false
+}
+
+/// Ce que `put_way_list` a écrit (`same` : la liste de la base) : `get` lit chaque joueur,
+/// d'après sa place dans la base ou rien, son identifiant s'il est nouveau, et s'il a changé.
+fn get_way_list<R>(
+    inp: &mut &[u8],
+    base_len: usize,
+    same: bool,
+    mut get: impl FnMut(&mut &[u8], Option<usize>, Option<u64>, bool) -> Option<R>,
+) -> Option<Vec<R>> {
+    if same {
+        let k = base_len.div_ceil(8);
+        if inp.len() < k {
+            return None;
+        }
+        let (bits, rest) = inp.split_at(k);
+        let bits = bits.to_vec();
+        *inp = rest;
+        if !base_len.is_multiple_of(8) && bits[k - 1] >> (base_len % 8) != 0 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(base_len);
+        for i in 0..base_len {
+            let changed = bits[i / 8] >> (i % 8) & 1 == 1;
+            out.push(get(inp, Some(i), None, changed)?);
+        }
+        return Some(out);
+    }
+    let n = usize::try_from(get_var(inp)?).ok()?;
+    if n > 256 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let at = usize::try_from(get_var(inp)?).ok()?;
+        match at.checked_sub(1) {
+            Some(j) if j < base_len => out.push(get(inp, Some(j), None, true)?),
+            Some(_) => return None,
+            None => {
+                let id = get_var(inp)?;
+                out.push(get(inp, None, Some(id), true)?);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Le HUD d'un état complet contre sa prédiction : un bit par paquet de 8 octets qui change,
+/// puis pour chacun le masque de ses octets qui changent et ces octets ; longueur différente
+/// (un vote qui commence ou finit) : le HUD entier. Rien s'il est tel que prédit (`WAY_HUD`).
+fn put_way_bytes(out: &mut Vec<u8>, base: &[u8], new: &[u8]) {
+    if base.len() != new.len() || base.len() > 8 * 62 {
+        put_var(out, 1);
+        put_var(out, new.len() as u64);
+        out.extend_from_slice(new);
+        return;
+    }
+    let mut chunks = 0u64;
+    let mut body = Vec::new();
+    for (k, (b, n)) in base.chunks(8).zip(new.chunks(8)).enumerate() {
+        let mut mask = 0u8;
+        for (i, (x, y)) in b.iter().zip(n).enumerate() {
+            if x != y {
+                mask |= 1 << i;
+            }
+        }
+        if mask == 0 {
+            continue;
+        }
+        chunks |= 1 << k;
+        body.push(mask);
+        for (i, y) in n.iter().enumerate() {
+            if mask >> i & 1 == 1 {
+                body.push(*y);
+            }
+        }
+    }
+    put_var(out, chunks << 1);
+    out.extend_from_slice(&body);
+}
+
+fn get_way_bytes(inp: &mut &[u8], base: &[u8]) -> Option<Vec<u8>> {
+    let head = get_var(inp)?;
+    if head & 1 == 1 {
+        let n = usize::try_from(get_var(inp)?).ok()?;
+        if inp.len() < n || n > 1 << 16 {
+            return None;
+        }
+        let (v, rest) = inp.split_at(n);
+        *inp = rest;
+        return Some(v.to_vec());
+    }
+    let chunks = head >> 1;
+    let mut v = base.to_vec();
+    if chunks >> v.len().div_ceil(8) != 0 {
+        return None;
+    }
+    for (k, chunk) in v.chunks_mut(8).enumerate() {
+        if chunks >> k & 1 == 0 {
+            continue;
+        }
+        let (&mask, rest) = inp.split_first()?;
+        *inp = rest;
+        if mask == 0 || (chunk.len() < 8 && mask >> chunk.len() != 0) {
+            return None;
+        }
+        for (i, x) in chunk.iter_mut().enumerate() {
+            if mask >> i & 1 == 1 {
+                let (&y, rest) = inp.split_first()?;
+                *inp = rest;
+                *x = y;
+            }
+        }
+    }
+    Some(v)
+}
+
+/// Le HUD de la base, son temps prédit d'après celui de `b2` (même phase, même manche) : il
+/// s'écoule de même.
+fn way_hud(b: &MatchHud, b2: Option<&MatchHud>, span: (i64, i64)) -> MatchHud {
+    let mut h = *b;
+    if let Some(b2) = b2.filter(|h2| h2.phase == b.phase && h2.round == b.round) {
+        let t = way_predict(
+            [b.time.to_bits()],
+            Some([b2.time.to_bits()]),
+            span,
+            &[0],
+            &[],
+        );
+        h.time = f32::from_bits(t[0]);
+    }
+    h
+}
+
+/// Premier octet d'une différence de la voie iroh : ce qui suit, au-delà de l'écart de pas.
+/// Le numéro de la dernière entrée prise en compte n'est pas celui prédit ; l'état de soi non
+/// plus ; la liste des joueurs n'est pas celle de la base ; (état complet) la vie ou « en vie »
+/// changent ; le HUD n'est pas celui prédit.
+const WAY_ACK: u8 = 1;
+const WAY_YOU: u8 = 2;
+const WAY_LIST: u8 = 4;
+const WAY_VITALS: u8 = 8;
+const WAY_HUD: u8 = 16;
+
+/// (v485) Le message `new` (pas `new.0`, des positions ou un état complet) par différence
+/// avec la prédiction tirée de sa base (`base`, du même genre) et d'un message du même genre
+/// plus ancien (`base2`, s'il y en a un). Rien si `new` et la base ne vont pas ensemble.
+/// Un octet de drapeaux (`WAY_…`), l'écart de pas, puis seulement ce qui n'est pas prédit.
+pub fn way_delta(
+    base: (u32, &ToPeer),
+    base2: Option<(u32, &ToPeer)>,
+    new: (u32, &ToPeer),
+) -> Option<Vec<u8>> {
+    let (bt, nt) = (base.0, new.0);
+    let span = |t2: u32| {
+        (
+            i64::from(nt.wrapping_sub(bt) as i32),
+            i64::from(bt.wrapping_sub(t2) as i32),
+        )
+    };
+    let mut flags = 0u8;
+    let mut body = Vec::new();
+    let tick_gap;
+    match (base.1, new.1) {
+        (
+            ToPeer::Moves {
+                tick: btick,
+                ack: ba,
+                you: by,
+                players: bp,
+            },
+            ToPeer::Moves {
+                tick,
+                ack,
+                you,
+                players,
+            },
+        ) => {
+            let b2 = match base2 {
+                Some((
+                    t2,
+                    ToPeer::Moves {
+                        ack, you, players, ..
+                    },
+                )) => Some((span(t2), *ack, you, players)),
+                _ => None,
+            };
+            let s = b2.map_or((0, 0), |b| b.0);
+            tick_gap = tick.wrapping_sub(*btick);
+            let pa = way_predict([*ba], b2.map(|b| [b.1]), s, &[0], &[]);
+            if *ack != pa[0] {
+                flags |= WAY_ACK;
+                put_var(
+                    &mut body,
+                    u64::from(zz(i64::from(ack.wrapping_sub(pa[0]) as i32))),
+                );
+            }
+            let py = way_predict(
+                sim_words(by),
+                b2.map(|b| sim_words(b.2)),
+                s,
+                &WAY_SIM_LIN,
+                &[],
+            );
+            if py != sim_words(you) {
+                flags |= WAY_YOU;
+                put_words(&mut body, &py, &sim_words(you));
+            }
+            let (ab, an) = (pose_anchor(by), pose_anchor(you));
+            let a2 = b2.map(|b| pose_anchor(b.2));
+            let same = put_way_list(
+                &mut body,
+                bp,
+                players,
+                |p| p.id,
+                |b| {
+                    let old = b2.zip(a2).and_then(|(b2, a2)| {
+                        b2.3.iter()
+                            .find(|q| q.id == b.id)
+                            .map(|q| way_pose_words(q, a2))
+                    });
+                    way_predict(way_pose_words(b, ab), old, s, &WAY_POS_LIN, &WAY_TURN)
+                },
+                |p| way_pose_words(p, an),
+                |_, _| true,
+                |_, _, _| {},
+            );
+            if !same {
+                flags |= WAY_LIST;
+            }
+        }
+        (
+            ToPeer::Snapshot {
+                tick: btick,
+                ack: ba,
+                you: by,
+                hp: bh,
+                alive: bl,
+                players: bp,
+                hud: bhud,
+            },
+            ToPeer::Snapshot {
+                tick,
+                ack,
+                you,
+                hp,
+                alive,
+                players,
+                hud,
+            },
+        ) => {
+            let b2 = match base2 {
+                Some((
+                    t2,
+                    ToPeer::Snapshot {
+                        ack,
+                        you,
+                        players,
+                        hud,
+                        ..
+                    },
+                )) => Some((span(t2), *ack, you, players, hud)),
+                _ => None,
+            };
+            let s = b2.map_or((0, 0), |b| b.0);
+            tick_gap = tick.wrapping_sub(*btick);
+            let pa = way_predict([*ba], b2.map(|b| [b.1]), s, &[0], &[]);
+            if *ack != pa[0] {
+                flags |= WAY_ACK;
+                put_var(
+                    &mut body,
+                    u64::from(zz(i64::from(ack.wrapping_sub(pa[0]) as i32))),
+                );
+            }
+            let py = way_predict(
+                sim_words(by),
+                b2.map(|b| sim_words(b.2)),
+                s,
+                &WAY_SIM_LIN,
+                &[],
+            );
+            if py != sim_words(you) {
+                flags |= WAY_YOU;
+                put_words(&mut body, &py, &sim_words(you));
+            }
+            if (bh, bl) != (hp, alive) {
+                flags |= WAY_VITALS;
+                put_words(
+                    &mut body,
+                    &[u32::from(*bh), u32::from(*bl)],
+                    &[u32::from(*hp), u32::from(*alive)],
+                );
+            }
+            let same = put_way_list(
+                &mut body,
+                bp,
+                players,
+                |p| p.id,
+                |b| {
+                    let old =
+                        b2.and_then(|b2| b2.3.iter().find(|q| q.id == b.id).map(way_player_words));
+                    way_predict(way_player_words(b), old, s, &WAY_POS_LIN, &WAY_TURN)
+                },
+                way_player_words,
+                |b, n| b.pseudo == n.pseudo,
+                |out, b, p| match b {
+                    Some(b) if b.pseudo == p.pseudo => out.push(0),
+                    _ => {
+                        out.push(1);
+                        put_str(out, &p.pseudo);
+                    }
+                },
+            );
+            if !same {
+                flags |= WAY_LIST;
+            }
+            let ph = way_hud(bhud, b2.map(|b| b.4), s);
+            let (eh, en) = (encode(&ph), encode(hud));
+            if eh != en {
+                flags |= WAY_HUD;
+                put_way_bytes(&mut body, &eh, &en);
+            }
+        }
+        _ => return None,
+    }
+    let mut out = Vec::with_capacity(body.len() + 4);
+    out.push(flags);
+    put_var(&mut out, u64::from(tick_gap));
+    out.extend_from_slice(&body);
+    Some(out)
+}
+
+/// (v485) Le message refait d'une différence de `way_delta`, sur la même base et le même
+/// second message ; rien si elle ne va pas avec eux, ou est abîmée.
+pub fn way_undelta(
+    base: (u32, &ToPeer),
+    base2: Option<(u32, &ToPeer)>,
+    data: &[u8],
+) -> Option<ToPeer> {
+    let (&flags, mut inp) = data.split_first()?;
+    if flags & !(WAY_ACK | WAY_YOU | WAY_LIST | WAY_VITALS | WAY_HUD) != 0 {
+        return None;
+    }
+    let gap = u32::try_from(get_var(&mut inp)?).ok()?;
+    let bt = base.0;
+    let nt = bt.wrapping_add(gap);
+    let span = |t2: u32| {
+        (
+            i64::from(nt.wrapping_sub(bt) as i32),
+            i64::from(bt.wrapping_sub(t2) as i32),
+        )
+    };
+    let read_ack = |inp: &mut &[u8], pred: u32| -> Option<u32> {
+        if flags & WAY_ACK == 0 {
+            return Some(pred);
+        }
+        let z = u32::try_from(get_var(inp)?).ok()?;
+        Some(pred.wrapping_add(unzz(z) as i32 as u32))
+    };
+    let read_you = |inp: &mut &[u8], pred: [u32; 13]| -> Option<SimState> {
+        if flags & WAY_YOU == 0 {
+            return sim_from(&pred);
+        }
+        sim_from(&get_words(inp, &pred)?)
+    };
+    match base.1 {
+        ToPeer::Moves {
+            tick: btick,
+            ack: ba,
+            you: by,
+            players: bp,
+        } => {
+            if flags & (WAY_VITALS | WAY_HUD) != 0 {
+                return None;
+            }
+            let b2 = match base2 {
+                Some((
+                    t2,
+                    ToPeer::Moves {
+                        ack, you, players, ..
+                    },
+                )) => Some((span(t2), *ack, you, players)),
+                Some(_) => return None,
+                None => None,
+            };
+            let s = b2.map_or((0, 0), |b| b.0);
+            let tick = btick.wrapping_add(gap);
+            let pa = way_predict([*ba], b2.map(|b| [b.1]), s, &[0], &[]);
+            let ack = read_ack(&mut inp, pa[0])?;
+            let py = way_predict(
+                sim_words(by),
+                b2.map(|b| sim_words(b.2)),
+                s,
+                &WAY_SIM_LIN,
+                &[],
+            );
+            let you = read_you(&mut inp, py)?;
+            let (ab, an) = (pose_anchor(by), pose_anchor(&you));
+            let a2 = b2.map(|b| pose_anchor(b.2));
+            let same = flags & WAY_LIST == 0;
+            let players = get_way_list(&mut inp, bp.len(), same, |inp, at, id, changed| {
+                match (at, id) {
+                    (Some(j), _) => {
+                        let b = &bp[j];
+                        let old = b2.zip(a2).and_then(|(b2, a2)| {
+                            b2.3.iter()
+                                .find(|q| q.id == b.id)
+                                .map(|q| way_pose_words(q, a2))
+                        });
+                        let p = way_predict(way_pose_words(b, ab), old, s, &WAY_POS_LIN, &WAY_TURN);
+                        let w = if changed {
+                            get_words(inp, &p)?
+                        } else {
+                            p.to_vec()
+                        };
+                        way_pose_from(b.id, &way_unturned::<7>(w, &WAY_TURN), an)
+                    }
+                    (None, Some(id)) => way_pose_from(id, &get_words(inp, &[0; 7])?, an),
+                    (None, None) => None,
+                }
+            })?;
+            inp.is_empty().then_some(ToPeer::Moves {
+                tick,
+                ack,
+                you,
+                players,
+            })
+        }
+        ToPeer::Snapshot {
+            tick: btick,
+            ack: ba,
+            you: by,
+            hp: bh,
+            alive: bl,
+            players: bp,
+            hud: bhud,
+        } => {
+            let b2 = match base2 {
+                Some((
+                    t2,
+                    ToPeer::Snapshot {
+                        ack,
+                        you,
+                        players,
+                        hud,
+                        ..
+                    },
+                )) => Some((span(t2), *ack, you, players, hud)),
+                Some(_) => return None,
+                None => None,
+            };
+            let s = b2.map_or((0, 0), |b| b.0);
+            let tick = btick.wrapping_add(gap);
+            let pa = way_predict([*ba], b2.map(|b| [b.1]), s, &[0], &[]);
+            let ack = read_ack(&mut inp, pa[0])?;
+            let py = way_predict(
+                sim_words(by),
+                b2.map(|b| sim_words(b.2)),
+                s,
+                &WAY_SIM_LIN,
+                &[],
+            );
+            let you = read_you(&mut inp, py)?;
+            let vitals = if flags & WAY_VITALS != 0 {
+                get_words(&mut inp, &[u32::from(*bh), u32::from(*bl)])?
+            } else {
+                vec![u32::from(*bh), u32::from(*bl)]
+            };
+            let same = flags & WAY_LIST == 0;
+            let players = get_way_list(&mut inp, bp.len(), same, |inp, at, id, changed| {
+                let (id, w, base_pseudo) = match (at, id) {
+                    (Some(j), _) => {
+                        let b = &bp[j];
+                        let old = b2.and_then(|b2| {
+                            b2.3.iter().find(|q| q.id == b.id).map(way_player_words)
+                        });
+                        let p = way_predict(way_player_words(b), old, s, &WAY_POS_LIN, &WAY_TURN);
+                        if !changed {
+                            return way_player_from(b.id, b.pseudo.clone(), &p);
+                        }
+                        let w = way_unturned::<14>(get_words(inp, &p)?, &WAY_TURN);
+                        (b.id, w, Some(&b.pseudo))
+                    }
+                    (None, Some(id)) => (id, get_words(inp, &[0; 14])?, None),
+                    (None, None) => return None,
+                };
+                let (&flag, rest) = inp.split_first()?;
+                *inp = rest;
+                let pseudo = match (flag, base_pseudo) {
+                    (0, Some(p)) => p.clone(),
+                    (1, _) => get_str(inp)?,
+                    _ => return None,
+                };
+                way_player_from(id, pseudo, &w)
+            })?;
+            let ph = encode(&way_hud(bhud, b2.map(|b| b.4), s));
+            let hud = if flags & WAY_HUD != 0 {
+                decode::<MatchHud>(&get_way_bytes(&mut inp, &ph)?)?
+            } else {
+                decode::<MatchHud>(&ph)?
+            };
+            inp.is_empty().then_some(ToPeer::Snapshot {
+                tick,
+                ack,
+                you,
+                hp: u8::try_from(vitals[0]).ok()?,
+                alive: vitals[1] != 0,
+                players,
+                hud,
+            })
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (v485) La voie iroh : chaque message refait à l'identique de sa différence, quelle que
+    /// soit la base et le second message de la prédiction (ou aucun), même quand des joueurs
+    /// arrivent, partent, changent de place ou de pseudo, quand un regard fait le tour, quand
+    /// le HUD change de longueur ; une différence abîmée ne refait rien (et ne plante pas) ;
+    /// et un joueur qui court en ligne droite ne coûte presque rien.
+    #[test]
+    fn the_iroh_way_rebuilds_every_message_exactly() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = move |n: u64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % n.max(1)
+        };
+        let mut moves: Vec<(u32, ToPeer)> = Vec::new();
+        let mut snaps: Vec<(u32, ToPeer)> = Vec::new();
+        for step in 0..400u32 {
+            let tick = 70_000 + step * 2;
+            let you = SimState {
+                pos: [100.0 + step as f32 * 0.05, 64.0, -30.0 - step as f32 * 0.02],
+                vel: [6.4, 0.0, -2.56],
+                on_ground: step % 50 != 0,
+                stamina: (step % 30) as f32 / 30.0,
+                carry: 230,
+                ..Default::default()
+            };
+            let n = 9 - (step / 70) as u64 % 3;
+            let mut players: Vec<NetPlayer> = (0..n)
+                .map(|i| NetPlayer {
+                    id: 10 + i,
+                    pseudo: if step % 97 == 0 {
+                        format!("J{i}")
+                    } else {
+                        String::new()
+                    },
+                    pos: [
+                        90.0 + i as f32 * 3.0 + step as f32 * 0.03 * i as f32,
+                        64.0 + if rnd(9) == 0 { 0.5 } else { 0.0 },
+                        -20.0 - step as f32 * 0.01,
+                    ],
+                    yaw: 3.1 + step as f32 * 0.02 * i as f32,
+                    pitch: -0.3 + rnd(5) as f32 * 0.01,
+                    crouch: if step % 40 < 5 { 1.0 } else { 0.0 },
+                    speed: 5.2,
+                    hp: (100 - step % 100) as u8,
+                    alive: step % 120 != 7,
+                    weapon: (step / 100) as u8,
+                    kills: (step / 37) as u16,
+                    deaths: 1,
+                    team: (i % 2) as u8,
+                    flags: 0,
+                })
+                .collect();
+            if step % 33 == 5 {
+                players.swap(0, 1);
+            }
+            let poses = players.iter().map(|p| Pose::of(p, you.pos)).collect();
+            let m = ToPeer::Moves {
+                tick,
+                ack: 9_000 + step * 2 + rnd(3) as u32,
+                you,
+                players: poses,
+            };
+            let hud = MatchHud {
+                phase: (step / 150) as u8,
+                time: 115.0 - step as f32 / 128.0,
+                round: 3,
+                money: 800 + step / 50 * 300,
+                vote: (step % 90 > 60).then_some(VoteHud {
+                    kind: VOTE_PAUSE,
+                    caller: 12,
+                    target: 0,
+                    yes: (step % 3) as u8,
+                    no: 0,
+                    need: 3,
+                    left: 15.0 - (step % 90) as f32 / 10.0,
+                    can_vote: true,
+                }),
+                ..Default::default()
+            };
+            let s = ToPeer::Snapshot {
+                tick: tick + 1,
+                ack: 9_000 + step * 2,
+                you,
+                hp: (100 - step % 100) as u8,
+                alive: true,
+                players,
+                hud,
+            };
+            // Tels qu'ils arrivent (encodés puis relus) : ce que les deux bouts gardent.
+            moves.push((tick, decode(&encode(&m)).unwrap()));
+            snaps.push((tick + 1, decode(&encode(&s)).unwrap()));
+        }
+        let mut cost = (0usize, 0usize);
+        for list in [&moves, &snaps] {
+            for i in 13..list.len() {
+                let a = 1 + rnd(6) as usize;
+                let b = rnd(7) as usize;
+                let (bt, base) = (list[i - a].0, &list[i - a].1);
+                let b2 = (b > 0).then(|| (list[i - a - b].0, &list[i - a - b].1));
+                let d = way_delta((bt, base), b2, (list[i].0, &list[i].1)).expect("différence");
+                let back = way_undelta((bt, base), b2, &d).expect("refaite");
+                assert_eq!(encode(&back), encode(&list[i].1), "message {i}");
+                // Abîmée : coupée, ou un octet changé : rien, ou un autre message, sans planter.
+                for k in 0..d.len() {
+                    let _ = way_undelta((bt, base), b2, &d[..k]);
+                    let mut bad = d.clone();
+                    bad[k] ^= 1 << rnd(8);
+                    let _ = way_undelta((bt, base), b2, &bad);
+                }
+                if matches!(list[i].1, ToPeer::Moves { .. }) {
+                    cost.0 += d.len();
+                } else {
+                    cost.1 += d.len();
+                }
+            }
+        }
+        // Une base qui n'est pas du même genre : rien.
+        assert!(way_delta((moves[0].0, &moves[0].1), None, (snaps[1].0, &snaps[1].1)).is_none());
+        assert!(way_undelta(
+            (moves[0].0, &moves[0].1),
+            Some((snaps[0].0, &snaps[0].1)),
+            &[0; 8]
+        )
+        .is_none());
+        let n = (moves.len() - 13) as f32;
+        eprintln!(
+            "voie iroh : positions {:.1} octets, états {:.1}",
+            cost.0 as f32 / n,
+            cost.1 as f32 / n
+        );
+        // En ligne droite, à vitesse constante : de soi et des autres, presque rien à dire.
+        let still = |k: u32| {
+            let (t, m) = &moves[k as usize];
+            (*t, m)
+        };
+        let d = way_delta(still(200), Some(still(196)), still(204)).unwrap();
+        let plain = way_delta(still(200), None, still(204)).unwrap();
+        assert!(
+            d.len() < plain.len(),
+            "prédit : {} octets, sinon {}",
+            d.len(),
+            plain.len()
+        );
+    }
 
     /// (v334) Positions relatives : à moins d'un centimètre près, même loin du centre du
     /// monde et loin de celui qui reçoit ; et ce que pèsent les messages d'une partie à

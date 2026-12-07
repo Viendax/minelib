@@ -2596,6 +2596,16 @@ impl Session {
             self.radar.update(&self.world, self.player.pos);
         }
         drop(dz_2498);
+        // (v485) La voie iroh : ce qui en est arrivé, comme ce qui arrive par le relais, avant
+        // la simulation de cette image (et son entretien : `NetGame::take_way`).
+        let way = self.net.as_mut().map(|n| n.take_way()).unwrap_or_default();
+        for (peer, data) in way {
+            let locals = match self.net.as_mut() {
+                Some(n) => n.receive(peer, &data, &mut self.world),
+                None => break,
+            };
+            self.apply_net(locals);
+        }
         // Couleur préférée : envoyée une fois qu'on est dans la partie.
         if let Some(n) = &mut self.net {
             let me = n.me();

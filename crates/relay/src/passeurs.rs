@@ -2033,8 +2033,27 @@ mod tests {
     use crate::{start, stats, Config};
     use minelib_net::client::{Client, Cmd, Event};
     use minelib_net::fast::Endpoint;
+    use minelib_net::game::{self, ToHost, ToPeer};
     use minelib_net::proto;
     use std::time::Duration;
+
+    /// (v485) Ce que la voie rapide porte vraiment (le jeu ne croit rien d'autre :
+    /// `game::quick_ok`) : de l'hôte, des positions…
+    fn positions(mark: &[u8]) -> Vec<u8> {
+        game::encode(&ToPeer::FastMovesDelta {
+            base: 1,
+            data: mark.to_vec(),
+        })
+    }
+
+    /// …d'un joueur, ses entrées.
+    fn inputs(mark: u8) -> Vec<u8> {
+        game::encode(&ToHost::InputsFast {
+            first_seq: 1,
+            inputs: Vec::new(),
+            weapon: mark,
+        })
+    }
 
     fn wait(c: &Client, pred: impl Fn(&Event) -> bool) -> Event {
         let t = Instant::now();
@@ -2260,20 +2279,23 @@ mod tests {
         while a.poll().is_some() {}
         while host.poll().is_some() {}
         for i in 0..100u8 {
-            assert!(eh.send_one(a_id, &[0xEE, i]));
-            assert!(ea.send_all(0, &[0xDD, i]));
+            assert!(eh.send_one(a_id, &positions(&[0xEE, i])));
+            assert!(ea.send_all(0, &inputs(i)));
             std::thread::sleep(Duration::from_millis(2));
         }
         let mut got = (0, 0);
         let t = Instant::now();
         while t.elapsed() < Duration::from_secs(3) && got != (100, 100) {
             while let Some(e) = a.poll() {
-                if matches!(&e, Event::FromHost(d) if d.first() == Some(&0xEE)) {
+                if matches!(&e, Event::FromHost(d) if game::decode::<ToPeer>(d).is_some_and(
+                    |m| matches!(m, ToPeer::FastMovesDelta { data, .. } if data.first() == Some(&0xEE))
+                )) {
                     got.0 += 1;
                 }
             }
             while let Some(e) = host.poll() {
-                if matches!(&e, Event::FromPeer { peer, data } if *peer == a_id && data.first() == Some(&0xDD))
+                if matches!(&e, Event::FromPeer { peer, data } if *peer == a_id
+                    && game::decode::<ToHost>(data).is_some_and(|m| matches!(m, ToHost::InputsFast { .. })))
                 {
                     got.1 += 1;
                 }
@@ -3317,16 +3339,21 @@ mod tests {
         }
         // De bout en bout, dans les deux sens.
         until(|| eh.open(a_id) && eh.open(b_id) && ea.open(0) && eb.open(0));
-        assert!(ea.send_all(0, b"entrees d'Alice"));
+        assert!(ea.send_all(0, &inputs(7)));
         match wait(&host, |e| matches!(e, Event::FromPeer { .. })) {
-            Event::FromPeer { peer, data } => {
-                assert_eq!((peer, data.as_slice()), (a_id, &b"entrees d'Alice"[..]))
-            }
+            Event::FromPeer { peer, data } => assert_eq!((peer, data), (a_id, inputs(7))),
             _ => unreachable!(),
         }
-        assert!(eh.send_one(b_id, b"positions pour Bob"));
+        assert!(eh.send_one(b_id, &positions(b"positions pour Bob")));
         match wait(&b, |e| matches!(e, Event::FromHost(_))) {
-            Event::FromHost(data) => assert_eq!(data, b"positions pour Bob"),
+            Event::FromHost(data) => assert_eq!(data, positions(b"positions pour Bob")),
+            _ => unreachable!(),
+        }
+        // (v485) Une demande (un tir, un achat…) n'y passe pas : seul le relais la porte.
+        assert!(ea.send_all(0, &game::encode(&ToHost::Buy(1))));
+        assert!(ea.send_all(0, &inputs(8)));
+        match wait(&host, |e| matches!(e, Event::FromPeer { .. })) {
+            Event::FromPeer { data, .. } => assert_eq!(data, inputs(8), "pas l'achat"),
             _ => unreachable!(),
         }
         // Un passeur s'en va : il en reste sept pour deux équipes, donc une chaîne chacune.
@@ -3335,9 +3362,9 @@ mod tests {
         assert_eq!((ea.vias(0).len(), eb.vias(0).len()), (1, 1));
         assert_ne!(ea.vias(0), eb.vias(0));
         until(|| eh.open(a_id) && eh.open(b_id));
-        assert!(eh.send_one(a_id, b"encore"));
+        assert!(eh.send_one(a_id, &positions(b"encore")));
         match wait(&a, |e| matches!(e, Event::FromHost(_))) {
-            Event::FromHost(data) => assert_eq!(data, b"encore"),
+            Event::FromHost(data) => assert_eq!(data, positions(b"encore")),
             _ => unreachable!(),
         }
         // Il n'en reste que trois (en plus du compte trop neuf), pas de quoi faire une

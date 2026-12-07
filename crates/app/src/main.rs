@@ -158,6 +158,7 @@ mod traces;
 mod underwater;
 mod update;
 mod voice;
+mod voie;
 mod wand;
 mod watch;
 mod weapons;
