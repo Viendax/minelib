@@ -105,6 +105,9 @@ pub struct Store {
     /// (v462) Évidés au repos de chaque monde (fichier `….evides`) : personne ne les mène ;
     /// le premier joueur qui arrive près d'eux les prend (`minelib_net::evide::Repos`).
     evides: HashMap<String, Vec<minelib_net::evide::Repos>>,
+    /// (v467) Mondes neufs fermés dès leur création (`close_at_creation`), dont le créateur n'a
+    /// pas encore appris qu'ils le sont (`whitelist_first`). En mémoire seulement.
+    closed_fresh: std::collections::HashSet<String>,
 }
 
 /// (v330) Graine d'un monde (`minelib_net::graine` ; celle d'un monde d'avant la v330 tient
@@ -261,6 +264,7 @@ impl Store {
             seeds_open,
             world_seeds,
             evides,
+            closed_fresh: Default::default(),
         }
     }
 
@@ -761,6 +765,10 @@ impl Store {
     /// créateur ouvre son monde et rien n'est encore réglé : la liste blanche est notée active
     /// (gardée : il la règle ensuite à sa guise). Rend vrai cette première fois.
     pub fn whitelist_first(&mut self, server: &str) -> bool {
+        // (v467) Fermé dès sa création : c'est quand même la première fois pour son créateur.
+        if self.closed_fresh.remove(server) {
+            return true;
+        }
         if self.whitelists.contains_key(server) {
             return false;
         }
@@ -773,6 +781,17 @@ impl Store {
         );
         self.save();
         true
+    }
+
+    /// (v467) Un monde neuf, ouvert par un jeu à jour : fermé dès sa création (liste blanche
+    /// active, comme `whitelist_first`), dans la même prise du verrou que son ouverture ; avant,
+    /// il ne l'était qu'à la première demande de météo de son créateur, un aller-retour plus
+    /// tard, et comptait comme public pendant cet instant. Cette demande lui dit quand même
+    /// qu'il est fermé par défaut (`whitelist_first` rend vrai une fois).
+    pub fn close_at_creation(&mut self, server: &str) {
+        if self.whitelist_first(server) {
+            self.closed_fresh.insert(server.to_string());
+        }
     }
 
     /// (v251) Un ami invité par le créateur ou un OP entre, même liste blanche active : il y

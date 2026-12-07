@@ -6621,6 +6621,11 @@ fn upkeep_standby(st: &mut State, rid: u64) {
     log::info!("monde {rid} : relais de secours confié à {g}");
 }
 
+/// (v467) Un monde neuf ouvert par un jeu à partir de cette version est fermé dès sa création
+/// (`servers::Store::close_at_creation`). Un jeu d'avant (et les essais, qui ne disent pas de
+/// version) : comme avant, à sa première demande de météo.
+const NEW_WORLD_CLOSED_SINCE: u32 = 467;
+
 /// (v466) Les jeux à partir de cette version tiennent un relais de secours qui sait d'où
 /// repart un monde public gardé au dépôt (`Response::StandbyStored`).
 const STANDBY_STORED_SINCE: u32 = 466;
@@ -10872,7 +10877,16 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
                 log::info!("monde endormi supprimé par son créateur pour en ouvrir un autre");
             }
             st.worlds.note_open(pseudo);
+            let fresh = kind == 1 && ident.is_none();
             let rid = open_room(st, id, pseudo, kind, name, map, map_sig, max_players, ident);
+            // (v467) Un monde neuf ouvert par un jeu à jour : fermé dès sa création (avant : à la
+            // première demande de météo de son créateur, un aller-retour plus tard ; pendant cet
+            // instant, il comptait comme public : liste des serveurs, dépôt).
+            if fresh && st.conns.get(&id).is_some_and(|c| c.version >= NEW_WORLD_CLOSED_SINCE) {
+                if let Some(server) = st.rooms.get(&rid).map(|r| r.server.clone()) {
+                    st.servers.close_at_creation(&server);
+                }
+            }
             // (v330) Graine et clé de terrain d'un monde de construction : gardées ici, plus
             // dans sa carte. Celui qui le réveille sans les avoir (une copie gardée par un
             // invité) reçoit la clé.
@@ -23559,6 +23573,78 @@ mod tests {
             };
             assert_eq!(arrive(&crowd, st, owner), WORLD_STILL_CLOSED_NOTE);
             assert_eq!(still_closed_note(st, &server, "Proprio", "Ami"), "");
+        }
+        drop(h);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// (v467) « Trouvé, pas corrigé » (6 décembre) : un monde neuf n'était noté fermé qu'à la
+    /// première demande de météo du jeu de son créateur, un aller-retour après l'ouverture de sa
+    /// partie ; pendant cet instant, il comptait comme public. Ouvert par un jeu à jour, il est
+    /// fermé dès sa création : personne ne le voit dans la liste, personne n'y entre, et son
+    /// créateur apprend quand même, à sa première demande, qu'il est fermé par défaut. Un jeu
+    /// d'avant : comme avant.
+    #[test]
+    fn a_new_world_opened_by_an_up_to_date_game_is_closed_from_its_first_instant() {
+        let (h, dir) = crowd_world("ferme_des_l_ouverture");
+        {
+            let mut guard = h.state.lock().unwrap();
+            let st = &mut *guard;
+            let mut crowd = Crowd::new();
+            let host = |crowd: &mut Crowd, st: &mut State, who: &str, version: u32| {
+                let id = crowd.conn(st, who, false);
+                st.conns.get_mut(&id).unwrap().version = version;
+                match crowd.ask(
+                    st,
+                    id,
+                    Request::Host {
+                        kind: 1,
+                        name: "Monde".into(),
+                        map: "monde".into(),
+                        map_sig: [6; 32],
+                        max_players: 0,
+                        wake: String::new(),
+                        replace: String::new(),
+                        code: None,
+                        seed: 0,
+                        terrain: 0,
+                    },
+                ) {
+                    Some(Response::Hosted { room, .. }) => (id, room, st.rooms[&room].server.clone()),
+                    r => panic!("{r:?}"),
+                }
+            };
+            let weather = |crowd: &Crowd, st: &mut State, id: u64| match crowd.ask(
+                st,
+                id,
+                Request::ServerAdmin {
+                    action: proto::SERVER_WEATHER,
+                    pseudo: String::new(),
+                    reason: String::new(),
+                },
+            ) {
+                Some(Response::ServerAdmin { text }) => text,
+                r => panic!("{r:?}"),
+            };
+            let listed = |crowd: &mut Crowd, st: &mut State, room: u64| {
+                let other = crowd.conn(st, "Passant", false);
+                match crowd.ask(st, other, Request::Servers { kind: 1 }) {
+                    Some(Response::Servers { list }) => list.iter().any(|e| e.id == room),
+                    r => panic!("{r:?}"),
+                }
+            };
+            // Un jeu à jour : fermé avant même sa première demande.
+            let (owner, room, server) = host(&mut crowd, st, "Proprio", NEW_WORLD_CLOSED_SINCE);
+            assert!(st.servers.whitelist_on(&server), "fermé dès sa création");
+            assert!(!listed(&mut crowd, st, room), "pas dans la liste");
+            assert_eq!(weather(&crowd, st, owner), WORLD_CLOSED_NOTE, "il l'apprend quand même");
+            assert_eq!(weather(&crowd, st, owner), WORLD_STILL_CLOSED_NOTE);
+            // Un jeu d'avant : comme avant (public jusqu'à sa première demande).
+            let (old, room2, server2) = host(&mut crowd, st, "Ancien", NEW_WORLD_CLOSED_SINCE - 1);
+            assert!(!st.servers.whitelist_on(&server2));
+            assert!(listed(&mut crowd, st, room2));
+            assert_eq!(weather(&crowd, st, old), WORLD_CLOSED_NOTE);
+            assert!(st.servers.whitelist_on(&server2));
         }
         drop(h);
         let _ = std::fs::remove_dir_all(dir);
