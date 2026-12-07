@@ -473,18 +473,44 @@ fn remembered_in(relay_dir: &std::path::Path) -> Option<(String, String)> {
 }
 
 fn device_in(relay_dir: &std::path::Path, pseudo: &str) -> Option<[u8; 32]> {
-    let sealed = std::fs::read(device_file(relay_dir, pseudo)).ok()?;
+    device_for(relay_dir, pseudo, None)
+}
+
+/// (v478) Jeton d'appareil de confiance d'un compte pour le relais d'un autre PC (`key`), où le
+/// jeu passe pour y rejoindre un monde (`Accounts::go_elsewhere`) : un fichier par relais, à
+/// côté de celui du relais du compte (`device_file`). Avant, il n'y en avait qu'un : le code
+/// donné chez un ami remplaçait le jeton du relais du compte (le code était redemandé en
+/// rentrant, puis de nouveau chez l'ami), et le jeton du relais du compte partait chez l'ami.
+fn device_file_for(relay_dir: &std::path::Path, pseudo: &str, key: &[u8; 32]) -> PathBuf {
+    relay_dir.with_file_name("comptes").join(format!(
+        "{}.appareil-{}",
+        pseudo.to_lowercase(),
+        crypto::hex(&key[..16])
+    ))
+}
+
+/// Le jeton d'appareil de confiance gardé sur ce PC pour le relais du compte (`key` : `None`),
+/// ou (v478) pour le relais d'un autre PC : seulement le sien, jamais celui du relais du compte.
+fn device_for(relay_dir: &std::path::Path, pseudo: &str, key: Option<&[u8; 32]>) -> Option<[u8; 32]> {
+    let path = match key {
+        Some(k) => device_file_for(relay_dir, pseudo, k),
+        None => device_file(relay_dir, pseudo),
+    };
+    let sealed = std::fs::read(&path).ok()?;
     let (plain, old) = open_login_file(relay_dir, &sealed)?;
     if old {
         if let Ok(token) = <[u8; 32]>::try_from(plain.as_slice()) {
-            keep_device_in(relay_dir, pseudo, &token);
+            keep_device_for(relay_dir, pseudo, key, &token);
         }
     }
     plain.try_into().ok()
 }
 
-fn keep_device_in(relay_dir: &std::path::Path, pseudo: &str, token: &[u8; 32]) {
-    let p = device_file(relay_dir, pseudo);
+fn keep_device_for(relay_dir: &std::path::Path, pseudo: &str, key: Option<&[u8; 32]>, token: &[u8; 32]) {
+    let p = match key {
+        Some(k) => device_file_for(relay_dir, pseudo, k),
+        None => device_file(relay_dir, pseudo),
+    };
     if let Some(d) = p.parent() {
         let _ = std::fs::create_dir_all(d);
     }
@@ -1519,6 +1545,66 @@ struct StoredWake {
     seen: (u32, u32),
 }
 
+/// (v478) Le réveil par le dépôt dit le monde ouvert sur le relais d'un autre PC (celui de son
+/// créateur, rallumé) : le jeu l'y cherche dans la liste pour l'y rejoindre (`seek_upkeep`).
+/// Le monde, son nom, le refus du relais (dit au joueur s'il n'est pas trouvé à temps), jusqu'à
+/// quand, la prochaine relecture de la liste et le prochain réveil redemandé (il vient
+/// peut-être d'y être fermé, sa dernière version en route pour le dépôt).
+struct Seek {
+    world: String,
+    name: String,
+    home: [u8; 32],
+    refusal: String,
+    until: std::time::Instant,
+    list_at: std::time::Instant,
+    wake_at: std::time::Instant,
+}
+
+/// (v478) Recherche d'un monde ouvert sur le relais d'un autre PC (`Seek`) : jusqu'à… ; la liste
+/// relue toutes les… ; le réveil par le dépôt redemandé toutes les….
+const SEEK_FOR: Duration = Duration::from_secs(30);
+const SEEK_LIST_EVERY: Duration = Duration::from_secs(2);
+const SEEK_WAKE_EVERY: Duration = Duration::from_secs(6);
+
+/// (v478) Le début du refus d'un réveil par le dépôt quand le monde est ouvert ailleurs
+/// (`minelib_relay`, `stockes_job`).
+const OPEN_ELSEWHERE: &str = "Ce monde est ouvert sur le relais d'un autre PC";
+
+/// (v478) Le passage en cours sur le relais d'un autre PC (`go_elsewhere`), tant que le compte
+/// n'y est pas connecté : sa clé, son nom, et le code de double authentification qu'il
+/// demande, tapé sur l'écran de chargement (`send_join_code`).
+struct Going {
+    key: [u8; 32],
+    name: String,
+    code: JoinCode,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum JoinCode {
+    /// Rien de demandé.
+    No,
+    /// Demandé ; `wrong` : le dernier code donné était faux.
+    Ask { wrong: bool },
+    /// Donné, en vérification.
+    Sent,
+}
+
+/// (v478) Ce que l'écran de chargement d'un monde montre de son entrée sur le relais d'un
+/// autre PC (`Accounts::take_join_notes`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum JoinNote {
+    /// Le monde est ouvert sur le relais d'un autre PC : il y est cherché.
+    Seeking,
+    /// Trouvé : le jeu passe sur ce relais.
+    Found,
+    /// Ce relais demande le code de double authentification (`wrong` : le dernier était faux).
+    CodeAsked { wrong: bool },
+    /// Le code part, en vérification.
+    CodeSent,
+    /// Le code est bon : connecté à ce relais, l'entrée suit.
+    CodeOk,
+}
+
 pub struct Accounts {
     client: Option<Client>,
     relay_addr: String,
@@ -1763,6 +1849,16 @@ pub struct Accounts {
     iroh: Option<minelib_relay::IrohPlayers>,
     iroh_at: Option<std::time::Instant>,
     iroh_stamp: u32,
+    /// (v478) Rejoindre un monde ouvert sur le PC d'un ami (Viendax, 7 décembre : « j'aurais dû
+    /// rejoindre le monde directement »). `going` : le relais d'un autre PC où le jeu passe,
+    /// tant que le compte n'y est pas connecté ; `away` : celui où il l'est (ses jetons
+    /// d'appareil de confiance sont les siens : `device_here`). `seek` : un monde que le réveil
+    /// par le dépôt dit ouvert sur le relais d'un autre PC, cherché dans la liste. `join_notes` :
+    /// ce que l'écran de chargement en montre.
+    going: Option<Going>,
+    away: Option<[u8; 32]>,
+    seek: Option<Seek>,
+    join_notes: Vec<JoinNote>,
 }
 
 /// (v146) Retour au relais du monde après la veille : nouvel essai au bout de… ; au-delà de
@@ -1922,6 +2018,10 @@ impl Accounts {
             idle: false,
             link_moved: false,
             room_at: None,
+            going: None,
+            away: None,
+            seek: None,
+            join_notes: Vec::new(),
         }
     }
 
@@ -1943,13 +2043,25 @@ impl Accounts {
         remembered_in(&self.relay_dir)
     }
 
-    /// Jeton d'appareil de confiance d'un compte (voir `device_in`).
+    /// Jeton d'appareil de confiance d'un compte pour le relais du compte (voir `device_in`).
     fn device(&self, pseudo: &str) -> Option<[u8; 32]> {
         device_in(&self.relay_dir, pseudo)
     }
 
-    fn keep_device(&self, pseudo: &str, token: &[u8; 32]) {
-        keep_device_in(&self.relay_dir, pseudo, token);
+    /// (v478) Le relais d'un autre PC où le jeu passe, ou où il est connecté (`go_elsewhere`) ;
+    /// `None` : le relais du compte.
+    fn away_key(&self) -> Option<[u8; 32]> {
+        self.going.as_ref().map(|g| g.key).or(self.away)
+    }
+
+    /// (v478) Jeton d'appareil de confiance d'un compte pour le relais où l'on est, ou où l'on
+    /// passe : celui du relais d'un autre PC a le sien (`device_file_for`).
+    fn device_here(&self, pseudo: &str) -> Option<[u8; 32]> {
+        device_for(&self.relay_dir, pseudo, self.away_key().as_ref())
+    }
+
+    fn keep_device_here(&self, pseudo: &str, token: &[u8; 32]) {
+        keep_device_for(&self.relay_dir, pseudo, self.away_key().as_ref(), token);
     }
 
     /// Au lancement : reconnecte le compte gardé sur ce PC, s'il y en a un.
@@ -2172,6 +2284,11 @@ impl Accounts {
         // « auto » (par défaut) : relais trouvé tout seul (réseau local, DHT), ou ce PC le
         // devient. L'ancienne valeur par défaut (127.0.0.1:27650) compte comme « auto ».
         let auto = self.relay_addr == "auto" || self.relay_addr == "127.0.0.1:27650";
+        // (v478) Une connexion neuve, ici, va au relais du compte : plus sur celui d'un autre PC.
+        if self.client.is_none() {
+            self.going = None;
+            self.away = None;
+        }
         if self.client.is_none() && auto {
             let dir = self.relay_dir.clone();
             let mut failed: Vec<[u8; 32]> = Vec::new();
@@ -2253,6 +2370,7 @@ impl Accounts {
         self.passkey_upkeep();
         self.lan_upkeep();
         self.stored_upkeep();
+        self.seek_upkeep();
         if !self.auto_tried {
             self.auto_tried = true;
             // (v425) La connexion gardée sur ce PC s'ouvre avec la clé liée à son matériel, lu
@@ -2528,6 +2646,18 @@ impl Accounts {
                     fingerprint,
                     totp,
                 } => {
+                    // (v478) Connecté au relais d'un autre PC où le jeu passait : il y est
+                    // désormais (ses jetons d'appareil de confiance sont les siens).
+                    if let Some(g) = self.going.take() {
+                        if g.code == JoinCode::Sent {
+                            log::info!(
+                                "relais « {} » : code de double authentification accepté",
+                                g.name
+                            );
+                            self.join_notes.push(JoinNote::CodeOk);
+                        }
+                        self.away = Some(g.key);
+                    }
                     self.busy = None;
                     self.need_totp = false;
                     self.auto_pending = false;
@@ -2637,7 +2767,24 @@ impl Accounts {
                     }
                 }
                 // Code 2FA juste : ce PC est de confiance, la 2FA ne sera plus demandée ici.
-                Event::DeviceTrusted { pseudo, token } => self.keep_device(&pseudo, &token),
+                // (v478) Sur le relais d'un autre PC, son jeton est gardé à part : celui du
+                // relais du compte reste.
+                Event::DeviceTrusted { pseudo, token } => self.keep_device_here(&pseudo, &token),
+                // (v478) Le relais d'un autre PC où le jeu passe pour un monde demande le code
+                // de double authentification (ce PC n'y est pas encore de confiance) : l'écran
+                // de chargement le demande (`send_join_code`). Avant, rien ne le disait, et le
+                // joueur attendait devant le chargement (Viendax, 7 décembre).
+                Event::NeedTotp if self.going.is_some() => {
+                    self.busy = None;
+                    if let Some(g) = &mut self.going {
+                        g.code = JoinCode::Ask { wrong: false };
+                        log::info!(
+                            "relais « {} » : code de double authentification demandé (sur l'écran de chargement)",
+                            g.name
+                        );
+                    }
+                    self.join_notes.push(JoinNote::CodeAsked { wrong: false });
+                }
                 Event::NeedTotp => {
                     self.busy = None;
                     self.auto_pending = false;
@@ -2868,6 +3015,28 @@ impl Accounts {
                     }
                     self.game_events.push(e);
                 }
+                // (v478) Le réveil par le dépôt : ce monde est ouvert sur le relais d'un autre PC
+                // (celui de son créateur, rallumé). Ce n'est pas un échec : le jeu l'y rejoint
+                // dès qu'il est dans la liste (`seek_upkeep`). Avant, le joueur voyait ce refus,
+                // et devait recliquer sur le monde quand la liste le montrait.
+                Event::Error(m) if self.stored_wake.is_some() && m.starts_with(OPEN_ELSEWHERE) => {
+                    self.seek_open(m);
+                }
+                // (v478) Le code tapé sur l'écran de chargement pour le relais d'un autre PC est
+                // faux : il est redemandé, sans quitter l'écran.
+                Event::Error(m)
+                    if self.going.as_ref().is_some_and(|g| g.code == JoinCode::Sent)
+                        && m == minelib_net::client::error_text(proto::ErrorCode::WrongTotp, "") =>
+                {
+                    if let Some(g) = &mut self.going {
+                        g.code = JoinCode::Ask { wrong: true };
+                        log::info!(
+                            "relais « {} » : code de double authentification incorrect, redemandé",
+                            g.name
+                        );
+                    }
+                    self.join_notes.push(JoinNote::CodeAsked { wrong: true });
+                }
                 Event::Error(m) => {
                     // (v432) Le réveil par le dépôt s'arrête là ; sans copie au relais, un second
                     // clic prendra celle du PC.
@@ -2876,8 +3045,12 @@ impl Accounts {
                             self.stored_failed = Some((w.world, std::time::Instant::now()));
                         }
                     }
+                    self.seek = None;
+                    // (v478) Pas entré sur le relais d'un autre PC (refusé, injoignable, trop
+                    // d'essais du code) : retour au relais du compte.
                     go_home |= self.join_after_login.take().is_some()
-                        | self.wake_after_login.take().is_some();
+                        | self.wake_after_login.take().is_some()
+                        | self.going.is_some();
                     self.passkey_login = false;
                     self.passkey_key = None;
                     self.busy = None;
@@ -2904,7 +3077,8 @@ impl Accounts {
                 }
                 Event::Offline(m) => {
                     go_home |= self.join_after_login.take().is_some()
-                        | self.wake_after_login.take().is_some();
+                        | self.wake_after_login.take().is_some()
+                        | self.going.is_some();
                     self.busy = None;
                     self.sent = None;
                     self.auto_pending = false;
@@ -2941,11 +3115,20 @@ impl Accounts {
                 }
                 Event::Joined { .. } => {
                     self.stored_wake = None;
+                    self.seek = None;
                     self.game_events.push(e);
                 }
                 Event::RelayLevel(level) => self.relay_level = level,
                 // (v432) Le monde n'est pas encore prêt : on redemande dans une seconde.
                 Event::Fetching { done, total } => {
+                    // (v478) Il se rouvre par le dépôt : il n'est plus ouvert ailleurs (il
+                    // venait d'y être fermé), il n'y est plus cherché.
+                    if let Some(s) = self.seek.take() {
+                        log::info!(
+                            "« {} » : plus ouvert ailleurs, il se rouvre depuis le dépôt",
+                            s.name
+                        );
+                    }
                     if let Some(w) = &mut self.stored_wake {
                         w.next = Some(std::time::Instant::now() + Duration::from_secs(1));
                         if (done, total) != w.seen && total > 0 {
@@ -3141,13 +3324,23 @@ impl Accounts {
             go_home = true;
         }
         if go_home {
-            self.client = None;
-            self.account = None;
-            self.link = None;
-            self.identity = None;
-            self.lan_relay = self.lan_before;
-            self.auto_login();
+            self.back_home();
         }
+    }
+
+    /// Retour au relais du compte : la connexion à l'autre relais est fermée, et le compte s'y
+    /// reconnecte tout seul (`auto_login`). (v478) Sorti de `poll` : aussi quand le joueur
+    /// renonce à un monde d'un autre PC avant d'être connecté à son relais
+    /// (`cancel_world_join`).
+    fn back_home(&mut self) {
+        self.client = None;
+        self.account = None;
+        self.link = None;
+        self.identity = None;
+        self.lan_relay = self.lan_before;
+        self.going = None;
+        self.away = None;
+        self.auto_login();
     }
 
     /// Commande de partie (héberger, rejoindre, quitter).
@@ -3327,7 +3520,7 @@ impl Accounts {
         let (node, key) = self.move_wanted(now)?;
         let (pseudo, password) = self.login_secret.clone().or_else(|| self.remembered())?;
         let backup = std::fs::read(self.backup_path(&pseudo)).ok();
-        let device = self.device(&pseudo);
+        let device = self.device_here(&pseudo);
         let slot: std::sync::Arc<std::sync::Mutex<Option<(minelib_p2p::Node, String)>>> =
             std::sync::Arc::default();
         let put = slot.clone();
@@ -3412,7 +3605,7 @@ impl Accounts {
         // Entrer de nouveau sans rien demander au joueur : le mot de passe de la session, et
         // l'appareil de confiance si le compte a la double authentification.
         let (pseudo, _) = self.login_secret.clone().or_else(|| self.remembered())?;
-        if !pseudo.eq_ignore_ascii_case(&a.pseudo) || (a.totp && self.device(&pseudo).is_none()) {
+        if !pseudo.eq_ignore_ascii_case(&a.pseudo) || (a.totp && self.device_here(&pseudo).is_none()) {
             return None;
         }
         Some((ad.node, ad.noise))
@@ -3598,7 +3791,7 @@ impl Accounts {
             self.error = Some("Coffre de la clé d'accès illisible.".into());
             return;
         };
-        self.keep_device(&pseudo, &device);
+        self.keep_device_here(&pseudo, &device);
         let password = crypto::keys_as_password(&keys);
         let backup = std::fs::read(self.backup_path(&pseudo)).ok();
         self.sent = Some((pseudo.clone(), password.clone()));
@@ -3869,7 +4062,7 @@ impl Accounts {
         if !self.logged_in() || !pseudo.eq_ignore_ascii_case(&self.pseudo()) {
             return None;
         }
-        let device = self.device(&pseudo);
+        let device = self.device_here(&pseudo);
         Some(crate::garant_worker::Login {
             addr,
             key,
@@ -4340,7 +4533,7 @@ impl Accounts {
         ) else {
             return false;
         };
-        let device = self.device(&pseudo);
+        let device = self.device_here(&pseudo);
         if !pseudo.eq_ignore_ascii_case(&a.pseudo)
             || (a.totp && device.is_none())
             || self.client.is_none()
@@ -4433,7 +4626,7 @@ impl Accounts {
         ) else {
             return false;
         };
-        pseudo.eq_ignore_ascii_case(&a.pseudo) && !(a.totp && self.device(&pseudo).is_none())
+        pseudo.eq_ignore_ascii_case(&a.pseudo) && !(a.totp && self.device_here(&pseudo).is_none())
     }
 
     /// (v449) Liaison directe ami par ami, à chaque passage.
@@ -4731,7 +4924,7 @@ impl Accounts {
             return;
         };
         let backup = std::fs::read(self.backup_path(&pseudo)).ok();
-        let device = self.device(&pseudo);
+        let device = self.device_here(&pseudo);
         let slot: std::sync::Arc<std::sync::Mutex<Option<(minelib_p2p::Node, String)>>> =
             std::sync::Arc::default();
         let put = slot.clone();
@@ -4861,8 +5054,157 @@ impl Accounts {
         if let Some(w) = self.stored_wake.take() {
             log::info!("réveil du monde {} : abandonné par le joueur", w.world);
         }
+        self.seek = None;
         self.join_after_login = None;
         self.wake_after_login = None;
+        // (v478) Le jeu passait sur le relais d'un autre PC sans y être encore connecté (code de
+        // double authentification demandé, ou connexion en cours) : retour au relais du compte.
+        // Avant, il restait sur ce relais sans y être connecté : chaque demande y était refusée
+        // (« Session expirée »), et la liste des mondes restait vide jusqu'à relancer le jeu
+        // (Viendax, 7 décembre).
+        if let Some(g) = &self.going {
+            log::info!(
+                "passage sur le relais « {} » abandonné : retour au relais du compte",
+                g.name
+            );
+            self.back_home();
+        }
+    }
+
+    /// (v478) Le réveil par le dépôt dit ce monde ouvert sur le relais d'un autre PC : il y est
+    /// cherché dans la liste (`seek_upkeep`). Un réveil redemandé qui est refusé de même ne fait
+    /// que remplacer le refus.
+    fn seek_open(&mut self, refusal: String) {
+        if let Some(s) = &mut self.seek {
+            s.refusal = refusal;
+            return;
+        }
+        let Some(w) = &self.stored_wake else {
+            return;
+        };
+        log::info!(
+            "réveil du monde {} : ouvert sur le relais d'un autre PC ; le jeu l'y cherche pour le \
+             rejoindre ({} s au plus)",
+            w.world,
+            SEEK_FOR.as_secs()
+        );
+        let now = std::time::Instant::now();
+        self.seek = Some(Seek {
+            world: w.world.clone(),
+            name: w.name.clone(),
+            home: w.home,
+            refusal,
+            until: now + SEEK_FOR,
+            list_at: now,
+            wake_at: now + SEEK_WAKE_EVERY,
+        });
+        self.join_notes.push(JoinNote::Seeking);
+    }
+
+    /// (v478) Le monde cherché (`seek_open`) : dans la liste, ouvert sur le relais d'un autre PC
+    /// qui répond, le jeu y passe et l'y rejoint ; sinon la liste est relue, et le réveil par le
+    /// dépôt redemandé (il venait peut-être d'y être fermé). Pas trouvé à temps : le refus du
+    /// relais est dit au joueur, comme avant.
+    fn seek_upkeep(&mut self) {
+        let Some(s) = &self.seek else {
+            return;
+        };
+        let found = self
+            .servers
+            .iter()
+            .find(|e| e.world == s.world && e.elsewhere() && !e.asleep && !self.relay_off(e))
+            .cloned();
+        let now = std::time::Instant::now();
+        if let Some(e) = found {
+            let name = s.name.clone();
+            self.seek = None;
+            self.stored_wake = None;
+            log::info!("« {name} » : ouvert sur le relais « {} », le jeu l'y rejoint", e.region);
+            if self.join_elsewhere(&e) {
+                self.join_notes.push(JoinNote::Found);
+            } else {
+                let m = self.error.clone().unwrap_or_default();
+                self.game_events.push(Event::Error(m));
+            }
+            return;
+        }
+        if now >= s.until {
+            let (name, m) = (s.name.clone(), s.refusal.clone());
+            self.seek = None;
+            self.stored_wake = None;
+            log::info!(
+                "« {name} » : pas trouvé ouvert sur un autre relais en {} s",
+                SEEK_FOR.as_secs()
+            );
+            self.error = Some(m.clone());
+            self.game_events.push(Event::Error(m));
+            return;
+        }
+        let (list, wake) = (now >= s.list_at, now >= s.wake_at);
+        let (home, world) = (s.home, s.world.clone());
+        if let Some(s) = &mut self.seek {
+            if list {
+                s.list_at = now + SEEK_LIST_EVERY;
+            }
+            if wake {
+                s.wake_at = now + SEEK_WAKE_EVERY;
+            }
+        }
+        if list {
+            self.refresh_servers(1);
+        }
+        if wake {
+            self.room(Cmd::WakeStored { home, world });
+        }
+    }
+
+    /// (v478) Ce que l'écran de chargement du monde qu'on rejoint doit montrer depuis la dernière
+    /// fois (monde cherché, code de double authentification…).
+    pub fn take_join_notes(&mut self) -> Vec<JoinNote> {
+        std::mem::take(&mut self.join_notes)
+    }
+
+    /// (v478) Le relais d'un autre PC où le jeu passe pour un monde attend-il le code de double
+    /// authentification ? `Some(true)` : le dernier code donné était faux.
+    pub fn join_code_asked(&self) -> Option<bool> {
+        match self.going.as_ref()?.code {
+            JoinCode::Ask { wrong } => Some(wrong),
+            _ => None,
+        }
+    }
+
+    /// (v478) Le code de double authentification tapé sur l'écran de chargement : la connexion à
+    /// ce relais est redemandée avec lui (il ne part que là, comme depuis la page Compte). Faux :
+    /// rien n'était demandé.
+    pub fn send_join_code(&mut self, code: u32) -> bool {
+        let Some(key) = self
+            .going
+            .as_ref()
+            .filter(|g| matches!(g.code, JoinCode::Ask { .. }))
+            .map(|g| g.key)
+        else {
+            return false;
+        };
+        let Some((pseudo, password)) = self.sent.clone() else {
+            return false;
+        };
+        let backup = std::fs::read(self.backup_path(&pseudo)).ok();
+        let device = device_for(&self.relay_dir, &pseudo, Some(&key));
+        if let Some(g) = &mut self.going {
+            g.code = JoinCode::Sent;
+            log::info!("relais « {} » : code de double authentification donné", g.name);
+        }
+        self.join_notes.push(JoinNote::CodeSent);
+        if let Some(c) = &self.client {
+            c.send(Cmd::Login {
+                pseudo,
+                password,
+                totp: Some(code),
+                backup,
+                device,
+            });
+        }
+        true
     }
 
     /// (v445) Le réveil par le dépôt en cours : morceaux de sa copie lus, sur combien (dits
@@ -4877,15 +5219,29 @@ impl Accounts {
     /// Passe sur le relais de `e` avec le même compte (voir `join_elsewhere`) : faux si le
     /// compte n'est pas gardé sur ce PC (rien n'est fait).
     fn go_elsewhere(&mut self, e: &ServerEntry) -> bool {
+        let (addr, key, node) = (e.relay_addr.clone(), e.relay_key, e.relay_node);
+        let dir = self.relay_dir.clone();
+        // Directement s'il donne une adresse joignable (un relais du réseau local, en mode
+        // local seulement), sinon par un tunnel vers son nœud.
+        let direct = minelib_net::lan::enabled();
+        self.go_elsewhere_by(
+            e,
+            Box::new(move || reach_elsewhere(&dir, &addr, key, node, direct)),
+        )
+    }
+
+    /// (v478) `go_elsewhere`, le relais de `e` étant joint par `resolve` (essais : en direct).
+    fn go_elsewhere_by(&mut self, e: &ServerEntry, resolve: minelib_net::client::Resolver) -> bool {
         let Some((pseudo, password)) = self.login_secret.clone().or_else(|| self.remembered())
         else {
             self.error = Some("Reconnecte-toi pour rejoindre une partie d'un autre relais.".into());
             return false;
         };
         let backup = std::fs::read(self.backup_path(&pseudo)).ok();
-        let device = self.device(&pseudo);
+        // (v478) Le jeton d'appareil de confiance que ce relais-là a donné à ce PC, s'il en a
+        // donné un ; jamais celui du relais du compte (avant, il partait chez l'ami).
+        let device = device_for(&self.relay_dir, &pseudo, Some(&e.relay_key));
         let (addr, key, node) = (e.relay_addr.clone(), e.relay_key, e.relay_node);
-        let dir = self.relay_dir.clone();
         log::info!(
             "« {} » sur le relais « {} » : on y passe ({})",
             e.name,
@@ -4896,16 +5252,19 @@ impl Accounts {
                 "en direct, réseau local"
             }
         );
-        // Directement s'il donne une adresse joignable (un relais du réseau local, en mode
-        // local seulement), sinon par un tunnel vers son nœud.
-        let direct = minelib_net::lan::enabled();
         self.link_auto = false;
         // (v450) Retenu : une connexion ouverte plus tard pour un lien direct avec le
         // propriétaire de ce relais saura le rejoindre de la même façon (`direct_route`).
-        self.elsewhere = Some((addr.clone(), key, node));
-        self.client = Some(Client::spawn_resolved(Box::new(move || {
-            reach_elsewhere(&dir, &addr, key, node, direct)
-        })));
+        self.elsewhere = Some((addr, key, node));
+        self.client = Some(Client::spawn_resolved(resolve));
+        // (v478) Pas encore connecté à ce relais : ce qu'il demande (code de double
+        // authentification) est pour lui, et y renoncer ramène au relais du compte.
+        self.going = Some(Going {
+            key,
+            name: e.region.clone(),
+            code: JoinCode::No,
+        });
+        self.away = None;
         // (La clé du relais d'origine reste celle des options.)
         self.lan_before = self.lan_relay;
         self.lan_relay = true;
@@ -5443,7 +5802,7 @@ impl Accounts {
                 let totp = self.need_totp.then(|| self.code.parse().unwrap_or(0));
                 let backup = std::fs::read(self.backup_path(&pseudo)).ok();
                 self.sent = Some((pseudo.clone(), password.clone()));
-                let device = self.device(&pseudo);
+                let device = self.device_here(&pseudo);
                 self.send(Cmd::Login {
                     pseudo,
                     password,
@@ -7085,6 +7444,369 @@ mod login_file_tests {
         }
         drop((acc, hote, la_bas));
         drop((home, autre));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// (v478) Chaque relais a son jeton d'appareil de confiance sur ce PC : celui du relais du
+    /// compte (`<pseudo>.appareil`) et celui du relais d'un autre PC (`<pseudo>.appareil-<clé>`)
+    /// ne se remplacent pas, et le relais d'un autre PC n'a jamais celui du relais du compte.
+    #[test]
+    fn each_relay_keeps_its_own_trusted_device_token() {
+        let _seul = DOSSIER.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("minelib-jetons-{}", rand::random::<u32>()));
+        let relay_dir = tmp.join("relay");
+        let mut a = Accounts::new("127.0.0.1:1".into(), "", relay_dir.clone(), String::new());
+        let (ami, autre) = ([3u8; 32], [4u8; 32]);
+        a.keep_device_here("Foxy", &[1; 32]);
+        assert_eq!(a.device("Foxy"), Some([1; 32]));
+        assert_eq!(a.device_here("foxy"), Some([1; 32]));
+        assert_eq!(device_for(&relay_dir, "Foxy", Some(&ami)), None, "jamais celui du compte");
+        // Le relais de l'ami donne le sien (code juste) pendant que le jeu y passe.
+        a.going = Some(Going {
+            key: ami,
+            name: "Relais de Fox".into(),
+            code: JoinCode::Sent,
+        });
+        assert_eq!(a.device_here("Foxy"), None);
+        a.keep_device_here("Foxy", &[2; 32]);
+        assert_eq!(a.device_here("Foxy"), Some([2; 32]));
+        assert_eq!(a.device("Foxy"), Some([1; 32]), "celui du relais du compte reste");
+        a.going = None;
+        a.away = Some(ami);
+        assert_eq!(a.device_here("Foxy"), Some([2; 32]));
+        a.away = Some(autre);
+        assert_eq!(a.device_here("Foxy"), None);
+        // À côté de celui du relais du compte, scellé comme lui (il ne s'ouvre que sur ce PC).
+        let f = device_file_for(&relay_dir, "Foxy", &ami);
+        assert_eq!(f.parent(), device_file(&relay_dir, "Foxy").parent());
+        assert!(crypto::open(&a.session_key(), &std::fs::read(&f).unwrap()).is_ok());
+        // De retour au relais du compte : son jeton à lui.
+        a.back_home();
+        assert!(a.going.is_none() && a.away.is_none());
+        assert_eq!(a.device_here("Foxy"), Some([1; 32]));
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    fn open_world(world: &str, key: [u8; 32], id: u64, asleep: bool) -> ServerEntry {
+        ServerEntry {
+            id,
+            host: "Fox".into(),
+            name: "Nouveau monde 18 (Fox)".into(),
+            map: "monde".into(),
+            players: 1,
+            max_players: 0,
+            region: "Relais de Fox".into(),
+            relay_node: [0; 32],
+            relay_key: key,
+            relay_addr: String::new(),
+            peak: 1,
+            active: 0,
+            opened: 0,
+            asleep,
+            keeper: String::new(),
+            world: world.into(),
+            creator: "Fox".into(),
+        }
+    }
+
+    fn stored_wake(world: &str) -> StoredWake {
+        StoredWake {
+            home: [0; 32],
+            world: world.into(),
+            name: "Nouveau monde 18 (Fox)".into(),
+            until: std::time::Instant::now() + Duration::from_secs(120),
+            next: None,
+            seen: (0, 0),
+        }
+    }
+
+    /// (v478) Le réveil par le dépôt dit le monde ouvert sur le relais d'un autre PC (Viendax,
+    /// 7 décembre : le PC de Fox venait d'être rallumé, la liste de Foxy le montrait encore
+    /// endormi) : ce n'est plus une erreur montrée au joueur. Le jeu l'y cherche, et dès que la
+    /// liste le montre ouvert sur un relais qui répond, il y passe pour l'y rejoindre. Pas
+    /// trouvé à temps : le refus du relais est dit, comme avant.
+    #[test]
+    fn a_world_open_on_another_pc_is_looked_for_then_joined_there() {
+        let _seul = DOSSIER.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("minelib-cherche-{}", rand::random::<u32>()));
+        let mut a = Accounts::new("127.0.0.1:1".into(), "", tmp.join("relay"), String::new());
+        a.login_secret = Some(("Foxy".into(), "motdepasse".into()));
+        let world = "fox/Nouveau monde 18";
+        let refus = format!(
+            "{OPEN_ELSEWHERE}, ou vient d'y être fermé et sa dernière version part au dépôt : \
+             rejoins-le depuis la liste s'il y est (marqué « autre relais »), sinon réessaie dans \
+             un moment."
+        );
+        a.stored_wake = Some(stored_wake(world));
+        a.seek_open(refus.clone());
+        assert!(a.seek.is_some() && a.stored_wake.is_some());
+        assert_eq!(a.take_join_notes(), vec![JoinNote::Seeking]);
+        // Un second refus (réveil redemandé) ne recommence rien.
+        a.seek_open(refus.clone());
+        assert!(a.take_join_notes().is_empty());
+        // Pas encore dans la liste ; endormi, ou sur un relais qui ne répond pas : rien.
+        a.seek_upkeep();
+        a.servers = vec![
+            open_world(world, [5; 32], 41, true),
+            open_world(world, [6; 32], 43, false),
+            open_world("fox/Autre", [5; 32], 44, false),
+        ];
+        a.far_off.insert([6; 32]);
+        a.seek_upkeep();
+        assert!(a.seek.is_some() && a.going.is_none());
+        assert!(a.game_events.is_empty() && a.error.is_none(), "pas d'erreur montrée");
+        // Ouvert sur le relais de son PC, qui répond : le jeu y passe.
+        a.servers.push(open_world(world, [5; 32], 42, false));
+        a.seek_upkeep();
+        assert!(a.seek.is_none() && a.stored_wake.is_none());
+        assert_eq!(a.going.as_ref().map(|g| g.key), Some([5; 32]));
+        assert_eq!(a.join_after_login, Some(42));
+        assert_eq!(a.take_join_notes(), vec![JoinNote::Found]);
+        assert!(a.game_events.is_empty());
+        // Jamais trouvé : le refus du relais, au bout du délai.
+        let mut b = Accounts::new("127.0.0.1:1".into(), "", tmp.join("relay2"), String::new());
+        b.stored_wake = Some(stored_wake(world));
+        b.seek_open(refus.clone());
+        if let Some(s) = &mut b.seek {
+            s.until = std::time::Instant::now();
+        }
+        b.seek_upkeep();
+        assert!(b.seek.is_none() && b.stored_wake.is_none());
+        assert_eq!(b.error.as_deref(), Some(refus.as_str()));
+        assert!(matches!(b.game_events.as_slice(), [Event::Error(m)] if *m == refus));
+        // Renoncer (Échap) : plus rien n'est cherché.
+        let mut c = Accounts::new("127.0.0.1:1".into(), "", tmp.join("relay3"), String::new());
+        c.stored_wake = Some(stored_wake(world));
+        c.seek_open(refus);
+        c.cancel_world_join();
+        assert!(c.seek.is_none() && c.stored_wake.is_none());
+        // Le refus est bien pris avant l'erreur ordinaire, et le code faux aussi.
+        let src = include_str!("account.rs");
+        let poll = &src[src.find("    pub fn poll(&mut self) {").unwrap()..];
+        let poll = &poll[..poll.find("\n    }\n").unwrap()];
+        let ordinaire = poll.find("                Event::Error(m) => {").unwrap();
+        for arm in [
+            "Event::Error(m) if self.stored_wake.is_some() && m.starts_with(OPEN_ELSEWHERE) =>",
+            "if self.going.as_ref().is_some_and(|g| g.code == JoinCode::Sent)",
+            "Event::NeedTotp if self.going.is_some() =>",
+        ] {
+            assert!(poll.find(arm).is_some_and(|at| at < ordinaire), "{arm}");
+        }
+        assert!(poll.find("Event::NeedTotp if self.going.is_some() =>") < poll.find("                Event::NeedTotp => {"));
+        drop((a, b, c));
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    /// (v478) Échap pendant le passage sur le relais d'un autre PC, avant d'y être connecté (son
+    /// code de double authentification demandé) : retour au relais du compte. Avant, le jeu
+    /// restait sur ce relais sans y être connecté (« Session expirée », liste vide). Déjà
+    /// connecté là-bas, il y reste, comme avant.
+    #[test]
+    fn giving_up_before_being_let_in_elsewhere_goes_back_home() {
+        let _seul = DOSSIER.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("minelib-renonce-{}", rand::random::<u32>()));
+        let mut a = Accounts::new("127.0.0.1:1".into(), "", tmp.join("relay"), String::new());
+        let compte = || Account {
+            pseudo: "Foxy".into(),
+            fingerprint: String::new(),
+            totp: true,
+        };
+        a.account = Some(compte());
+        a.going = Some(Going {
+            key: [5; 32],
+            name: "Relais de Fox".into(),
+            code: JoinCode::Ask { wrong: false },
+        });
+        a.join_after_login = Some(42);
+        assert_eq!(a.join_code_asked(), Some(false));
+        a.cancel_world_join();
+        assert!(a.going.is_none() && a.join_after_login.is_none());
+        assert!(a.account.is_none() && a.client.is_none(), "reconnexion au relais du compte");
+        assert_eq!(a.join_code_asked(), None);
+        assert!(!a.send_join_code(123_456), "plus rien n'est demandé");
+        // Déjà connecté au relais de l'ami : il y reste.
+        a.account = Some(compte());
+        a.away = Some([5; 32]);
+        a.cancel_world_join();
+        assert!(a.account.is_some() && a.away == Some([5; 32]));
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    /// (v478) Rejoindre le monde d'un ami ouvert sur son PC, avec la double authentification
+    /// (Viendax, 7 décembre : Foxy attendait devant le chargement, puis Échap le laissait sur
+    /// le relais de Fox sans y être connecté). Le relais de l'ami demande le code : l'écran de
+    /// chargement le demande (rien sur la page Compte, rien d'autre ne part) ; Échap ramène au
+    /// relais du compte, connecté, la liste répond ; un code faux est redemandé ; le bon fait
+    /// entrer dans le monde. Chaque relais garde son jeton d'appareil de confiance : de retour
+    /// chez lui, le compte entre sans code, et chez l'ami aussi la fois suivante.
+    #[test]
+    fn joining_a_friends_world_asks_its_relay_code_once_on_the_loading_screen() {
+        let _seul = DOSSIER.lock().unwrap_or_else(|e| e.into_inner());
+        let (root, home, mut acc) = auto_setup("ami-2fa", "Foxy", true);
+        let pw = || "motdepasse".to_string();
+        fn tick(acc: &mut Accounts, what: &str, f: &dyn Fn(&Accounts) -> bool) {
+            let t = std::time::Instant::now();
+            loop {
+                acc.poll();
+                if f(acc) {
+                    return;
+                }
+                assert!(t.elapsed() < Duration::from_secs(40), "{what} : délai dépassé");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let attend = |c: &Client, what: &str, f: &dyn Fn(&Event) -> bool| -> Event {
+            let t = std::time::Instant::now();
+            loop {
+                match c.poll() {
+                    Some(e) if f(&e) => return e,
+                    Some(Event::Error(m) | Event::Offline(m)) => panic!("{what} : {m}"),
+                    _ => {}
+                }
+                assert!(t.elapsed() < Duration::from_secs(40), "{what} : délai dépassé");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let login = |c: &Client, totp: Option<u32>, backup: Option<Vec<u8>>| {
+            c.send(Cmd::Login {
+                pseudo: "Foxy".into(),
+                password: pw(),
+                totp,
+                backup,
+                device: None,
+            });
+        };
+        let activate = |c: &Client, what: &str| -> (Vec<u8>, u64) {
+            c.send(Cmd::TotpBegin);
+            let Event::TotpSecret { secret, .. } =
+                attend(c, what, &|e| matches!(e, Event::TotpSecret { .. }))
+            else {
+                unreachable!()
+            };
+            let now = totp::now_step();
+            c.send(Cmd::TotpConfirm(totp::code(&secret, now)));
+            attend(c, what, &|e| matches!(e, Event::TotpOn));
+            (secret, now)
+        };
+        // Le compte a la double authentification sur son relais, et ce PC y est de confiance.
+        let c = Client::spawn(home.addr.to_string(), Some(home.public));
+        login(&c, None, None);
+        attend(&c, "connexion", &|e| matches!(e, Event::LoggedIn { .. }));
+        let (secret_h, nh) = activate(&c, "double authentification chez soi");
+        let c2 = Client::spawn(home.addr.to_string(), Some(home.public));
+        login(&c2, Some(totp::code(&secret_h, nh + 1)), None);
+        let Event::DeviceTrusted { token: token_h, .. } =
+            attend(&c2, "appareil de confiance", &|e| matches!(e, Event::DeviceTrusted { .. }))
+        else {
+            unreachable!()
+        };
+        attend(&c2, "connecté avec le code", &|e| matches!(e, Event::LoggedIn { .. }));
+        drop((c, c2));
+        keep_device_for(&acc.relay_dir, "Foxy", None, &token_h);
+        acc.read_auto_with(|dir| AutoLogin::read(&dir));
+        tick(&mut acc, "connecté chez soi", &|a| a.logged_in() || a.need_totp);
+        assert!(acc.logged_in() && !acc.need_totp, "ce PC est de confiance chez lui");
+        // Le PC de l'ami : son relais, son monde ouvert, et le compte de Foxy recopié là-bas
+        // avec la double authentification.
+        let ami = minelib_relay::start(minelib_relay::Config {
+            dir: root.join("ami"),
+            bind: "127.0.0.1:0".into(),
+            pow_bits: 4,
+            name: "Relais de Fox".into(),
+        })
+        .unwrap();
+        let fox = Client::spawn(ami.addr.to_string(), Some(ami.public));
+        fox.send(Cmd::Register {
+            pseudo: "Fox".into(),
+            password: pw(),
+        });
+        attend(&fox, "inscription de Fox", &|e| matches!(e, Event::LoggedIn { .. }));
+        fox.send(Cmd::Host {
+            kind: 1,
+            name: "Nouveau monde 18 (Fox)".into(),
+            map: "monde".into(),
+            map_sig: [8; 32],
+            max_players: 0,
+            seed: 0,
+            terrain: 0,
+        });
+        let Event::Hosted(room) = attend(&fox, "monde de Fox", &|e| matches!(e, Event::Hosted(_)))
+        else {
+            unreachable!()
+        };
+        let coffre = std::fs::read(acc.backup_path("Foxy")).unwrap();
+        let cf = Client::spawn(ami.addr.to_string(), Some(ami.public));
+        login(&cf, None, Some(coffre));
+        attend(&cf, "compte recopié chez l'ami", &|e| matches!(e, Event::LoggedIn { .. }));
+        let (secret_f, nf) = activate(&cf, "double authentification chez l'ami");
+        drop(cf);
+        let mut entree = open_world("fox/Nouveau monde 18", ami.public, room, false);
+        entree.relay_addr = ami.addr.to_string();
+        let (addr, key) = (ami.addr.to_string(), ami.public);
+        let rejoindre = |acc: &mut Accounts| {
+            let addr = addr.clone();
+            assert!(acc.go_elsewhere_by(&entree, Box::new(move || Ok((addr.clone(), Some(key))))));
+            acc.join_after_login = Some(entree.id);
+        };
+        let entre = |a: &Accounts| a.game_events.iter().any(|e| matches!(e, Event::Joined { .. }));
+        let erreur = |a: &Accounts| a.game_events.iter().any(|e| matches!(e, Event::Error(_)));
+        // 1. Son relais demande le code : sur l'écran de chargement. Échap : retour chez soi.
+        acc.game_events.clear();
+        rejoindre(&mut acc);
+        tick(&mut acc, "code demandé par le relais de l'ami", &|a| a.join_code_asked().is_some());
+        assert_eq!(acc.join_code_asked(), Some(false));
+        assert!(!acc.need_totp, "rien sur la page Compte");
+        assert_eq!(acc.take_join_notes(), vec![JoinNote::CodeAsked { wrong: false }]);
+        assert!(!erreur(&acc) && acc.busy.is_none());
+        acc.cancel_world_join();
+        assert!(acc.going.is_none() && !acc.logged_in());
+        tick(&mut acc, "de retour chez soi", &|a| a.logged_in() || a.need_totp);
+        assert!(acc.logged_in() && !acc.need_totp);
+        assert_eq!(acc.relay_at.as_ref().map(|r| r.1), Some(home.public));
+        let rev = acc.servers_rev;
+        acc.refresh_servers(1);
+        tick(&mut acc, "la liste des mondes", &|a| a.servers_rev != rev);
+        for _ in 0..100 {
+            acc.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!erreur(&acc) && acc.error.is_none(), "{:?}", acc.error);
+        // 2. Un code faux est redemandé sur place ; le bon fait entrer dans le monde.
+        rejoindre(&mut acc);
+        tick(&mut acc, "code demandé de nouveau", &|a| a.join_code_asked().is_some());
+        assert!(acc.send_join_code(totp::code(&secret_f, nf)), "déjà servi : refusé");
+        assert_eq!(acc.join_code_asked(), None, "en vérification");
+        tick(&mut acc, "code redemandé", &|a| a.join_code_asked() == Some(true));
+        assert!(!erreur(&acc), "pas d'erreur montrée");
+        assert!(acc.send_join_code(totp::code(&secret_f, nf + 1)));
+        tick(&mut acc, "entré dans le monde de l'ami", &|a| entre(a) || erreur(a));
+        assert!(entre(&acc) && !erreur(&acc), "{:?}", acc.error);
+        assert_eq!(acc.away, Some(ami.public));
+        assert_eq!(
+            acc.take_join_notes(),
+            vec![
+                JoinNote::CodeAsked { wrong: false },
+                JoinNote::CodeSent,
+                JoinNote::CodeAsked { wrong: true },
+                JoinNote::CodeSent,
+                JoinNote::CodeOk,
+            ]
+        );
+        let token_f = device_for(&acc.relay_dir, "Foxy", Some(&ami.public)).expect("jeton de l'ami");
+        assert_ne!(token_f, token_h);
+        assert_eq!(acc.device("Foxy"), Some(token_h), "celui du relais du compte reste");
+        // 3. De retour chez soi : pas de code.
+        acc.back_home();
+        tick(&mut acc, "de retour chez soi", &|a| a.logged_in() || a.need_totp);
+        assert!(acc.logged_in() && !acc.need_totp, "le code n'est pas redemandé chez soi");
+        // 4. Chez l'ami de nouveau : pas de code non plus.
+        acc.game_events.clear();
+        rejoindre(&mut acc);
+        tick(&mut acc, "entré directement", &|a| entre(a) || erreur(a) || a.join_code_asked().is_some());
+        assert!(entre(&acc), "code : {:?}, erreur : {:?}", acc.join_code_asked(), acc.error);
+        assert!(acc.take_join_notes().is_empty());
+        drop((acc, fox));
+        drop((home, ami));
         let _ = std::fs::remove_dir_all(root);
     }
 }

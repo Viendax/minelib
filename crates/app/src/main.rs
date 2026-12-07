@@ -317,11 +317,23 @@ struct Joining {
     /// Le clic (`Game::time`), et la partie ouverte (depuis le clic, en s).
     since: f32,
     opened: Option<f32>,
+    /// (v478) Le code de double authentification que tape le joueur, quand le relais du PC où
+    /// est le monde le demande (`Accounts::join_code_asked`).
+    code: String,
 }
 
 /// (v445) Où en est une étape de `Joining`.
 const STEP_RUNNING: &str = "en cours…";
 const STEP_DONE: &str = "fait";
+
+/// (v478) Rejoindre un monde ouvert sur le PC d'un ami : l'étape où le jeu l'y cherche, ce
+/// qu'est devenue celle d'avant (le réveil par le dépôt, refusé : il est ouvert là-bas), et
+/// l'état de l'étape en cours quand son relais demande le code de double authentification.
+const STEP_SEEK: &str = "Recherche du monde sur son relais";
+const STEP_OPEN_ELSEWHERE: &str = "ouvert sur un autre PC";
+const STEP_CODE_ASKED: &str = "code de double authentification demandé";
+const STEP_CODE_SENT: &str = "vérification du code…";
+const STEP_CODE_WRONG: &str = "code incorrect, réessaie";
 
 impl Joining {
     fn new(name: &str, step: &'static str, time: f32) -> Self {
@@ -330,6 +342,25 @@ impl Joining {
             steps: vec![(step, STEP_RUNNING.to_string())],
             since: time,
             opened: None,
+            code: String::new(),
+        }
+    }
+
+    /// (v478) L'étape en cours n'aboutit pas ici (`state` au lieu de « fait ») : `next` la
+    /// remplace.
+    fn turn(&mut self, state: &str, next: &'static str) {
+        let again = self.steps.iter().any(|(n, _)| *n == next);
+        self.step(next, STEP_RUNNING);
+        let n = self.steps.len();
+        if !again && n >= 2 {
+            self.steps[n - 2].1 = state.to_string();
+        }
+    }
+
+    /// (v478) L'étape en cours en est à `state`.
+    fn now(&mut self, state: &str) {
+        if let Some(last) = self.steps.last_mut() {
+            last.1 = state.to_string();
         }
     }
 
@@ -340,18 +371,23 @@ impl Joining {
             self.steps[at].1 = state;
             return;
         }
-        for (_, st) in &mut self.steps {
-            *st = STEP_DONE.to_string();
-        }
+        self.settle();
         self.steps.push((step, state));
     }
 
     /// La partie est ouverte : toutes les étapes d'avant sont faites.
     fn finish(&mut self, time: f32) {
-        for (_, st) in &mut self.steps {
-            *st = STEP_DONE.to_string();
-        }
+        self.settle();
         self.opened.get_or_insert(time - self.since);
+    }
+
+    /// Les étapes d'avant sont faites ; (v478) sauf celle qui n'a pas abouti ici (`turn`).
+    fn settle(&mut self) {
+        for (_, st) in &mut self.steps {
+            if st != STEP_OPEN_ELSEWHERE {
+                *st = STEP_DONE.to_string();
+            }
+        }
     }
 
     /// La ligne des étapes, chaque morceau passé par `tr` : « Réveil du monde : fait ·
@@ -4080,6 +4116,24 @@ impl Game {
         if let Some(j) = &self.joining {
             world_loading_screen(&mut self.ui, input, size, None, Some(j), self.time);
         }
+        // (v478) Le relais du PC où est le monde demande le code de double authentification (ce
+        // PC n'y est pas encore de confiance) : il se tape ici, et part dès ses 6 chiffres.
+        // Avant, rien ne le disait, et le chargement ne finissait jamais.
+        if let Some(wrong) = self.accounts.join_code_asked() {
+            let mut send = None;
+            if let Some(j) = &mut self.joining {
+                menu::edit_text(&mut j.code, input, 6);
+                j.code.retain(|ch| ch.is_ascii_digit());
+                join_code_prompt(&mut self.ui, input, size, &j.code, wrong, self.time);
+                if j.code.len() == 6 {
+                    send = j.code.parse::<u32>().ok();
+                    j.code.clear();
+                }
+            }
+            if let Some(code) = send {
+                self.accounts.send_join_code(code);
+            }
+        }
         if input.pressed(KeyCode::Escape) {
             self.cancel_joining();
         }
@@ -4441,6 +4495,24 @@ impl Game {
                     self.join_step("Copie lue chez les gardiens du dépôt", format!("{done}/{total}"));
                 }
                 _ => self.notify(n),
+            }
+        }
+        // (v478) Rejoindre un monde ouvert sur le PC d'un ami : sur l'écran de chargement, le
+        // monde cherché sur son relais, puis le passage sur ce relais et le code de double
+        // authentification qu'il demande.
+        for note in self.accounts.take_join_notes() {
+            let Some(j) = &mut self.joining else {
+                continue;
+            };
+            match note {
+                account::JoinNote::Seeking => j.turn(STEP_OPEN_ELSEWHERE, STEP_SEEK),
+                account::JoinNote::Found => j.step("Connexion à son relais", STEP_RUNNING),
+                account::JoinNote::CodeAsked { wrong } => {
+                    j.code.clear();
+                    j.now(if wrong { STEP_CODE_WRONG } else { STEP_CODE_ASKED });
+                }
+                account::JoinNote::CodeSent => j.now(STEP_CODE_SENT),
+                account::JoinNote::CodeOk => j.now(STEP_RUNNING),
             }
         }
         if self.accounts.take_link_moved() {
@@ -8017,6 +8089,28 @@ fn waiting_bar(time: f32) -> (f32, f32) {
     (0.3, 1.0 - (1.0 - 2.0 * k).abs())
 }
 
+/// (v478) Sous les étapes de l'écran de chargement (`world_loading_screen`) : le code de double
+/// authentification que demande le relais du PC où est le monde, tel que le joueur le tape
+/// (`wrong` : le dernier était faux).
+fn join_code_prompt(ui: &mut Ui, input: &Input, size: (u32, u32), code: &str, wrong: bool, time: f32) {
+    let mut c = Ctx::new(ui, input, size);
+    let s = c.s;
+    let small = (s / 2.0).floor().max(1.0);
+    let y = c.h * 0.42 + 66.0 * s;
+    c.text_center(JOIN_CODE_HINT, y, small, GREY);
+    if wrong {
+        c.text_center(JOIN_CODE_WRONG, y + 10.0 * small, small, RED);
+    }
+    let cx = c.w / 2.0;
+    c.text_field(JOIN_CODE_LABEL, code, "", cx, y + 36.0 * s, 120.0, true, time);
+}
+
+/// (v478) Les textes de `join_code_prompt`.
+const JOIN_CODE_HINT: &str =
+    "Son relais demande le code de ton appli de double authentification (une seule fois depuis ce PC).";
+const JOIN_CODE_WRONG: &str = "Code incorrect : tape le nouveau code de ton appli.";
+const JOIN_CODE_LABEL: &str = "Code de double authentification";
+
 fn load_shared(root: &std::path::Path) -> std::collections::HashSet<[u8; 32]> {
     std::fs::read_to_string(root.join("maps").join("partagees.txt"))
         .unwrap_or_default()
@@ -8483,6 +8577,66 @@ mod joining_tests {
             let (part, k) = waiting_bar(i as f32 * 0.0137);
             assert!((0.0..=1.0).contains(&k) && part > 0.0 && part < 1.0);
         }
+    }
+
+    /// (v478) Rejoindre un monde ouvert sur le PC d'un ami : l'écran de chargement dit le monde
+    /// cherché sur son relais (le réveil par le dépôt, refusé, n'est pas « fait »), puis le code
+    /// de double authentification que son relais demande ; il se tape là, et tout se traduit.
+    #[test]
+    fn the_loading_screen_tells_how_a_friends_world_is_reached() {
+        let mut j = Joining::new("Nouveau monde 18 (Fox)", "Réveil depuis sa copie au dépôt", 1.0);
+        let plain = |j: &Joining| j.line(|t| t.to_string());
+        j.turn(STEP_OPEN_ELSEWHERE, STEP_SEEK);
+        assert_eq!(
+            plain(&j),
+            "Réveil depuis sa copie au dépôt : ouvert sur un autre PC · Recherche du monde sur son \
+             relais : en cours…"
+        );
+        j.turn(STEP_OPEN_ELSEWHERE, STEP_SEEK);
+        assert_eq!(j.steps.len(), 2, "pas deux fois");
+        j.step("Connexion à son relais", STEP_RUNNING);
+        j.now(STEP_CODE_ASKED);
+        assert_eq!(
+            plain(&j),
+            "Réveil depuis sa copie au dépôt : ouvert sur un autre PC · Recherche du monde sur son \
+             relais : fait · Connexion à son relais : code de double authentification demandé"
+        );
+        j.now(STEP_CODE_SENT);
+        j.now(STEP_CODE_WRONG);
+        j.now(STEP_RUNNING);
+        assert!(plain(&j).ends_with("Connexion à son relais : en cours…"));
+        j.finish(9.0);
+        assert_eq!(
+            plain(&j),
+            "Réveil depuis sa copie au dépôt : ouvert sur un autre PC · Recherche du monde sur son \
+             relais : fait · Connexion à son relais : fait"
+        );
+        for t in [
+            STEP_SEEK,
+            STEP_OPEN_ELSEWHERE,
+            STEP_CODE_ASKED,
+            STEP_CODE_SENT,
+            STEP_CODE_WRONG,
+            JOIN_CODE_HINT,
+            JOIN_CODE_WRONG,
+            JOIN_CODE_LABEL,
+        ] {
+            for lang in 1..7 {
+                assert!(i18n::lookup(lang, t).is_some(), "{t} ({lang})");
+            }
+        }
+        // Le code se tape sur l'écran de chargement, et part à ses 6 chiffres ; les étapes
+        // viennent de ce que dit le compte.
+        let src = include_str!("main.rs");
+        let body = |name: &str| {
+            let b = &src[src.find(name).unwrap()..];
+            &b[..b.find("\n    }\n").unwrap()]
+        };
+        let screen = body("fn joining_screen(&mut self");
+        assert!(screen.contains("self.accounts.join_code_asked()"));
+        assert!(screen.contains("if j.code.len() == 6 {"));
+        assert!(screen.contains("self.accounts.send_join_code(code);"));
+        assert!(body("fn poll_accounts(&mut self)").contains("self.accounts.take_join_notes()"));
     }
 
     /// Chaque façon de rejoindre un monde montre l'écran de chargement dès la demande au
