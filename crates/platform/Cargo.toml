@@ -13,6 +13,11 @@ sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 [target.'cfg(target_os = "android")'.dependencies]
 winit = { workspace = true, features = ["android-native-activity"] }
 
+# (v483) iPhone : l'écran qui ne se verrouille pas pendant le jeu (`idleTimerDisabled` de
+# UIKit). La version d'objc2 que winit utilise déjà sur iPhone (MIT).
+[target.'cfg(target_os = "ios")'.dependencies]
+objc2 = "0.5"
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
     "Win32_Foundation",

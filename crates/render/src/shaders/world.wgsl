@@ -594,8 +594,11 @@ struct VOut {
     @location(1) @interpolate(flat) block: u32,
     @location(2) @interpolate(flat) face: u32,
     @location(3) ao: f32,
-    // Métal (fer, or, diamant) : reflet court (4 blocs) et flou.
-    @location(4) @interpolate(flat) short: u32,
+    // Métal (fer, or, diamant) : reflet court (4 blocs) et flou. (v483) `short_reflect`, pas
+    // `short` : naga 25 recopie tel quel le nom d'un champ d'entrée du shader de fragment pour
+    // Metal, et `short` y est un type du C++ (« 'user' attribute cannot be applied to types »
+    // sur iPhone : aucun shader du monde ne compilait).
+    @location(4) @interpolate(flat) short_reflect: u32,
     // Blocs : lumière colorée des torches (0..1 par canal). Flamme : couleur émise.
     @location(5) light: vec3<f32>,
     // Couche du tableau de textures, bit 12 = émissif.
@@ -641,7 +644,7 @@ fn vs_block(v: VIn) -> VOut {
     o.reflect = f32((v.data >> 4u) & 15u) / 15.0;
     o.face = (v.data >> 8u) & 7u;
     o.ao = f32((v.data >> 11u) & 3u) / 3.0;
-    o.short = (v.data >> 13u) & 1u;
+    o.short_reflect = (v.data >> 13u) & 1u;
     o.tex = v.tex;
     o.uv = vec2<f32>(f32((v.tex >> 16u) & 255u), f32((v.tex >> 24u) & 255u)) / 128.0;
     let rgb = vec3<f32>(
@@ -912,7 +915,7 @@ fn gb_out(i: VOut, s: Shaded) -> GbOut {
     o.surf = vec4<f32>(
         gb_oct_encode(face_normal(i.face)),
         clamp(s.wd, 0.0, 1.0),
-        gb_pack_spec(s.ws, i.short != 0u),
+        gb_pack_spec(s.ws, i.short_reflect != 0u),
     );
     return o;
 }
@@ -988,7 +991,7 @@ fn translucent_out(i: VOut, s: Shaded) -> TrOut {
         pack4x8unorm(vec4<f32>(
             gb_oct_encode(face_normal(i.face)),
             clamp(s.wd * a, 0.0, 1.0),
-            gb_pack_spec(s.ws * a, i.short != 0u),
+            gb_pack_spec(s.ws * a, i.short_reflect != 0u),
         )),
         0u,
     );
@@ -1033,7 +1036,7 @@ fn fs_reflect(i: VOut) -> @location(0) vec4<f32> {
     let n = face_normal(i.face);
     // (v190) Miroir redessiné à part : son image sert, pas de rayon. (v223) Métal : jamais
     // de rayon (l'image de son plan, de près).
-    if (i.reflect > 0.99 && i.short == 0u && has_planar(i.world, n)) || i.short != 0u {
+    if (i.reflect > 0.99 && i.short_reflect == 0u && has_planar(i.world, n)) || i.short_reflect != 0u {
         return vec4<f32>(0.0);
     }
     let to_frag = i.rel;
@@ -1188,7 +1191,7 @@ fn shade_rt(i: VOut, reflections: bool, cached: bool, cheap: bool, rt: bool) -> 
             dl = dyn_light(i.world, n, g.cam_pos.xyz, i.reflect, false, i.clip.xy, g.screen.xy);
         }
         color += albedo * dl.diffuse * wd;
-        dyn_spec = select(dl.specular, dl.specular * albedo * 1.6, i.short != 0u);
+        dyn_spec = select(dl.specular, dl.specular * albedo * 1.6, i.short_reflect != 0u);
     }
 
     // Bloc visé légèrement éclairci (le contour est dessiné à part, en lignes).
@@ -1215,7 +1218,7 @@ fn shade_rt(i: VOut, reflections: bool, cached: bool, cheap: bool, rt: bool) -> 
     // (v190) Dans l'image d'un miroir (passe coupée à son plan), un miroir sans image à lui
     // (au fond d'un couloir de miroirs) est sombre, sans rayon.
     let in_mirror = any(g.clip.xyz != vec3<f32>(0.0));
-    let mirror_drawn = i.reflect > 0.99 && i.short == 0u && (g.mirror_count.x > 0.5 || in_mirror);
+    let mirror_drawn = i.reflect > 0.99 && i.short_reflect == 0u && (g.mirror_count.x > 0.5 || in_mirror);
     if reflections && i.reflect > 0.0 && max(rt_fade, select(0.0, mirror_fade, mirror_drawn)) > 0.0 {
         let v = to_frag / max(dist, 1e-4);
         let r = reflect(v, n);
@@ -1230,19 +1233,19 @@ fn shade_rt(i: VOut, reflections: bool, cached: bool, cheap: bool, rt: bool) -> 
         // le bord du miroir plus progressif aussi » : on n'y voit que ce qui est tout près du
         // métal (`METAL_DEPTH`), et son bord s'efface de 1 à 2 blocs de la caméra. Son image
         // dit quelle part de la face est couverte, le reste garde sa couleur.
-        let short = i.short != 0u;
+        let metal_short = i.short_reflect != 0u;
         let metal_fade = 1.0 - smoothstep(METAL_FADE, METAL_GONE, dist);
         // (v190) Miroir redessiné à part : son image, sans lancer de rayon.
         var planar = PlanarHit(false, vec3<f32>(0.0), 0.0);
-        if (i.reflect > 0.99 && !short) || (short && metal_fade > 0.0) {
-            planar = planar_mirror(i.world, n, short);
+        if (i.reflect > 0.99 && !metal_short) || (metal_short && metal_fade > 0.0) {
+            planar = planar_mirror(i.world, n, metal_short);
         }
-        let deepest = in_mirror && i.reflect > 0.99 && !short && !planar.on;
+        let deepest = in_mirror && i.reflect > 0.99 && !metal_short && !planar.on;
         var reflect_fade = select(rt_fade, mirror_fade, planar.on || deepest);
-        if short {
+        if metal_short {
             reflect_fade = metal_fade;
         }
-        if short {
+        if metal_short {
             env = planar.rgb;
             cover = planar.cover;
         } else if planar.on {
@@ -1291,13 +1294,13 @@ fn shade_rt(i: VOut, reflections: bool, cached: bool, cheap: bool, rt: bool) -> 
         }
         let fresnel = pow(1.0 - max(dot(-v, n), 0.0), 5.0);
         var k = select(i.reflect * (0.55 + 0.45 * fresnel), 0.96, i.reflect > 0.99) * reflect_fade * cover;
-        if short {
+        if metal_short {
             // (v223) Métal poli : presque tout le reflet, comme un miroir.
             k = METAL_MIRROR * reflect_fade * cover;
         }
         // Métal : le reflet prend la couleur du métal (fer gris, or jaune, diamant bleu) au
         // lieu de la remplacer : le bloc garde sa teinte et ne paraît pas transparent.
-        let tinted = select(env, env * albedo * 1.6, i.short != 0u);
+        let tinted = select(env, env * albedo * 1.6, i.short_reflect != 0u);
         color = mix(color, tinted, k);
         wd *= 1.0 - k;
         // Points lumineux : chaque source proche se reflète (couleur de sa flamme), net

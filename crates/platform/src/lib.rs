@@ -498,6 +498,26 @@ pub trait GameLoop {
     }
 }
 
+/// (v483) iPhone : « dans le jeu l'écran doit pas pouvoir se verrouiller » (Viendax) :
+/// `[UIApplication sharedApplication].idleTimerDisabled = YES` (comme `KEEP_SCREEN_ON` sur
+/// Android). iOS ne le garde que pendant que l'appli est au premier plan : posé à chaque retour
+/// (`resumed`), quand UIKit tourne déjà.
+#[cfg(target_os = "ios")]
+fn keep_screen_on() {
+    use objc2::runtime::{AnyObject, Bool};
+    use objc2::{class, msg_send};
+    // SAFETY : méthodes de UIKit appelées sur le fil principal (celui de la boucle de winit),
+    // avec les types d'Apple ; l'appli est vérifiée non nulle.
+    unsafe {
+        let app: *mut AnyObject = msg_send![class!(UIApplication), sharedApplication];
+        if app.is_null() {
+            log::warn!("iPhone : UIApplication absente, l'écran peut se verrouiller");
+            return;
+        }
+        let _: () = msg_send![app, setIdleTimerDisabled: Bool::YES];
+    }
+}
+
 /// Au plus ce temps avant de montrer la fenêtre, prête ou non.
 const SHOW_AFTER: std::time::Duration = std::time::Duration::from_secs(25);
 
@@ -761,6 +781,21 @@ impl<G: GameLoop> App<G> {
         self.game.on_exit();
     }
 
+    /// La fin voulue par le jeu (ou la croix) : `finish`, puis la boucle s'arrête. (v483)
+    /// Sur iPhone, winit ignore `exit` (« `ControlFlow::Exit` ignored on iOS ») : la boucle
+    /// continuait sans fin, écran noir, jeu rappelé à chaque tour et un avertissement par tour
+    /// au journal (274 Mo en trois minutes, le 7 décembre, quand le rendu n'a pas pu démarrer).
+    /// Le jeu a rangé ses affaires : le processus s'arrête lui-même.
+    fn end(&mut self, event_loop: &ActiveEventLoop) {
+        self.finish();
+        if cfg!(target_os = "ios") {
+            log::info!("iPhone : le jeu s'arrête");
+            log::logger().flush();
+            std::process::exit(0);
+        }
+        event_loop.exit();
+    }
+
     fn set_grab(&mut self, grab: bool) {
         let Some(w) = &self.window else { return };
         // (v477) Téléphone : pas de curseur à capturer ; « capturé » veut seulement dire que la
@@ -831,6 +866,9 @@ fn set_exe_icon(w: &Window) {
 
 impl<G: GameLoop> ApplicationHandler for App<G> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        // (v483) iPhone : l'écran ne se verrouille pas tout seul pendant le jeu.
+        #[cfg(target_os = "ios")]
+        keep_screen_on();
         if let Some(w) = &self.window {
             // (v482) iPhone : l'appli redevient active, les images reprennent (sans compter
             // le temps passé en pause).
@@ -855,16 +893,19 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
             .with_title(self.title.clone())
             .with_inner_size(winit::dpi::LogicalSize::new(w, h))
             .with_visible(false);
-        // (v482) iPhone : en paysage seulement (comme Android), sans barre d'état ni trait
-        // d'accueil pendant le jeu ; un glissé depuis un bord de l'écran (accueil, centre de
-        // contrôle) en demande un deuxième, pour ne pas quitter le jeu en jouant.
+        // (v482) iPhone : en paysage seulement (comme Android), sans barre d'état ; un glissé
+        // depuis un bord de l'écran (accueil, centre de contrôle, notifications) en demande un
+        // deuxième, pour ne pas quitter le jeu en jouant. (v483) « la barre Apple pour partir du
+        // jeu doit avoir l'option plus difficile en deux glissements, un peu comme les jeux type
+        // Clash of Clans » (Viendax) : le trait d'accueil reste affiché. Caché, iOS ne
+        // demandait plus qu'un seul glissé pour quitter : les deux réglages ne vont pas
+        // ensemble.
         #[cfg(target_os = "ios")]
         let attrs = {
             use winit::platform::ios::{ScreenEdge, ValidOrientations, WindowAttributesExtIOS};
             attrs
                 .with_valid_orientations(ValidOrientations::Landscape)
                 .with_prefers_status_bar_hidden(true)
-                .with_prefers_home_indicator_hidden(true)
                 .with_preferred_screen_edges_deferring_system_gestures(ScreenEdge::ALL)
         };
         let window = Arc::new(
@@ -891,8 +932,7 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
                 // (v463) `finish` (une seule fois : report_presses + on_exit) est partagé avec
                 // ⌘Q (`exiting`) et l'arrêt interne (`about_to_wait`).
                 if self.game.close_requested() {
-                    self.finish();
-                    event_loop.exit();
+                    self.end(event_loop);
                 }
             }
             WindowEvent::Resized(size) => self.game.on_resize(size.width, size.height),
@@ -1165,8 +1205,7 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
         }
         self.ui_was_open = open;
         if !keep_running {
-            self.finish();
-            event_loop.exit();
+            self.end(event_loop);
         }
     }
 

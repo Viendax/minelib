@@ -3211,6 +3211,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "log",
+ "objc2 0.5.3",
  "sysinfo",
  "windows 0.58.0",
  "winit",

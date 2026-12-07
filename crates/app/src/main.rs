@@ -8486,10 +8486,14 @@ pub fn main() -> anyhow::Result<()> {
         // DHT (mainline) : une ligne par nœud injoignable, des centaines par seconde. Iroh
         // (tunnels) : une ligne par paquet envoyé (« poll_send », « tx »), écrite pendant
         // l'envoi : des centaines par seconde en partie, qui ralentissaient le réseau.
+        // (v483) winit 0.30 sur iPhone : « processing non `RedrawRequested` event after the
+        // main event loop: AboutToWait » à chaque tour de boucle (son propre ordre des
+        // événements, rien d'anormal) : une ligne par image, des milliers par seconde sans
+        // image à attendre (1,1 million de lignes en trois minutes le 7 décembre).
         "info,wgpu_core=warn,wgpu_hal=warn,naga=warn,mainline=error,iroh=warn,iroh_relay=warn,\
          iroh_quinn=warn,iroh_quinn_proto=warn,quinn=warn,quinn_proto=warn,tracing=warn,\
          portmapper=warn,netwatch=warn,n0_watcher=warn,hickory_proto=warn,hickory_resolver=warn,\
-         swarm_discovery=warn,pkarr=warn",
+         swarm_discovery=warn,pkarr=warn,winit::platform_impl::ios::app_state=error",
     ))
     .target(env_logger::Target::Pipe(Box::new(Tee(file, latest))))
     .init();

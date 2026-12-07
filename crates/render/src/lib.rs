@@ -6564,6 +6564,105 @@ mod tests {
         }
     }
 
+    /// (v483) Aucun champ d'entrée ou de sortie d'un shader (`@location`, `@builtin`) ne porte
+    /// un nom réservé du C++ ou de Metal : naga 25 recopie ces noms tels quels dans le shader
+    /// pour Metal (iPhone, Mac), qui ne compile plus. C'était `short` dans world.wgsl jusqu'à la
+    /// v482 (« 'user' attribute cannot be applied to types » : écran noir sur iPhone).
+    #[test]
+    fn shader_varyings_avoid_metal_reserved_words() {
+        // Les mots-clés du C++ (et leurs formes alternatives), puis ceux de Metal (espaces
+        // d'adresse, fonctions d'entrée, types).
+        const RESERVED: &str = "alignas alignof and and_eq asm assert auto bitand bitor bool \
+            break case catch char char16_t char32_t class compl const const_cast constexpr \
+            continue decltype default delete do double dynamic_cast else enum explicit export \
+            extern false float for friend goto if inline int long mutable namespace new noexcept \
+            not not_eq nullptr operator or or_eq private protected public register \
+            reinterpret_cast return short signed sizeof static static_assert static_cast struct \
+            switch template this thread_local throw true try typedef typeid typename union \
+            unsigned using virtual void volatile wchar_t while xor xor_eq constant device \
+            fragment half kernel metal object_data ptrdiff_t ray_data sampler size_t texture \
+            thread threadgroup threadgroup_imageblock uchar uint ulong ushort vertex visible";
+        /// Noms des champs et paramètres annotés `@location(…)` ou `@builtin(…)` d'un shader.
+        fn varying_names(src: &str) -> Vec<String> {
+            let code: String = src
+                .lines()
+                .map(|l| l.split("//").next().unwrap_or(""))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let b = code.as_bytes();
+            let mut names = Vec::new();
+            for start in ["@location(", "@builtin("] {
+                for (at, _) in code.match_indices(start) {
+                    let mut i = at;
+                    // Les attributs (`@nom` ou `@nom(…)`), puis le nom, puis `:`.
+                    loop {
+                        while i < b.len() && b[i].is_ascii_whitespace() {
+                            i += 1;
+                        }
+                        if i >= b.len() || b[i] != b'@' {
+                            break;
+                        }
+                        i += 1;
+                        while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                            i += 1;
+                        }
+                        if i < b.len() && b[i] == b'(' {
+                            let mut depth = 0;
+                            while i < b.len() {
+                                match b[i] {
+                                    b'(' => depth += 1,
+                                    b')' => depth -= 1,
+                                    _ => {}
+                                }
+                                i += 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let from = i;
+                    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                        i += 1;
+                    }
+                    let name = &code[from..i];
+                    while i < b.len() && b[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    if !name.is_empty() && i < b.len() && b[i] == b':' {
+                        names.push(name.to_string());
+                    }
+                }
+            }
+            names
+        }
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/shaders");
+        let mut seen = 0;
+        let mut bad = Vec::new();
+        for entry in std::fs::read_dir(&dir).expect("dossier des shaders") {
+            let path = entry.expect("shader").path();
+            if path.extension().is_none_or(|e| e != "wgsl") {
+                continue;
+            }
+            let src = std::fs::read_to_string(&path).expect("shader lisible");
+            for name in varying_names(&src) {
+                seen += 1;
+                if RESERVED.split_whitespace().any(|w| w == name) {
+                    let file = path.file_name().unwrap_or_default().to_string_lossy();
+                    bad.push(format!("{file} : {name}"));
+                }
+            }
+        }
+        // Le relevé lit bien les champs (des centaines dans les shaders du jeu).
+        assert!(seen > 100, "seulement {seen} champs lus");
+        assert!(bad.is_empty(), "noms réservés pour Metal : {bad:?}");
+        // Et il aurait vu l'ancien nom.
+        assert_eq!(
+            varying_names("struct V { @location(4) @interpolate(flat) short: u32, };"),
+            ["short"]
+        );
+    }
+
     #[test]
     fn shaders_are_valid() {
         use wgpu::naga;
