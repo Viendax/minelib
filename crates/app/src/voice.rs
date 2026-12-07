@@ -4,6 +4,11 @@
 //! FPS : on parle à ses coéquipiers. Construction : aux joueurs proches (le son baisse
 //! avec la distance). La clé de voix n'est donnée qu'à eux : ni le relais, ni l'hôte, ni
 //! les garants ne peuvent écouter.
+//!
+//! (v476) FPS : la voix va de joueur à joueur, par le nœud de voix de chacun
+//! (`minelib_p2p::voix` : anonyme, seulement les serveurs relais d'iroh), plus par le relais
+//! de la partie (la connexion du PC de l'hôte, que se partagent les mises à jour de tous ses
+//! invités) ; et plus légère (`VoiceMsg::Light`), même quand elle passe encore par le relais.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -14,6 +19,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use minelib_net::proto::Request;
 use minelib_net::transport::{self, Inbound};
 use minelib_net::voice::{self, Identity, VoiceMsg, FRAME, RATE};
+use minelib_p2p::voix::VoiceNode;
 
 /// Clé publique donnée à chaque nouveau voisin tout de suite, puis redonnée toutes les…
 /// (v136 : avant, à tous les voisins toutes les 3 s ; dans une foule, le relais du monde
@@ -300,6 +306,47 @@ pub struct Signer {
     pub room: u64,
 }
 
+/// (v476) FPS : la voix entre coéquipiers de joueur à joueur (voir le module). Décision de
+/// Viendax du 7 décembre 2026 : « la voix va directement de joueur à joueur (par iroh, sans
+/// adresse IP), avec un son plus léger : plus rien sur la connexion de l'hôte » ; et « la voix
+/// d'abord » : elle s'allège avant qu'un joueur passe sous 128 mises à jour par seconde (le
+/// son léger part aussi par le relais, à qui le comprend).
+struct Direct {
+    /// Le nœud de voix, lancé sur un fil à part : là quand il est prêt.
+    node: Arc<Mutex<Option<VoiceNode>>>,
+    /// Les nœuds de voix des autres (`VoiceMsg::Node`, par le relais) : ceux-là comprennent
+    /// aussi le son léger.
+    nodes: HashMap<u64, [u8; 32]>,
+    /// Mon nœud redit à chaque coéquipier : temps avant de le redire.
+    said: HashMap<u64, f32>,
+    /// Les nœuds de voix des coéquipiers donnés au nœud la dernière fois.
+    peers: Vec<[u8; 32]>,
+    /// Le son qui attend de former un paquet léger (16 kHz).
+    light: Vec<i16>,
+    /// Ce qui a été dit au journal : (liés de joueur à joueur, coéquipiers qui ont un nœud,
+    /// coéquipiers), et depuis quand le nœud est prêt (rien n'est dit avant `DIRECT_SAID_AFTER`
+    /// : le temps que les coéquipiers disent le leur et que les liens s'ouvrent).
+    logged: (usize, usize, usize),
+    ready_for: f32,
+}
+
+/// (v476) Voir `Direct::ready_for`.
+const DIRECT_SAID_AFTER: f32 = 10.0;
+
+impl Direct {
+    fn new(node: Arc<Mutex<Option<VoiceNode>>>) -> Self {
+        Self {
+            node,
+            nodes: HashMap::new(),
+            said: HashMap::new(),
+            peers: Vec::new(),
+            light: Vec::new(),
+            logged: (0, 0, 0),
+            ready_for: 0.0,
+        }
+    }
+}
+
 pub struct Voice {
     link: Sender<Inbound>,
     /// Construction (v137) : les messages ne partent pas d'ici, ils attendent que la partie
@@ -357,7 +404,15 @@ pub struct Voice {
     /// (v388) Ceux dont la voix passe aussi par des haut-parleurs (micro allumé, haut-parleurs
     /// près d'eux) : leurs paquets partent aussi vers `audio::pa_feed`.
     pa: HashSet<u64>,
-    /// Essais : paquets de voix reçus et déchiffrés, et de qui (depuis le début).
+    /// (v476) FPS : la voix de joueur à joueur (`direct_voice`), et le dernier paquet léger
+    /// joué de chacun (époque, numéro : par ce chemin, un paquet peut en doubler un autre ; le
+    /// plus vieux est jeté).
+    direct: Option<Direct>,
+    light_last: HashMap<u64, (u32, u32)>,
+    /// Essais : paquets de voix reçus et déchiffrés, et de qui (depuis le début) ; (v476)
+    /// paquets légers reçus de joueur à joueur.
+    #[cfg(test)]
+    pub direct_frames: usize,
     #[cfg(test)]
     pub frames: usize,
     #[cfg(test)]
@@ -412,6 +467,10 @@ impl Voice {
             mic_in: 0.0,
             mics: HashMap::new(),
             pa: HashSet::new(),
+            direct: None,
+            light_last: HashMap::new(),
+            #[cfg(test)]
+            direct_frames: 0,
             #[cfg(test)]
             frames: 0,
             #[cfg(test)]
@@ -422,19 +481,205 @@ impl Voice {
     /// Essais : un paquet de voix (du silence) à ceux qui ont ma clé, comme si je parlais.
     #[cfg(test)]
     pub fn talk_once(&mut self) {
-        let to: Vec<u64> = self.given.iter().copied().collect();
-        let plain = voice::encode(&[0i16; FRAME]);
-        self.seq += 1;
+        self.speak(&[0i16; FRAME]);
+    }
+
+    /// (v476) FPS : ma voix part de joueur à joueur vers les coéquipiers qui le peuvent, en son
+    /// léger (voir `Direct`). Une fois par partie : le nœud de voix se lance sur un fil à part.
+    pub fn direct_voice(&mut self) {
+        if self.direct.is_some() {
+            return;
+        }
+        let node: Arc<Mutex<Option<VoiceNode>>> = Arc::default();
+        let slot = Arc::clone(&node);
+        let started = std::thread::Builder::new()
+            .name("voix-noeud".into())
+            .spawn(move || match VoiceNode::start() {
+                Ok(n) => {
+                    log::info!(
+                        "voix (FPS) : nœud de voix prêt (serveurs relais d'iroh seulement, sans \
+                         adresse IP)"
+                    );
+                    if let Ok(mut s) = slot.lock() {
+                        *s = Some(n);
+                    }
+                }
+                Err(e) => log::warn!("voix (FPS) : pas de nœud de voix ({e}) : par le relais"),
+            });
+        if started.is_err() {
+            log::warn!("voix (FPS) : pas de nœud de voix : par le relais");
+        }
+        self.direct = Some(Direct::new(node));
+    }
+
+    /// Essais : la voix de joueur à joueur, par un nœud de voix sur cette machine seulement.
+    #[cfg(test)]
+    pub fn direct_voice_local(&mut self, net: &minelib_p2p::LocalNet) {
+        let node = VoiceNode::start_local(net).expect("nœud de voix");
+        self.direct = Some(Direct::new(Arc::new(Mutex::new(Some(node)))));
+    }
+
+    /// (v476) FPS : mon nœud de voix dit à chaque coéquipier par le relais, tout de suite puis
+    /// toutes les `HELLO_EVERY` secondes ; le nœud ne prend que les nœuds de mes coéquipiers.
+    fn tend_direct(&mut self, dt: f32, everyone: &[u64], listeners: &[u64]) {
+        let Some(d) = &mut self.direct else { return };
+        let near: HashSet<u64> = everyone.iter().copied().collect();
+        d.nodes.retain(|p, _| near.contains(p));
+        let guard = d.node.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(n) = guard.as_ref() else { return };
+        let id = n.id();
+        let set: HashSet<u64> = listeners.iter().copied().collect();
+        d.said.retain(|p, _| set.contains(p));
+        let mut due = Vec::new();
+        for &l in listeners {
+            let t = d.said.entry(l).or_insert(0.0);
+            *t -= dt;
+            if *t <= 0.0 {
+                *t = HELLO_EVERY;
+                due.push(l);
+            }
+        }
+        let mut peers: Vec<[u8; 32]> = listeners.iter().filter_map(|l| d.nodes.get(l).copied()).collect();
+        peers.sort_unstable();
+        if peers != d.peers {
+            n.set_peers(&peers);
+            d.peers = peers;
+        }
+        // Journal : quand le compte change.
+        let linked = n.linked();
+        let have = listeners.iter().filter(|l| d.nodes.contains_key(l)).count();
+        let direct = listeners
+            .iter()
+            .filter(|l| d.nodes.get(l).is_some_and(|x| linked.contains(x)))
+            .count();
+        let count = (direct, have, listeners.len());
+        drop(guard);
+        d.ready_for += dt;
+        if count != d.logged && d.ready_for >= DIRECT_SAID_AFTER {
+            d.logged = count;
+            log::info!(
+                "voix (FPS) : de joueur à joueur avec {direct} coéquipier(s) sur {} ; par le \
+                 relais : {} en son léger, {} sans nœud de voix (un jeu d'avant)",
+                count.2,
+                have - direct,
+                count.2 - have,
+            );
+        }
+        self.send(due, &VoiceMsg::Node { id });
+    }
+
+    /// (v476) FPS : les paquets reçus de joueur à joueur depuis la dernière fois : (joueur,
+    /// paquet). À passer à `receive_direct`.
+    pub fn take_direct(&mut self) -> Vec<(u64, Vec<u8>)> {
+        let Some(d) = &self.direct else {
+            return Vec::new();
+        };
+        let got = match d.node.lock().map(|n| n.as_ref().map(|n| n.take())) {
+            Ok(Some(got)) => got,
+            _ => return Vec::new(),
+        };
+        got.into_iter()
+            .filter_map(|(node, data)| {
+                d.nodes
+                    .iter()
+                    .find(|(_, n)| **n == node)
+                    .map(|(p, _)| (*p, data))
+            })
+            .collect()
+    }
+
+    /// (v476) Un paquet reçu de joueur à joueur (`take_direct`) : seulement de la voix (le
+    /// reste passe par le relais), jouée au volume `gain`.
+    pub fn receive_direct(&mut self, from: u64, data: &[u8], gain: f32) {
+        if let Some(VoiceMsg::Light { epoch, seq, ct }) = minelib_net::game::decode::<VoiceMsg>(data)
+        {
+            #[cfg(test)]
+            {
+                self.direct_frames += 1;
+            }
+            self.play_light(from, epoch, seq, &ct, gain);
+        }
+    }
+
+    /// Un paquet de 20 ms de ma voix, à ceux qui ont ma clé : (v476) en son léger à qui le
+    /// comprend (de joueur à joueur si le lien est ouvert, sinon par le relais), comme avant
+    /// aux autres.
+    fn speak(&mut self, frame: &[i16]) {
         self.since_talk = 0.0;
+        let to: Vec<u64> = self.given.iter().copied().collect();
+        let (light, full): (Vec<u64>, Vec<u64>) = to
+            .into_iter()
+            .partition(|p| self.direct.as_ref().is_some_and(|d| d.nodes.contains_key(p)));
+        if !full.is_empty() {
+            let plain = voice::encode(frame);
+            self.seq += 1;
+            let ct = voice::encrypt(&self.my_key, self.epoch, self.seq, &plain);
+            self.send(
+                full,
+                &VoiceMsg::Frame {
+                    epoch: self.epoch,
+                    seq: self.seq,
+                    ct,
+                },
+            );
+        }
+        let Some(d) = &mut self.direct else { return };
+        if light.is_empty() {
+            d.light.clear();
+            return;
+        }
+        d.light.extend_from_slice(frame);
+        if d.light.len() >= voice::LIGHT {
+            self.send_light(&light);
+        }
+    }
+
+    /// (v476) Micro lâché : le son léger en attente part, complété de silence.
+    fn flush_light(&mut self) {
+        let Some(d) = &self.direct else { return };
+        if d.light.is_empty() {
+            return;
+        }
+        let to: Vec<u64> = self
+            .given
+            .iter()
+            .copied()
+            .filter(|p| d.nodes.contains_key(p))
+            .collect();
+        self.send_light(&to);
+    }
+
+    /// (v476) Un paquet léger (le son en attente, `voice::LIGHT` échantillons au plus) à `to` :
+    /// de joueur à joueur si le lien est ouvert, sinon par le relais.
+    fn send_light(&mut self, to: &[u64]) {
+        let Some(d) = &mut self.direct else { return };
+        let n = d.light.len().min(voice::LIGHT);
+        let samples: Vec<i16> = d.light.drain(..n).collect();
+        if to.is_empty() {
+            return;
+        }
+        let plain = voice::encode_light(&samples);
+        self.seq += 1;
         let ct = voice::encrypt(&self.my_key, self.epoch, self.seq, &plain);
-        self.send(
-            to,
-            &VoiceMsg::Frame {
-                epoch: self.epoch,
-                seq: self.seq,
-                ct,
-            },
-        );
+        let data = minelib_net::game::encode(&VoiceMsg::Light {
+            epoch: self.epoch,
+            seq: self.seq,
+            ct,
+        });
+        let mut relay = Vec::new();
+        if let Some(d) = &self.direct {
+            let guard = d.node.lock().unwrap_or_else(|e| e.into_inner());
+            for &p in to {
+                let sent = match (guard.as_ref(), d.nodes.get(&p)) {
+                    (Some(n), Some(id)) => n.send(*id, &data),
+                    _ => false,
+                };
+                if !sent {
+                    relay.push(p);
+                }
+            }
+        }
+        self.send_data(relay, data);
     }
 
     /// Clés publiques connues des autres, clés de voix reçues d'eux.
@@ -471,7 +716,13 @@ impl Voice {
         if to.is_empty() {
             return;
         }
-        let data = minelib_net::game::encode(msg);
+        self.send_data(to, minelib_net::game::encode(msg));
+    }
+
+    fn send_data(&mut self, to: Vec<u64>, data: Vec<u8>) {
+        if to.is_empty() {
+            return;
+        }
         if let Some(out) = &mut self.out {
             out.push((to, data));
             return;
@@ -612,6 +863,8 @@ impl Voice {
                 self.given.insert(l);
             }
         }
+        // (v476) FPS : mon nœud de voix, à mes coéquipiers.
+        self.tend_direct(dt, everyone, listeners);
         // Un autre micro choisi : rouvert au prochain appui (l'ancien se ferme sur son fil).
         let gen = INPUT_GEN.load(Ordering::Relaxed);
         if gen != self.mic_gen {
@@ -634,6 +887,7 @@ impl Voice {
         }
         let Some(mic) = &self.mic else {
             self.talking = false;
+            self.flush_light();
             return;
         };
         let rate = mic.rate();
@@ -647,13 +901,13 @@ impl Voice {
         self.talking = ptt;
         if !ptt {
             self.pending.clear();
+            self.flush_light();
             return;
         }
         let mut phase = self.phase;
         let resampled = resample(&raw, rate, &mut phase);
         self.phase = phase;
         self.pending.extend(resampled);
-        let to: Vec<u64> = self.given.iter().copied().collect();
         let gain = mic_gain();
         while self.pending.len() >= FRAME {
             let frame: Vec<i16> = self
@@ -661,18 +915,7 @@ impl Voice {
                 .drain(..FRAME)
                 .map(|s| ((s * gain).clamp(-1.0, 1.0) * 32767.0) as i16)
                 .collect();
-            let plain = voice::encode(&frame);
-            self.seq += 1;
-            self.since_talk = 0.0;
-            let ct = voice::encrypt(&self.my_key, self.epoch, self.seq, &plain);
-            self.send(
-                to.clone(),
-                &VoiceMsg::Frame {
-                    epoch: self.epoch,
-                    seq: self.seq,
-                    ct,
-                },
-            );
+            self.speak(&frame);
         }
     }
 
@@ -759,24 +1002,61 @@ impl Voice {
                 let Some(plain) = voice::decrypt(k, epoch, seq, &ct) else {
                     return;
                 };
-                self.speaking.insert(from, 0.0);
-                let pcm = voice::decode(&plain, FRAME);
-                let l = loudness(&pcm);
-                let e = self.levels.entry(from).or_insert(0.0);
-                *e = e.max(l);
-                #[cfg(test)]
-                {
-                    self.frames += 1;
-                    self.heard.insert(from);
-                }
-                // (v388) Sa voix passe aussi par les haut-parleurs près de lui.
-                if self.pa.contains(&from) {
-                    crate::audio::pa_feed(from, &pcm);
-                }
-                if gain > 0.0 {
-                    crate::audio::voice(from, pcm, gain.min(2.0));
+                self.play(from, voice::decode(&plain, FRAME), gain);
+            }
+            // (v476) FPS : son nœud de voix (il comprend aussi le son léger).
+            VoiceMsg::Node { id } => {
+                if let Some(d) = &mut self.direct {
+                    d.nodes.insert(from, id);
                 }
             }
+            VoiceMsg::Light { epoch, seq, ct } => self.play_light(from, epoch, seq, &ct, gain),
+        }
+    }
+
+    /// (v476) Un paquet léger de `from` : déchiffré, rendu à 16 kHz, joué (un plus vieux que
+    /// le dernier joué est jeté).
+    fn play_light(&mut self, from: u64, epoch: u32, seq: u32, ct: &[u8], gain: f32) {
+        let Some((e, k)) = self.theirs.get(&from) else {
+            self.missing.insert(from);
+            return;
+        };
+        if *e != epoch {
+            if epoch > *e {
+                self.missing.insert(from);
+            }
+            return;
+        }
+        if self.light_last.get(&from).is_some_and(|l| *l >= (epoch, seq)) {
+            return;
+        }
+        let Some(plain) = voice::decrypt(k, epoch, seq, ct) else {
+            return;
+        };
+        self.light_last.insert(from, (epoch, seq));
+        let pcm = voice::decode_light(&plain);
+        if !pcm.is_empty() {
+            self.play(from, pcm, gain);
+        }
+    }
+
+    /// La voix de `from` (16 kHz), jouée au volume `gain`.
+    fn play(&mut self, from: u64, pcm: Vec<i16>, gain: f32) {
+        self.speaking.insert(from, 0.0);
+        let l = loudness(&pcm);
+        let e = self.levels.entry(from).or_insert(0.0);
+        *e = e.max(l);
+        #[cfg(test)]
+        {
+            self.frames += 1;
+            self.heard.insert(from);
+        }
+        // (v388) Sa voix passe aussi par les haut-parleurs près de lui.
+        if self.pa.contains(&from) {
+            crate::audio::pa_feed(from, &pcm);
+        }
+        if gain > 0.0 {
+            crate::audio::voice(from, pcm, gain.min(2.0));
         }
     }
 }
@@ -977,6 +1257,110 @@ mod tests {
             1.0,
         );
         assert_eq!(bob.pubkeys[&ka], now);
+    }
+
+    /// (v476) FPS : la voix de A va de joueur à joueur à B (qui a un nœud de voix), en son
+    /// léger, sans rien par le relais ; à C (un jeu d'avant) comme avant, par le relais. Le nœud
+    /// de A n'est dit qu'à ses coéquipiers. Le lien de B tombe : son léger par le relais. Le
+    /// micro lâché : le son en attente part.
+    #[test]
+    fn teammates_hear_each_other_from_player_to_player_in_the_light_sound() {
+        let net = minelib_p2p::LocalNet::new();
+        let mut voices: Vec<(u64, Voice, std::sync::mpsc::Receiver<Inbound>)> = (1..=3u64)
+            .map(|id| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                (id, Voice::new(tx), rx)
+            })
+            .collect();
+        voices[0].1.direct_voice_local(&net);
+        voices[1].1.direct_voice_local(&net);
+        // 1, 2 et 3 sont coéquipiers ; 4, un adversaire.
+        let everyone = |id: u64| -> Vec<u64> { (1..=4u64).filter(|i| *i != id).collect() };
+        let mates = |id: u64| -> Vec<u64> { (1..=3u64).filter(|i| *i != id).collect() };
+        // Une image pour chacun, puis le relais : (destinataire, ce qu'il reçoit), et le compte
+        // de ce qui est passé par lui (Light, Frame, Node vers 4).
+        let mut relayed = (0usize, 0usize, 0usize);
+        let frame = |voices: &mut Vec<(u64, Voice, std::sync::mpsc::Receiver<Inbound>)>,
+                         relayed: &mut (usize, usize, usize)| {
+            let mut out: Vec<(u64, u64, Vec<u8>)> = Vec::new();
+            for (id, v, rx) in voices.iter_mut() {
+                v.update(0.05, &everyone(*id), &mates(*id), false);
+                for m in rx.try_iter() {
+                    let (Inbound::Push(b) | Inbound::Loose(b, _)) = m else { continue };
+                    if let Some(Request::Voice { to, data }) = minelib_net::game::decode::<Request>(&b) {
+                        for t in to {
+                            out.push((*id, t, data.clone()));
+                        }
+                    }
+                }
+            }
+            for (from, to, data) in out {
+                match minelib_net::game::decode::<VoiceMsg>(&data) {
+                    Some(VoiceMsg::Light { .. }) => relayed.0 += 1,
+                    Some(VoiceMsg::Frame { .. }) => relayed.1 += 1,
+                    Some(VoiceMsg::Node { .. }) if to == 4 => relayed.2 += 1,
+                    _ => {}
+                }
+                if let Some((_, v, _)) = voices.iter_mut().find(|x| x.0 == to) {
+                    v.receive(from, None, &data, 0.0);
+                }
+            }
+            for (_, v, _) in voices.iter_mut() {
+                for (from, data) in v.take_direct() {
+                    v.receive_direct(from, &data, 0.0);
+                }
+            }
+        };
+        let linked = |v: &Voice| -> usize {
+            v.direct.as_ref().and_then(|d| d.node.lock().unwrap().as_ref().map(|n| n.linked().len())).unwrap_or(0)
+        };
+        let t = std::time::Instant::now();
+        while linked(&voices[0].1) < 1 || linked(&voices[1].1) < 1 || voices[0].1.given.len() < 2 {
+            assert!(t.elapsed() < std::time::Duration::from_secs(20), "A et B ne se lient pas");
+            frame(&mut voices, &mut relayed);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(relayed.2, 0, "mon nœud n'est dit qu'à mes coéquipiers");
+        // A parle 200 ms : 5 paquets légers à B de joueur à joueur, 10 comme avant à C par le
+        // relais, aucun paquet léger par le relais.
+        let voice: Vec<i16> = (0..FRAME).map(|i| ((i as f32 * 0.17).sin() * 6000.0) as i16).collect();
+        relayed = (0, 0, 0);
+        for _ in 0..10 {
+            voices[0].1.speak(&voice);
+        }
+        let t = std::time::Instant::now();
+        while voices[1].1.frames < 5 || voices[2].1.frames < 10 {
+            assert!(t.elapsed() < std::time::Duration::from_secs(10), "{} / {}", voices[1].1.frames, voices[2].1.frames);
+            frame(&mut voices, &mut relayed);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!((voices[1].1.frames, voices[1].1.direct_frames), (5, 5));
+        assert_eq!(voices[2].1.frames, 10);
+        assert_eq!(relayed.0, 0, "rien en son léger par le relais");
+        assert_eq!(relayed.1, 10, "à C, comme avant");
+        assert!(voices[1].1.levels.get(&1).is_some_and(|l| *l > 0.0), "B entend A");
+        // Le nœud de B s'en va : A envoie son son léger à B par le relais.
+        drop(voices[1].1.direct.as_ref().unwrap().node.lock().unwrap().take());
+        let t = std::time::Instant::now();
+        while linked(&voices[0].1) > 0 {
+            assert!(t.elapsed() < std::time::Duration::from_secs(20), "le lien ne tombe pas");
+            frame(&mut voices, &mut relayed);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        relayed = (0, 0, 0);
+        for _ in 0..2 {
+            voices[0].1.speak(&voice);
+        }
+        frame(&mut voices, &mut relayed);
+        assert_eq!(relayed.0, 1, "un paquet léger par le relais");
+        assert_eq!(voices[1].1.frames, 6);
+        // Le micro lâché après 20 ms : le son en attente part, complété de silence.
+        voices[0].1.speak(&voice);
+        voices[0].1.flush_light();
+        relayed = (0, 0, 0);
+        frame(&mut voices, &mut relayed);
+        assert_eq!(relayed.0, 1);
+        assert_eq!(voices[1].1.frames, 7);
     }
 
     #[test]

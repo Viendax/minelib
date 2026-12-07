@@ -47,6 +47,15 @@ pub enum VoiceMsg {
     /// les autres voient le micro dans ma main, son voyant vert ou rouge. Redit tant que je le
     /// tiens (un jeu d'avant ne lit pas ce message : il l'ignore, et m'entend comme avant).
     Mic { held: bool, on: bool, step: u8 },
+    /// (v476) FPS : mon nœud de voix (`minelib_p2p::voix`, anonyme : seulement les serveurs
+    /// relais d'iroh), dit à mes coéquipiers par le relais. Ma voix leur part de là, de joueur
+    /// à joueur, plus par la connexion de l'hôte. Qui l'a dit comprend aussi `Light`. Un jeu
+    /// d'avant ne lit pas ce message : il m'entend comme avant, par le relais.
+    Node { id: [u8; 32] },
+    /// (v476) Un paquet de voix plus léger, chiffré comme `Frame` : 40 ms de son à 8 000
+    /// échantillons par seconde (`encode_light`), deux fois moins d'octets et de paquets.
+    /// Seulement à qui a dit `Node`.
+    Light { epoch: u32, seq: u32, ct: Vec<u8> },
 }
 
 /// (v388) Crans du volume d'un micro (`VoiceMsg::Mic::step`) : 10 % chacun.
@@ -273,6 +282,50 @@ pub fn decode(data: &[u8], count: usize) -> Vec<i16> {
     out
 }
 
+// ------------------------------------------------------------------ (v476) Son plus léger
+
+/// Échantillons (à `RATE`) d'un paquet léger : 40 ms.
+pub const LIGHT: usize = 640;
+
+/// (v476) Un paquet léger : `LIGHT` échantillons à 16 kHz (moins : complété de silence),
+/// ramenés à 8 kHz (passe-bas en demi-bande, puis un sur deux) et compressés en ADPCM : 163
+/// octets pour 40 ms (le son d'un téléphone : la voix reste claire, les aigus partent).
+pub fn encode_light(samples: &[i16]) -> Vec<u8> {
+    let at = |i: isize| -> i32 {
+        if i < 0 {
+            0
+        } else {
+            samples.get(i as usize).copied().map_or(0, i32::from)
+        }
+    };
+    // Passe-bas [-1, 0, 9, 16, 9, 0, -1] / 32 : la moitié à 4 kHz, presque rien au-delà de
+    // 6 (pas de repliement), presque tout en dessous de 3,4.
+    let half: Vec<i16> = (0..LIGHT as isize / 2)
+        .map(|j| {
+            let i = 2 * j;
+            let v = 16 * at(i) + 9 * (at(i - 1) + at(i + 1)) - (at(i - 3) + at(i + 3));
+            (v / 32).clamp(-32768, 32767) as i16
+        })
+        .collect();
+    encode(&half)
+}
+
+/// (v476) Un paquet léger rendu à 16 kHz : `LIGHT` échantillons (vide si le paquet est
+/// mauvais).
+pub fn decode_light(data: &[u8]) -> Vec<i16> {
+    let half = decode(data, LIGHT / 2);
+    if half.len() < LIGHT / 2 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(LIGHT);
+    for (i, &s) in half.iter().enumerate() {
+        out.push(s);
+        let next = half.get(i + 1).copied().unwrap_or(s);
+        out.push(((i32::from(s) + i32::from(next)) / 2) as i16);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -315,5 +368,45 @@ mod tests {
         let sig: f64 = s.iter().map(|a| (*a as f64).powi(2)).sum::<f64>() / FRAME as f64;
         let snr = 10.0 * (sig / err.max(1.0)).log10();
         assert!(snr > 15.0, "rapport signal/bruit {snr:.1} dB");
+    }
+
+    /// (v476) Le son léger : 163 octets pour 40 ms (deux fois moins que deux paquets de 20 ms
+    /// à 16 kHz : 326), une voix (440 et 1 250 Hz) gardée, un sifflement au-dessus de 6 kHz
+    /// presque effacé (pas de repliement en un son grave), le silence reste le silence.
+    #[test]
+    fn the_light_sound_keeps_a_voice_in_half_the_bytes() {
+        let tone = |f: &[(f32, f32)]| -> Vec<i16> {
+            (0..LIGHT)
+                .map(|i| {
+                    let t = i as f32 / RATE as f32;
+                    f.iter()
+                        .map(|(hz, a)| (t * hz * std::f32::consts::TAU).sin() * a)
+                        .sum::<f32>() as i16
+                })
+                .collect()
+        };
+        let power = |s: &[i16]| s.iter().map(|a| (*a as f64).powi(2)).sum::<f64>() / s.len() as f64;
+        let voice = tone(&[(440.0, 8000.0), (1250.0, 3000.0)]);
+        let enc = encode_light(&voice);
+        assert_eq!(enc.len(), 163);
+        let dec = decode_light(&enc);
+        assert_eq!(dec.len(), LIGHT);
+        // (Les bords du paquet mis à part : le filtre y voit du silence.)
+        let err: Vec<i16> = voice[8..LIGHT - 8]
+            .iter()
+            .zip(&dec[8..LIGHT - 8])
+            .map(|(a, b)| (i32::from(*a) - i32::from(*b)).clamp(-32768, 32767) as i16)
+            .collect();
+        let snr = 10.0 * (power(&voice[8..LIGHT - 8]) / power(&err).max(1.0)).log10();
+        assert!(snr > 10.0, "rapport signal/bruit {snr:.1} dB");
+        let hiss = tone(&[(7000.0, 8000.0)]);
+        let left = power(&decode_light(&encode_light(&hiss))) / power(&hiss);
+        assert!(left < 0.02, "sifflement gardé : {left:.3}");
+        assert!(decode_light(&encode_light(&[0; LIGHT]))
+            .iter()
+            .all(|s| s.abs() < 64));
+        // Court : complété de silence ; mauvais : rien.
+        assert_eq!(decode_light(&encode_light(&voice[..100])).len(), LIGHT);
+        assert!(decode_light(&[1, 2]).is_empty());
     }
 }

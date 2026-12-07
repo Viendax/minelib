@@ -23,6 +23,7 @@ pub mod passeur;
 pub mod portmap;
 pub mod rendezvous;
 pub mod turn;
+pub mod voix;
 
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};

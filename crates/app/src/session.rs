@@ -10622,17 +10622,7 @@ impl Session {
             return;
         }
         if let Event::Voice { from, data } = e {
-            let (name, dist) = self.speaker(*from);
-            let mut gain = self.volume.max(0.05) * 1.6 * self.voice_volume;
-            gain *= self
-                .voice_volumes
-                .get(&name.to_lowercase())
-                .copied()
-                .unwrap_or(1.0);
-            // Construction : plus bas avec la distance, muet au-delà de 48 blocs.
-            if let Some(d) = dist {
-                gain *= (1.0 - d / VOICE_RANGE).clamp(0.0, 1.0);
-            }
+            let gain = self.voice_gain_from(*from);
             if let Some(v) = &mut self.voice {
                 v.receive(*from, None, data, gain);
             }
@@ -14152,6 +14142,22 @@ impl Session {
             .clamp(0.0, 1.0)
     }
 
+    /// Le volume de la voix du joueur `from` (numéro de la partie) : celui choisi pour lui ;
+    /// en construction, plus bas avec la distance, muet au-delà de 48 blocs.
+    fn voice_gain_from(&self, from: u64) -> f32 {
+        let (name, dist) = self.speaker(from);
+        let mut gain = self.volume.max(0.05) * 1.6 * self.voice_volume;
+        gain *= self
+            .voice_volumes
+            .get(&name.to_lowercase())
+            .copied()
+            .unwrap_or(1.0);
+        if let Some(d) = dist {
+            gain *= (1.0 - d / VOICE_RANGE).clamp(0.0, 1.0);
+        }
+        gain
+    }
+
     fn speaker(&self, id: u64) -> (String, Option<f32>) {
         if let Some(b) = &self.build {
             return b
@@ -14371,14 +14377,26 @@ impl Session {
         let ptt = !typing && self.keys.held(input, self.talk_action());
         let (all, listen) = self.voice_peers();
         let build = self.build.is_some();
+        let fps = self.net.as_ref().is_some_and(|n| !n.is_solo());
         if let Some(v) = &mut self.voice {
-            // Construction : la voix part par pseudo (voir `route_voice`).
+            // Construction : la voix part par pseudo (voir `route_voice`). (v476) FPS : de
+            // joueur à joueur entre coéquipiers.
             if build {
                 v.route_by_pseudo();
+            } else if fps {
+                v.direct_voice();
             }
             v.update(dt, &all, &listen, ptt);
         }
         self.route_voice();
+        // (v476) FPS : la voix reçue de joueur à joueur.
+        let direct = self.voice.as_mut().map(|v| v.take_direct()).unwrap_or_default();
+        for (from, data) in direct {
+            let gain = self.voice_gain_from(from);
+            if let Some(v) = &mut self.voice {
+                v.receive_direct(from, &data, gain);
+            }
+        }
         // Tab maintenu : clic droit libère la souris ; Tab lâché : on rejoue.
         let tab = !self.chat.open && input.held(KeyCode::Tab);
         if tab && input.mouse_pressed(minelib_platform::Mouse::Right) {
