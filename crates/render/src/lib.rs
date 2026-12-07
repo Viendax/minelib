@@ -892,6 +892,11 @@ struct ChunkGpu {
     mirrors: Vec<minelib_world::mesh::MirrorRect>,
     /// (v223) Ses faces de métal (miroirs de près : voir `planar::METAL_RANGE`).
     metals: Vec<minelib_world::mesh::MirrorRect>,
+    /// (v479) Ses commandes de dessin de la dernière préparation (`Renderer::cull`), avec ce
+    /// dont elles dépendent (`facing_sig`) et ses triangles : refaites seulement quand ça
+    /// change (l'œil passe de l'autre côté d'une de ses faces ou dans une autre tranche de
+    /// hauteur, ses tranches visibles changent).
+    cmds_cache: Option<(u64, Vec<u8>, u64)>,
 }
 
 /// Commandes de dessin indirect d'un chunk (faces tournées vers la caméra, tranches
@@ -963,9 +968,83 @@ fn chunk_commands(
     tris
 }
 
-/// Commandes d'une part des chunks calculée sur un cœur : (commandes, groupes par page,
-/// triangles).
-type CmdPart = (Vec<u8>, Vec<(usize, u32, u32)>, u64);
+/// (v479) Ce dont dépendent les commandes de dessin d'un chunk (`chunk_commands`), en un
+/// nombre : de quel côté de chacune de ses faces est l'œil, sa hauteur comptée en tranches
+/// (les faces du haut et du bas de chaque tranche) et les tranches visibles. Le même nombre :
+/// les mêmes commandes. `NO_SIG` quand l'œil n'est pas un nombre (jamais gardé).
+fn facing_sig(c: &ChunkGpu, mask: u32, eye: Vec3) -> u64 {
+    if !eye.is_finite() {
+        return NO_SIG;
+    }
+    let side = [
+        eye.x > c.min.x,
+        eye.x < c.max.x,
+        eye.y > c.min.y,
+        eye.y < c.max.y,
+        eye.z > c.min.z,
+        eye.z < c.max.z,
+    ];
+    let mut sig = 0u64;
+    for (i, s) in side.into_iter().enumerate() {
+        sig |= (s as u64) << i;
+    }
+    // Faces du haut d'une tranche `sec` tournées vers l'œil : œil.y > 16·sec, soit sec < f avec
+    // f = œil.y / 16 (exact : une division par 16) ; du bas : œil.y < 16·sec + 16, soit
+    // sec > f − 1. Pour une tranche entière, fixé par ⌈f⌉ et ⌊f⌋ (bornés : au-delà, rien ne
+    // change pour les tranches 0 à 254).
+    let f = eye.y / 16.0;
+    let lo = (f.floor().clamp(-1.0, 256.0) + 1.0) as u64;
+    let hi = (f.ceil().clamp(-1.0, 256.0) + 1.0) as u64;
+    sig | (lo << 6) | (hi << 15) | ((mask as u64) << 24)
+}
+
+/// (v479) Voir `facing_sig`.
+const NO_SIG: u64 = u64::MAX;
+
+/// (v479) Les commandes de dessin des chunks `items` (dans cet ordre, avec leurs tranches
+/// visibles), ajoutées à `cmds`, groupées par page dans `groups` (page, première commande,
+/// nombre) : celles gardées de la dernière fois (`ChunkGpu::cmds_cache`) quand elles sont
+/// encore justes, recopiées telles quelles, sinon refaites (`chunk_commands`) et notées dans
+/// `fresh` (chunk, signature, octets de `cmds`, triangles) pour être gardées. Les mêmes
+/// commandes, dans le même ordre, que `chunk_commands` chunk après chunk. Renvoie les
+/// triangles dessinés.
+fn assemble_commands<'a>(
+    items: impl IntoIterator<Item = (MeshKey, &'a ChunkGpu, u32)>,
+    eye: Vec3,
+    cmds: &mut Vec<u8>,
+    groups: &mut Vec<(usize, u32, u32)>,
+    fresh: &mut Vec<(MeshKey, u64, std::ops::Range<usize>, u64)>,
+) -> u64 {
+    let mut scratch = Vec::new();
+    let mut tris = 0u64;
+    for (key, c, mask) in items {
+        if c.count == 0 {
+            continue;
+        }
+        let start = cmds.len();
+        let sig = facing_sig(c, mask, eye);
+        tris += match &c.cmds_cache {
+            Some((s, bytes, t)) if *s == sig && sig != NO_SIG => {
+                cmds.extend_from_slice(bytes);
+                *t
+            }
+            _ => {
+                scratch.clear();
+                let t = chunk_commands(c, mask, eye, cmds, &mut scratch);
+                fresh.push((key, sig, start..cmds.len(), t));
+                t
+            }
+        };
+        let n = ((cmds.len() - start) / 20) as u32;
+        if n > 0 {
+            match groups.last_mut() {
+                Some(g) if g.0 == c.slot.page => g.2 += n,
+                _ => groups.push((c.slot.page, (start / 20) as u32, n)),
+            }
+        }
+    }
+    tris
+}
 
 /// Clé du cache de tri : vue-projection, caméra, distance max, versions des maillages et
 /// de la visibilité des grottes.
@@ -1064,6 +1143,10 @@ pub struct Renderer {
     /// (v448) Les boîtes des chunks de `translucent_draws` (coins bas et haut) : la passe des
     /// lumières sur l'eau n'a lieu que si une lumière porte jusqu'à l'une d'elles.
     translucent_boxes: Vec<(Vec3, Vec3)>,
+    /// (v479) Les chunks de `draw_list` qui ont des miroirs ou des faces de métal, dans le même
+    /// ordre, avec leurs tranches visibles (`cull`) : `prepare_mirrors` ne parcourt plus toute
+    /// la liste (deux recherches par chunk) à chaque image.
+    mirror_chunks: Vec<(MeshKey, u32)>,
     /// (v448) Anticrénelage allégé demandé (`set_aa_economy`), gardé si l'anticrénelage est
     /// refait.
     aa_economy: bool,
@@ -1102,8 +1185,13 @@ pub struct Renderer {
     /// Skin des reflets envoyé à la carte (voir `set_skin`).
     skin_key: Option<usize>,
     gpu_timer: Option<gpu_timer::GpuTimer>,
-    cull_order: Vec<usize>,
     cull_cmds: Vec<u8>,
+    /// (v479) Les boîtes des maillages de `meshes` avec leurs tranches visibles (`vis`), à la
+    /// suite : la préparation de chaque image les parcourt sans chercher dans les tables ;
+    /// refaites seulement quand des maillages ou les tranches visibles changent (pour quels
+    /// `mesh_version` et `vis_version`).
+    cull_boxes: Vec<(Vec3, Vec3, MeshKey, u32)>,
+    cull_boxes_for: Option<(u64, u64)>,
     /// Dernier tri (caméra, chunks, visibilité) et son résultat, réutilisés si rien n'a changé.
     cull_key: Option<CullKey>,
     cull_stats: FrameStats,
@@ -1114,8 +1202,11 @@ pub struct Renderer {
     /// Triangles opaques réellement envoyés à la dernière image (faces cachées retirées).
     drawn_triangles: u64,
     /// Passages par l'air des tranches de chaque chunk, tranches visibles calculées depuis
-    /// la caméra (voir `occlusion`), et calcul en cours.
-    conn: HashMap<ChunkPos, [u64; minelib_world::mesh::SECTIONS]>,
+    /// la caméra (voir `occlusion`), et calcul en cours. (v479) Partagés avec le calcul en
+    /// cours (`Arc`) : le lancer ne recopie plus toute la table sur le fil des images (plus
+    /// d'un demi-mégaoctet à 32 chunks de distance, jusqu'à dix fois par seconde quand des
+    /// chunks arrivent) ; elle n'est recopiée que si un chunk change pendant le calcul.
+    conn: std::sync::Arc<HashMap<ChunkPos, [u64; minelib_world::mesh::SECTIONS]>>,
     vis: HashMap<ChunkPos, u32>,
     vis_cam: Option<(ChunkPos, i32)>,
     vis_dirty: bool,
@@ -1939,15 +2030,16 @@ impl Renderer {
         }
         let r = Self {
             gpu_timer,
-            cull_order: Vec::new(),
             cull_cmds: Vec::new(),
+            cull_boxes: Vec::new(),
+            cull_boxes_for: None,
             cull_key: None,
             cull_stats: FrameStats::default(),
             mesh_version: 0,
             vis_version: 0,
             render_scale: 1.0,
             drawn_triangles: 0,
-            conn: HashMap::new(),
+            conn: Default::default(),
             vis: HashMap::new(),
             vis_cam: None,
             vis_dirty: true,
@@ -2037,6 +2129,7 @@ impl Renderer {
             reflect_draws: Vec::new(),
             translucent_draws: Vec::new(),
             translucent_boxes: Vec::new(),
+            mirror_chunks: Vec::new(),
             aa_economy: false,
             extra_triangles: 0,
             adapter_name,
@@ -2095,12 +2188,15 @@ impl Renderer {
         // Passages par l'air de ses tranches : servent à cacher les grottes fermées.
         match mesh.connectivity {
             Some(c) => {
-                if self.conn.insert(pos, c) != Some(c) {
+                if self.conn.get(&pos) != Some(&c) {
+                    std::sync::Arc::make_mut(&mut self.conn).insert(pos, c);
                     self.vis_dirty = true;
                 }
             }
             None => {
-                self.conn.remove(&pos);
+                if self.conn.contains_key(&pos) {
+                    std::sync::Arc::make_mut(&mut self.conn).remove(&pos);
+                }
             }
         }
     }
@@ -2126,7 +2222,8 @@ impl Renderer {
             self.mesh_version += 1;
         }
         let MeshKey::Chunk(p) = key;
-        if self.conn.remove(&p).is_some() {
+        if self.conn.contains_key(&p) {
+            std::sync::Arc::make_mut(&mut self.conn).remove(&p);
             self.vis_dirty = true;
         }
     }
@@ -2235,6 +2332,7 @@ impl Renderer {
                 water,
                 mirrors: mesh.mirrors.clone(),
                 metals: mesh.metals.clone(),
+                cmds_cache: None,
             },
         );
     }
@@ -3083,7 +3181,7 @@ impl Renderer {
     /// Oublie tous les maillages (on quitte un monde).
     pub fn clear_meshes(&mut self) {
         self.meshes.clear();
-        self.conn.clear();
+        self.conn = Default::default();
         self.vis.clear();
         self.vis_cam = None;
         self.vis_version += 1;
@@ -3320,7 +3418,10 @@ impl Renderer {
 
     /// Liste des maillages visibles, triés de l'avant vers l'arrière.
     fn cull(&mut self, view_proj: Mat4, eye: Vec3, max_dist: f32) -> FrameStats {
-        self.update_visibility(eye);
+        {
+            let _d = perf::detail("rendu : dont grottes");
+            self.update_visibility(eye);
+        }
         // Rien n'a bougé (caméra, chunks, tranches visibles) : la liste et les commandes de
         // l'image précédente sont encore bonnes, le tampon de dessin aussi.
         let key = (
@@ -3334,38 +3435,63 @@ impl Renderer {
             return self.cull_stats;
         }
         self.cull_key = Some(key);
+        let liste = perf::detail("rendu : dont liste des chunks");
         let planes = frustum_planes(view_proj);
         let mut stats = FrameStats::default();
         self.draw_list.clear();
         let mut hidden = 0u32;
-        for (key, c) in &self.meshes {
+        // (v479) Les chunks à dessiner, avec leur maillage et leurs tranches visibles, lus une
+        // seule fois ici : la suite ne cherche plus rien dans les tables. « Quand je bouge, tu
+        // arrêtes de pomper ma carte graphique » (Viendax, 7 décembre) : sur son PC fixe, dès
+        // que la caméra bougeait, cette préparation prenait 1 à 2 ms par image (le processeur
+        // limitait les FPS, la carte attendait).
+        let versions = (self.mesh_version, self.vis_version);
+        if self.cull_boxes_for != Some(versions) {
+            self.cull_boxes.clear();
+            for (key, c) in &self.meshes {
+                let MeshKey::Chunk(p) = key;
+                let mask = self.vis.get(p).copied().unwrap_or(occlusion::ALL);
+                self.cull_boxes.push((c.min, c.max, *key, mask));
+            }
+            self.cull_boxes_for = Some(versions);
+        }
+        let mut shown: Vec<(f32, MeshKey, &ChunkGpu, u32)> =
+            Vec::with_capacity(self.draw_list.capacity());
+        for &(min, max, key, mask) in &self.cull_boxes {
             stats.chunks_total += 1;
             // Chunk dont aucune tranche n'est visible depuis la caméra (sous la roche).
-            let MeshKey::Chunk(p) = key;
-            if self.vis.get(p) == Some(&0) {
+            if mask == 0 {
                 hidden += 1;
                 continue;
             }
             // Distance horizontale de l'œil à la boîte.
-            let dx = (c.min.x - eye.x).max(0.0).max(eye.x - c.max.x);
-            let dz = (c.min.z - eye.z).max(0.0).max(eye.z - c.max.z);
+            let dx = (min.x - eye.x).max(0.0).max(eye.x - max.x);
+            let dz = (min.z - eye.z).max(0.0).max(eye.z - max.z);
             let d = (dx * dx + dz * dz).sqrt();
-            if d > max_dist || !aabb_visible(&planes, c.min, c.max) {
+            if d > max_dist || !aabb_visible(&planes, min, max) {
                 continue;
             }
-            self.draw_list.push((d, *key));
+            if let Some(c) = self.meshes.get(&key) {
+                shown.push((d, key, c, mask));
+            }
         }
         perf::gauge("chunks entièrement cachés (grottes)", hidden as f32);
         // De l'avant vers l'arrière : le test de profondeur rejette tôt ce qui est caché.
-        self.draw_list.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        shown.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        self.draw_list.extend(shown.iter().map(|s| (s.0, s.1)));
+        drop(liste);
+        let construit = perf::detail("rendu : dont commandes des chunks");
         // (v197) Les chunks qui reflètent et les translucides, repérés une fois ici.
         self.reflect_draws.clear();
         self.translucent_draws.clear();
         self.translucent_boxes.clear();
+        self.mirror_chunks.clear();
         self.extra_triangles = 0;
-        for (_, key) in &self.draw_list {
-            let c = &self.meshes[key];
+        for &(_, key, c, mask) in &shown {
             self.extra_triangles += (c.reflective + c.translucent) as usize / 3;
+            if !c.mirrors.is_empty() || !c.metals.is_empty() {
+                self.mirror_chunks.push((key, mask));
+            }
             let first = c.slot.istart as u32 + c.count;
             if c.reflective > 0 {
                 self.reflect_draws
@@ -3388,71 +3514,39 @@ impl Renderer {
         }
 
         // Commandes de dessin indirect, groupées par page (l'ordre avant → arrière est gardé
-        // dans chaque page) : une page = un appel.
-        // Tableaux réutilisés d'une image à l'autre (pas d'allocation par image).
-        let mut order = std::mem::take(&mut self.cull_order);
+        // dans chaque page : tri stable) : une page = un appel. (v479) Celles de chaque chunk
+        // sont gardées d'une image à l'autre et seulement refaites quand elles changent
+        // (`assemble_commands`) : plus de calcul en parallèle à chaque image (des fils lancés
+        // puis attendus à chaque image coûtaient plus qu'ils ne rapportaient).
         let mut cmds = std::mem::take(&mut self.cull_cmds);
-        order.clear();
         cmds.clear();
-        order.extend(0..self.draw_list.len());
-        if self.arena.pages.len() > 1 {
-            order.sort_by_key(|&i| self.meshes[&self.draw_list[i].1].slot.page);
-        }
         self.page_groups.clear();
-        // Chunks à dessiner, dans l'ordre (page, puis avant → arrière) avec leurs tranches
-        // visibles. Les commandes de chaque chunk ne dépendent que de lui : avec beaucoup de
-        // chunks (grande distance en pleine résolution), elles sont calculées en parallèle
-        // sur plusieurs cœurs puis mises bout à bout dans le même ordre.
-        let items: Vec<(&ChunkGpu, u32)> = order
-            .iter()
-            .map(|&i| {
-                let key = self.draw_list[i].1;
-                let MeshKey::Chunk(p) = key;
-                let mask = self.vis.get(&p).copied().unwrap_or(occlusion::ALL);
-                (&self.meshes[&key], mask)
-            })
-            .filter(|(c, _)| c.count > 0)
-            .collect();
-        let threads = std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
-            .min(8);
-        let mut drawn_tris = 0u64;
-        if items.len() < 1024 || threads < 2 {
-            for &(c, mask) in &items {
-                drawn_tris += chunk_commands(c, mask, eye, &mut cmds, &mut self.page_groups);
-            }
-        } else {
-            let per = items.len().div_ceil(threads);
-            let parts: Vec<CmdPart> = std::thread::scope(|sc| {
-                let handles: Vec<_> = items
-                    .chunks(per)
-                    .map(|part| {
-                        sc.spawn(move || {
-                            let (mut c_out, mut g_out) =
-                                (Vec::with_capacity(part.len() * 80), Vec::new());
-                            let mut tris = 0;
-                            for &(c, mask) in part {
-                                tris += chunk_commands(c, mask, eye, &mut c_out, &mut g_out);
-                            }
-                            (c_out, g_out, tris)
-                        })
-                    })
-                    .collect();
-                handles.into_iter().filter_map(|h| h.join().ok()).collect()
-            });
-            for (c_part, g_part, tris) in parts {
-                let offset = (cmds.len() / 20) as u32;
-                for (page, first, n) in g_part {
-                    match self.page_groups.last_mut() {
-                        Some(g) if g.0 == page && g.1 + g.2 == first + offset => g.2 += n,
-                        _ => self.page_groups.push((page, first + offset, n)),
-                    }
-                }
-                cmds.extend_from_slice(&c_part);
-                drawn_tris += tris;
+        if self.arena.pages.len() > 1 {
+            shown.sort_by_key(|s| s.2.slot.page);
+        }
+        let mut fresh = Vec::new();
+        let drawn_tris = assemble_commands(
+            shown.iter().map(|&(_, k, c, m)| (k, c, m)),
+            eye,
+            &mut cmds,
+            &mut self.page_groups,
+            &mut fresh,
+        );
+        drop(shown);
+        for (key, sig, bytes, tris) in fresh {
+            if let Some(c) = self.meshes.get_mut(&key) {
+                let cache = c.cmds_cache.get_or_insert_with(|| (0, Vec::new(), 0));
+                cache.0 = sig;
+                cache.1.clear();
+                cache.1.extend_from_slice(&cmds[bytes]);
+                cache.2 = tris;
             }
         }
         self.drawn_triangles = drawn_tris;
+        drop(construit);
+        let _envoi = perf::detail("rendu : dont envoi des commandes");
+        perf::gauge("chunks dans la liste", self.draw_list.len() as f32);
+        perf::gauge("chunks du rendu", self.meshes.len() as f32);
         let n = (cmds.len() / 20) as u64;
         if n > self.indirect_cap {
             self.indirect_cap = n.next_power_of_two();
@@ -3466,7 +3560,6 @@ impl Renderer {
         if !cmds.is_empty() {
             self.queue.write_buffer(&self.indirect, 0, &cmds);
         }
-        self.cull_order = order;
         self.cull_cmds = cmds;
         self.cull_stats = stats;
 
@@ -3632,15 +3725,13 @@ impl Renderer {
         let frustum = frustum_planes(vp);
         let roots = {
             // (v190) Seulement les miroirs des tranches qu'on peut voir (pas ceux de la
-            // surface depuis une grotte fermée).
-            let vis = &self.vis;
+            // surface depuis une grotte fermée). (v479) Parmi les seuls chunks de la liste qui
+            // en ont (`mirror_chunks`, avec leurs tranches visibles).
             let visible = |metal: bool| {
-                self.draw_list
+                self.mirror_chunks
                     .iter()
-                    .filter_map(|(_, k)| self.meshes.get(k).map(|c| (k, c)))
-                    .flat_map(move |(k, c)| {
-                        let MeshKey::Chunk(p) = k;
-                        let mask = vis.get(p).copied().unwrap_or(occlusion::ALL);
+                    .filter_map(|&(k, mask)| self.meshes.get(&k).map(|c| (c, mask)))
+                    .flat_map(move |(c, mask)| {
                         if metal { &c.metals } else { &c.mirrors }
                             .iter()
                             .filter(move |r| planar::in_sections(r, mask))
@@ -4548,10 +4639,8 @@ impl Renderer {
         // Reflets : recalculés à leur rythme, seulement s'il y a des surfaces qui reflètent
         // à l'écran (raytracing activé).
         self.refl.tick();
-        let has_reflective = self
-            .draw_list
-            .iter()
-            .any(|(_, k)| self.meshes[k].reflective > 0);
+        // (v479) Repérés par `cull` (`reflect_draws`), sans chercher chaque chunk de la liste.
+        let has_reflective = !self.reflect_draws.is_empty();
         // Reflets synchronisés (par défaut) : calculés à chaque image sur les surfaces mêmes
         // (`refl_cam.w` reste à 0, le shader lance les rayons directement).
         let do_refl = self.async_reflections
@@ -5667,6 +5756,165 @@ fn aabb_visible(planes: &[Vec4; 4], min: Vec3, max: Vec3) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (v479) Les commandes de dessin gardées d'une image à l'autre (`assemble_commands`)
+    /// sont toujours celles que donne `chunk_commands` chunk après chunk : l'œil qui tourne
+    /// autour des chunks et les traverse (de côté, en hauteur, juste sur une face ou sur le
+    /// bord d'une tranche), les tranches visibles qui changent, des chunks sur deux pages,
+    /// un chunk non découpé, un chunk vide. Et rien n'est gardé pour un œil qui n'est pas un
+    /// nombre.
+    #[test]
+    fn kept_chunk_commands_are_always_the_ones_computed_afresh() {
+        let mut seed = 12345u32;
+        let mut rnd = move |n: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) % n
+        };
+        let mut chunks: Vec<(MeshKey, ChunkGpu)> = Vec::new();
+        let mut istart = 0u64;
+        for cz in -1..=1 {
+            for cx in -1..=1 {
+                let mut ranges = Vec::new();
+                let mut rel = 0u32;
+                let split = !(cx == 1 && cz == 1);
+                if split {
+                    for k in 0..6u8 {
+                        for sec in 0..32u8 {
+                            if rnd(3) == 0 {
+                                let n = 3 * (1 + rnd(50));
+                                ranges.push((k, sec, rel, n));
+                                rel += n;
+                            } else if rnd(4) == 0 {
+                                // Un trou : deux morceaux qui ne se suivent pas.
+                                rel += 3;
+                            }
+                        }
+                    }
+                } else {
+                    ranges.push((6, 255, 0, 600));
+                    rel = 600;
+                }
+                let empty = cx == -1 && cz == 1;
+                let (x0, z0) = (cx as f32 * 16.0, cz as f32 * 16.0);
+                let c = ChunkGpu {
+                    slot: arena::Slot {
+                        page: if cx > 0 { 1 } else { 0 },
+                        vstart: istart / 2,
+                        vlen: 0,
+                        istart,
+                        ilen: rel as u64,
+                    },
+                    count: if empty { 0 } else { rel },
+                    reflective: 0,
+                    ranges: if empty { Vec::new() } else { ranges },
+                    translucent: 0,
+                    bytes: 0,
+                    min: Vec3::new(x0, 0.0, z0),
+                    max: Vec3::new(x0 + 16.0, 140.0, z0 + 16.0),
+                    water: (Vec3::ZERO, Vec3::ZERO),
+                    mirrors: Vec::new(),
+                    metals: Vec::new(),
+                    cmds_cache: None,
+                };
+                istart += rel as u64 + 64;
+                chunks.push((MeshKey::Chunk(ChunkPos { x: cx, z: cz }), c));
+            }
+        }
+        // Pages dans l'ordre, comme `cull` les range.
+        chunks.sort_by_key(|(_, c)| c.slot.page);
+        let mut eyes = vec![
+            Vec3::new(8.0, 70.0, 8.0),
+            Vec3::new(8.0, 64.0, 8.0),
+            Vec3::new(8.0, 64.0001, 8.0),
+            Vec3::new(16.0, 64.0, 8.0),
+            Vec3::new(16.0001, 63.9999, 0.0),
+            Vec3::new(-16.0, 140.0, -16.0),
+            Vec3::new(30.0, 200.0, 30.0),
+            Vec3::new(-30.0, -5.0, 3.0),
+        ];
+        for _ in 0..300 {
+            let at = |r: u32| (r as f32 - 2400.0) / 50.0;
+            eyes.push(Vec3::new(
+                at(rnd(4800)),
+                at(rnd(9600)) + 60.0,
+                at(rnd(4800)),
+            ));
+        }
+        // Une marche, comme dans le jeu : de petits pas, des faces et des tranches traversées
+        // de temps en temps.
+        let walk = 3000;
+        for i in 0..walk {
+            let t = i as f32 / walk as f32;
+            eyes.push(Vec3::new(
+                -20.0 + 60.0 * t,
+                50.0 + 40.0 * t,
+                -20.0 + 50.0 * t,
+            ));
+        }
+        let mut masks: Vec<u32> = vec![occlusion::ALL; chunks.len()];
+        let mut kept = 0usize;
+        for (step, &eye) in eyes.iter().chain(eyes.iter().rev()).enumerate() {
+            if step % 7 == 3 {
+                let i = rnd(masks.len() as u32) as usize;
+                masks[i] = if rnd(2) == 0 {
+                    occlusion::ALL
+                } else {
+                    rnd(u32::MAX)
+                };
+            }
+            // Comme avant : chunk après chunk.
+            let (mut want, mut want_groups, mut want_tris) = (Vec::new(), Vec::new(), 0u64);
+            for ((_, c), &mask) in chunks.iter().zip(&masks) {
+                if c.count > 0 {
+                    want_tris += chunk_commands(c, mask, eye, &mut want, &mut want_groups);
+                }
+            }
+            // Avec les commandes gardées.
+            let (mut got, mut groups, mut fresh) = (Vec::new(), Vec::new(), Vec::new());
+            let items: Vec<(MeshKey, &ChunkGpu, u32)> = chunks
+                .iter()
+                .zip(&masks)
+                .map(|((k, c), &m)| (*k, c, m))
+                .collect();
+            let tris = assemble_commands(
+                items.iter().copied(),
+                eye,
+                &mut got,
+                &mut groups,
+                &mut fresh,
+            );
+            assert_eq!(got, want, "à l'œil {eye:?}");
+            assert_eq!(groups, want_groups, "à l'œil {eye:?}");
+            assert_eq!(tris, want_tris, "à l'œil {eye:?}");
+            kept += items.iter().filter(|(_, c, _)| c.count > 0).count() - fresh.len();
+            drop(items);
+            for (key, sig, bytes, t) in fresh {
+                let c = &mut chunks.iter_mut().find(|(k, _)| *k == key).unwrap().1;
+                c.cmds_cache = Some((sig, got[bytes].to_vec(), t));
+            }
+        }
+        // Les commandes gardées servent bien : en marchant, presque toujours.
+        assert!(kept > 2 * walk * 8 * 9 / 10, "{kept}");
+        // Un œil qui n'est pas un nombre : rien de gardé ne sert.
+        let nan = Vec3::new(f32::NAN, 70.0, 8.0);
+        assert_eq!(facing_sig(&chunks[0].1, occlusion::ALL, nan), NO_SIG);
+        let items: Vec<(MeshKey, &ChunkGpu, u32)> = chunks
+            .iter()
+            .map(|(k, c)| (*k, c, occlusion::ALL))
+            .collect();
+        let (mut got, mut groups, mut fresh) = (Vec::new(), Vec::new(), Vec::new());
+        assemble_commands(
+            items.iter().copied(),
+            nan,
+            &mut got,
+            &mut groups,
+            &mut fresh,
+        );
+        assert_eq!(
+            fresh.len(),
+            items.iter().filter(|(_, c, _)| c.count > 0).count()
+        );
+    }
 
     /// (v448) Des faces translucides hors de la vue (à côté, derrière) ne comptent pas pour
     /// la passe des lumières sur l'eau ; devant, ou au bord de l'écran à la marge près, si.
