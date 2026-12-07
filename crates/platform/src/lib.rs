@@ -152,6 +152,29 @@ impl Input {
         self.pressed.insert(k);
     }
 
+    /// (v482) Touche appuyée et relâchée dans cette même image, sans touche physique derrière
+    /// (« Retour » du clavier à l'écran de l'iPhone) : le jeu la voit pressée une fois.
+    fn tap(&mut self, code: KeyCode) {
+        self.pressed.insert(code);
+        self.held.insert(code);
+        if !self.release_after_frame.contains(&code) {
+            self.release_after_frame.push(code);
+        }
+    }
+
+    /// (v482) Texte du clavier à l'écran de l'iPhone (chaque caractère arrive sans touche
+    /// physique) : écrit dans les champs comme celui d'un clavier, et « Retour » (le
+    /// caractère "\n") vaut Entrée pour cette image.
+    fn soft_text(&mut self, text: &str) {
+        for c in text.chars() {
+            if c == '\n' || c == '\r' {
+                self.tap(KeyCode::Enter);
+            } else if !c.is_control() {
+                self.text.push(c);
+            }
+        }
+    }
+
     /// Essais : début d'une nouvelle image (touches toujours tenues, plus « pressées »).
     pub fn next_frame(&mut self) {
         self.pressed.clear();
@@ -504,6 +527,7 @@ pub fn run<G: GameLoop>(title: &str, game: G) -> anyhow::Result<()> {
         exited: false,
         touch: TouchControls::default(),
         keyboard_shown: false,
+        paused: false,
     };
     // (Réglage du clavier laissé par un plantage : remis d'abord.)
     key_repeat::restore_leftover();
@@ -720,6 +744,9 @@ struct App<G: GameLoop> {
     touch: TouchControls,
     /// (v477) Clavier à l'écran ouvert (téléphone ; voir `want_text_input`).
     keyboard_shown: bool,
+    /// (v482) iPhone : l'appli n'est plus active (centre de contrôle, appel, autre appli) :
+    /// plus aucune image jusqu'à son retour (iOS refuse le travail du GPU en arrière-plan).
+    paused: bool,
 }
 
 impl<G: GameLoop> App<G> {
@@ -804,7 +831,15 @@ fn set_exe_icon(w: &Window) {
 
 impl<G: GameLoop> ApplicationHandler for App<G> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
+        if let Some(w) = &self.window {
+            // (v482) iPhone : l'appli redevient active, les images reprennent (sans compter
+            // le temps passé en pause).
+            if std::mem::replace(&mut self.paused, false) {
+                log::info!("iPhone : appli de nouveau active, les images reprennent");
+                event_loop.set_control_flow(ControlFlow::Poll);
+                self.last = Instant::now();
+                w.request_redraw();
+            }
             return;
         }
         // (v251) Essais : MINELIB_TAILLE=<largeur>x<hauteur> (sinon 1280 × 720).
@@ -820,6 +855,18 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
             .with_title(self.title.clone())
             .with_inner_size(winit::dpi::LogicalSize::new(w, h))
             .with_visible(false);
+        // (v482) iPhone : en paysage seulement (comme Android), sans barre d'état ni trait
+        // d'accueil pendant le jeu ; un glissé depuis un bord de l'écran (accueil, centre de
+        // contrôle) en demande un deuxième, pour ne pas quitter le jeu en jouant.
+        #[cfg(target_os = "ios")]
+        let attrs = {
+            use winit::platform::ios::{ScreenEdge, ValidOrientations, WindowAttributesExtIOS};
+            attrs
+                .with_valid_orientations(ValidOrientations::Landscape)
+                .with_prefers_status_bar_hidden(true)
+                .with_prefers_home_indicator_hidden(true)
+                .with_preferred_screen_edges_deferring_system_gestures(ScreenEdge::ALL)
+        };
         let window = Arc::new(
             event_loop
                 .create_window(attrs)
@@ -873,6 +920,20 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
                     self.input.last_press = Some(Instant::now());
                 }
                 let PhysicalKey::Code(code) = event.physical_key else {
+                    // (v482) iPhone : le clavier à l'écran envoie chaque caractère tapé sans
+                    // touche physique (le texte seul), et sa touche « Retour » comme le
+                    // caractère "\n". Le texte va aux champs comme celui d'un clavier, et
+                    // « Retour » vaut Entrée pour cette image. Avant, tout était ignoré ici :
+                    // rien ne s'écrivait.
+                    if let (ElementState::Pressed, Some(t)) = (event.state, &event.text) {
+                        self.input.soft_text(t);
+                        return;
+                    }
+                    // Le relâchement de ces caractères : rien à en faire (pas au journal, il
+                    // y en a un par lettre tapée).
+                    if MOBILE {
+                        return;
+                    }
                     log::info!(
                         "touche sans code reconnu : {:?} ({:?})",
                         event.physical_key,
@@ -1047,6 +1108,10 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
     /// Tous les événements en attente sont traités : on calcule et affiche l'image tout de
     /// suite, en boucle, sans attendre de message de Windows (plus de FPS, moins de latence).
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // (v482) iPhone : appli inactive, rien à dessiner (voir `suspended`).
+        if self.paused {
+            return;
+        }
         release_stale_keys(&mut self.input);
         self.input.release_silent_keys();
         // La fenêtre a-t-elle le clavier ? (aussi lu ici : le message de prise du clavier
@@ -1114,12 +1179,19 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
     /// (v477) Android : l'appli passe en arrière-plan (autre appli, écran verrouillé). Android
     /// détruit alors la surface où l'on dessine ; tant que le rendu ne sait pas la refaire, le
     /// jeu range ses mondes et se ferme proprement (comme à la croix) — au retour, il repart
-    /// d'un lancement neuf. Ailleurs rien ne change (PC : jamais appelé ; iPhone : à venir).
+    /// d'un lancement neuf. (v482) iPhone : appelé dès que l'appli cesse d'être active (centre
+    /// de contrôle tiré, appel, autre appli) ; la surface reste là, mais iOS refuse le travail
+    /// du GPU en arrière-plan : plus d'images jusqu'au retour (`resumed`), le jeu continue
+    /// tout le reste. Ailleurs rien ne change (PC : jamais appelé).
     fn suspended(&mut self, event_loop: &ActiveEventLoop) {
         if cfg!(target_os = "android") {
             log::info!("Android : appli en arrière-plan, le jeu range ses mondes et se ferme");
             self.finish();
             event_loop.exit();
+        } else if cfg!(target_os = "ios") && !self.paused {
+            log::info!("iPhone : appli inactive, les images s'arrêtent jusqu'à son retour");
+            self.paused = true;
+            event_loop.set_control_flow(ControlFlow::Wait);
         }
     }
 
@@ -1780,6 +1852,27 @@ mod tests {
         assert!(!raccourci(&h(&[])));
     }
     use super::*;
+
+    /// (v482) Le clavier à l'écran de l'iPhone : les lettres vont au champ, « Retour » est
+    /// une Entrée vue pendant une image, puis relâchée.
+    #[test]
+    fn le_clavier_de_l_iphone_ecrit_et_retour_vaut_entree() {
+        let mut i = Input {
+            focused: true,
+            ..Input::default()
+        };
+        i.soft_text("é");
+        i.soft_text("t");
+        i.soft_text("\n");
+        assert_eq!(i.text, "ét");
+        assert!(i.pressed(KeyCode::Enter) && i.held(KeyCode::Enter));
+        i.end_frame();
+        assert!(i.text.is_empty());
+        assert!(!i.held(KeyCode::Enter) && !i.pressed(KeyCode::Enter));
+        // Un caractère de contrôle n'écrit rien.
+        i.soft_text("\u{7}");
+        assert!(i.text.is_empty());
+    }
 
     #[test]
     fn un_appui_plus_bref_qu_une_image_est_vu_une_image() {

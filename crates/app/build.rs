@@ -18,6 +18,12 @@ fn icon_path() -> String {
 
 fn main() {
     let target = std::env::var("TARGET").unwrap_or_default();
+    // (v482) iPhone : le fil principal n'a que 1 Mo de pile (8 Mo sur Mac), et tout le jeu y
+    // tourne (fenêtre, rendu, traduction des shaders pour Metal) : 8 Mo, comme sur Mac. Le
+    // noyau prend la taille écrite par l'éditeur de liens dans le programme (LC_MAIN).
+    if target.contains("apple-ios") {
+        println!("cargo:rustc-link-arg-bins=-Wl,-stack_size,0x800000");
+    }
     if target.contains("windows") {
         // Nom, éditeur et version dans l'exécutable (même numéro que `update::VERSION`).
         let update = std::fs::read_to_string("src/update.rs").unwrap_or_default();

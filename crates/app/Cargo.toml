@@ -59,6 +59,11 @@ jni = "0.22"
 ndk-context = "0.1"
 rustls-platform-verifier = "0.7"
 
+# (v482) iPhone : l'empreinte de l'appareil (`identifierForVendor` de UIKit, `mobile.rs`).
+# La version d'objc2 que winit utilise déjà sur iPhone (MIT).
+[target.'cfg(target_os = "ios")'.dependencies]
+objc2 = "0.5"
+
 # Fenêtre « Ouvrir » de Windows pour choisir un skin (MIT).
 [target.'cfg(windows)'.dependencies]
 rfd = { version = "0.15", default-features = false }

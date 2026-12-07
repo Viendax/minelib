@@ -5,6 +5,7 @@
 # Release : les serveurs installés par deploiement/relais-linux se mettent à jour de même.
 # (v463) Et le jeu pour Mac (puce Apple et Intel) avec le lanceur pour Mac, joints de même.
 # (v477) Et le jeu pour Android avec son lanceur, signés par la clé de Minelib.
+# (v482) Et le jeu pour iPhone et iPad (IPA non signée, signée par l'outil qui l'installe).
 name: Release
 
 on:
@@ -416,3 +417,87 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           ANDROID_SIGNING_KEY: ${{ secrets.ANDROID_SIGNING_KEY }}
+
+  # (v482) Le jeu pour iPhone et iPad (iOS 15 ou plus), joint à la même Release après le jeu
+  # pour Windows : `minelib_vNN_ios.ipa`, son empreinte, et la même sous un nom qui ne change
+# jamais (`Minelib-iOS.ipa`, pour le lien du README). Faite par ios/faire-ipa.sh. L'IPA
+  # n'est pas signée : l'outil qui l'installe (iloader, Sideloadly, SideStore…) la signe avec
+  # l'identifiant Apple du joueur. Compilé sur un Mac de GitHub (gratuit pour un dépôt public).
+  # Ne bloque jamais la publication du jeu pour Windows.
+  ios:
+    needs: release
+    runs-on: macos-15
+    continue-on-error: true
+    steps:
+      - name: Code
+        shell: bash
+        run: |
+          git init -q .
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
+          git fetch -q --depth 1 origin "${{ github.sha }}"
+          git checkout -q FETCH_HEAD
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Numéro de version
+        id: v
+        shell: bash
+        run: |
+          n=$(grep -oE 'pub const VERSION: u32 = [0-9]+' crates/app/src/update.rs | grep -oE '[0-9]+$')
+          echo "n=$n" >> "$GITHUB_OUTPUT"
+          # Rien sans Release (le travail pour Windows n'a rien publié), ni si elle a déjà le
+          # jeu pour iPhone.
+          if ! names=$(gh release view "v$n" --repo "${{ github.repository }}" --json assets --jq '.assets[].name'); then
+            echo "todo=0" >> "$GITHUB_OUTPUT"
+          elif echo "$names" | grep -qx "minelib_v${n}_ios.ipa"; then
+            echo "todo=0" >> "$GITHUB_OUTPUT"
+          else
+            echo "todo=1" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Rust
+        if: steps.v.outputs.todo == '1'
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-apple-ios
+
+      - name: Mémoire de compilation
+        if: steps.v.outputs.todo == '1'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: release-ios-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            release-ios-
+
+      # Symboles retirés à l'édition des liens, comme pour le Mac.
+      - name: Compilation
+        if: steps.v.outputs.todo == '1'
+        shell: bash
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+          IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+        run: cargo build --release -p minelib --bin minelib --target aarch64-apple-ios
+
+      - name: Publication
+        if: steps.v.outputs.todo == '1'
+        shell: bash
+        run: |
+          n=${{ steps.v.outputs.n }}
+          sh ios/faire-ipa.sh "$n" target/aarch64-apple-ios/release/minelib .
+          f="minelib_v${n}_ios.ipa"
+          shasum -a 256 "$f" | cut -d' ' -f1 > "$f.sha256"
+          # La même sous un nom qui ne change jamais (releases/latest/download/Minelib-iOS.ipa).
+          cp "$f" Minelib-iOS.ipa
+          gh release upload "v$n" "$f" "$f.sha256" Minelib-iOS.ipa \
+            --repo "${{ github.repository }}" --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}

@@ -8412,6 +8412,9 @@ fn prune(dir: &std::path::Path, prefix: &str, keep: usize) {
 pub fn main() -> anyhow::Result<()> {
     // (v409) Début du processus : les durées du démarrage en partent.
     let _ = boot_s();
+    // (v482) iPhone : empreinte de l'appareil et journaux lisibles (voir `mobile::ios_start`).
+    #[cfg(target_os = "ios")]
+    mobile::ios_start();
     // (v420) Pile de 64 Mo (réservés, pris seulement s'ils servent) pour chaque fil du jeu,
     // comme celle du fil principal (`crates/app/build.rs`) : les fils qui compilent les shaders
     // (DXC, FXC) n'en manquent jamais, même sur les plus gros (« sans risquer un crash »). Avant

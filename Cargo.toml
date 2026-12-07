@@ -36,3 +36,7 @@ codegen-units = 1
 # vendor/wgpu-hal/MINELIB.md.
 [patch.crates-io]
 wgpu-hal = { path = "vendor/wgpu-hal" }
+# (v482) netdev 0.46.3 et netwatch 0.19.3 (réseau d'iroh) ne compilaient pas pour l'iPhone :
+# voir vendor/netdev/MINELIB.md et vendor/netwatch/MINELIB.md.
+netdev = { path = "vendor/netdev" }
+netwatch = { path = "vendor/netwatch" }

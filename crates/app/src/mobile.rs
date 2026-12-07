@@ -1,5 +1,6 @@
-//! (v477) Téléphones et tablettes : le lancement Android (`android_main`), et ce qui y manque
-//! encore (presse-papier). Sur PC, ce module est vide.
+//! (v477) Téléphones et tablettes : le lancement Android (`android_main`), (v482) celui de
+//! l'iPhone (`ios_start`), et ce qui y manque encore (presse-papier). Sur PC, ce module est
+//! vide.
 
 /// Presse-papier sur téléphone : pas encore (copier / coller du tchat, capture d'écran copiée).
 /// Mêmes noms que la crate `arboard` (utilisée sur PC), pour que le reste du jeu n'ait rien à
@@ -162,8 +163,65 @@ fn https_verifier() -> Result<(), String> {
     java(rustls_platform_verifier::android::init_with_env)
 }
 
+/// (v482) Lancement sur iPhone et iPad, au tout début de `main` (avant le journal de ce
+/// lancement) : l'empreinte de l'appareil, et les journaux des lancements d'avant recopiés dans
+/// `Documents/logs`, que l'app Fichiers montre (« Sur mon iPhone › Minelib », grâce à
+/// `UIFileSharingEnabled` dans ios/Info.plist) : seulement les journaux, jamais les comptes ni
+/// la clé du propriétaire, qui restent dans Library/Application Support (`minelib_assets`).
+#[cfg(target_os = "ios")]
+pub fn ios_start() {
+    // Même sécurité que sur PC et Android (fichiers de connexion liés à l'appareil, ban de
+    // machine possible) : `identifierForVendor`, propre à l'appareil et à l'éditeur de l'appli.
+    match identifier_for_vendor() {
+        Some(id) if !id.is_empty() => minelib_net::hw::set_device_id(id.into_bytes()),
+        _ => eprintln!("iPhone : identifierForVendor illisible"),
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let readable = std::path::PathBuf::from(home)
+            .join("Documents")
+            .join("logs");
+        copy_logs(&minelib_assets::data_dir().join("logs"), &readable);
+    }
+}
+
+/// `[[UIDevice currentDevice] identifierForVendor].UUIDString` : le même pour toutes les
+/// applis d'un même éditeur sur l'appareil ; il ne change que si elles sont toutes supprimées.
+#[cfg(target_os = "ios")]
+fn identifier_for_vendor() -> Option<String> {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    objc2::rc::autoreleasepool(|_| {
+        // SAFETY : méthodes de UIKit et Foundation appelées avec leurs types d'Apple ; chaque
+        // objet rendu est vérifié non nul, et gardé par le bassin d'autolibération le temps de
+        // la lecture (la chaîne UTF-8 est recopiée avant sa fin).
+        unsafe {
+            let device: *mut AnyObject = msg_send![class!(UIDevice), currentDevice];
+            if device.is_null() {
+                return None;
+            }
+            let uuid: *mut AnyObject = msg_send![device, identifierForVendor];
+            if uuid.is_null() {
+                return None;
+            }
+            let text: *mut AnyObject = msg_send![uuid, UUIDString];
+            if text.is_null() {
+                return None;
+            }
+            let utf8: *const std::os::raw::c_char = msg_send![text, UTF8String];
+            if utf8.is_null() {
+                return None;
+            }
+            Some(
+                std::ffi::CStr::from_ptr(utf8)
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        }
+    })
+}
+
 /// Recopie les journaux (sans dossiers) d'un dossier dans l'autre.
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 fn copy_logs(from: &std::path::Path, to: &std::path::Path) {
     let Ok(dir) = std::fs::read_dir(from) else { return };
     if std::fs::create_dir_all(to).is_err() {

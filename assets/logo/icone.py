@@ -24,6 +24,8 @@ Pour refaire `minelib.ico`, `minelib_logo_simplifie.png` et `minelib.icns` (Pill
     python3 assets/logo/icone.py assets/logo
 (v463) Seulement l'icône du Mac (`minelib.icns`, applis du jeu et du lanceur) :
     python3 assets/logo/icone.py assets/logo --icns
+(v482) Seulement les icônes de l'iPhone et de l'iPad (`ios/AppIcon*.png`) :
+    python3 assets/logo/icone.py ios --ios
 """
 import math
 import sys
@@ -416,11 +418,40 @@ def write_android(res):
         icon_frame(n).save(os.path.join(folder, "ic_launcher.png"), optimize=True)
 
 
+# (v482) Icônes de l'iPhone et de l'iPad (`ios/`, nommées comme dans `ios/Info.plist`) : leur
+# taille en pixels. iOS arrondit lui-même les coins, mais montre en noir ce qui est transparent :
+# l'icône est posée sur un fond sombre (le bleu nuit des faces du cube), un peu en retrait des
+# bords.
+IOS_ICONS = [
+    ("AppIcon60x60@2x.png", 120), ("AppIcon60x60@3x.png", 180),
+    ("AppIcon76x76@2x.png", 152), ("AppIcon83.5x83.5@2x.png", 167),
+]
+IOS_BACKGROUND = (18, 14, 40)
+
+
+def write_ios(folder):
+    """Icônes de l'appli pour iPhone et iPad : cube et fusil sur fond sombre, de 120 à 180 px."""
+    import os
+
+    os.makedirs(folder, exist_ok=True)
+    for name, n in IOS_ICONS:
+        inner = round(n * 0.84)
+        tile = Image.new("RGB", (n, n), IOS_BACKGROUND)
+        icon = icon_frame(inner)
+        off = (n - inner) // 2
+        tile.paste(icon, (off, off), icon)
+        tile.save(os.path.join(folder, name), optimize=True)
+
+
 if __name__ == "__main__":
     out = sys.argv[1]
     # (v477) `--android` : seulement les icônes de l'appli Android (`out` : son dossier `res`).
     if "--android" in sys.argv[2:]:
         write_android(out)
+        sys.exit(0)
+    # (v482) `--ios` : seulement les icônes de l'iPhone et de l'iPad (`out` : le dossier `ios`).
+    if "--ios" in sys.argv[2:]:
+        write_ios(out)
         sys.exit(0)
     # (v463) `--icns` : seulement l'icône du Mac (les deux autres fichiers restent tels quels).
     if "--icns" not in sys.argv[2:]:
