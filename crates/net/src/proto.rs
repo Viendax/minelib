@@ -2725,6 +2725,19 @@ pub enum Response {
         wanted: bool,
         node: Option<[u8; 32]>,
     },
+    /// (v466) Au relais de secours d'un monde public gardé au dépôt, juste après
+    /// `StandbyTask`, et quand ça change : la version du dépôt d'où repart ce monde (`home` :
+    /// le relais du monde, sa clé de canal ; `version`, `empreinte` : sa tête). `version` 0 :
+    /// plus rien (le monde n'est plus public). Si ce relais de secours reprend le monde, puis
+    /// s'arrête sans le confier à un autre, le relais du PC de son joueur en pose la suite au
+    /// dépôt, comme un relais qui l'aurait réveillé du dépôt. Seulement aux jeux de la version
+    /// `STANDBY_STORED_SINCE` au moins (relais).
+    StandbyStored {
+        room: u64,
+        home: [u8; 32],
+        version: u64,
+        empreinte: [u8; 32],
+    },
 }
 
 /// (v349) Un monde endormi oublié par le relais (`Response::WorldsForgotten`) : de quoi faire
@@ -2914,6 +2927,7 @@ impl Response {
                 | Response::Replica { .. }
                 | Response::ReplicaBag { .. }
                 | Response::ReplicaMode { .. }
+                | Response::StandbyStored { .. }
                 | Response::Beat { .. }
                 | Response::WitnessTask { .. }
                 | Response::Committee { .. }

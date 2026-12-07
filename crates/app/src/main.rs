@@ -1889,6 +1889,13 @@ impl Game {
         // (v460) Un jeu lancé pendant la fermeture l'attendra.
         update::note_closing(&self.paths.root);
         self.save_for_exit();
+        // (v466) Un monde public repris par le relais de secours de ce jeu : son fil s'arrête
+        // d'abord (le monde est confié à un autre relais de secours, ou passe au relais de ce PC),
+        // pour que sa suite parte au dépôt avec les autres mondes.
+        if let Some(w) = self.garant_worker.take() {
+            w.finish();
+        }
+        self.adopt_repris();
         let away = self.accounts.put_away_relay();
         let min = if away.handed > 0 {
             Duration::from_millis(300)
@@ -3031,8 +3038,20 @@ impl Game {
         }
     }
 
+    /// (v466) Les mondes publics repris par le relais de secours de ce jeu, qui s'est arrêté
+    /// sans les confier à un autre : au relais de ce PC, qui en pose la suite au dépôt.
+    fn adopt_repris(&mut self) {
+        for r in garant_worker::take_repris() {
+            self.accounts.adopt_taken(r);
+        }
+    }
+
     /// Garant indépendant : simulation, disponibilité annoncée au relais.
     fn garant_update(&mut self, dt: f32) {
+        self.adopt_repris();
+        // (v466) Le jeu se ferme : son fil de garant est déjà arrêté (`request_quit`) ; il n'en
+        // relance pas.
+        let closing = self.closing.is_some();
         let free = self.session.is_none()
             && self.accounts.logged_in()
             && self.searching.is_none()
@@ -3080,7 +3099,7 @@ impl Game {
                 self.garant_worker = None;
                 self.garant_pays = false;
             }
-            if self.garant_worker.is_none() && self.garant_retry.is_none_or(|t| now >= t) {
+            if self.garant_worker.is_none() && !closing && self.garant_retry.is_none_or(|t| now >= t) {
                 if let Some(login) = call.and_then(|c| self.accounts.pays_garant_login(&c)) {
                     let maps = self
                         .map_rows
@@ -3101,7 +3120,7 @@ impl Game {
             return;
         }
         if playing {
-            if self.garant_worker.is_none() && !self.garant_worker_tried {
+            if self.garant_worker.is_none() && !self.garant_worker_tried && !closing {
                 self.garant_worker_tried = true;
                 if let Some(login) = self.accounts.garant_login() {
                     let maps = self
@@ -8498,6 +8517,32 @@ mod joining_tests {
         assert!(tick.contains(&fin) && frame.contains(&fin));
         let platform = include_str!("../../platform/src/lib.rs");
         assert!(platform.contains("if self.game.close_requested() {"));
+    }
+
+    /// (v466) Un monde public repris par le relais de secours de ce jeu passe au relais de ce
+    /// PC quand ce relais de secours s'arrête sans le confier à un autre : à la fermeture du jeu,
+    /// avant que le relais de ce PC ne range ses mondes (sa suite part au dépôt avec eux) ; et
+    /// quand le fil de garant s'arrête en jeu (le joueur quitte le monde), à l'image suivante.
+    #[test]
+    fn a_world_taken_over_here_goes_to_the_relay_of_this_pc() {
+        let src = include_str!("main.rs");
+        let body = |head: &str| {
+            let at = src.find(head).unwrap_or_else(|| panic!("{head}"));
+            let rest = &src[at..];
+            &rest[..rest.find("\n    }\n").unwrap()]
+        };
+        let quit = body("fn request_quit(&mut self, update: bool) {");
+        let (stop, adopt, away) = (
+            quit.find("w.finish();").unwrap(),
+            quit.find("self.adopt_repris();").unwrap(),
+            quit.find("self.accounts.put_away_relay();").unwrap(),
+        );
+        assert!(stop < adopt && adopt < away);
+        assert!(body("fn garant_update(&mut self, dt: f32) {").contains("self.adopt_repris();"));
+        let worker = include_str!("garant_worker.rs");
+        let stop = &worker[worker.find("if stop.load(Ordering::Relaxed) {").unwrap()..];
+        let (release, export) = (stop.find("s.release() > 0").unwrap(), stop.find("s.export()").unwrap());
+        assert!(release < export && stop[export..].contains("REPRIS.lock().unwrap().push(r);"));
     }
 
     /// (v462) Le monde garde les Évidés : en le quittant, et à la fermeture du jeu, les nôtres

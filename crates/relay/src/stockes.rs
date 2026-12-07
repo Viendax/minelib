@@ -386,7 +386,7 @@ pub struct Confiance {
 impl Confiance {
     /// Signé par ce relais-là (celui que l'objet nomme) : son relais à lui, ou un relais connu.
     /// Un relais connu ne parle pas à la place d'un autre.
-    fn compte(&self, signe: &[u8; 32], relay: &[u8; 32]) -> bool {
+    pub(crate) fn compte(&self, signe: &[u8; 32], relay: &[u8; 32]) -> bool {
         if *relay == self.home {
             *signe == self.racine
         } else {
@@ -461,8 +461,10 @@ pub fn bail_gagnant<'a>(baux: &'a [(Bail, [u8; 32])], c: &Confiance, now: u64) -
 
 /// Un bail perdu : un relais (autre que `moi`) s'est éteint en servant ce monde (son bail
 /// n'est ni rendu ni refait), et aucune version posée depuis ne le couvre (de lui, faite
-/// après le début de son bail ; d'un autre, faite après sa fin). Sa dernière version n'est
-/// alors que chez lui.
+/// après le début de son bail ; d'un autre, faite après sa fin ; ou, v466, d'un autre, faite
+/// depuis le début de son bail et plus haute que la version d'où ce relais repartait : la
+/// suite du monde repris par son relais de secours, posée par le relais du PC qui le tenait).
+/// Sa dernière version n'est alors que chez lui.
 pub fn bail_perdu<'a>(baux: &'a [(Bail, [u8; 32])], tetes: &[Lue], c: &Confiance, moi: &[u8; 32], now: u64) -> Option<&'a Bail> {
     baux.iter()
         .filter(|(b, signe)| c.compte(signe, &b.relay) && !b.rendu && b.until <= now && b.relay != *moi && b.since <= now + 60)
@@ -470,7 +472,9 @@ pub fn bail_perdu<'a>(baux: &'a [(Bail, [u8; 32])], tetes: &[Lue], c: &Confiance
         .filter(|b| {
             !tetes.iter().any(|t| {
                 c.compte(&t.signe, &t.tete.relay)
-                    && ((t.tete.relay == b.relay && t.tete.saved >= b.since) || t.tete.saved > b.until)
+                    && ((t.tete.relay == b.relay && t.tete.saved >= b.since)
+                        || t.tete.saved > b.until
+                        || (t.tete.version > b.version && t.tete.saved >= b.since))
             })
         })
         .max_by_key(|b| b.until)
@@ -526,6 +530,10 @@ pub struct Stockes {
     /// poser et à rendre avant que le jeu ne se ferme.
     pub fermeture: bool,
     pub a_finir: HashSet<String>,
+    /// (v466) Mondes repris par le relais de secours du jeu de ce PC, en route vers le dépôt
+    /// par ce relais (`Handle::adopt_taken`) : la version d'où ils repartaient est lue chez
+    /// les gardiens, puis leur suite est posée. La fermeture du jeu les attend aussi.
+    pub repris: HashSet<String>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -962,8 +970,10 @@ mod tests {
     }
 
     /// Un bail perdu (ni rendu ni refait) bloque tant qu'aucune version ne le couvre : une de
-    /// son relais faite après son début, ou d'un autre faite après sa fin. Le sien ne compte
-    /// pas pour soi ; un bail rendu, encore valable, ou d'un inconnu non plus.
+    /// son relais faite après son début, ou d'un autre faite après sa fin ; (v466) ou d'un
+    /// autre, plus haute que celle d'où il repartait, faite depuis son début (la suite du monde
+    /// repris par son relais de secours). Le sien ne compte pas pour soi ; un bail rendu,
+    /// encore valable, ou d'un inconnu non plus.
     #[test]
     fn a_relay_that_died_serving_a_world_holds_it_until_a_newer_version_covers_it() {
         let p = paquet(2);
@@ -998,11 +1008,19 @@ mod tests {
         // Il a posé une version après le début de son bail : couvert.
         let sienne = vec![lue(&racine, 2, 1, 1580)];
         assert!(bail_perdu(&baux, &sienne, &c, &[9; 32], now).is_none());
-        // Un autre relais, une version faite pendant son bail : pas couvert ; après : couvert.
-        let pendant = vec![lue(&connu, 2, 3, 1590)];
+        // Un autre relais, une version faite pendant son bail, pas plus haute que celle d'où il
+        // repartait : pas couvert ; après : couvert.
+        let pendant = vec![lue(&connu, 1, 3, 1590)];
         assert!(bail_perdu(&baux, &pendant, &c, &[9; 32], now).is_some());
         let apres = vec![lue(&connu, 2, 3, 1700)];
         assert!(bail_perdu(&baux, &apres, &c, &[9; 32], now).is_none());
+        // (v466) Plus haute, faite depuis le début de son bail (la suite du monde repris par son
+        // relais de secours, posée par le relais du PC qui le tenait) : couvert. Faite avant son
+        // début : non.
+        let suite = vec![lue(&connu, 2, 3, 1590)];
+        assert!(bail_perdu(&baux, &suite, &c, &[9; 32], now).is_none());
+        let avant = vec![lue(&connu, 2, 3, 1450)];
+        assert!(bail_perdu(&baux, &avant, &c, &[9; 32], now).is_some());
         // Rendu, encore valable, ou d'un inconnu : rien de perdu.
         let autres = vec![
             (bail(1, 1500, 1600, true), r),

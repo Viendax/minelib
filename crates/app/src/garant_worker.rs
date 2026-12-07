@@ -133,6 +133,17 @@ impl Drop for ShardHost {
     }
 }
 
+/// (v466) Les mondes publics repris par un relais de secours de ce jeu, qui s'est arrêté sans
+/// les confier à un autre (son joueur quitte le monde ou ferme le jeu) : le jeu les passe au
+/// relais de ce PC (`Accounts::adopt_taken`), qui en pose la suite au dépôt. Rempli par le fil
+/// de garant, vidé par le jeu (`take_repris`).
+static REPRIS: std::sync::Mutex<Vec<minelib_relay::Repris>> = std::sync::Mutex::new(Vec::new());
+
+/// (v466) Les mondes repris à passer au relais de ce PC (voir `REPRIS`).
+pub fn take_repris() -> Vec<minelib_relay::Repris> {
+    std::mem::take(&mut *REPRIS.lock().unwrap())
+}
+
 /// Relais de secours d'un monde de construction, tenu par ce jeu pour les joueurs de ce
 /// monde : il en garde une copie (historique, sacs de survie) et le reprend quand une
 /// majorité des gardiens du monde n'entend plus le relais du monde, ou quand celui-ci
@@ -252,6 +263,17 @@ impl StandbyHost {
             self.handle.release()
         } else {
             0
+        }
+    }
+
+    /// (v466) Arrêt propre du monde repris ici, sans relais de secours à qui le confier : sa
+    /// suite, si c'est un monde public gardé au dépôt (voir
+    /// `minelib_relay::Handle::standby_export`).
+    pub fn export(&self) -> Option<minelib_relay::Repris> {
+        if self.taken {
+            self.handle.standby_export()
+        } else {
+            None
         }
     }
 
@@ -819,10 +841,18 @@ fn run(
                     minelib_net::transport::push(l, &r);
                 }
             }
-            // Monde repris ici : confié à son propre relais de secours, s'il en a un.
+            // Monde repris ici : confié à son propre relais de secours, s'il en a un ; (v466)
+            // sinon, un monde public gardé au dépôt passe au relais de ce PC, qui en pose la suite
+            // au dépôt (avant, elle était perdue).
             if let Some(s) = &standby {
                 if s.release() > 0 {
                     log::info!("garant en jeu : monde repris confié à son relais de secours");
+                } else if let Some(r) = s.export() {
+                    log::info!(
+                        "garant en jeu : monde repris « {} » passé au relais de ce PC, pour le dépôt",
+                        r.name()
+                    );
+                    REPRIS.lock().unwrap().push(r);
                 }
             }
             // Gardien qui s'en va sans avoir voté : il le promet, il est remplacé tout de

@@ -274,7 +274,8 @@ mod tests {
             ),
             "Skin"
         );
-        assert_eq!(s.last(), Some(&"DirectLink"), "(v449) la dernière réponse");
+        assert_eq!(s.last(), Some(&"StandbyStored"), "(v466) la dernière réponse");
+        assert_eq!(s[s.len() - 2], "DirectLink", "(v449)");
         assert_eq!(name_of(s, &resp(Response::WaitingRoom { state: None })), "WaitingRoom");
         assert_eq!(name_of(s, &resp(Response::Avoids { list: Vec::new() })), "Avoids");
         assert_eq!(name_of(s, &resp(Response::StoredServers { list: Vec::new() })), "StoredServers");

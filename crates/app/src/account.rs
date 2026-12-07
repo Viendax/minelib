@@ -3707,6 +3707,25 @@ impl Accounts {
         self.with_launched_relay(|h| h.put_away_worlds()).unwrap_or_default()
     }
 
+    /// (v466) Un monde public repris par le relais de secours de ce jeu, qui s'est arrêté sans
+    /// le confier à un autre (`garant_worker::take_repris`) : au relais de ce PC, qui en pose la
+    /// suite au dépôt (`minelib_relay::Handle::adopt_taken`).
+    pub fn adopt_taken(&self, r: minelib_relay::Repris) {
+        let name = r.name().to_string();
+        match self.with_launched_relay(|h| h.adopt_taken(r)) {
+            Some(true) => log::info!(
+                "monde « {name} » repris par le relais de secours de ce jeu : le relais de ce PC en \
+                 pose la suite au dépôt"
+            ),
+            // (Le relais dit pourquoi dans le journal.)
+            Some(false) => {}
+            None => log::warn!(
+                "monde « {name} » repris par le relais de secours de ce jeu : ce jeu ne tient pas le \
+                 relais de ce PC, sa suite n'est pas posée au dépôt"
+            ),
+        }
+    }
+
     /// (v459) Mondes que le relais de ce PC doit encore poser au dépôt avant que le jeu ne se
     /// ferme (voir `put_away_relay`).
     pub fn relay_worlds_out(&self) -> usize {

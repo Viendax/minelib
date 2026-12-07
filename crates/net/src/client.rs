@@ -882,7 +882,8 @@ pub enum Event {
         root: [u8; 32],
         info: crate::proto::StandbyInfo,
     },
-    /// Hôte du relais de secours : ce qui change dans le monde (voir `Response::Replica`).
+    /// Hôte du relais de secours : ce qui change dans le monde (voir `Response::Replica`) ;
+    /// (v466) et la version du dépôt d'où il repart (`Response::StandbyStored`).
     Replica(Response),
     /// Où est le relais de secours du monde (aucun : pas encore).
     Standby(Option<crate::proto::StandbyAt>),
@@ -2320,7 +2321,8 @@ impl Worker {
             Response::StandbyTask { room, root, info } => Event::StandbyTask { room, root, info },
             r @ (Response::Replica { .. }
             | Response::ReplicaBag { .. }
-            | Response::ReplicaMode { .. }) => Event::Replica(r),
+            | Response::ReplicaMode { .. }
+            | Response::StandbyStored { .. }) => Event::Replica(r),
             Response::Standby { at } => Event::Standby(at),
             Response::Beat {
                 t,

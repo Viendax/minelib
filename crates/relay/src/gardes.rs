@@ -52,6 +52,10 @@ pub struct Meta {
 pub struct Store {
     dir: PathBuf,
     index: HashMap<String, Meta>,
+    /// (v466) Copies de mondes ouverts quand le relais s'est arrêté net (plantage, coupure),
+    /// lues à son démarrage et pas encore rouvertes depuis : un relais de secours a pu reprendre
+    /// le monde pendant ce temps, et sa suite être posée au dépôt (`recovered`).
+    recovered: std::collections::HashSet<String>,
 }
 
 fn record(out: &mut Vec<u8>, bytes: &[u8]) {
@@ -85,6 +89,7 @@ impl Store {
         let mut s = Self {
             dir,
             index: HashMap::new(),
+            recovered: Default::default(),
         };
         let index: Vec<(String, Meta)> = std::fs::read(s.dir.join("index.bin"))
             .ok()
@@ -99,6 +104,7 @@ impl Store {
             // Le relais s'est arrêté pendant que ce monde était ouvert : il dort maintenant,
             // avec tout ce qui a été écrit.
             if m.open {
+                s.recovered.insert(k.clone());
                 m.open = false;
                 m.saved = md
                     .modified()
@@ -146,6 +152,7 @@ impl Store {
         if crate::accounts::write_atomic(&self.path(&info.server), &bytes).is_err() {
             return false;
         }
+        self.recovered.remove(&info.server);
         self.index.insert(
             info.server.clone(),
             Meta {
@@ -212,6 +219,7 @@ impl Store {
     /// La copie du monde `key` ne sert plus (supprimé, oublié pour faire de la place, ou sa
     /// carte n'est pas sur ce relais).
     pub fn drop(&mut self, key: &str) {
+        self.recovered.remove(key);
         if self.index.remove(key).is_some() {
             let _ = std::fs::remove_file(self.path(key));
             self.save_index();
@@ -220,6 +228,12 @@ impl Store {
 
     pub fn meta(&self, key: &str) -> Option<&Meta> {
         self.index.get(key)
+    }
+
+    /// (v466) La copie du monde `key` est celle d'un monde ouvert quand le relais s'est arrêté
+    /// net, pas rouvert depuis.
+    pub fn recovered(&self, key: &str) -> bool {
+        self.recovered.contains(key)
     }
 
     /// Les cartes dont ces copies ont besoin.
