@@ -2,7 +2,9 @@
 //! autour du joueur, qui tourne avec lui (son regard toujours en haut, le nord marqué d'un
 //! « N »), murs clairs et sol sombre selon la hauteur, sites de
 //! bombe, coéquipiers toujours (à leur couleur), adversaires seulement quand ils sont
-//! repérés (ceux que l'hôte nous envoie, c'est-à-dire vus), bombe posée ou lâchée.
+//! repérés (ceux que l'hôte nous envoie, c'est-à-dire vus), bombe posée ou lâchée. (v471) Toute
+//! la carte, à toutes les hauteurs : deux niveaux l'un sur l'autre, celui qui est le plus près
+//! de la hauteur du joueur (`Survey::shade`).
 
 use glam::Vec3;
 use minelib_net::game::FpsMap;
@@ -434,30 +436,34 @@ impl Survey {
     }
 
     /// Teinte de la colonne (`SHADES`) pour un joueur dont les pieds sont à la hauteur
-    /// `feet` : le sol atteignable le plus proche de sa hauteur, sinon un mur à sa
-    /// hauteur, sinon rien.
+    /// `feet` : de ce que la colonne a (sols où l'on peut se tenir, murs qui bornent une case
+    /// atteignable), ce qui est le plus près de sa hauteur ; un sol, plus clair quand il est
+    /// plus haut que lui ; à égalité, le sol. (v471) « Quand ils sont sur ma map, je dois les
+    /// voir ; si deux niveaux se superposent, je vois le plus proche de ma hauteur par-dessus »
+    /// (Viendax, 7 décembre) : toute la carte, à toutes les hauteurs. Avant, un sol à plus de
+    /// 3 blocs au-dessus ou de 6 au-dessous de ses pieds, un mur à plus de 3, ne se montraient
+    /// pas : des bouts de la carte n'apparaissaient qu'en s'en approchant (en montant ou en
+    /// descendant un escalier).
     fn shade(&self, x: i32, feet: i32, z: i32) -> u8 {
         let Some(c) = self.col(x, z) else { return 0 };
-        let near = self.floors[c]
+        let floor = self.floors[c]
             .iter()
             .map(|&f| feet - f as i32)
-            .filter(|d| (-3..=6).contains(d))
             .min_by_key(|d| d.abs());
-        if let Some(d) = near {
-            return match d {
+        let wall = self.walls[c]
+            .iter()
+            .map(|&w| (w as i32 - feet).abs())
+            .min();
+        match (floor, wall) {
+            (Some(d), Some(w)) if w < d.abs() => 5,
+            (Some(d), _) => match d {
                 i32::MIN..=-1 => 4,
                 0 => 3,
                 1..=2 => 2,
                 _ => 1,
-            };
-        }
-        let wall = self.walls[c]
-            .iter()
-            .any(|&w| (-3..=3).contains(&(w as i32 - feet)));
-        if wall {
-            5
-        } else {
-            0
+            },
+            (None, Some(_)) => 5,
+            (None, None) => 0,
         }
     }
 
@@ -1013,6 +1019,32 @@ mod tests {
         }
         // Sans zone de départ : rien.
         assert_eq!(Survey::of(&w, &FpsMap::default()), Survey::default());
+    }
+
+    /// (v471) Toute la carte se voit, à toutes les hauteurs ; deux niveaux l'un sur l'autre :
+    /// celui qui est le plus près de la hauteur du joueur.
+    #[test]
+    fn every_level_shows_and_the_nearest_one_is_on_top() {
+        // Six colonnes en x (z = 0) : leurs sols et leurs murs.
+        let floors: Vec<Vec<i16>> = vec![vec![11, 21], vec![1], vec![31], vec![], vec![21], vec![13]];
+        let walls: Vec<Vec<i16>> = vec![vec![], vec![], vec![], vec![1], vec![11], vec![9]];
+        let s = Survey { stamp: 0, min: [0, 0], size: [6, 1], floors, walls };
+        // Un rez-de-chaussée (11) et un étage (21) l'un sur l'autre : celui de sa hauteur.
+        assert_eq!(s.shade(0, 11, 0), 3, "au rez-de-chaussée : le sien");
+        assert_eq!(s.shade(0, 21, 0), 3, "à l'étage : le sien");
+        assert_eq!(s.shade(0, 17, 0), 4, "plus près de l'étage, au-dessus de lui");
+        assert_eq!(s.shade(0, 13, 0), 2, "plus près du rez-de-chaussée, en dessous");
+        // Loin en dessous, loin au-dessus : ils se voient (avant : rien).
+        assert_eq!(s.shade(1, 21, 0), 1, "un sol 20 blocs plus bas");
+        assert_eq!(s.shade(2, 11, 0), 4, "un sol 20 blocs plus haut");
+        assert_eq!(s.shade(3, 21, 0), 5, "un mur 20 blocs plus bas");
+        // Un mur en bas, un sol sur son dessus : le mur depuis le bas, le sol depuis le haut.
+        assert_eq!(s.shade(4, 11, 0), 5);
+        assert_eq!(s.shade(4, 21, 0), 3);
+        // À égalité (un sol 2 plus haut, un mur 2 plus bas) : le sol.
+        assert_eq!(s.shade(5, 11, 0), 4);
+        // Hors du relevé : rien.
+        assert_eq!(s.shade(6, 11, 0), 0);
     }
 
     #[test]
