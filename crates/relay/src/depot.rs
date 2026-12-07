@@ -279,6 +279,18 @@ impl Store {
     /// prendre `n` objets cette heure-ci (`DEBIT_PAR_HEURE`, comme pour le reste du dépôt) :
     /// ils leur sont comptés.
     pub fn debit_pour(&mut self, urls: &[String], n: u32, k: usize, now: u64) -> Vec<String> {
+        self.debit_pour_au_plus(urls, n, k, now, DEBIT_PAR_HEURE)
+    }
+
+    /// (v470) Comme `debit_pour`, sans passer la moitié du débit de l'heure d'aucun gardien :
+    /// les versions d'un monde ouvert (`stockes::INSTANTANE_S`) laissent toujours de la place au
+    /// reste (versions des mondes qui s'endorment, baux, skins, cartes…). Un gros monde part
+    /// donc moins souvent.
+    pub fn debit_pour_moitie(&mut self, urls: &[String], n: u32, k: usize, now: u64) -> Vec<String> {
+        self.debit_pour_au_plus(urls, n, k, now, DEBIT_PAR_HEURE / 2)
+    }
+
+    fn debit_pour_au_plus(&mut self, urls: &[String], n: u32, k: usize, now: u64, plafond: u32) -> Vec<String> {
         let heure = now / 3600;
         let mut pris = Vec::new();
         for u in urls {
@@ -289,7 +301,7 @@ impl Store {
             if d.0 != heure {
                 *d = (heure, 0);
             }
-            if d.1 + n <= DEBIT_PAR_HEURE {
+            if d.1 + n <= plafond {
                 d.1 += n;
                 pris.push(u.clone());
             }

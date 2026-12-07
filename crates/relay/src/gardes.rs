@@ -27,6 +27,13 @@ use super::zones::Entry;
 
 const MAGIC: &[u8; 8] = b"MLGARDE1";
 
+/// (v470) La copie d'un monde lue dans son fichier (`Store::file_of`), sans le `Store` : un
+/// dernier enregistrement à moitié écrit (le monde est ouvert, sa copie grandit) est ignoré.
+pub fn read_file(path: &std::path::Path, key: &str) -> Option<(Info, Vec<Entry>)> {
+    let (info, entries) = parse(&std::fs::read(path).ok()?)?;
+    (info.server == key).then_some((info, entries))
+}
+
 /// Ce qu'il faut pour rouvrir un monde.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Info {
@@ -203,6 +210,12 @@ impl Store {
 
     /// La copie du monde `key` (il se rouvre avec elle ; elle reste sur le disque jusqu'à ce
     /// que `begin` la remplace).
+    /// (v470) Le fichier de la copie du monde `key`, s'il y en a une : à lire sans tenir le
+    /// verrou du relais (`read_file`).
+    pub fn file_of(&self, key: &str) -> Option<PathBuf> {
+        self.index.contains_key(key).then(|| self.path(key))
+    }
+
     pub fn read(&self, key: &str) -> Option<(Info, Vec<Entry>)> {
         self.index.get(key)?;
         let (info, entries) = parse(&std::fs::read(self.path(key)).ok()?)?;

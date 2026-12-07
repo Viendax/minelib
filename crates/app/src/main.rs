@@ -3044,6 +3044,11 @@ impl Game {
         for r in garant_worker::take_repris() {
             self.accounts.adopt_taken(r);
         }
+        // (v470) Le bail des mondes que le relais de secours de ce jeu sert, tenu par le relais
+        // de ce PC.
+        for (home, world, on) in garant_worker::take_tenus() {
+            self.accounts.hold_for_standby(home, &world, on);
+        }
     }
 
     /// Garant indépendant : simulation, disponibilité annoncée au relais.

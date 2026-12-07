@@ -576,6 +576,12 @@ impl Store {
 
     /// (v432) Les octets de cette carte tels qu'on les garde (le compact s'il est là), pour une
     /// copie de monde au dépôt.
+    /// (v470) Le fichier de la carte `sig`, si elle est ici : à lire sans tenir le verrou du
+    /// relais.
+    pub fn served_path(&self, sig: &[u8; 32]) -> Option<std::path::PathBuf> {
+        self.has(sig).then(|| self.served_file(sig))
+    }
+
     pub fn bytes(&self, sig: &[u8; 32]) -> Option<Vec<u8>> {
         self.has(sig).then(|| std::fs::read(self.served_file(sig)).ok()).flatten()
     }

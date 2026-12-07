@@ -878,6 +878,43 @@ impl Handle {
     /// et le monde se rouvre partout avec ce qui y a été fait. Rien (faux) si ce relais ne va
     /// pas au dépôt ou ne connaît pas la clé du relais du monde ; rien de posé si une version
     /// plus récente y est déjà, ou s'il en a été retiré. La fermeture du jeu attend la fin.
+    /// (v470) Le relais de secours du jeu de ce PC sert le monde public `world` (du relais
+    /// `home`), repris après l'arrêt net du PC qui le servait (`on`) ; ou plus (`!on`) : il l'a
+    /// confié à un autre relais de secours. Pendant ce temps, ce relais en tient le bail au
+    /// dépôt, comme s'il le servait : personne ne le rouvre ailleurs depuis une version d'avant
+    /// (les versions posées pendant qu'on y jouait couvrent le bail du PC tombé, v470). Sa
+    /// suite, passée ici à la fin (`adopt_taken`), le rend avec elle.
+    pub fn hold_for_standby(&self, home: [u8; 32], world: &str, on: bool) {
+        let mut st = self.state.lock().unwrap();
+        let st = &mut *st;
+        let now = unix_now();
+        if on {
+            if st.stockes.tenus.insert(world.to_string(), home).is_none() {
+                log::info!("monde {world} : repris par le relais de secours de ce jeu ; ce relais en tient le bail au dépôt");
+            }
+            st.stockes.a_rendre.retain(|(k, _)| k != world);
+            st.stockes.save_tenus();
+            if st.depot.va_dehors() {
+                stockes_bail(st, world, now, false);
+            }
+        } else if st.stockes.tenus.remove(world).is_some() {
+            st.stockes.save_tenus();
+            if !st.stockes.repris.contains(world) && open_world_room(st, world).is_none() && st.depot.va_dehors() {
+                stockes_bail(st, world, now, true);
+            }
+        }
+    }
+
+    /// (v470) Le monde public au dépôt que ce relais de secours a repris et sert (le relais du
+    /// monde, sa clé) : le relais du PC de son jeu en tient le bail (`hold_for_standby`).
+    pub fn standby_depot_world(&self) -> Option<([u8; 32], String)> {
+        let st = self.state.lock().unwrap();
+        let sb = st.standby.as_ref().filter(|s| s.active)?;
+        let (home, _, _) = sb.stored?;
+        let room = st.rooms.get(&sb.resumed?).filter(|r| r.kind == 1)?;
+        (!st.servers.whitelist_on(&room.server)).then(|| (home, room.server.clone()))
+    }
+
     pub fn adopt_taken(&self, r: Repris) -> bool {
         let mut st = self.state.lock().unwrap();
         let st = &mut *st;
@@ -898,6 +935,10 @@ impl Handle {
         };
         if open_world_room(st, &r.world).is_some() || !st.stockes.repris.insert(r.world.clone()) {
             return false;
+        }
+        // (v470) Le bail tenu pour le relais de secours de ce jeu : il est rendu avec la suite.
+        if st.stockes.tenus.remove(&r.world).is_some() {
+            st.stockes.save_tenus();
         }
         if st.stockes.fermeture {
             st.stockes.a_finir.insert(r.world.clone());
@@ -1119,6 +1160,14 @@ impl Handle {
         let mut st = self.state.lock().unwrap();
         st.dehors_ici = Some(on);
         st.depot.set_dehors(on);
+    }
+
+    /// (v470, essais) Les mondes publics ouverts sur ce relais partent au dépôt pendant qu'on y
+    /// joue (`stockes::INSTANTANE_S`), ou non. Oui dans le jeu ; non par défaut dans les essais
+    /// de ce relais, qui comptent les versions.
+    #[doc(hidden)]
+    pub fn instantanes(&self, on: bool) {
+        self.state.lock().unwrap().instantanes = on;
     }
 
     /// (Dépôt) (objets, octets) gardés par le dépôt de ce relais.
@@ -2302,6 +2351,10 @@ struct State {
     me: std::sync::Weak<Mutex<State>>,
     /// (Dépôt, essais) Aller dehors pour ce relais seul (`Handle::depot_outside_here`).
     dehors_ici: Option<bool>,
+    /// (v470) Les mondes publics ouverts ici partent au dépôt pendant qu'on y joue
+    /// (`stockes_instantane`). Oui dans le jeu ; non par défaut dans les essais de ce relais,
+    /// qui comptent les versions (`Handle::instantanes`).
+    instantanes: bool,
     /// (v434) Les mondes à liste d'invités des autres relais (`Handle::set_peer_guests`) ; les
     /// clés de compte apprises pour vérifier une preuve d'invité (pseudo → quand, clé), et ce
     /// qu'il reste de demandes aux autres relais pour cette minute (minute, nombre).
@@ -2510,6 +2563,7 @@ pub fn start(cfg: Config) -> Result<Handle> {
         stockes: stockes::Stockes::open(cfg_dir.join("mondes_depot.bin")),
         me: std::sync::Weak::new(),
         dehors_ici: None,
+        instantanes: !cfg!(test),
         peer_guests: None,
         sonde: None,
         invite_keys: HashMap::new(),
@@ -8940,6 +8994,31 @@ fn stockes_thread(state: std::sync::Weak<Mutex<State>>, coupe: Arc<std::sync::at
                     stockes_bail(&mut st, key, now, false);
                 }
             }
+            // (v470) Les mondes repris par le relais de secours de ce jeu : leur bail tient tant
+            // qu'il les sert. Ceux qu'il tenait quand ce relais s'est arrêté : rendus.
+            let tenus: Vec<String> = st.stockes.tenus.keys().cloned().collect();
+            for key in tenus {
+                stockes_bail(&mut st, &key, now, false);
+            }
+            if !st.stockes.a_rendre.is_empty() {
+                let rendre: Vec<String> = st.stockes.a_rendre.iter().map(|(k, _)| k.clone()).collect();
+                for key in &rendre {
+                    if !st.stockes.tenus.contains_key(key) && !st.stockes.en_bail.contains(key) {
+                        stockes_bail(&mut st, key, now, true);
+                        log::info!("monde {key} : le bail tenu pour le relais de secours de ce jeu, arrêté avec lui, est rendu");
+                    }
+                }
+                st.stockes.a_rendre.clear();
+                st.stockes.save_tenus();
+            }
+            // (v470) Les mondes publics ouverts ici partent au dépôt pendant qu'on y joue.
+            if st.instantanes && !st.stockes.fermeture {
+                for key in &ouverts {
+                    if instantane_du(&mut st, key, now) {
+                        stockes_instantane(&mut st, key, now);
+                    }
+                }
+            }
             // (v459) Endormis ici, leur version pas encore posée : leur bail tient tant que ce
             // relais vit (pas pendant la fermeture du jeu : il est rendu avec la version). Pas
             // ceux dont la version part (`a_poser`, `en_pose`) : leur bail est rendu juste
@@ -8988,7 +9067,11 @@ fn bail_objet(st: &State, key: &str, now: u64, rendre: bool) -> Option<stockes::
         _ => now,
     };
     let b = stockes::Bail {
-        home: st.stockes.home_of(key).unwrap_or(st.id.noise_public),
+        home: st
+            .stockes
+            .home_of(key)
+            .or_else(|| st.stockes.home_tenu(key))
+            .unwrap_or(st.id.noise_public),
         world: key.to_string(),
         relay: st.id.noise_public,
         node: st.fast.own_node().unwrap_or([0; 32]),
@@ -9203,6 +9286,262 @@ fn stockes_retire(st: &mut State, key: &str, raison: stockes::Retrait, rendre: b
     });
 }
 
+/// (v470) Le paquet du monde `key` (sa copie gardée, sa carte, ses réglages, ses sacs, ce que
+/// ce relais en tient), et la fiche de sa copie : pour le poser au dépôt, qu'il dorme
+/// (`stockes_publish`) ou qu'il soit ouvert (`stockes_instantane`).
+fn paquet_de(st: &State, key: &str, w: &mondes::World) -> Option<(gardes::Meta, stockes::Paquet)> {
+    use stockes as s;
+    let meta = st.kept.meta(key)?.clone();
+    let (info, entries) = st.kept.read(key)?;
+    let map = st.maps.bytes(&info.map_sig)?;
+    let (mut bags, mut modes) = st.bags.all_of(key);
+    bags.sort_by(|a, b| a.0.cmp(&b.0));
+    modes.sort();
+    let mut settings = provinces::settings_of(st, key);
+    settings.ops.sort();
+    settings.bans.sort();
+    settings.modes.sort();
+    let seed = st.servers.world_seed(key);
+    Some((
+        meta,
+        s::Paquet {
+            info,
+            entries,
+            map,
+            settings,
+            seed: seed.seed,
+            terrain: seed.terrain,
+            bags,
+            modes,
+            keeper: w.keeper.clone(),
+            peak: w.peak,
+            opened: w.opened,
+            active: w.active,
+            // (v460) Et ce que ce relais tient du monde : heure, météo, point d'apparition,
+            // places des joueurs, Foudre.
+            suite: {
+                let mut suite = s::Suite::default();
+                suite.put(s::SECTION_ETAT, &st.servers.world_state(key));
+                // (v462) Et ses Évidés au repos.
+                suite.put(s::SECTION_EVIDES, &st.servers.resting(key).to_vec());
+                suite
+            },
+        },
+    ))
+}
+
+/// (v470) Ce qu'a le monde ouvert `key` en ce moment, pour savoir s'il a changé depuis sa
+/// dernière version posée (`stockes_instantane`) : la taille de sa copie gardée (son
+/// historique), ses sacs, ses modes, ses réglages, son heure, sa météo, son point
+/// d'apparition, sa Foudre, ses Évidés au repos. Pas les places des joueurs (elles bougent
+/// sans cesse : elles partent avec la version suivante).
+fn contenu_vivant(st: &State, key: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(st.kept.meta(key).map_or(0, |m| m.size).to_le_bytes());
+    let (mut bags, mut modes) = st.bags.all_of(key);
+    bags.sort_by(|a, b| a.0.cmp(&b.0));
+    modes.sort();
+    let mut settings = provinces::settings_of(st, key);
+    settings.ops.sort();
+    settings.bans.sort();
+    settings.modes.sort();
+    let mut etat = st.servers.world_state(key);
+    etat.positions.clear();
+    for b in [
+        postcard::to_allocvec(&(&bags, &modes)),
+        postcard::to_allocvec(&settings),
+        postcard::to_allocvec(&etat),
+        postcard::to_allocvec(&st.servers.resting(key).to_vec()),
+    ] {
+        h.update(b.unwrap_or_default());
+    }
+    h.finalize().into()
+}
+
+/// (v470) Le monde ouvert `key` doit-il partir au dépôt maintenant (`stockes_instantane`) ? Un
+/// monde public de ce relais, ou pris au dépôt, sous un bail de ce relais déjà posé : la
+/// première version de sa session dès que possible, puis une à chaque changement, au plus
+/// une par `INSTANTANE_S`. Un monde public d'ici pas encore au dépôt (jamais endormi) : son
+/// bail d'abord.
+fn instantane_du(st: &mut State, key: &str, now: u64) -> bool {
+    if st.stockes.en_pose.contains(key) || st.servers.whitelist_on(key) || st.stockes.retire(key) {
+        return false;
+    }
+    if !st.stockes.baux.contains_key(key) {
+        if !st.stockes.au_depot(key) {
+            stockes_bail(st, key, now, false);
+        }
+        return false;
+    }
+    let Some(&(since, envoye)) = st.stockes.baux.get(key) else {
+        return false;
+    };
+    // (Son bail est parti au moins une fois : le premier envoi a été lancé.)
+    if envoye == 0 {
+        return false;
+    }
+    let rec = st.stockes.instantanes.get(key).copied().unwrap_or_default();
+    if rec.essai >= since && now.saturating_sub(rec.essai) < stockes::INSTANTANE_S {
+        return false;
+    }
+    if rec.session != since {
+        return true;
+    }
+    flush_kept_one(st, key);
+    let changed = contenu_vivant(st, key) != rec.contenu;
+    if !changed {
+        st.stockes.instantanes.entry(key.to_string()).or_default().essai = now;
+    }
+    changed
+}
+
+/// (v470) Ce qui vient d'être fait dans le monde ouvert `key`, dans sa copie gardée tout de
+/// suite (sans attendre l'entretien suivant, `flush_kept`).
+fn flush_kept_one(st: &mut State, key: &str) {
+    let Some(rid) = open_world_room(st, key) else { return };
+    let fresh = st.rooms.get_mut(&rid).map(|r| r.build.take_journal()).unwrap_or_default();
+    if !fresh.is_empty() {
+        st.kept.append(key, &fresh);
+    }
+}
+
+/// (v470) « Stocke les changements plus vite » (Viendax, 7 décembre 2026, 2 h 20). Pose au dépôt
+/// une nouvelle version du monde ouvert `key`, pendant qu'on y joue, sous le bail de ce relais
+/// (qui continue : il n'est rendu qu'avec la version posée quand le monde s'endort). Dans la
+/// moitié du débit de l'heure de chaque gardien au plus (`debit_pour_moitie`) : sinon, au
+/// tour suivant. Le paquet est fait et posé sur un fil à part, sans tenir le verrou du relais
+/// (les joueurs n'attendent pas). Si ce PC s'arrête net, son bail est couvert par cette
+/// version (`stockes::bail_perdu` : du même relais, faite depuis le début du bail) : les
+/// autres relais rouvrent le monde depuis elle dès que le bail a expiré.
+fn stockes_instantane(st: &mut State, key: &str, now: u64) {
+    use stockes as s;
+    flush_kept_one(st, key);
+    let contenu = contenu_vivant(st, key);
+    let since = st.stockes.baux.get(key).map_or(0, |b| b.0);
+    st.stockes.instantanes.entry(key.to_string()).or_default().essai = now;
+    let Some(w) = st.worlds.get(key).cloned() else { return };
+    let Some(meta) = st.kept.meta(key).cloned() else { return };
+    let (Some(copie), Some(carte)) = (st.kept.file_of(key), st.maps.served_path(&meta.map_sig)) else {
+        return;
+    };
+    let (mut bags, mut modes) = st.bags.all_of(key);
+    bags.sort_by(|a, b| a.0.cmp(&b.0));
+    modes.sort();
+    let mut settings = provinces::settings_of(st, key);
+    settings.ops.sort();
+    settings.bans.sort();
+    settings.modes.sort();
+    let graine = st.servers.world_seed(key);
+    let mut suite = s::Suite::default();
+    suite.put(s::SECTION_ETAT, &st.servers.world_state(key));
+    suite.put(s::SECTION_EVIDES, &st.servers.resting(key).to_vec());
+    let own = st.id.noise_public;
+    let prev = st.stockes.mondes.get(key).cloned();
+    let node = st.fast.own_node().unwrap_or([0; 32]);
+    let sign_seed = st.id.sign_seed;
+    st.stockes.en_pose.insert(key.to_string());
+    let (me, key) = (st.me.clone(), key.to_string());
+    std::thread::spawn(move || {
+        let fini = |me: &std::sync::Weak<Mutex<State>>, key: &str| {
+            if let Some(state) = me.upgrade() {
+                state.lock().unwrap().stockes.en_pose.remove(key);
+            }
+        };
+        let paquet = gardes::read_file(&copie, &key).and_then(|(info, entries)| {
+            Some(s::Paquet {
+                info,
+                entries,
+                map: std::fs::read(&carte).ok()?,
+                settings,
+                seed: graine.seed,
+                terrain: graine.terrain,
+                bags,
+                modes,
+                keeper: w.keeper.clone(),
+                peak: w.peak,
+                opened: w.opened,
+                active: w.active,
+                suite,
+            })
+        });
+        // Trop gros (ou illisible) : il le dira en s'endormant (retiré du dépôt si c'est un
+        // monde d'ici).
+        let Some((p, (morceaux, pieces, size))) = paquet.and_then(|p| s::decouper(&p).map(|d| (p, d))) else {
+            fini(&me, &key);
+            return;
+        };
+        let tete = s::Tete {
+            home: prev.as_ref().map_or(own, |p| p.home),
+            world: key.clone(),
+            version: prev.as_ref().map_or(1, |p| p.version + 1),
+            parent: prev.as_ref().map_or([0; 32], |p| p.empreinte),
+            relay: own,
+            node,
+            saved: prev.as_ref().map_or(now, |p| now.max(p.saved + 1)),
+            size,
+            pieces: pieces.clone(),
+            name: p.info.name.clone(),
+            creator: p.info.creator.clone(),
+            supprime: false,
+            prive: false,
+            gros: false,
+        };
+        let signer = SigningKey::from_bytes(&sign_seed);
+        let tous: Vec<(usize, Vec<u8>)> = morceaux.into_iter().enumerate().collect();
+        let Some(objets) = s::sceller_version(&signer, &sign_seed, &tete, &tous, now) else {
+            fini(&me, &key);
+            return;
+        };
+        let urls = {
+            let Some(state) = me.upgrade() else { return };
+            let mut st = state.lock().unwrap();
+            let candidats = st.depot.meilleurs(s::LECTEURS);
+            let urls = st.depot.debit_pour_moitie(&candidats, objets.len() as u32, s::COPIES, unix_now());
+            if urls.is_empty() {
+                st.stockes.en_pose.remove(&key);
+                log::debug!("monde « {} » : version d'un monde ouvert pas posée (débit de l'heure), plus tard", tete.name);
+                return;
+            }
+            urls
+        };
+        let n = depot::poser_chez(&urls, &objets);
+        let Some(state) = me.upgrade() else { return };
+        let mut st = state.lock().unwrap();
+        st.stockes.en_pose.remove(&key);
+        if n == 0 {
+            log::warn!("monde {key} : version {} (ouvert) pas posée au dépôt (aucun gardien ne l'a prise)", tete.version);
+            return;
+        }
+        log::info!(
+            "monde « {} » posé au dépôt pendant qu'on y joue : version {}, {} morceaux ({} Ko), chez {n} gardiens",
+            tete.name,
+            tete.version,
+            tete.pieces.len(),
+            tete.size / 1024
+        );
+        st.stockes.mondes.insert(
+            key.clone(),
+            stockes::Suivi {
+                home: tete.home,
+                version: tete.version,
+                empreinte: stockes::empreinte_tete(&tete),
+                saved: tete.saved,
+                relay: tete.relay,
+                posee: unix_now(),
+                copie: meta.saved,
+                pieces: tete.pieces.clone(),
+                tete: Some(tete),
+            },
+        );
+        st.stockes.save();
+        let r = st.stockes.instantanes.entry(key).or_default();
+        r.session = since;
+        r.contenu = contenu;
+        r.posees += 1;
+    });
+}
+
 /// (v432) Pose la version du monde endormi `key` chez les gardiens du dépôt (une nouvelle si
 /// sa copie gardée a changé, sinon la même, reposée), puis rend son bail s'il en avait un.
 /// Tout ce qui va dehors part sur un fil à part. Le bail n'est rendu qu'une fois la version
@@ -9236,45 +9575,7 @@ fn stockes_publish(st: &mut State, key: &str, now: u64) {
         }
         return;
     }
-    let paquet = (|| {
-        let meta = st.kept.meta(key).filter(|m| !m.open)?.clone();
-        let (info, entries) = st.kept.read(key)?;
-        let map = st.maps.bytes(&info.map_sig)?;
-        let (mut bags, mut modes) = st.bags.all_of(key);
-        bags.sort_by(|a, b| a.0.cmp(&b.0));
-        modes.sort();
-        let mut settings = provinces::settings_of(st, key);
-        settings.ops.sort();
-        settings.bans.sort();
-        settings.modes.sort();
-        let seed = st.servers.world_seed(key);
-        Some((
-            meta,
-            s::Paquet {
-                info,
-                entries,
-                map,
-                settings,
-                seed: seed.seed,
-                terrain: seed.terrain,
-                bags,
-                modes,
-                keeper: w.keeper.clone(),
-                peak: w.peak,
-                opened: w.opened,
-                active: w.active,
-                // (v460) Et ce que ce relais tient du monde : heure, météo, point
-                // d'apparition, places des joueurs, Foudre.
-                suite: {
-                    let mut suite = s::Suite::default();
-                    suite.put(s::SECTION_ETAT, &st.servers.world_state(key));
-                    // (v462) Et ses Évidés au repos.
-                    suite.put(s::SECTION_EVIDES, &st.servers.resting(key).to_vec());
-                    suite
-                },
-            },
-        ))
-    })();
+    let paquet = paquet_de(st, key, &w).filter(|(m, _)| !m.open);
     let Some((meta, paquet)) = paquet else {
         // (Sa copie gardée n'est pas lisible ici : rien à poser.)
         if bail {
@@ -9509,6 +9810,14 @@ fn wake_stored(st: &mut State, id: u64, pseudo: &str, home: [u8; 32], world: &st
     };
     if let Some(rid) = open_world_room(st, world) {
         return join_room(st, id, pseudo, rid);
+    }
+    // (v470) Repris par le relais de secours d'un jeu de ce PC, qui le sert en ce moment.
+    if st.stockes.tenus.contains_key(world) {
+        return err(
+            ErrorCode::Refused,
+            "Ce monde est servi en ce moment par le relais de secours d'un jeu de ce PC (il l'a \
+             repris après l'arrêt net du PC qui le servait) : réessaie quand la partie s'y termine.",
+        );
     }
     let now = unix_now();
     match st.stockes.travaux.get(world).cloned() {
@@ -9836,11 +10145,23 @@ fn repris_job(j: ReprisJob) {
     let r = &j.r;
     let c = &j.confiance;
     let lu = stockes::lire(&j.lecteurs, &r.home, &r.world, unix_now());
-    let base = lu
+    let mut base = lu
         .tetes
         .iter()
         .find(|l| l.empreinte == r.empreinte && c.compte(&l.signe, &l.tete.relay))
         .cloned();
+    // (v470) Le PC tombé a pu poser une version de plus pendant qu'on y jouait (v470), juste
+    // avant de tomber, sans que son relais de secours l'apprenne : la suite de ce relais de
+    // secours continue la même partie, elle la contient ; elle repart d'elle.
+    if let (Some(t), Some(b)) = (base.as_ref(), stockes::choisir(&lu.tetes, c)) {
+        if b.tete.relay == t.tete.relay
+            && !b.tete.retire()
+            && b.tete.version > t.tete.version
+            && stockes::plus_recente(b, Some((t.tete.version, t.empreinte, t.tete.saved, t.tete.relay)))
+        {
+            base = Some(b.clone());
+        }
+    }
     let refus = if !lu.joint {
         Some("aucun gardien du dépôt ne répond")
     } else if base.is_none() {
@@ -9874,6 +10195,11 @@ fn repris_job(j: ReprisJob) {
             r.name,
             refus.unwrap_or("sa version au dépôt est incomplète")
         );
+        // (v470) Le bail tenu pour le relais de secours de ce jeu : rendu (sinon il resterait
+        // perdu, sans version qui le couvre).
+        if st.stockes.baux.contains_key(&r.world) && open_world_room(&st, &r.world).is_none() {
+            stockes_bail(&mut st, &r.world, unix_now(), true);
+        }
         return;
     };
     // (Rouvert ici entre-temps : celui qui est ouvert passe devant.)
@@ -9882,6 +10208,9 @@ fn repris_job(j: ReprisJob) {
     }
     if !stockes_install(&mut st, r.home, &r.world, &t, merge_repris(p, r)) {
         log::warn!("monde « {} » repris : sa carte est refusée ici, pas posé au dépôt", r.name);
+        if st.stockes.baux.contains_key(&r.world) {
+            stockes_bail(&mut st, &r.world, unix_now(), true);
+        }
         return;
     }
     // Sa suite est neuve : posée comme une nouvelle version de ce relais.
@@ -15749,6 +16078,14 @@ mod tests {
         });
         wait(&vs, |e| matches!(e, Event::TakenOver { .. }));
         let resumed = hs.resumed().unwrap();
+        // (v470) Un monde public au dépôt : le relais du PC de Viendax (C) en tient le bail
+        // pendant que son relais de secours le sert.
+        assert_eq!(hs.standby_depot_world(), Some((b_key, key.clone())));
+        hc.hold_for_standby(b_key, &key, true);
+        until("bail de C posé", 20, &|| {
+            let st = hc.state.lock().unwrap();
+            st.stockes.baux.get(&key).is_some_and(|b| b.1 > 0) && !st.stockes.en_bail.contains(&key)
+        });
         // Viendax y pose un bloc.
         hs.state.lock().unwrap().rooms.get_mut(&resumed).unwrap().build.publish(pos2, bloc2, "Viendax", &[]);
         // Le jeu de Viendax s'arrête : personne à qui confier le monde ; sa suite passe au
@@ -15768,6 +16105,11 @@ mod tests {
             let st = hc.state.lock().unwrap();
             st.stockes.mondes.get(&key).is_some_and(|m| m.version == 2 && m.posee > 0 && m.relay == hc.public)
                 && !st.stockes.repris.contains(&key)
+        });
+        // (v470) Le bail tenu par C est rendu avec la suite.
+        until("bail de C rendu avec la suite", 30, &|| {
+            let st = hc.state.lock().unwrap();
+            !st.stockes.baux.contains_key(&key) && !st.stockes.en_bail.contains(&key) && st.stockes.tenus.is_empty()
         });
         // B revient (son dossier d'au moment de sa chute) : sa copie, ouverte quand il est tombé,
         // n'est pas reposée par-dessus la version 2.
@@ -15807,6 +16149,479 @@ mod tests {
         drop(foxy);
         hb2.stop();
         drop((ha, hc));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// (v470) « Stocke les changements plus vite » (Viendax, 7 décembre 2026, 2 h 20). Le monde
+    /// public de Fox, rouvert sur le PC fixe (B) depuis le dépôt : pendant qu'on y joue, B en
+    /// pose une version dès que son bail est posé, puis une après chaque changement (au plus une
+    /// toutes les `INSTANTANE_S`), sous son bail, qui tient ; rien ne part tant que rien ne
+    /// change. Puis B s'arrête net : tant que son bail court, le monde est « ouvert ailleurs » ;
+    /// dès qu'il a expiré, le portable (A, le relais du monde) le rouvre, avec le bloc posé sur
+    /// B, sans attendre B, et un troisième relais (C) aussi. (Avant : refusé, « ce PC s'est
+    /// arrêté net […] il se rouvre dès que ce PC relance le jeu ».)
+    #[test]
+    fn a_world_played_elsewhere_reaches_the_depot_while_open_and_reopens_without_its_pc_after_a_crash() {
+        let gardiens: Vec<ws::faux::Faux> = (0..3).map(|_| ws::faux::lance()).collect();
+        let points: Vec<minelib_net::depot::Point> = gardiens
+            .iter()
+            .enumerate()
+            .map(|(i, g)| minelib_net::depot::Point {
+                url: Box::leak(g.url.clone().into_boxed_str()),
+                pays: "",
+                groupe: Box::leak(format!("g{i}").into_boxed_str()),
+            })
+            .collect();
+        let root = std::env::temp_dir().join(format!("minelib-depot-instantanes-{}", rand::random::<u32>()));
+        let relay = |name: &str| {
+            let h = start(Config {
+                dir: root.join(name),
+                bind: "127.0.0.1:0".into(),
+                pow_bits: 4,
+                name: name.into(),
+            })
+            .unwrap();
+            h.depot_points(points.clone());
+            h.depot_outside_here(true);
+            h
+        };
+        let until = |what: &str, secs: u64, f: &dyn Fn() -> bool| {
+            let t = Instant::now();
+            while !f() {
+                assert!(t.elapsed() < Duration::from_secs(secs), "{what} : délai dépassé");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        let login = |h: &Handle, pseudo: &str, register: bool| {
+            let c = Client::spawn(h.addr.to_string(), Some(h.public));
+            if register {
+                c.send(Cmd::Register {
+                    pseudo: pseudo.into(),
+                    password: "motdepasse".into(),
+                });
+            } else {
+                c.send(Cmd::Login {
+                    pseudo: pseudo.into(),
+                    password: "motdepasse".into(),
+                    totp: None,
+                    backup: None,
+                    device: None,
+                });
+            }
+            wait(&c, |e| matches!(e, Event::LoggedIn { .. }));
+            c
+        };
+        let wake = |c: &Client, home: [u8; 32], world: &str| -> Result<String, String> {
+            let t = Instant::now();
+            loop {
+                c.send(Cmd::WakeStored {
+                    home,
+                    world: world.to_string(),
+                });
+                loop {
+                    match c.poll() {
+                        Some(Event::Joined { host, .. }) => return Ok(host),
+                        Some(Event::Error(m)) => return Err(m),
+                        Some(Event::Fetching { .. }) => break,
+                        Some(_) => {}
+                        None => std::thread::sleep(Duration::from_millis(5)),
+                    }
+                    assert!(t.elapsed() < Duration::from_secs(60), "réveil : délai dépassé");
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        };
+        let version =
+            |h: &Handle, key: &str| h.state.lock().unwrap().stockes.mondes.get(key).map(|m| (m.version, m.relay));
+        let (pos, bloc) = ([3, 20, 3], 41u16);
+        let bloc_in = |h: &Handle, key: &str| -> Option<u16> {
+            let mut st = h.state.lock().unwrap();
+            let room = st.rooms.values_mut().find(|r| r.kind == 1 && r.server == key)?;
+            room.build.block_at(pos)
+        };
+        // A, le portable de Fox ; B, le PC fixe de Foxy ; C, un autre PC. Ils se sont parlé.
+        let (ha, hb, hc) = (relay("A"), relay("B"), relay("C"));
+        hb.instantanes(true);
+        for h in [&ha, &hb, &hc] {
+            let k = minelib_net::client::relay_sign(&h.addr.to_string(), h.public).unwrap();
+            SIGNES.lock().unwrap().insert(h.public, k);
+        }
+        let (a_key, b_key, c_key) = (ha.public, hb.public, hc.public);
+        until("les relais apprennent les clés", 10, &|| {
+            [(&ha, b_key), (&hb, a_key), (&hc, a_key), (&hc, b_key), (&ha, c_key)]
+                .iter()
+                .all(|(h, k)| h.state.lock().unwrap().stockes.signes.contains_key(k))
+        });
+        // Fox, sur A : un monde public, endormi (version 1 au dépôt). Puis le portable s'éteint.
+        let fox = login(&ha, "Fox", true);
+        let map = game::MapPackage {
+            seed: 4,
+            generator: "flat".into(),
+            ..Default::default()
+        }
+        .to_bytes();
+        let sig = game::signature(&map);
+        fox.send(Cmd::UploadMap {
+            sig,
+            name: "monde".into(),
+            bytes: map,
+            fps: false,
+        });
+        wait(&fox, |e| matches!(e, Event::MapUploaded(_)));
+        fox.send(Cmd::Host {
+            kind: 1,
+            name: "Nouveau monde 18".into(),
+            map: "monde".into(),
+            map_sig: sig,
+            max_players: 0,
+            seed: 4,
+            terrain: 0,
+        });
+        wait(&fox, |e| matches!(e, Event::Hosted(_)));
+        let key = {
+            let st = ha.state.lock().unwrap();
+            st.rooms.values().find(|r| r.kind == 1).unwrap().server.clone()
+        };
+        fox.send(Cmd::Leave);
+        until("version 1 posée par A, bail rendu", 30, &|| {
+            let st = ha.state.lock().unwrap();
+            st.stockes.mondes.get(&key).is_some_and(|m| m.version == 1 && m.posee > 0)
+                && !st.stockes.baux.contains_key(&key)
+                && !st.stockes.en_pose.contains(&key)
+        });
+        // (A ne pose rien pendant qu'on joue chez lui : ses versions partaient à l'endormissement.)
+        assert_eq!(version(&ha, &key), Some((1, a_key)));
+        drop(fox);
+        ha.stop();
+        drop(ha);
+        // Foxy le rouvre sur B : une version part dès que le bail de B est posé.
+        let foxy = login(&hb, "Foxy", true);
+        assert_eq!(wake(&foxy, a_key, &key).as_deref(), Ok("Foxy"));
+        until("version 2, posée par B pendant qu'on y joue", 30, &|| version(&hb, &key) == Some((2, b_key)));
+        // Rien ne change : rien ne part.
+        std::thread::sleep(Duration::from_secs(2 * stockes::INSTANTANE_S + 1));
+        assert_eq!(version(&hb, &key), Some((2, b_key)), "rien de changé, rien de posé");
+        // Un bloc : une version de plus, sous le même bail.
+        {
+            let mut st = hb.state.lock().unwrap();
+            let room = st.rooms.values_mut().find(|r| r.kind == 1 && r.server == key).unwrap();
+            room.build.publish(pos, bloc, "Foxy", &[]);
+        }
+        until("version 3, avec le bloc", 30, &|| version(&hb, &key) == Some((3, b_key)));
+        {
+            let st = hb.state.lock().unwrap();
+            assert!(st.stockes.baux.contains_key(&key), "le bail de B tient");
+            assert_eq!(st.stockes.instantanes.get(&key).map(|r| r.posees), Some(2));
+        }
+        // B s'arrête net : son bail n'est ni rendu ni refait.
+        hb.kill();
+        drop(foxy);
+        hb.stop();
+        let tombe = Instant::now();
+        // Le portable revient. Tant que le bail de B court : ouvert ailleurs.
+        let ha2 = relay("A");
+        let fox = login(&ha2, "Fox", false);
+        let refus = wake(&fox, [0; 32], &key).unwrap_err();
+        assert!(refus.contains("ouvert sur le relais d'un autre PC"), "{refus}");
+        // Dès qu'il a expiré : rouvert ici, sans attendre B (ni un jour, ni ses huit secondes
+        // d'essai), avec le bloc posé sur B.
+        std::thread::sleep(Duration::from_secs(stockes::BAIL_S).saturating_sub(tombe.elapsed()) + Duration::from_millis(500));
+        let t = Instant::now();
+        assert_eq!(wake(&fox, [0; 32], &key).as_deref(), Ok("Fox"));
+        assert!(t.elapsed() < Duration::from_secs(stockes::PERDU_ATTENTE_S), "sans attendre");
+        assert_eq!(bloc_in(&ha2, &key), Some(bloc));
+        fox.send(Cmd::Leave);
+        until("version 4 posée par A", 30, &|| {
+            let st = ha2.state.lock().unwrap();
+            st.stockes.mondes.get(&key).is_some_and(|m| m.version == 4 && m.relay == a_key && m.posee > 0)
+                && !st.stockes.baux.contains_key(&key)
+                && !st.stockes.en_pose.contains(&key)
+        });
+        // Le relais de secours d'un jeu de C sert ce monde (repris après un plantage) : C en
+        // tient le bail. Personne ne le rouvre ailleurs pendant ce temps, même au-delà d'un bail.
+        hc.hold_for_standby(a_key, &key, true);
+        until("bail de C posé", 20, &|| {
+            let st = hc.state.lock().unwrap();
+            st.stockes.baux.get(&key).is_some_and(|b| b.1 > 0) && !st.stockes.en_bail.contains(&key)
+        });
+        std::thread::sleep(Duration::from_secs(stockes::BAIL_S + 1));
+        let refus = wake(&fox, [0; 32], &key).unwrap_err();
+        assert!(refus.contains("ouvert sur le relais d'un autre PC"), "{refus}");
+        let haumax = login(&hc, "Haumax", true);
+        let refus = wake(&haumax, a_key, &key).unwrap_err();
+        assert!(refus.contains("relais de secours"), "{refus}");
+        // Il ne le sert plus : le bail de C est rendu ; un troisième relais le rouvre, avec le
+        // bloc.
+        hc.hold_for_standby(a_key, &key, false);
+        until("bail de C rendu", 20, &|| {
+            let st = hc.state.lock().unwrap();
+            !st.stockes.baux.contains_key(&key) && !st.stockes.en_bail.contains(&key) && st.stockes.tenus.is_empty()
+        });
+        assert_eq!(wake(&haumax, a_key, &key).as_deref(), Ok("Haumax"));
+        assert_eq!(bloc_in(&hc, &key), Some(bloc));
+        drop((fox, haumax));
+        ha2.stop();
+        hc.stop();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// (v470) Sur le vrai réseau, chez les vrais gardiens du dépôt (à lancer à la main avec
+    /// `--ignored --nocapture`) : l'essai `a_world_played_elsewhere_reaches_the_depot_while_open_…`.
+    /// Un monde public de A (version 1) ; B le rouvre : une version part dès son bail posé, une
+    /// autre après un bloc ; B s'arrête net ; A le rouvre dès que le bail de B a expiré, avec le
+    /// bloc. Puis tout ce qui a été posé est effacé. Pseudos au hasard.
+    #[test]
+    #[ignore]
+    fn real_network_a_world_played_elsewhere_reopens_without_its_pc_after_a_crash() {
+        let t0 = Instant::now();
+        let say = |m: &str| println!("[{:6.1} s] {m}", t0.elapsed().as_secs_f32());
+        let n: u16 = rand::random();
+        let (fox_name, foxy_name) = (format!("EssaiF{n:04x}"), format!("EssaiG{n:04x}"));
+        let root = std::env::temp_dir().join(format!("minelib-vrai-instantanes-{}", rand::random::<u32>()));
+        let menage = Menage::default();
+        let relay = |name: &str| {
+            let h = start(Config {
+                dir: root.join(name),
+                bind: "127.0.0.1:0".into(),
+                pow_bits: 4,
+                name: format!("Relais d'essai {name}"),
+            })
+            .unwrap();
+            h.depot_outside_here(true);
+            menage.ajoute(&h);
+            h
+        };
+        let until = |what: &str, secs: u64, f: &dyn Fn() -> bool| {
+            let t = Instant::now();
+            while !f() {
+                assert!(t.elapsed() < Duration::from_secs(secs), "{what} : délai dépassé");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        };
+        let login = |h: &Handle, pseudo: &str, register: bool| {
+            let c = Client::spawn(h.addr.to_string(), Some(h.public));
+            if register {
+                c.send(Cmd::Register {
+                    pseudo: pseudo.into(),
+                    password: "motdepasse".into(),
+                });
+            } else {
+                c.send(Cmd::Login {
+                    pseudo: pseudo.into(),
+                    password: "motdepasse".into(),
+                    totp: None,
+                    backup: None,
+                    device: None,
+                });
+            }
+            wait(&c, |e| matches!(e, Event::LoggedIn { .. }));
+            c
+        };
+        let wake = |c: &Client, home: [u8; 32], world: &str| -> Result<String, String> {
+            let t = Instant::now();
+            loop {
+                c.send(Cmd::WakeStored {
+                    home,
+                    world: world.to_string(),
+                });
+                loop {
+                    match c.poll() {
+                        Some(Event::Joined { host, .. }) => return Ok(host),
+                        Some(Event::Error(m)) => return Err(m),
+                        Some(Event::Fetching { .. }) => break,
+                        Some(_) => {}
+                        None => std::thread::sleep(Duration::from_millis(5)),
+                    }
+                    assert!(t.elapsed() < Duration::from_secs(150), "réveil : délai dépassé");
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        };
+        let version =
+            |h: &Handle, key: &str| h.state.lock().unwrap().stockes.mondes.get(key).map(|m| (m.version, m.relay));
+        let (pos, bloc) = ([3, 20, 3], 41u16);
+        let bloc_in = |h: &Handle, key: &str| -> Option<u16> {
+            let mut st = h.state.lock().unwrap();
+            let room = st.rooms.values_mut().find(|r| r.kind == 1 && r.server == key)?;
+            room.build.block_at(pos)
+        };
+        let (ha, hb) = (relay("A"), relay("B"));
+        hb.instantanes(true);
+        for h in [&ha, &hb] {
+            let k = minelib_net::client::relay_sign(&h.addr.to_string(), h.public).unwrap();
+            SIGNES.lock().unwrap().insert(h.public, k);
+        }
+        let (a_key, b_key) = (ha.public, hb.public);
+        until("les relais apprennent les clés", 20, &|| {
+            ha.state.lock().unwrap().stockes.signes.contains_key(&b_key)
+                && hb.state.lock().unwrap().stockes.signes.contains_key(&a_key)
+        });
+        let fox = login(&ha, &fox_name, true);
+        let map = game::MapPackage {
+            seed: 4,
+            generator: "flat".into(),
+            ..Default::default()
+        }
+        .to_bytes();
+        let sig = game::signature(&map);
+        fox.send(Cmd::UploadMap {
+            sig,
+            name: "monde".into(),
+            bytes: map,
+            fps: false,
+        });
+        wait(&fox, |e| matches!(e, Event::MapUploaded(_)));
+        fox.send(Cmd::Host {
+            kind: 1,
+            name: format!("Monde d'essai {n:04x}"),
+            map: "monde".into(),
+            map_sig: sig,
+            max_players: 0,
+            seed: 4,
+            terrain: 0,
+        });
+        wait(&fox, |e| matches!(e, Event::Hosted(_)));
+        let key = {
+            let st = ha.state.lock().unwrap();
+            st.rooms.values().find(|r| r.kind == 1).unwrap().server.clone()
+        };
+        fox.send(Cmd::Leave);
+        until("version 1 posée par A", 120, &|| {
+            let st = ha.state.lock().unwrap();
+            st.stockes.mondes.get(&key).is_some_and(|m| m.version == 1 && m.posee > 0)
+                && !st.stockes.baux.contains_key(&key)
+                && !st.stockes.en_pose.contains(&key)
+        });
+        say("A : version 1 posée chez les gardiens, A s'éteint");
+        drop(fox);
+        ha.stop();
+        let foxy = login(&hb, &foxy_name, true);
+        let t = Instant::now();
+        assert_eq!(wake(&foxy, a_key, &key).as_deref(), Ok(foxy_name.as_str()));
+        say(&format!("B : rouvert depuis le dépôt en {:.1} s", t.elapsed().as_secs_f32()));
+        let t = Instant::now();
+        until("version 2, posée par B pendant qu'on y joue", 120, &|| version(&hb, &key) == Some((2, b_key)));
+        say(&format!("B : version 2 posée pendant qu'on y joue, {:.1} s après", t.elapsed().as_secs_f32()));
+        {
+            let mut st = hb.state.lock().unwrap();
+            let room = st.rooms.values_mut().find(|r| r.kind == 1 && r.server == key).unwrap();
+            room.build.publish(pos, bloc, &foxy_name, &[]);
+        }
+        let t = Instant::now();
+        until("version 3, avec le bloc", 120, &|| version(&hb, &key) == Some((3, b_key)));
+        say(&format!("B : un bloc, version 3 posée {:.1} s après", t.elapsed().as_secs_f32()));
+        hb.kill();
+        drop(foxy);
+        hb.stop();
+        let tombe = Instant::now();
+        say("B s'arrête net");
+        let ha2 = relay("A");
+        let fox = login(&ha2, &fox_name, false);
+        match wake(&fox, [0; 32], &key) {
+            Err(m) => {
+                assert!(m.contains("ouvert sur le relais d'un autre PC"), "{m}");
+                say("A : refusé tant que le bail de B court (ouvert ailleurs)");
+                std::thread::sleep(Duration::from_secs(stockes::BAIL_S).saturating_sub(tombe.elapsed()) + Duration::from_millis(500));
+                let t = Instant::now();
+                assert_eq!(wake(&fox, [0; 32], &key).as_deref(), Ok(fox_name.as_str()));
+                say(&format!("A : rouvert dès la fin du bail de B, en {:.1} s, sans attendre B", t.elapsed().as_secs_f32()));
+            }
+            Ok(_) => say("A : rouvert (le bail de B avait déjà expiré)"),
+        }
+        assert_eq!(bloc_in(&ha2, &key), Some(bloc), "le bloc posé sur B");
+        say("A : le bloc posé sur B est là");
+        fox.send(Cmd::Leave);
+        until("version 4 posée par A", 150, &|| {
+            let st = ha2.state.lock().unwrap();
+            st.stockes.mondes.get(&key).is_some_and(|m| m.version == 4 && m.posee > 0)
+                && !st.stockes.baux.contains_key(&key)
+                && !st.stockes.en_pose.contains(&key)
+        });
+        drop(fox);
+        ha2.stop();
+        let (trouves, pris, reste) = menage.fin();
+        say(&format!(
+            "effacé : {trouves} objet(s) des relais d'essai trouvé(s) chez les gardiens, demandes d'effacement prises par {pris} gardien(s) sur {}, {reste} encore sans demande",
+            minelib_net::depot::POINTS.len()
+        ));
+        assert_eq!(reste, 0, "tout ce qui a été posé est effacé");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// (v470) Un monde en liste blanche (pas public) ne part pas au dépôt pendant qu'on y joue,
+    /// et la moitié du débit de l'heure de chaque gardien reste toujours au reste.
+    #[test]
+    fn a_closed_world_stays_off_the_depot_while_open_and_open_worlds_keep_half_of_the_rate() {
+        let g = ws::faux::lance();
+        let points = vec![minelib_net::depot::Point { url: Box::leak(g.url.clone().into_boxed_str()), pays: "", groupe: "g" }];
+        let root = std::env::temp_dir().join(format!("minelib-depot-ferme-{}", rand::random::<u32>()));
+        let h = start(Config {
+            dir: root.join("A"),
+            bind: "127.0.0.1:0".into(),
+            pow_bits: 4,
+            name: "A".into(),
+        })
+        .unwrap();
+        h.depot_points(points);
+        h.depot_outside_here(true);
+        h.instantanes(true);
+        let c = Client::spawn(h.addr.to_string(), Some(h.public));
+        c.send(Cmd::Register {
+            pseudo: "Fox".into(),
+            password: "motdepasse".into(),
+        });
+        wait(&c, |e| matches!(e, Event::LoggedIn { .. }));
+        let map = game::MapPackage {
+            seed: 4,
+            generator: "flat".into(),
+            ..Default::default()
+        }
+        .to_bytes();
+        let sig = game::signature(&map);
+        c.send(Cmd::UploadMap {
+            sig,
+            name: "monde".into(),
+            bytes: map,
+            fps: false,
+        });
+        wait(&c, |e| matches!(e, Event::MapUploaded(_)));
+        c.send(Cmd::Host {
+            kind: 1,
+            name: "Fermé".into(),
+            map: "monde".into(),
+            map_sig: sig,
+            max_players: 0,
+            seed: 4,
+            terrain: 0,
+        });
+        wait(&c, |e| matches!(e, Event::Hosted(_)));
+        let key = {
+            let mut st = h.state.lock().unwrap();
+            let key = st.rooms.values().find(|r| r.kind == 1).unwrap().server.clone();
+            st.servers.close_at_creation(&key);
+            key
+        };
+        std::thread::sleep(Duration::from_secs(3 * stockes::INSTANTANE_S + 1));
+        {
+            let st = h.state.lock().unwrap();
+            assert!(!st.stockes.au_depot(&key), "fermé : rien au dépôt");
+            assert!(!st.stockes.baux.contains_key(&key), "ni bail");
+        }
+        // Le débit : jamais plus de la moitié de l'heure d'un gardien pour ces versions-là.
+        {
+            let mut st = h.state.lock().unwrap();
+            let urls = vec!["wss://a".to_string(), "wss://b".to_string()];
+            let now = unix_now();
+            let mut pris = 0;
+            while !st.depot.debit_pour_moitie(&urls[..1], 10, 1, now).is_empty() {
+                pris += 10;
+            }
+            assert_eq!(pris, 120);
+            assert_eq!(st.depot.debit_pour(&urls[..1], 120, 1, now).len(), 1, "le reste passe encore");
+            assert!(st.depot.debit_pour_moitie(&urls, 10, 2, now) == vec!["wss://b".to_string()]);
+        }
+        drop(c);
+        h.stop();
         let _ = std::fs::remove_dir_all(&root);
     }
 

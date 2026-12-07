@@ -144,6 +144,35 @@ pub fn take_repris() -> Vec<minelib_relay::Repris> {
     std::mem::take(&mut *REPRIS.lock().unwrap())
 }
 
+/// (v470) Le monde public au dépôt que le relais de secours de ce jeu sert, repris après
+/// l'arrêt net du PC qui le servait : (relais du monde, clé du monde, oui ou plus). Le relais de
+/// ce PC en tient le bail au dépôt pendant ce temps (`Accounts::hold_for_standby`), pour que
+/// personne ne le rouvre ailleurs depuis une version d'avant. Rempli par le fil de garant,
+/// vidé par le jeu (`take_tenus`).
+type Tenu = ([u8; 32], String);
+static TENUS: std::sync::Mutex<Vec<([u8; 32], String, bool)>> = std::sync::Mutex::new(Vec::new());
+
+/// (v470) Voir `TENUS`.
+pub fn take_tenus() -> Vec<([u8; 32], String, bool)> {
+    std::mem::take(&mut *TENUS.lock().unwrap())
+}
+
+/// (v470) Ce qui change entre le monde tenu jusqu'ici et celui d'à présent : le premier n'est
+/// plus tenu, le second l'est.
+fn tenus_changes(avant: &Option<Tenu>, apres: &Option<Tenu>) -> Vec<([u8; 32], String, bool)> {
+    if avant == apres {
+        return Vec::new();
+    }
+    let mut v = Vec::new();
+    if let Some((h, w)) = avant {
+        v.push((*h, w.clone(), false));
+    }
+    if let Some((h, w)) = apres {
+        v.push((*h, w.clone(), true));
+    }
+    v
+}
+
 /// Relais de secours d'un monde de construction, tenu par ce jeu pour les joueurs de ce
 /// monde : il en garde une copie (historique, sacs de survie) et le reprend quand une
 /// majorité des gardiens du monde n'entend plus le relais du monde, ou quand celui-ci
@@ -249,6 +278,12 @@ impl StandbyHost {
             self.taken = true;
         }
         self.taken
+    }
+
+    /// (v470) Le monde public au dépôt repris et servi ici (son relais, sa clé) : le relais de
+    /// ce PC en tient le bail (`TENUS`).
+    pub fn depot_world(&self) -> Option<([u8; 32], String)> {
+        self.handle.standby_depot_world()
     }
 
     /// Une liste plus récente nomme un autre relais de secours : il n'a plus rien à faire.
@@ -813,6 +848,9 @@ fn run(
     let mut province: Option<crate::province_host::ProvinceHost> = None;
     // Relais de secours d'un monde de construction, et témoin de mondes.
     let mut standby: Option<StandbyHost> = None;
+    // (v470) Le monde public au dépôt que ce relais de secours sert (son bail tenu par le
+    // relais de ce PC, voir `TENUS`).
+    let mut tenu: Option<Tenu> = None;
     let mut witnesses: HashMap<u64, WitnessRole> = HashMap::new();
     // Mondes pour lesquels ce jeu a voté la reprise comme témoin : un vote est pour
     // toujours, il n'y redevient jamais témoin (un nouveau rôle l'oublierait), même après
@@ -833,6 +871,14 @@ fn run(
                 || !witnesses.is_empty(),
             Ordering::Relaxed,
         );
+        {
+            let a_present = standby.as_ref().filter(|s| s.taken).and_then(|s| s.depot_world());
+            let c = tenus_changes(&tenu, &a_present);
+            if !c.is_empty() {
+                TENUS.lock().unwrap().extend(c);
+                tenu = a_present;
+            }
+        }
         if stop.load(Ordering::Relaxed) {
             // Province tenue ici : rendue au relais du monde (tout ce qu'elle a publié part
             // avant).
@@ -853,7 +899,13 @@ fn run(
                         r.name()
                     );
                     REPRIS.lock().unwrap().push(r);
+                    // (v470) Son bail, tenu par le relais de ce PC, part avec sa suite.
+                    tenu = None;
                 }
+            }
+            // (v470) Confié à un autre relais de secours, ou rien à poser : plus tenu ici.
+            if let Some((h, w)) = tenu.take() {
+                TENUS.lock().unwrap().push((h, w, false));
             }
             // Gardien qui s'en va sans avoir voté : il le promet, il est remplacé tout de
             // suite.
@@ -1355,6 +1407,24 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::VoteBook;
+
+    /// (v470) Le monde public au dépôt que sert le relais de secours de ce jeu : annoncé au
+    /// relais de ce PC (qui en tient le bail), puis lâché quand il ne le sert plus, ou qu'il en
+    /// sert un autre.
+    #[test]
+    fn a_world_held_for_the_standby_is_announced_then_let_go() {
+        use super::tenus_changes;
+        let a = Some(([1; 32], "fox/monde".to_string()));
+        let b = Some(([1; 32], "fox/autre".to_string()));
+        assert!(tenus_changes(&None, &None).is_empty());
+        assert!(tenus_changes(&a, &a).is_empty());
+        assert_eq!(tenus_changes(&None, &a), vec![([1; 32], "fox/monde".to_string(), true)]);
+        assert_eq!(tenus_changes(&a, &None), vec![([1; 32], "fox/monde".to_string(), false)]);
+        assert_eq!(
+            tenus_changes(&a, &b),
+            vec![([1; 32], "fox/monde".to_string(), false), ([1; 32], "fox/autre".to_string(), true)]
+        );
+    }
 
     /// Un témoin qui a voté pour un monde s'en souvient après un redémarrage du jeu (il ne
     /// redevient pas témoin de ce monde) ; un vote noté il y a plus d'une semaine est

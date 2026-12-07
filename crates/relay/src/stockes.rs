@@ -84,6 +84,15 @@ pub const ATTENTE_BAIL: Duration = Duration::from_secs(4);
 /// et reste public.
 pub const VIE_S: u64 = 60 * 86_400;
 pub const RAFRAICHIR_S: u64 = 7 * 86_400;
+/// (v470) « Stocke les changements plus vite » (Viendax, 7 décembre 2026, 2 h 20). Pendant qu'un
+/// monde public est ouvert sur ce relais, sous son bail, une nouvelle version part au dépôt : la
+/// première dès que le bail est posé, puis au plus tard tant de secondes après chaque
+/// changement (et pas plus souvent). Si le PC s'arrête net, son bail est couvert par la
+/// dernière (`bail_perdu`) : le monde se rouvre ailleurs dès que ce bail a expiré, avec tout
+/// sauf les dernières secondes, sans attendre que ce PC revienne.
+pub const INSTANTANE_S: u64 = if cfg!(test) { 2 } else { 30 };
+/// (v470) Le fichier des baux tenus pour le relais de secours de ce jeu (`Stockes::tenus`).
+const TENUS_FICHIER: &str = "mondes_tenus.bin";
 /// Gardiens parmi lesquels on choisit où poser (les mieux prouvés, puis selon leur débit de
 /// l'heure). On lit chez tous.
 pub const LECTEURS: usize = 8;
@@ -534,6 +543,27 @@ pub struct Stockes {
     /// par ce relais (`Handle::adopt_taken`) : la version d'où ils repartaient est lue chez
     /// les gardiens, puis leur suite est posée. La fermeture du jeu les attend aussi.
     pub repris: HashSet<String>,
+    /// (v470) Les versions posées pendant qu'un monde est ouvert ici (`INSTANTANE_S`).
+    pub instantanes: HashMap<String, Instantane>,
+    /// (v470) Mondes publics repris après un plantage par le relais de secours du jeu de ce PC,
+    /// qu'il sert en ce moment : ce relais en tient le bail au dépôt (clé → relais du monde),
+    /// pour que personne ne les rouvre ailleurs depuis une version d'avant
+    /// (`Handle::hold_for_standby`). Gardés dans un fichier (`mondes_tenus.bin`).
+    pub tenus: HashMap<String, [u8; 32]>,
+    /// (v470) Ceux que ce relais tenait quand il s'est arrêté (son jeu aussi, et le relais de
+    /// secours avec lui) : leurs baux sont rendus au prochain tour du fil des mondes au dépôt.
+    pub a_rendre: Vec<(String, [u8; 32])>,
+}
+
+/// (v470) Les versions d'un monde ouvert ici, posées au dépôt pendant qu'on y joue : sa
+/// session (le début du bail de ce relais pour lui), le dernier essai, ce qu'il avait à la
+/// dernière version posée (`contenu`), combien de versions ainsi posées.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Instantane {
+    pub session: u64,
+    pub essai: u64,
+    pub contenu: [u8; 32],
+    pub posees: u32,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -548,10 +578,15 @@ impl Stockes {
             .ok()
             .and_then(|b| postcard::from_bytes(&b).ok())
             .unwrap_or_default();
+        let a_rendre: Vec<(String, [u8; 32])> = std::fs::read(path.with_file_name(TENUS_FICHIER))
+            .ok()
+            .and_then(|b| postcard::from_bytes(&b).ok())
+            .unwrap_or_default();
         let s = Self {
             path,
             mondes: f.mondes.into_iter().collect(),
             signes: f.signes.into_iter().collect(),
+            a_rendre,
             ..Default::default()
         };
         // Ce qu'on savait d'autres relais vaut pour tout ce programme.
@@ -560,6 +595,28 @@ impl Stockes {
             all.entry(*k).or_insert(*v);
         }
         s
+    }
+
+    /// (v470) Les baux tenus pour le relais de secours de ce jeu, et ceux encore à rendre,
+    /// dans leur fichier.
+    pub fn save_tenus(&self) {
+        let mut v: Vec<(String, [u8; 32])> = self.tenus.iter().map(|(k, h)| (k.clone(), *h)).collect();
+        v.extend(self.a_rendre.iter().cloned());
+        let p = self.path.with_file_name(TENUS_FICHIER);
+        if v.is_empty() {
+            let _ = std::fs::remove_file(p);
+        } else if let Ok(b) = postcard::to_allocvec(&v) {
+            let _ = crate::accounts::write_atomic(&p, &b);
+        }
+    }
+
+    /// (v470) Le relais d'un monde dont ce relais tient le bail pour le relais de secours de
+    /// ce jeu, ou dont il doit le rendre.
+    pub fn home_tenu(&self, key: &str) -> Option<[u8; 32]> {
+        self.tenus
+            .get(key)
+            .copied()
+            .or_else(|| self.a_rendre.iter().find(|(k, _)| k == key).map(|(_, h)| *h))
     }
 
     pub fn save(&self) {

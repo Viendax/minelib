@@ -3710,6 +3710,18 @@ impl Accounts {
     /// (v466) Un monde public repris par le relais de secours de ce jeu, qui s'est arrêté sans
     /// le confier à un autre (`garant_worker::take_repris`) : au relais de ce PC, qui en pose la
     /// suite au dépôt (`minelib_relay::Handle::adopt_taken`).
+    /// (v470) Le relais de secours de ce jeu sert le monde public `world` (de `home`), repris
+    /// après l'arrêt net du PC qui le servait (`on`), ou plus : le relais de ce PC en tient le
+    /// bail au dépôt pendant ce temps (`minelib_relay::Handle::hold_for_standby`).
+    pub fn hold_for_standby(&self, home: [u8; 32], world: &str, on: bool) {
+        if self.with_launched_relay(|h| h.hold_for_standby(home, world, on)).is_none() && on {
+            log::warn!(
+                "monde {world} repris par le relais de secours de ce jeu : ce jeu ne tient pas le \
+                 relais de ce PC, son bail n'est pas tenu au dépôt"
+            );
+        }
+    }
+
     pub fn adopt_taken(&self, r: minelib_relay::Repris) {
         let name = r.name().to_string();
         match self.with_launched_relay(|h| h.adopt_taken(r)) {
