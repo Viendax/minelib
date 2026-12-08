@@ -157,6 +157,10 @@ pub struct Grouper {
     /// et de quoi en juger : les joueurs dont une position est passée ici depuis `few_at`
     /// (`FEW + 1` retenus au plus), et combien de positions.
     linger: Duration,
+    /// (v486) L'attente la plus courte entre deux paquets, quoi qu'il arrive (même une position
+    /// rapprochée) : le relais la règle pour un joueur joint par les serveurs relais d'iroh,
+    /// pour que tout ce qu'il envoie par eux tienne dans leur limite (`set_floor`).
+    floor: Duration,
     few: Vec<u64>,
     few_n: u32,
     few_at: Instant,
@@ -181,12 +185,29 @@ impl Grouper {
             cells_due: Instant::now(),
             cells_sent: Instant::now(),
             linger: CELL_LINGER,
+            floor: Duration::ZERO,
             few: Vec::new(),
             few_n: 0,
             few_at: Instant::now(),
             poses: std::collections::HashMap::new(),
             named: std::collections::HashMap::new(),
             ready: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// (v486) L'attente la plus courte entre deux paquets (`Duration::ZERO` : pas de plancher).
+    /// Ce qui attend déjà part à la nouvelle heure.
+    pub fn set_floor(&mut self, floor: Duration) {
+        if floor != self.floor {
+            self.floor = floor;
+            if self.waiting() {
+                let now = Instant::now();
+                self.cells_due = (self.cells_sent + self.linger.max(floor)).max(now);
+                if self.poses.values().any(|(p, _)| p.close) {
+                    let soon = (self.cells_sent + FAST_LINGER.max(floor)).max(now);
+                    self.cells_due = self.cells_due.min(soon);
+                }
+            }
         }
     }
 
@@ -221,7 +242,7 @@ impl Grouper {
     /// Un bloc changé. Vrai s'il y en a assez pour un paquet plein (`pack` tout de suite).
     pub fn add_cell(&mut self, c: crate::cells::Cell) -> bool {
         if !self.waiting() {
-            self.cells_due = (self.cells_sent + self.linger).max(Instant::now());
+            self.cells_due = (self.cells_sent + self.linger.max(self.floor)).max(Instant::now());
         }
         self.cells.push(c);
         self.cells.len() >= crate::cells::CELLS_MAX
@@ -231,10 +252,10 @@ impl Grouper {
     /// plein.
     pub fn add_pose(&mut self, p: std::sync::Arc<PoseOf>, at: Instant) -> bool {
         if !self.waiting() {
-            self.cells_due = (self.cells_sent + self.linger).max(Instant::now());
+            self.cells_due = (self.cells_sent + self.linger.max(self.floor)).max(Instant::now());
         }
         if p.close {
-            let soon = (self.cells_sent + FAST_LINGER).max(Instant::now());
+            let soon = (self.cells_sent + FAST_LINGER.max(self.floor)).max(Instant::now());
             self.cells_due = self.cells_due.min(soon);
         }
         self.count(p.id);
@@ -659,6 +680,50 @@ impl Drop for Channel {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    /// (v486) Le plancher d'une connexion : aucun paquet de positions ou de blocs ne part avant
+    /// lui après le précédent, pas même pour une position rapprochée ; sans plancher, l'attente
+    /// d'avant revient.
+    #[test]
+    fn a_floor_spaces_the_packets_of_a_link() {
+        let pose = |id: u64, close: bool| {
+            std::sync::Arc::new(PoseOf {
+                id,
+                name: "Essai".into(),
+                pose: crate::poses::Pose {
+                    pos: [1.0, 64.0, 2.0],
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    crouch: 0.0,
+                    speed: 0.0,
+                    ping: None,
+                    held: 0,
+                },
+                close,
+            })
+        };
+        let mut g = Grouper::new();
+        g.add_pose(pose(1, false), Instant::now());
+        g.pack(|| None);
+        assert!(g.next_ready().is_some());
+        g.set_floor(Duration::from_millis(8));
+        let t = Instant::now();
+        g.add_pose(pose(2, false), t);
+        assert!(
+            g.due().unwrap() >= t + Duration::from_millis(7),
+            "après le plancher"
+        );
+        g.add_pose(pose(3, true), t);
+        assert!(
+            g.due().unwrap() >= t + Duration::from_millis(7),
+            "même une rapprochée"
+        );
+        // Sans plancher : l'attente d'avant (une rapprochée part après `FAST_LINGER`).
+        g.set_floor(Duration::ZERO);
+        assert!(g.due().unwrap() <= Instant::now() + CELL_LINGER);
+        g.add_pose(pose(4, true), Instant::now());
+        assert!(g.due().unwrap() <= Instant::now() + FAST_LINGER);
+    }
 
     /// Octets par seconde, sur le fil, que reçoit un joueur dont `n` voisins envoient chacun
     /// `hz` positions par seconde : un paquet au plus tous les `FAST_LINGER`, avec ses

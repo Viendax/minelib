@@ -343,20 +343,23 @@ impl<C, K: PartialEq + Copy> Sent<C, K> {
 /// coûte environ 2 Ko/s par joueur : assez fin pour prendre la place qu'il y a, sans changer
 /// sans cesse. En dessous de 128, la moitié à chaque palier (64, 32, 16), comme avant. Un jeu
 /// d'avant ne connaît que 256, 128, 64, 32 et 16 (`coarse`).
+///
+/// (v486) Le plan descend aussi sous 128 par paliers de 16, pour qui les connaît (112, 96,
+/// 80…) : dans une partie à plus de 10 joueurs par les seuls serveurs d'iroh, tous à 96
+/// plutôt que quelques-uns à 128 et les autres à 64 (`slower`, `faster`).
 pub const FULL: u8 = 16;
 /// La cadence la plus lente (16 mises à jour par seconde).
 pub const SLOWEST: u8 = 1;
 /// 128 mises à jour par seconde.
 pub const HALF: u8 = 8;
 
-/// (v475) Le palier du dessous (`fine` : le jeu en face connaît les paliers de 16).
+/// (v475) Le palier du dessous (`fine` : le jeu en face connaît les paliers de 16 ; (v486)
+/// sous 128 aussi).
 pub fn slower(k: u8, fine: bool) -> u8 {
-    if k > HALF {
-        if fine {
-            k - 1
-        } else {
-            HALF
-        }
+    if fine {
+        k.saturating_sub(1).max(SLOWEST)
+    } else if k > HALF {
+        HALF
     } else {
         (k / 2).max(SLOWEST)
     }
@@ -364,12 +367,10 @@ pub fn slower(k: u8, fine: bool) -> u8 {
 
 /// (v475) Le palier du dessus.
 pub fn faster(k: u8, fine: bool) -> u8 {
-    if k >= HALF {
-        if fine {
-            (k + 1).min(FULL)
-        } else {
-            FULL
-        }
+    if fine {
+        (k + 1).min(FULL)
+    } else if k >= HALF {
+        FULL
     } else {
         (k * 2).min(HALF)
     }
@@ -436,6 +437,14 @@ pub fn cadence_count(a: u32, b: u32, k: u8, per: u32) -> u32 {
 /// à 128, ou 9 dont 2 à 128 et 7 à 64. Le plan lui-même, essayé sur le vrai réseau avec 9
 /// invités : 105 Ko/s, retard médian 50 ms, 95 % sous 60 ; quelqu'un se met à parler (50 Ko/s
 /// de plus) : trois secondes pour s'y faire.
+///
+/// (v486) « Utilise bien jusqu'au 115 quand dispo, fait une moyenne maximale de ce que les
+/// joueurs peuvent envoyer avec ça au maximum : tous les joueurs, s'ils demandent tous autant
+/// au réseau, le réseau leur donnera autant ; et si la demande est disproportionnée, 128
+/// minimum pour tout le monde en 5v5 en tout cas, et peut monter à 256 » (Viendax, 8 décembre
+/// 2026). Le plan monte maintenant jusqu'à `USABLE` (avant : 90 %), partage la place à parts
+/// égales en octets au-dessus de 128 (`fit`), descend sous 128 par paliers de 16 quand il le
+/// faut, et prend un invité de la voie iroh à son coût (`COST_DEFAULT_WAY`).
 #[derive(Default)]
 pub struct Plan {
     /// Par invité : ce que coûterait son lien à 256 mises à jour par seconde (octets par
@@ -464,17 +473,27 @@ pub struct PlanGuest {
     pub served: u8,
     /// (v475) Son jeu connaît les paliers de 16 (sinon : 256, 128, 64, 32, 16).
     pub fine: bool,
+    /// (v486) Ses mises à jour prennent la voie iroh (v485, plus légères) : tant que rien
+    /// n'est mesuré, il coûte `COST_DEFAULT_WAY`, pas `COST_DEFAULT`.
+    pub light: bool,
 }
 
-/// Pour relever une cadence, il faut tenir dans cette part de ce qui est disponible (pas
-/// d'aller-retour au bord de la limite), et attendre `PLAN_HOLD` mesures (une par seconde)
-/// après un ralentissement ou une arrivée, `PLAN_HOLD_UP` après avoir relevé d'un palier de
-/// 16 (`PLAN_HOLD_UP_COARSE` d'un palier d'avant, qui double la cadence ; si c'était trop,
-/// la mesure suivante le dit et on ralentit tout de suite).
-const PLAN_RAISE: f64 = 0.9;
+/// Pour relever une cadence, il faut que tout tienne dans ce qui est disponible (v486 :
+/// jusqu'à `USABLE` ; avant, 90 %), d'après ce que coûtent les liens, et attendre
+/// `PLAN_HOLD` mesures (une par seconde) après un ralentissement, (v486) `PLAN_HOLD_ARRIVAL`
+/// après une arrivée (le temps de mesurer le nouveau venu : sa première seconde, à cheval
+/// sur son arrivée, ne compte pas), `PLAN_HOLD_UP` après avoir relevé d'un palier de 16
+/// (`PLAN_HOLD_UP_COARSE` d'un palier d'avant, qui double la cadence ; si c'était trop, la
+/// mesure suivante le dit et on ralentit tout de suite).
 const PLAN_HOLD: u8 = 10;
+const PLAN_HOLD_ARRIVAL: u8 = 3;
 const PLAN_HOLD_UP: u8 = 1;
 const PLAN_HOLD_UP_COARSE: u8 = 3;
+/// (v486) Ce qu'une seconde peut coûter de plus que prévu sans que personne ralentisse : le
+/// plan monte jusqu'à `USABLE` d'après les coûts, et une seconde n'est jamais tout à fait la
+/// même que la précédente (mesuré sur le vrai réseau : de 2 à 3 Ko/s d'une seconde à
+/// l'autre à 9 invités). Au-delà, il ralentit. À 118 Ko/s, tout passe encore (`USABLE`).
+const PLAN_TOLERANCE: f64 = 2_500.0;
 /// Quand la mesure dépasse ce qu'on peut envoyer, le plan vise plus bas que le dépassement,
 /// de cette part en plus : ralentir un lien ne rend que ce qui dépend de sa cadence, pas ce
 /// qui lui part d'autre (la voix). Mesuré sur le vrai réseau : sans ça, quand quelqu'un se
@@ -483,24 +502,50 @@ const PLAN_OVERSHOOT: f64 = 0.67;
 /// Ce que coûte un lien à 256 mises à jour par seconde tant que rien n'est mesuré (deux fois
 /// les 18,7 Ko/s mesurés à 128).
 pub const COST_DEFAULT: f64 = 37_400.0;
+/// (v486) Le même, pour un invité dont les mises à jour prennent la voie iroh (v485) : deux
+/// fois les 10,5 à 11 Ko/s mesurés à 128 sur le vrai réseau (7 décembre, 9 invités, tout
+/// compris), arrondi au-dessus. Avec `COST_DEFAULT`, neuf invités arrivés ensemble passaient
+/// leurs dix premières secondes à 3 × 128 et 6 × 64.
+pub const COST_DEFAULT_WAY: f64 = 22_000.0;
 
 /// (v452) La cadence de chaque invité pour que le total tienne dans `avail` (octets par
 /// seconde). `guests` : son numéro, ce que coûte son lien à 256 mises à jour par seconde, la
 /// cadence qu'il demande (au plus), celle qu'il a, et (v475) s'il connaît les paliers de 16.
-/// Tant que ça ne tient pas, le plus rapide ralentit d'un palier : tous passent à 128 avant
-/// qu'un seul passe en dessous. Entre deux aussi rapides : d'abord celui qui a déjà moins que
-/// ça (rien ne change pour lui), puis le dernier arrivé (le choix ne change pas d'une mesure à
-/// l'autre).
+///
+/// (v486) Le partage voulu par Viendax (voir `Plan`) : d'abord 128 pour chacun (`HALF`, ou
+/// sa demande si elle est plus basse) ; puis la place qui reste, palier par palier, à celui
+/// qui en prendrait le moins en octets (`raise`) : la même part à chacun, jusqu'à 256 (sa
+/// demande) ; un lien qui coûte plus cher (des mises à jour plus grosses) monte moins haut,
+/// jamais sous 128. Ce qu'un palier trop cher pour l'un laisse va à un autre : toute la place
+/// est prise, à moins d'un palier près.
+///
+/// Quand 128 ne tient pas pour tous : le plus rapide ralentit d'un palier tant que ça ne tient
+/// pas (v486 : de 16 par seconde sous 128 aussi, pour qui connaît les paliers de 16) : tous à
+/// la même cadence, à un palier près. Entre deux aussi rapides : d'abord celui qui a déjà
+/// moins que ça (rien ne change pour lui), puis le dernier arrivé (le choix ne change pas
+/// d'une mesure à l'autre).
 pub fn fit(guests: &[(u64, f64, u8, u8, bool)], avail: f64) -> Vec<(u64, u8)> {
+    let cap = |g: &(u64, f64, u8, u8, bool)| {
+        let cap = g.2.clamp(SLOWEST, FULL);
+        if g.4 {
+            cap
+        } else {
+            coarse(cap)
+        }
+    };
+    let start: Vec<u8> = guests.iter().map(|g| cap(g).min(HALF)).collect();
+    let bytes = |g: &(u64, f64, u8, u8, bool), k: u8| g.1 * f64::from(k) / f64::from(FULL);
+    let sum: f64 = guests.iter().zip(&start).map(|(g, k)| bytes(g, *k)).sum();
+    if sum <= avail {
+        return raise(guests, &start, avail);
+    }
     let mut plan: Vec<(u64, f64, u8, u8, bool)> = guests
         .iter()
-        .map(|g| {
-            let cap = g.2.clamp(SLOWEST, FULL);
-            (g.0, g.1, if g.4 { cap } else { coarse(cap) }, g.3, g.4)
-        })
+        .zip(&start)
+        .map(|(g, k)| (g.0, g.1, *k, g.3, g.4))
         .collect();
     loop {
-        let sum: f64 = plan.iter().map(|g| g.1 * f64::from(g.2) / f64::from(FULL)).sum();
+        let sum: f64 = plan.iter().map(|g| bytes(g, g.2)).sum();
         if sum <= avail {
             break;
         }
@@ -515,6 +560,61 @@ pub fn fit(guests: &[(u64, f64, u8, u8, bool)], avail: f64) -> Vec<(u64, u8)> {
         }
     }
     plan.into_iter().map(|g| (g.0, g.2)).collect()
+}
+
+/// (v486) Depuis les cadences `from` (une par invité de `guests`, comme dans `fit`), sans en
+/// baisser aucune : la place qui reste dans `avail`, palier par palier, à celui qui en
+/// prendrait le moins en octets avec ce palier (un jeu d'avant passe de 128 à 256 d'un coup :
+/// il attend que les autres en soient près), jusqu'à sa demande, tant qu'un palier de
+/// quelqu'un tient. Entre deux qui en prendraient autant : le plus lent, puis celui qui a
+/// déjà ce palier (le plan ne tourne pas d'une mesure à l'autre), puis le premier arrivé.
+pub fn raise(guests: &[(u64, f64, u8, u8, bool)], from: &[u8], avail: f64) -> Vec<(u64, u8)> {
+    let cap = |g: &(u64, f64, u8, u8, bool)| {
+        let cap = g.2.clamp(SLOWEST, FULL);
+        if g.4 {
+            cap
+        } else {
+            coarse(cap)
+        }
+    };
+    let bytes = |g: &(u64, f64, u8, u8, bool), k: u8| g.1 * f64::from(k) / f64::from(FULL);
+    let mut k: Vec<u8> = from.to_vec();
+    let mut sum: f64 = guests.iter().zip(&k).map(|(g, k)| bytes(g, *k)).sum();
+    loop {
+        let mut best: Option<(usize, u8, f64)> = None;
+        for (i, g) in guests.iter().enumerate() {
+            if k[i] >= cap(g) {
+                continue;
+            }
+            let up = faster(k[i], g.4).min(cap(g));
+            let add = bytes(g, up) - bytes(g, k[i]);
+            if sum + add > avail {
+                continue;
+            }
+            let key = |i: usize, up: u8| {
+                let g = &guests[i];
+                (bytes(g, up), k[i], g.3 < up, g.0)
+            };
+            let better = match best {
+                None => true,
+                Some((j, up_j, _)) => {
+                    let (a, b) = (key(i, up), key(j, up_j));
+                    a.0 < b.0 || (a.0 == b.0 && (a.1, a.2, a.3) < (b.1, b.2, b.3))
+                }
+            };
+            if better {
+                best = Some((i, up, add));
+            }
+        }
+        match best {
+            Some((i, up, add)) => {
+                k[i] = up;
+                sum += add;
+            }
+            None => break,
+        }
+    }
+    guests.iter().zip(k).map(|(g, k)| (g.0, k)).collect()
 }
 
 impl Plan {
@@ -543,8 +643,9 @@ impl Plan {
     /// mesures, un invité de plus (les mêmes chiffres qu'à la dernière mesure). Un nouveau
     /// venu a sa cadence tout de suite, d'après ce que coûtent les autres. Pour les autres :
     /// ralentir se fait tout de suite, jusqu'à ce qui tient (v475 : d'un coup, plusieurs
-    /// paliers s'il le faut) ; relever, d'un palier, attend une mesure qui tienne avec de la
-    /// marge, et `PLAN_HOLD` mesures sans ralentissement. Vrai si une cadence a changé.
+    /// paliers s'il le faut ; (v486) vers leur part, `fit`) ; relever, d'un palier, attend une
+    /// mesure où ça tient, et `PLAN_HOLD` mesures sans ralentissement (`PLAN_HOLD_ARRIVAL`
+    /// après une arrivée). Vrai si une cadence a changé.
     pub fn step(&mut self, total: f64, guests: &[PlanGuest], measured: bool) -> bool {
         let here = |id: &u64| guests.iter().any(|g| g.id == *id);
         self.cost.retain(|id, _| here(id));
@@ -555,13 +656,9 @@ impl Plan {
         }
         // Ce que coûterait chaque lien à 256, d'après ce qu'il a coûté à sa cadence pendant
         // la seconde mesurée : plus que prévu, c'est pris tout de suite ; moins, lissé. Un
-        // nouveau venu : ce que coûte le plus cher des autres, ou le coût de départ.
-        let prior = self
-            .cost
-            .values()
-            .copied()
-            .reduce(f64::max)
-            .unwrap_or(COST_DEFAULT);
+        // nouveau venu : ce que coûte le plus cher des autres, ou le coût de départ ((v486)
+        // celui de la voie iroh si ses mises à jour la prennent).
+        let known = self.cost.values().copied().reduce(f64::max);
         let mut new = Vec::new();
         for g in guests {
             match self.cost.get_mut(&g.id) {
@@ -571,20 +668,29 @@ impl Plan {
                 }
                 Some(_) => {}
                 None => {
-                    self.cost.insert(g.id, prior);
+                    let start = if g.light {
+                        COST_DEFAULT_WAY
+                    } else {
+                        COST_DEFAULT
+                    };
+                    self.cost.insert(g.id, known.unwrap_or(start));
                     new.push(g.id);
                 }
             }
         }
         // Ce qui reste pour eux : ce qu'on peut envoyer, moins ce que ce PC envoie d'autre
-        // par ces serveurs (les messages des invités sur la voie rapide, des cartes…).
+        // par ces serveurs (les messages des invités sur la voie rapide, des cartes…). Une
+        // mesure qui a dépassé : plus bas que le dépassement (`PLAN_OVERSHOOT`).
         let mut avail = USABLE - self.other;
         if measured {
             self.skip.clear();
             let ours: f64 = guests.iter().map(|g| g.rate).sum();
             let other = (total - ours).max(0.0);
             self.other = other.max(0.5 * self.other + 0.5 * other);
-            avail = USABLE - self.other - PLAN_OVERSHOOT * (total - USABLE).max(0.0);
+            avail = USABLE - self.other;
+            if total > USABLE + PLAN_TOLERANCE {
+                avail -= PLAN_OVERSHOOT * (total - USABLE);
+            }
         }
         let avail = avail.max(0.0);
         // (Un nouveau venu compte comme le plus lent : il ralentit avant ceux qui sont là.)
@@ -601,34 +707,63 @@ impl Plan {
             })
             .collect();
         costs.sort_by_key(|c| c.0);
-        let tight = fit(&costs, avail);
-        let loose = fit(&costs, avail * PLAN_RAISE);
+        // La part de chacun (`fit`) ; les nouveaux venus en prennent tout de suite 128 au plus.
+        // Les autres n'y descendent que si ce qui part alors ne tiendrait pas (à
+        // `PLAN_TOLERANCE` près) : dans ce qui tient, personne n'est ralenti pour en relever
+        // un autre.
+        let fair = fit(&costs, avail);
+        // (Un nouveau venu part de 128 au plus, sa part s'il n'y a pas de quoi : on ne sait pas
+        // encore ce qu'il coûte, et neuf liens qui partent ensemble au plus haut font attendre
+        // leurs premières mises à jour quelques secondes (mesuré sur le vrai réseau : 4 s
+        // au-dessus de 100 ms à 110 Ko/s, 2 s à 97). Il monte avec les autres, une fois mesuré.)
+        let mut next: Vec<u8> = costs
+            .iter()
+            .zip(&fair)
+            .map(|(c, f)| {
+                if new.contains(&c.0) {
+                    f.1.min(HALF)
+                } else {
+                    c.3
+                }
+            })
+            .collect();
+        let bytes = |c: &(u64, f64, u8, u8, bool), k: u8| c.1 * f64::from(k) / f64::from(FULL);
+        let sum: f64 = costs.iter().zip(&next).map(|(c, k)| bytes(c, *k)).sum();
         let (mut slowed, mut raised, mut coarse_up) = (false, false, false);
-        for ((c, (_, must)), (_, may)) in costs.iter().zip(&tight).zip(&loose) {
-            let (id, asked, now, fine) = (c.0, c.2, c.3, c.4);
-            let next = if new.contains(&id) {
-                *must
-            } else if now > *must {
-                slowed = true;
-                *must
-            } else if measured && now < *may && self.hold == 0 {
-                raised = true;
-                coarse_up |= !fine;
-                faster(now, fine).min(*may)
-            } else {
-                now
-            };
-            if !measured && (next != now || new.contains(&id)) {
+        if sum > avail + PLAN_TOLERANCE {
+            for (f, k) in fair.iter().zip(next.iter_mut()) {
+                if *k > f.1 {
+                    *k = f.1;
+                    slowed = true;
+                }
+            }
+        } else if measured && self.hold == 0 && new.is_empty() {
+            // Relever : vers ce que la place laisse depuis les cadences d'aujourd'hui, d'un
+            // palier à la fois.
+            let may = raise(&costs, &next, avail);
+            for ((c, m), k) in costs.iter().zip(&may).zip(next.iter_mut()) {
+                if m.1 > *k {
+                    *k = faster(*k, c.4).min(m.1);
+                    raised = true;
+                    coarse_up |= !c.4;
+                }
+            }
+        }
+        for (c, k) in costs.iter().zip(&next) {
+            let (id, asked, now) = (c.0, c.2, c.3);
+            if !measured && (*k != now || new.contains(&id)) {
                 self.skip.push(id);
             }
-            if next < asked {
-                self.cadence.insert(id, next);
+            if *k < asked {
+                self.cadence.insert(id, *k);
             } else {
                 self.cadence.remove(&id);
             }
         }
-        if slowed || !new.is_empty() {
+        if slowed {
             self.hold = PLAN_HOLD;
+        } else if !new.is_empty() {
+            self.hold = self.hold.max(PLAN_HOLD_ARRIVAL);
         } else if raised {
             self.hold = if coarse_up { PLAN_HOLD_UP_COARSE } else { PLAN_HOLD_UP };
         } else if measured {
@@ -790,39 +925,95 @@ mod tests {
         );
     }
 
-    /// (v452, v475) Le calcul du plan : tous à 128 avant qu'un seul passe en dessous ; entre
-    /// 256 et 128, par paliers de 16 ; qui demande moins garde sa demande ; qui est déjà
-    /// ralenti le reste plutôt qu'un autre ; un jeu d'avant n'a que 256, 128, 64, 32 et 16.
+    /// (v452, v475, v486) Le calcul du plan : tous à 128 avant qu'un seul passe en dessous ;
+    /// au-dessus, la place à parts égales en octets, jusqu'à 256, par paliers de 16, et toute
+    /// la place prise ; un lien plus cher monte moins haut, jamais sous 128 ; sous 128 (quand
+    /// 128 ne tient pas pour tous), tous à la même cadence, par paliers de 16 ; qui demande
+    /// moins garde sa demande ; qui a déjà un palier le garde plutôt qu'un autre ; un jeu
+    /// d'avant n'a que 256, 128, 64, 32 et 16.
     #[test]
     fn the_plan_slows_everyone_to_128_before_anyone_to_64() {
         let fresh = |n: u64| -> Vec<(u64, f64, u8, u8, bool)> {
             (1..=n).map(|i| (i, COST_DEFAULT, FULL, FULL, true)).collect()
         };
         let tiers = |plan: &[(u64, u8)]| -> Vec<u8> { plan.iter().map(|g| g.1).collect() };
-        let sum = |plan: &[(u64, u8)]| -> f64 {
-            plan.iter().map(|g| COST_DEFAULT * f64::from(g.1) / f64::from(FULL)).sum()
+        let sum_of = |guests: &[(u64, f64, u8, u8, bool)], plan: &[(u64, u8)]| -> f64 {
+            guests
+                .iter()
+                .zip(plan)
+                .map(|(g, p)| g.1 * f64::from(p.1) / f64::from(FULL))
+                .sum()
         };
-        // D'après le coût de départ (mesuré sur le vrai réseau) : 3 invités tiennent à 256 ;
-        // 4 : un à 208 et trois à 192 ; 6 : un à 144 et cinq à 128 ; 9 : 3 à 128 et 6 à 64
-        // (les derniers arrivés ralentissent). Entre 256 et 128, presque toute la place est
-        // prise (moins d'un palier de reste).
+        // D'après le coût de départ d'avant la voie iroh (mesuré sur le vrai réseau) : 3
+        // invités tiennent à 256 ; 4 : un à 208 et trois à 192 ; 6 : un à 144 et cinq à 128.
+        // Toute la place est prise, à moins d'un palier près.
         assert_eq!(tiers(&fit(&fresh(3), USABLE)), vec![16, 16, 16]);
         assert_eq!(tiers(&fit(&fresh(4), USABLE)), vec![13, 12, 12, 12]);
         assert_eq!(tiers(&fit(&fresh(6), USABLE)), vec![9, 8, 8, 8, 8, 8]);
         for n in [4, 6] {
-            let s = sum(&fit(&fresh(n), USABLE));
+            let s = sum_of(&fresh(n), &fit(&fresh(n), USABLE));
             assert!(s <= USABLE && s > USABLE - COST_DEFAULT / f64::from(FULL), "{n} : {s}");
         }
+        // (v486) 9 : 128 ne tient pas pour tous ; tous à 96 ou 80 (avant : 3 à 128 et 6 à 64,
+        // les derniers arrivés ralentis), et toujours presque toute la place.
         let nine = fit(&fresh(9), USABLE);
-        assert_eq!(tiers(&nine), vec![8, 8, 8, 4, 4, 4, 4, 4, 4]);
-        assert!(sum(&nine) <= USABLE && sum(&nine) > USABLE * 0.9, "{}", sum(&nine));
+        assert_eq!(tiers(&nine), vec![6, 6, 6, 6, 5, 5, 5, 5, 5]);
+        let s = sum_of(&fresh(9), &nine);
+        assert!(
+            s <= USABLE && s > USABLE - COST_DEFAULT / f64::from(FULL),
+            "{s}"
+        );
+        // (v486) Avec la voie iroh : 9 tiennent à 128 et au-delà, la même cadence pour tous à
+        // un palier près, jusqu'à 115 Ko/s.
+        let way: Vec<_> = (1..=9u64)
+            .map(|i| (i, COST_DEFAULT_WAY, FULL, FULL, true))
+            .collect();
+        let nine = fit(&way, USABLE);
+        let (lo, hi) = (
+            nine.iter().map(|g| g.1).min().unwrap(),
+            nine.iter().map(|g| g.1).max().unwrap(),
+        );
+        assert!(lo > HALF && hi - lo <= 1, "{:?}", tiers(&nine));
+        let s = sum_of(&way, &nine);
+        assert!(
+            s <= USABLE && s > USABLE - COST_DEFAULT_WAY / f64::from(FULL),
+            "{s}"
+        );
+        // (v486) Une demande disproportionnée : sur cinq invités, un dont le lien coûte trois
+        // fois plus (des mises à jour bien plus grosses). Il garde 128 ; les autres montent
+        // au-delà (pas plus haut que sa part en octets), et toute la place est prise.
+        let mut heavy = way[..5].to_vec();
+        heavy[2].1 = 3.0 * COST_DEFAULT_WAY;
+        let plan = fit(&heavy, USABLE);
+        assert_eq!(plan[2].1, HALF, "{:?}", tiers(&plan));
+        let others = plan.iter().enumerate().filter(|(i, _)| *i != 2);
+        assert!(
+            others.clone().all(|(_, g)| g.1 > HALF + 4),
+            "{:?}",
+            tiers(&plan)
+        );
+        let (lo, hi) = (
+            others.clone().map(|g| g.1 .1).min(),
+            others.map(|g| g.1 .1).max(),
+        );
+        assert!(hi.unwrap() - lo.unwrap() <= 1, "{:?}", tiers(&plan));
+        let s = sum_of(&heavy, &plan);
+        assert!(
+            s <= USABLE && s > USABLE - 3.0 * COST_DEFAULT_WAY / f64::from(FULL),
+            "{s}"
+        );
+        // Avec plus de place, il monte aussi ; les autres, à 256 (leur demande), ne lui en
+        // prennent plus.
+        let plan = fit(&heavy[1..4], 90_000.0);
+        assert_eq!((plan[0].1, plan[2].1), (FULL, FULL), "{:?}", tiers(&plan));
+        assert!(plan[1].1 > HALF && plan[1].1 < FULL, "{:?}", tiers(&plan));
         // Qui demande moins garde sa demande, et laisse sa place aux autres.
         let mut asked = fresh(9);
         for g in &mut asked[..3] {
             g.2 = 2;
         }
-        assert_eq!(tiers(&fit(&asked, USABLE)), vec![2, 2, 2, 8, 8, 8, 8, 4, 4]);
-        // Qui est déjà ralenti le reste, plutôt qu'un autre : le plan ne tourne pas.
+        assert_eq!(tiers(&fit(&asked, USABLE)), vec![2, 2, 2, 8, 7, 7, 7, 7, 7]);
+        // Qui a déjà un palier le garde, plutôt qu'un autre : le plan ne tourne pas.
         let just = COST_DEFAULT * 63.0 / f64::from(FULL);
         assert_eq!(tiers(&fit(&fresh(4), just)), vec![16, 16, 16, 15]);
         let mut slowed = fresh(4);
@@ -836,6 +1027,124 @@ mod tests {
         // Rien de disponible : au plus lent, sans tourner sans fin.
         assert!(fit(&fresh(9), 0.0).iter().all(|g| g.1 == SLOWEST));
         assert!(fit(&[], 0.0).is_empty());
+        // (v486) `raise` ne baisse personne, et prend la place qui reste.
+        let from = [16u8, 8, 8, 8];
+        let up = raise(&fresh(4), &from, USABLE);
+        assert_eq!(tiers(&up), vec![16, 11, 11, 11]);
+        let up = raise(&fresh(4), &from, 0.0);
+        assert_eq!(tiers(&up), vec![16, 8, 8, 8]);
+    }
+
+    /// (v486) Neuf invités de la voie iroh arrivent ensemble : tous à 128 au moins tout de
+    /// suite ; puis le plan prend la place jusqu'à `USABLE`, la même cadence pour tous à un
+    /// palier près, et y reste sans rebondir quand chaque seconde coûte un peu plus ou un peu
+    /// moins (±3 %, comme sur le vrai réseau) ; un invité dont les mises à jour grossissent
+    /// (il voit toute la partie) garde 128 et laisse la place aux autres.
+    #[test]
+    fn the_plan_takes_the_room_up_to_115_without_bouncing() {
+        let mut plan = Plan::default();
+        let ids = 1..=9u64;
+        let arriving: Vec<PlanGuest> = ids
+            .clone()
+            .map(|id| PlanGuest {
+                id,
+                rate: 0.0,
+                asked: FULL,
+                served: FULL,
+                fine: true,
+                light: true,
+            })
+            .collect();
+        assert!(plan.step(0.0, &arriving, true));
+        let tiers = |plan: &Plan| -> Vec<u8> { (1..=9).map(|i| plan.cadence(i)).collect() };
+        assert!(
+            tiers(&plan).iter().all(|k| *k >= HALF),
+            "{:?}",
+            tiers(&plan)
+        );
+        // Chaque lien : 70 octets par mise à jour (57 d'enveloppe, 13 de contenu) et 500 par
+        // seconde qui ne dépendent pas de la cadence (le relais) ; `per` : ce que coûte en plus
+        // l'invité 5 par mise à jour.
+        let mut seed = 7u64;
+        let mut noise = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            1.0 + ((seed >> 33) as f64 / f64::from(1u32 << 31) - 0.5) * 0.06
+        };
+        let mut measure = |plan: &Plan, per: f64| {
+            let guests: Vec<PlanGuest> = (1..=9u64)
+                .map(|id| {
+                    let k = plan.cadence(id);
+                    let size = 70.0 + if id == 5 { per } else { 0.0 };
+                    PlanGuest {
+                        id,
+                        rate: (16.0 * size * f64::from(k) + 500.0) * noise(),
+                        asked: FULL,
+                        served: k,
+                        fine: true,
+                        light: true,
+                    }
+                })
+                .collect();
+            (guests.iter().map(|g| g.rate).sum::<f64>(), guests)
+        };
+        let mut changes = Vec::new();
+        let mut totals = Vec::new();
+        for n in 1..=120 {
+            let (total, guests) = measure(&plan, 0.0);
+            assert!(
+                total <= USABLE + PLAN_TOLERANCE + 1000.0,
+                "mesure {n} : {total}"
+            );
+            totals.push(total);
+            if plan.step(total, &guests, true) {
+                changes.push(n);
+            }
+        }
+        let now = tiers(&plan);
+        let (lo, hi) = (*now.iter().min().unwrap(), *now.iter().max().unwrap());
+        assert!(lo > HALF && hi - lo <= 1, "{now:?}");
+        // Les 60 dernières secondes : près de 115, et presque plus de changements.
+        let last: Vec<f64> = totals[60..].to_vec();
+        let mean = last.iter().sum::<f64>() / last.len() as f64;
+        assert!(
+            mean > USABLE - 6000.0 && mean <= USABLE,
+            "moyenne {mean} ({now:?})"
+        );
+        let late = changes.iter().filter(|n| **n > 60).count();
+        eprintln!(
+            "PLAN dernière minute : {:.1} Ko/s en moyenne ({:.1} à {:.1}), cadences {:?}, \
+             changements aux mesures {changes:?}",
+            mean / 1000.0,
+            last.iter().copied().fold(f64::MAX, f64::min) / 1000.0,
+            last.iter().copied().fold(0.0, f64::max) / 1000.0,
+            now.iter().map(|k| 16 * u32::from(*k)).collect::<Vec<_>>()
+        );
+        assert!(
+            late <= 6,
+            "{late} changements dans la dernière minute : {changes:?}"
+        );
+        // L'invité 5 se met à voir toute la partie : ses mises à jour font 50 octets de plus.
+        // Il garde 128 ; les autres, plus haut que lui ; tout tient.
+        for n in 1..=40 {
+            let (total, guests) = measure(&plan, 50.0);
+            assert!(
+                n < 3 || total <= USABLE + PLAN_TOLERANCE + 1000.0,
+                "mesure {n} : {total}"
+            );
+            plan.step(total, &guests, true);
+        }
+        let now = tiers(&plan);
+        eprintln!(
+            "PLAN un invité aux mises à jour plus grosses (le 5e) : {:?}",
+            now.iter().map(|k| 16 * u32::from(*k)).collect::<Vec<_>>()
+        );
+        assert!(now[4] >= HALF, "{now:?}");
+        assert!(
+            now.iter().enumerate().all(|(i, k)| i == 4 || *k >= now[4]),
+            "{now:?}"
+        );
     }
 
     /// (v475) Les pas où partent les mises à jour : aux cadences d'avant, exactement les mêmes
@@ -871,12 +1180,24 @@ mod tests {
                 }
             }
         }
+        // (v486) De 16 en 16 sous 128 aussi, pour qui connaît les paliers de 16.
         assert_eq!(
             [slower(16, true), slower(9, true), slower(8, true), slower(4, true), slower(1, true)],
-            [15, 8, 4, 2, 1]
+            [15, 8, 7, 3, 1]
         );
-        assert_eq!([slower(16, false), slower(12, false)], [8, 8]);
-        assert_eq!([faster(8, true), faster(15, true), faster(16, true), faster(4, true)], [9, 16, 16, 8]);
+        assert_eq!(
+            [slower(16, false), slower(12, false), slower(8, false)],
+            [8, 8, 4]
+        );
+        assert_eq!(
+            [
+                faster(8, true),
+                faster(15, true),
+                faster(16, true),
+                faster(4, true)
+            ],
+            [9, 16, 16, 5]
+        );
         assert_eq!([faster(8, false), faster(2, false)], [16, 4]);
         assert_eq!(
             [coarse(16), coarse(15), coarse(9), coarse(8), coarse(5), coarse(3), coarse(1), coarse(0)],
@@ -884,11 +1205,12 @@ mod tests {
         );
     }
 
-    /// (v452, v475) Le plan au fil des mesures. Les invités qui arrivent ont leur cadence tout
-    /// de suite, sans passer par 256 ; il se relève quand les mesures montrent que ça tient
-    /// avec de la marge, pas avant dix mesures, d'un palier de 16 à la fois ; il se resserre
-    /// tout de suite quand la mesure dépasse, d'un coup jusqu'à ce qui tient, et vise plus bas
-    /// que le dépassement ; un invité de plus entre deux mesures prend sa place d'après ce que
+    /// (v452, v475, v486) Le plan au fil des mesures. Les invités qui arrivent ont leur
+    /// cadence tout de suite, sans passer par 256 ; il se relève quand les mesures montrent
+    /// que ça tient, (v486) jusqu'à `USABLE`, pas avant trois mesures après une arrivée, d'un
+    /// palier de 16 à la fois ; il se resserre tout de suite quand la mesure dépasse, d'un
+    /// coup jusqu'à ce qui tient, et vise plus bas que le dépassement, puis ne se relève pas
+    /// avant dix mesures ; un invité de plus entre deux mesures prend sa place d'après ce que
     /// coûtent les autres ; un invité parti est oublié.
     #[test]
     fn the_plan_follows_what_is_measured() {
@@ -908,6 +1230,7 @@ mod tests {
                         asked,
                         served,
                         fine: true,
+                        light: false,
                     }
                 })
                 .collect();
@@ -922,15 +1245,16 @@ mod tests {
                 asked: FULL,
                 served: FULL,
                 fine: true,
+                light: false,
             })
             .collect();
         assert!(plan.step(900.0, &arriving, true));
         assert!(plan.knows(9) && !plan.knows(10));
-        let start = vec![8, 8, 8, 4, 4, 4, 4, 4, 4];
+        let start = vec![6, 6, 6, 6, 5, 5, 5, 5, 5];
         assert_eq!(tiers(&plan, 9), start);
         // Les mesures arrivent : les liens coûtent bien moins que le coût de départ. Rien ne
-        // se relève avant dix mesures ; puis d'un palier à la fois (de 16 entre 128 et 256),
-        // une mesure sur deux, jusqu'à prendre la place qu'il y a, sans jamais dépasser.
+        // se relève avant trois mesures ; puis d'un palier à la fois (de 16), une mesure sur
+        // deux, jusqu'à prendre la place qu'il y a, sans jamais dépasser.
         let mut raised = Vec::new();
         let mut before = tiers(&plan, 9);
         for n in 1..=60 {
@@ -945,12 +1269,15 @@ mod tests {
                 before = now;
             }
         }
-        assert!(raised.first().is_some_and(|n| *n > 10), "{raised:?}");
+        assert!(raised.first().is_some_and(|n| *n > 3), "{raised:?}");
         assert!(raised.windows(2).all(|w| w[1] - w[0] >= 2), "{raised:?}");
         let settled = tiers(&plan, 9);
         assert!(settled.iter().all(|k| *k > HALF), "{settled:?}");
         let (total, _) = measure(&plan, 9, 1000.0, &[]);
-        assert!(total > USABLE * 0.8, "la place est prise : {total} ({settled:?})");
+        assert!(
+            total > USABLE - 2.0 * 800.0,
+            "la place est prise : {total} ({settled:?})"
+        );
         // Quelqu'un se met à parler : 6 Ko/s de plus pour chacun, qui ne dépendent pas de la
         // cadence. Le plan se resserre à la mesure suivante, d'un coup, et vise plus bas que le
         // dépassement : la mesure d'après tient.
@@ -980,6 +1307,7 @@ mod tests {
             asked: FULL,
             served: FULL,
             fine: true,
+            light: false,
         });
         let before = tiers(&plan, 9);
         assert!(plan.step(total, &guests, false));

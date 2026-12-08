@@ -232,6 +232,15 @@ pub(crate) fn world_link_slow() -> bool {
     minelib_p2p::node_direct(ad.node) == Some(false) && !minelib_p2p::own_relays_in_use()
 }
 
+/// (v486) Le niveau du relais choisi (`proto::RELAY_LEVEL` qu'il a dit ; 0 : rien dit).
+static WORLD_RELAY_LEVEL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// (v486) Le relais du monde règle lui-même ce qu'il envoie à chacun par les serveurs relais
+/// d'iroh (`proto::POSES_PLANNED_LEVEL`) : nos positions n'ont plus à s'y brider.
+pub(crate) fn world_relay_plans() -> bool {
+    WORLD_RELAY_LEVEL.load(std::sync::atomic::Ordering::Relaxed) >= proto::POSES_PLANNED_LEVEL
+}
+
 /// Aller-retour avec le relais du monde (ms), mesuré par le fil réseau du jeu (`Event::Rtt`,
 /// toutes les deux secondes) : rien du temps d'une image n'y entre. 0 : pas encore mesuré.
 static WORLD_RTT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -3194,6 +3203,7 @@ impl Accounts {
                 Event::Relay { addr, key } => {
                     self.relay_at = Some((addr, key));
                     self.relay_level = 0;
+                    WORLD_RELAY_LEVEL.store(0, std::sync::atomic::Ordering::Relaxed);
                     // (v450) Est-ce le relais de ce PC (`on_own_relay`) ? Sa clé est lue dans
                     // son dossier (il vient peut-être d'être créé) ; et si c'est ce jeu qui l'a
                     // lancé en mode « auto », il est pris en main.
@@ -3223,7 +3233,11 @@ impl Accounts {
                     self.seek = None;
                     self.game_events.push(e);
                 }
-                Event::RelayLevel(level) => self.relay_level = level,
+                Event::RelayLevel(level) => {
+                    self.relay_level = level;
+                    // (v486) Pour les positions de la construction (`world_relay_plans`).
+                    WORLD_RELAY_LEVEL.store(level, std::sync::atomic::Ordering::Relaxed);
+                }
                 // (v432) Le monde n'est pas encore prêt : on redemande dans une seconde.
                 Event::Fetching { done, total } => {
                     // (v478) Il se rouvre par le dépôt : il n'est plus ouvert ailleurs (il

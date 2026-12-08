@@ -142,6 +142,9 @@ struct Link {
     held: Option<Inbound>,
     /// (v347) Ce qui part, par genre de message (`minelib_net::traffic`).
     meter: minelib_net::traffic::Meter,
+    /// (v486) Le plancher d'attente de ses paquets de positions et de blocs (`Conn::pace`,
+    /// microsecondes), réglé par `rythme`.
+    pace: Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl Link {
@@ -202,6 +205,10 @@ impl Link {
     async fn recv_any(&mut self, timeout: Duration) -> Result<Option<Incoming<Request>>> {
         let end = Instant::now() + timeout;
         loop {
+            // (v486) Le plancher de cette connexion, s'il a changé.
+            let floor = self.pace.load(Ordering::Relaxed);
+            self.group
+                .set_floor(Duration::from_micros(u64::from(floor)));
             if let Some(p) = self.group.next_ready() {
                 return Ok(Some(Incoming::Push(p)));
             }
@@ -323,7 +330,7 @@ pub(crate) async fn serve(stream: TcpStream, state: Arc<Mutex<State>>, peer: Str
     let (tx, rx) = unbounded_channel();
     let backlog = Arc::new(AtomicUsize::new(0));
     let reader = tokio::spawn(read_loop(rd, tx.clone(), backlog.clone()));
-    let id = {
+    let (id, pace) = {
         let mut st = state.lock().unwrap();
         let id = st.next_id;
         st.next_id += 1;
@@ -336,8 +343,9 @@ pub(crate) async fn serve(stream: TcpStream, state: Arc<Mutex<State>>, peer: Str
         c.no_ip = peer.starts_with("iroh:");
         // (v352) Son nœud, pour les cartes qu'il sert (`partage`).
         c.tunnel_node = node;
+        let pace = c.pace.clone();
         st.conns.insert(id, c);
-        id
+        (id, pace)
     };
     let mut link = Link {
         wr,
@@ -348,6 +356,7 @@ pub(crate) async fn serve(stream: TcpStream, state: Arc<Mutex<State>>, peer: Str
         group: Grouper::new(),
         held: None,
         meter,
+        pace,
     };
     let result = serve_loop(&mut link, &state, &peer, id).await;
     // (Un dernier message d'erreur, par exemple.)

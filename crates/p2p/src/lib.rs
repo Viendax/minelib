@@ -3106,6 +3106,7 @@ mod tests {
                 asked: CADENCE_FULL,
                 served: CADENCE_FULL,
                 fine: true,
+                light: voie_on,
             })
             .collect();
         plan.step(0.0, &entering, true);
@@ -3253,6 +3254,7 @@ mod tests {
                         asked: CADENCE_FULL,
                         served: every[i].load(Ordering::Relaxed),
                         fine: true,
+                        light: voie_on,
                     })
                 })
                 .collect();

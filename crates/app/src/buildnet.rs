@@ -123,7 +123,10 @@ fn pos_fastest(turn: bool) -> f32 {
 /// anonyme, ou box qui ne laisse pas passer le direct). Rien ne change là non plus : ces
 /// serveurs limitent le débit, et c'est ce qui casserait en premier. (v285 : un hôte
 /// joint en direct, `hote_direct=true` chez lui, reçoit les positions comme le relais du
-/// monde. v301 : un hôte joint par un passeur aussi, voir `minelib_p2p::passeur`.)
+/// monde. v301 : un hôte joint par un passeur aussi, voir `minelib_p2p::passeur`. v486 : le
+/// relais du monde qui règle lui-même ce qu'il envoie à chacun par ces serveurs, voir
+/// `proto::POSES_PLANNED_LEVEL` : il garde sous leur limite ce qu'il remet à chacun, à parts
+/// égales.)
 ///
 /// (v285) Dans une foule (plus de `POS_CLOSE` voisins), des positions rapprochées partent
 /// entre deux de celles-ci (`Request::NearbyClose`, 256 par seconde en tout) : le relais
@@ -2591,9 +2594,13 @@ impl BuildNet {
                     .filter(|c| c.joined && c.link.is_some())
                     .map(|c| c.info.node),
             };
+            // (v486) Le relais du monde qui règle lui-même ce qu'il envoie à chacun par ces
+            // serveurs (`proto::POSES_PLANNED_LEVEL`) : nos positions ne s'y brident plus (il
+            // remet à chacun la dernière de ses voisins, au rythme que sa part lui laisse).
+            // Ceux des régions et provinces n'en disent rien : comme avant.
             let slow = match node {
                 Some(n) => minelib_p2p::node_direct(n) == Some(false),
-                None => crate::account::world_link_slow(),
+                None => crate::account::world_link_slow() && !crate::account::world_relay_plans(),
             };
             self.slow_link = (1.0, slow);
             self.turn_link = match node {
@@ -8744,6 +8751,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// (v486) Le relais d'un monde règle ce qu'il envoie à un joueur joint par les serveurs
+    /// relais d'iroh (`minelib_relay` : `rythme`, ici forcé à 128 paquets par seconde) : ses 4
+    /// voisins envoient leur position 256 fois par seconde, il voit chacun d'eux à chaque
+    /// paquet (la dernière de chacun), 128 fois par seconde, pas plus. Jugé quand la machine
+    /// suit.
+    #[test]
+    fn a_paced_player_sees_each_neighbour_at_every_packet() {
+        let (frames, counts) = close_run_paced(5, Some(1_000_000 / 128));
+        assert_eq!(counts.len(), 4, "les 4 autres sont vus");
+        if frames < 400 {
+            eprintln!("RYTHME {frames} images : machine trop chargée pour juger");
+            return;
+        }
+        // En 2 s : 256 paquets au plus (un peu plus quand la machine hoquette), et chacun vu
+        // dans au moins la moitié.
+        assert!(
+            counts.iter().all(|c| *c <= 300),
+            "{counts:?} pour {frames} images"
+        );
+        assert!(
+            counts.iter().all(|c| *c >= 128),
+            "{counts:?} pour {frames} images"
+        );
+    }
+
     /// Six joueurs au même endroit, par un vrai relais : chacun voit arriver à chaque image
     /// les positions de ses 5 voisins (256 par seconde quand la machine suit). Jusqu'à la
     /// v352 c'était déjà une foule : seuls les 3 plus proches, les autres à 60 par seconde.
@@ -8799,6 +8831,12 @@ mod tests {
     /// comptées sur les 2 dernières secondes, et pour le premier joueur, de chacun des
     /// autres, celles où une de ses positions venait d'arriver (du plus au moins vu).
     fn close_run(n: usize) -> (u32, Vec<u32>) {
+        close_run_paced(n, None)
+    }
+
+    /// (v486) Comme `close_run`, le relais tenant pour chaque joueur du monde le plancher
+    /// `pace` entre deux paquets (microsecondes ; voir `minelib_relay::Handle::force_pace`).
+    fn close_run_paced(n: usize, pace: Option<u32>) -> (u32, Vec<u32>) {
         let dir = std::env::temp_dir().join(format!("minelib-foule-{}", rand_u32()));
         let h = minelib_relay::start(minelib_relay::Config {
             dir: dir.clone(),
@@ -8807,6 +8845,7 @@ mod tests {
             name: "essai".into(),
         })
         .unwrap();
+        h.force_pace(pace);
         let addr = h.addr.to_string();
         let mut bots = vec![Bot::new(&addr, h.public, "Proprio", false)];
         bots[0].c.send(Cmd::Host {

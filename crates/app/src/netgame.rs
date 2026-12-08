@@ -5839,6 +5839,9 @@ impl Host {
                         asked: self.low_rate.get(&id).copied().unwrap_or(CADENCE_FULL),
                         served: self.cadence_of(id),
                         fine: self.fine.contains(&id),
+                        // (v486) Un jeu qui prend la voie iroh (v485 ou plus : il l'a dit par
+                        // `ToHost::Knows`) : ses mises à jour sont plus légères.
+                        light: self.knows.contains_key(&id),
                     });
                 }
             }
@@ -10412,7 +10415,8 @@ mod tests {
         assert_eq!(tiers(&mut h, 9), vec![8, 8, 8, 4, 4, 4, 4, 4, 4]);
         // Les mesures arrivent : les liens coûtent bien moins que le coût de départ (trois à
         // 256 et six à 128 tiendraient avec de la marge : 86 Ko/s). Le plan ne se relève pas
-        // avant dix mesures, puis d'un palier pour chacun.
+        // avant (v486) trois mesures (le temps de mesurer qui vient d'arriver ; avant : dix),
+        // puis d'un palier pour chacun.
         let mut stamp = 2;
         let mut raised = None;
         for n in 1..=16 {
@@ -10425,7 +10429,7 @@ mod tests {
             }
             assert_eq!(tiers(&mut h, 9), vec![8, 8, 8, 4, 4, 4, 4, 4, 4], "mesure {n}");
         }
-        assert!(raised.is_some_and(|n| n > 10), "{raised:?}");
+        assert!(raised.is_some_and(|n| n > 3), "{raised:?}");
         // Un invité demande 64 de lui-même : gardé.
         h.receive(Some(3), &rate(4), &mut world);
         assert_eq!(host(&mut h).cadence_of(3), 4);
@@ -10491,11 +10495,13 @@ mod tests {
                 .collect();
             (v.iter().map(|x| x.1).sum(), v)
         };
-        // Ils entrent, pas encore mesurés : d'après le coût de départ, comme avant.
+        // Ils entrent, pas encore mesurés : d'après le coût de départ. (v486) 128 ne tient pas
+        // pour tous : tous à 96 ou 80, par paliers de 16 sous 128 aussi (avant : 3 à 128 et 6
+        // à 64) ; le jeu d'avant, à 64 (sous 128, il n'a que les paliers d'avant).
         let first: (f64, Vec<(String, f64)>) =
             (900.0, (1..=9u64).map(|p| (format!("invite{p}"), 100.0)).collect());
         h.set_iroh_load(1, Some(&first));
-        assert_eq!(tiers(&mut h), vec![8, 8, 8, 4, 4, 4, 4, 4, 4]);
+        assert_eq!(tiers(&mut h), vec![6, 6, 6, 6, 6, 5, 5, 5, 4]);
         // Les mesures arrivent : le plan se relève par paliers de 16 (le jeu d'avant, d'un
         // palier d'avant), sans jamais dépasser, jusqu'à prendre la place qu'il y a.
         for stamp in 2..80 {

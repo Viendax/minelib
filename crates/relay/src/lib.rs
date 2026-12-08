@@ -31,6 +31,7 @@ mod pnj;
 mod proprio;
 mod provinces;
 mod registry;
+mod rythme;
 mod servers;
 pub mod shard;
 mod stats;
@@ -201,6 +202,14 @@ impl Handle {
     #[doc(hidden)]
     pub fn direct_friends_since(&self, version: u32) {
         self.state.lock().unwrap().liens.depuis = Some(version);
+    }
+
+    /// (v486, essais) Le même plancher d'attente entre deux paquets de positions et de blocs
+    /// pour tous les joueurs d'un monde (microsecondes), sans plan (`rythme`) ; `None` : le
+    /// plan revient.
+    #[doc(hidden)]
+    pub fn force_pace(&self, pace: Option<u32>) {
+        self.state.lock().unwrap().rythme.forced = pace;
     }
 
     /// (v449) Les amis du propriétaire dont la liaison directe est ouverte en ce moment (en
@@ -1828,6 +1837,10 @@ struct Conn {
     /// (v446) Le skin d'un visiteur, donné à son entrée : gardé en mémoire le temps de sa
     /// visite, jamais écrit (ce relais ne garde rien de lui).
     skin: Option<Vec<u8>>,
+    /// (v486) L'attente la plus courte entre deux paquets de positions et de blocs vers ce
+    /// joueur (microsecondes, 0 : pas de plancher), réglée par `rythme` quand son lien passe
+    /// par les serveurs relais d'iroh ; la tâche qui écrit sur la connexion la lit.
+    pace: Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl Conn {
@@ -1884,6 +1897,7 @@ impl Conn {
             visitor: false,
             avoid_marks: None,
             skin: None,
+            pace: Arc::default(),
         }
     }
 }
@@ -2374,6 +2388,9 @@ struct State {
     /// (v449) Liaison directe ami par ami : les oui du propriétaire et les nœuds à part donnés
     /// par ses amis (`liens`).
     liens: liens::Liens,
+    /// (v486) Le rythme des paquets de positions et de blocs vers les joueurs d'un monde joints
+    /// par les serveurs relais d'iroh (`rythme`).
+    rythme: rythme::Rythme,
     /// (v352) Les cartes servies par le nœud du relais (`Handle::share_maps`).
     cartes: Option<Arc<minelib_p2p::cartes::Cartes>>,
     servers: servers::Store,
@@ -2572,6 +2589,7 @@ pub fn start(cfg: Config) -> Result<Handle> {
         annuaires: annuaire::Annuaires::open(cfg_dir.join("annuaires.bin")),
         attente: attente::Attente::default(),
         liens: liens::Liens::default(),
+        rythme: rythme::Rythme::default(),
         cartes: None,
         // (Regardée une première fois une minute après le démarrage.)
         place_checked: Instant::now()
@@ -2702,6 +2720,8 @@ pub fn start(cfg: Config) -> Result<Handle> {
                         // (Passeurs de la voie rapide : sondes à refaire, passeurs muets.)
                         passeurs::upkeep(&mut st);
                         passeurs::greet_all(&mut st);
+                        // (v486) Les joueurs d'un monde joints par les serveurs d'iroh.
+                        rythme::upkeep(&mut st);
                         journaux::upkeep(&mut st);
                         health_report(&mut st);
                         // (v435) PNJ connectés : partis, OP parti.
@@ -25604,6 +25624,90 @@ mod tests {
             r => panic!("{r:?}"),
         };
         (owner, room)
+    }
+
+    /// (v486) Le rythme : les joueurs d'un monde venus par le tunnel et joints par les serveurs
+    /// relais d'iroh reçoivent un plancher d'attente entre deux paquets (`rythme`), le même
+    /// pour tous, 128 paquets par seconde au moins ; ceux d'une partie FPS (l'hôte a son plan),
+    /// les connexions de garant, ceux venus par un autre chemin n'en ont pas ; un joueur qui
+    /// quitte le monde perd le sien ; plus personne par ces serveurs : plus aucun.
+    #[test]
+    fn players_of_a_world_through_iroh_servers_get_a_pace() {
+        use std::sync::atomic::Ordering;
+        let (h, dir) = crowd_world("rythme");
+        {
+            let mut guard = h.state.lock().unwrap();
+            let st = &mut *guard;
+            let mut crowd = Crowd::new();
+            let (_, room) = host_world(&mut crowd, st);
+            let node = |i: u8| [i; 32];
+            let mut ids = Vec::new();
+            for i in 1..=8u8 {
+                let id = crowd.conn(st, &format!("Joueur{i}"), false);
+                st.conns.get_mut(&id).unwrap().tunnel_node = Some(node(i));
+                assert!(matches!(
+                    crowd.ask(st, id, Request::Join { room }),
+                    Some(Response::Joined { .. })
+                ));
+                ids.push(id);
+            }
+            let garant = crowd.conn(st, "Joueur1", true);
+            st.conns.get_mut(&garant).unwrap().tunnel_node = Some(node(1));
+            let shooter = crowd.conn(st, "Tireur", false);
+            st.conns.get_mut(&shooter).unwrap().tunnel_node = Some(node(20));
+            assert!(matches!(
+                crowd.ask(
+                    st,
+                    shooter,
+                    Request::Host {
+                        kind: 0,
+                        name: "Dust".into(),
+                        map: "de_dust".into(),
+                        map_sig: [7; 32],
+                        max_players: 10,
+                        wake: String::new(),
+                        replace: String::new(),
+                        code: None,
+                        seed: 0,
+                        terrain: 0,
+                    },
+                ),
+                Some(Response::Hosted { .. })
+            ));
+            // Les joueurs 1 à 7 et le tireur par les serveurs d'iroh ; le huitième, autrement.
+            let load = |players: &[u8], each: f64| minelib_p2p::IrohLoad {
+                local: [0; 32],
+                total: players.len() as f64 * each + 30_000.0,
+                nodes: players
+                    .iter()
+                    .map(|i| (node(*i), each))
+                    .chain([(node(20), 30_000.0)])
+                    .collect(),
+            };
+            let pace = |st: &State, id: u64| st.conns[&id].pace.load(Ordering::Relaxed);
+            rythme::apply(st, &[load(&[1, 2, 3, 4, 5, 6, 7], 9000.0)], true);
+            // (Le même pour tous, à un palier de 16 près.)
+            let paces: Vec<u32> = ids[..7].iter().map(|id| pace(st, *id)).collect();
+            let (most, least) = (*paces.iter().max().unwrap(), *paces.iter().min().unwrap());
+            assert!(least > 0 && most <= rythme::pace_of(8), "{paces:?}");
+            assert!(1_000_000 / least - 1_000_000 / most <= 16, "{paces:?}");
+            assert_eq!(pace(st, ids[7]), 0, "venu par un autre chemin");
+            assert_eq!(pace(st, garant), 0, "connexion de garant");
+            assert_eq!(pace(st, shooter), 0, "partie FPS");
+            // Le deuxième quitte le monde : plus de plancher pour lui.
+            crowd.ask(st, ids[1], Request::Leave);
+            rythme::apply(st, &[load(&[1, 2, 3, 4, 5, 6, 7], 9000.0)], true);
+            assert_eq!(pace(st, ids[1]), 0);
+            assert!(pace(st, ids[0]) > 0);
+            // Plus personne par ces serveurs : plus aucun plancher.
+            rythme::apply(st, &[load(&[], 0.0)], true);
+            assert!(st
+                .conns
+                .values()
+                .all(|c| c.pace.load(Ordering::Relaxed) == 0));
+        }
+        drop(h);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Un monde où tout le monde joue trouve ses hôtes de relais de région parmi ses
