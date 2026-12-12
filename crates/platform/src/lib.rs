@@ -471,6 +471,22 @@ impl Input {
         }
     }
 
+    /// (v492) Ces entrées avec les seules touches que garde `garde` (tenues ou pressées), sans
+    /// souris, sans molette, sans texte ni doigts : la télé en plein écran laisse au jeu ses
+    /// touches de fonction (« les touches de fonction doivent fonctionner normalement »), le
+    /// reste du clavier et la souris sont à la page.
+    pub fn only_keys(&self, garde: impl Fn(KeyCode) -> bool) -> Input {
+        let mut i = self.clone();
+        i.held.retain(|k| garde(*k));
+        i.pressed.retain(|k| garde(*k));
+        i.drop_mouse_buttons();
+        i.mouse_delta = (0.0, 0.0);
+        i.scroll = 0.0;
+        i.text.clear();
+        i.fingers.clear();
+        i
+    }
+
     /// (v490) Plus aucun bouton de souris dans ces entrées : sur un PC à écran tactile, Windows
     /// fait aussi un clic de chaque toucher ; en jeu, c'est le doigt qui compte (les commandes
     /// tactiles), pas ce clic au centre de l'écran.

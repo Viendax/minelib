@@ -29,6 +29,11 @@
   par des ordres : `{"nav":"google"|"twitch"|"retour"|"suivant"}`,
   `{"recherche":"yt"|"dm"|"vm"|false}`,
   `{"joue"|"monte"|"descend"|"retire"|"bascule":rang,"v":numéro}`.
+
+  (v492) La télé en plein écran (`t` dans l'état) : une rangée de plus, tout en haut, avec le
+  bouton du tchat (« mets-le dans l'outil de playlist tout en haut à gauche quand on est en
+  plein écran, comme ça il ne gêne pas ») et celui qui sort du plein écran. Ordres :
+  `{"jeu":"tchat"|"sortir"}`.
 -->
 <style>
 [hidden]{display:none!important}
@@ -80,6 +85,8 @@ h2{font-size:18px;margin:4px 4px 12px;flex:none}
 </style>
 </head>
 <body>
+<div class="rang" id="jeu" hidden><button id="tchat" title="Ouvrir le tchat du jeu">💬 Tchat</button><button
+id="sortir" title="Revenir dans le jeu">Quitter le plein écran</button></div>
 <div class="rang" id="nav"><button id="google">🔍 Google</button><button
 id="twitch">Twitch</button><button id="retour" class="fl" title="Page précédente"
 disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"
@@ -104,6 +111,8 @@ const ok=s=>/^[A-Za-z0-9_-]{11}$/.test(s||'')||/^vm:\d{1,12}$/.test(s||'')
 const site=v=>v.startsWith('vm:')?'vm':v.startsWith('dm:')?'dm':'yt';
 const NOMS={yt:'YouTube',dm:'Dailymotion',vm:'Vimeo'};
 const $=id=>document.getElementById(id);
+$('tchat').addEventListener('click',()=>ordre({jeu:'tchat'}));
+$('sortir').addEventListener('click',()=>ordre({jeu:'sortir'}));
 $('google').addEventListener('click',()=>ordre({nav:'google'}));
 $('twitch').addEventListener('click',()=>ordre({nav:'twitch'}));
 $('retour').addEventListener('click',()=>ordre({nav:'retour'}));
@@ -175,6 +184,7 @@ window.__mlb={
     const r=NOMS[e.r]?e.r:'';
     document.body.classList.toggle('cote',!!r);
     document.querySelectorAll('#sites button[data-s]').forEach(b=>b.classList.toggle('actif',b.dataset.s===r));
+    $('jeu').hidden=e.t!==true;
     const l=e.l!==false;
     $('partie').hidden=!l;
     $('solo').hidden=l;},

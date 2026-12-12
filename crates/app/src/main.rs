@@ -60,6 +60,8 @@
 //!   MINELIB_TACTILE=1           (v490) les commandes tactiles dessinées sans écran tactile
 //!                               (v491 : `plus`, avec le menu « … » ouvert)
 //!                               (essais : captures des joysticks et des boutons)
+//!   MINELIB_TELE=<taille 0 à 3>[,plein]  (v492) un écran vidéo posé sur le bloc qu'on regarde
+//!                               en arrivant ; « ,plein » : mis en plein écran (essais)
 //!   MINELIB_DENSITE=<px par dp> (v490) finesse d'écran d'un téléphone donnée à un PC (2.625 :
 //!                               un téléphone de 1 080 pixels de haut) (essais : la taille des
 //!                               boutons tactiles)
@@ -143,6 +145,7 @@ mod pa;
 mod mcimport;
 mod menu;
 mod tactile;
+mod tele;
 // (v477) Téléphones : le lancement Android (`android_main`) et le presse-papier de secours.
 mod mobile;
 mod multiplayer;
@@ -8118,6 +8121,8 @@ impl GameLoop for Game {
                     || s.chat.open
                     || s.fps.buy_open
                     || s.cursor_free
+                    // (v492) La télé en plein écran : la souris est celle de sa page.
+                    || s.tele_en_plein()
                     // Éditeur de lumières : souris libre, sauf pendant qu'elle tourne la vue.
                     || (s.light_editor.open && !s.light_editor.looking)
                     // (v396) « Ne lock plus ma souris quand le jeu est en chargement » : souris

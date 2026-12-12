@@ -625,6 +625,18 @@ impl Bindings {
         self.direct_pressed.clone_from(&autre.direct_pressed);
     }
 
+    /// (v492) Un bouton de la souris lu tel quel, pas par une action (devant un écran, le clic
+    /// gauche clique toujours dans la page, quelles que soient les touches réglées) : pressé à
+    /// cette image ; rien tant que la souris est ignorée (`mouse_muted`).
+    pub fn mouse_pressed(&self, input: &Input, b: Mouse) -> bool {
+        !self.mouse_muted && input.mouse_pressed(b)
+    }
+
+    /// (v492) Ce bouton de la souris tenu (voir `mouse_pressed`).
+    pub fn mouse_held(&self, input: &Input, b: Mouse) -> bool {
+        !self.mouse_muted && input.mouse_held(b)
+    }
+
     /// Ignorée pour l'instant (`mouse_muted`, `muted_key`).
     fn muted(&self, k: Bind) -> bool {
         match k {

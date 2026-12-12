@@ -1269,6 +1269,33 @@ pub struct Session {
     /// Un écran vient d'être cassé : rien d'autre n'est cassé avant que la touche
     /// « casser » soit relâchée.
     screen_broke: bool,
+    /// (v492) La télé en plein écran : l'écran (son numéro) qui prend toute l'image du jeu
+    /// (voir `crate::tele`).
+    tele_plein: Option<u32>,
+    /// (v492) Les coups donnés de suite à un écran (« 3 fois pour casser »).
+    tele_coups: Option<crate::tele::Coups>,
+    /// (v492) « Tape 3 fois pour casser », en bas de l'écran : secondes restantes.
+    tele_mot: f32,
+    /// (v492) La vie et la douleur à l'image d'avant : un dégât sort du plein écran.
+    tele_vie: (i32, f32),
+    /// (v492) Plein écran, au doigt : secondes depuis le dernier doigt posé (la croix qui en
+    /// sort se cache), et le doigt posé (lequel, où il s'est posé, où il est, s'il fait
+    /// défiler la page).
+    tele_calme: f32,
+    tele_glisse: Option<(u64, (f32, f32), (f32, f32), bool)>,
+    /// (v492) Plein écran : où était le curseur la dernière fois qu'il était dans la fenêtre
+    /// (sorti par la gauche, il a quitté l'écran par son bord gauche : y revenir ouvre le
+    /// volet).
+    tele_curseur: Option<(f32, f32)>,
+    /// (v492) Au doigt : l'écran devant soi dont on voit l'image, à portée (le bouton « plein
+    /// écran » des commandes tactiles), et ce bouton touché à cette image.
+    tele_devant: Option<u32>,
+    tele_bouton: bool,
+    /// (v492) Les gestes des doigts de l'image, pour les écrans : une tape (« cliquer »), un
+    /// appui qui commence (« taper »), un appui tenu.
+    touch_tap: bool,
+    touch_hit: bool,
+    touch_hold: bool,
     /// (v353) Amis dans les deux sens (en minuscules), donnés par le jeu à chaque image
     /// (`set_amis`) : ils se servent de nos écrans et peuvent les retirer, et nous des leurs.
     amis: Vec<String>,
@@ -1880,6 +1907,18 @@ impl Session {
             screen_aim: None,
             screen_touch: None,
             screen_broke: false,
+            tele_plein: None,
+            tele_coups: None,
+            tele_mot: 0.0,
+            tele_vie: (0, 0.0),
+            tele_calme: f32::MAX,
+            tele_glisse: None,
+            tele_curseur: None,
+            tele_devant: None,
+            tele_bouton: false,
+            touch_tap: false,
+            touch_hit: false,
+            touch_hold: false,
             amis: Vec::new(),
             ops: Vec::new(),
             ops_known: false,
@@ -3060,7 +3099,12 @@ impl Session {
                 // (v444) « Je dois pouvoir faire F5 en regardant l'écran » (Viendax, 5 décembre) :
                 // le clavier va au champ de texte de sa page, mais la vue (F5) reste au jeu tant
                 // que sa touche n'écrit rien (une touche F, un bouton de la souris).
-                if self.keys.pressed(input, Action::Perspective)
+                if self.tele_plein.is_some() {
+                    // (v492) La télé en plein écran : « les touches de fonction doivent
+                    // fonctionner normalement » ; le reste du clavier est à la page.
+                    let f = input.only_keys(|k| writes_nothing(crate::keys::Bind::Key(k)));
+                    self.handle_keys(&f);
+                } else if self.keys.pressed(input, Action::Perspective)
                     && self.keys.get(Action::Perspective).is_some_and(writes_nothing)
                 {
                     self.perspective = (self.perspective + 1) % 3;
@@ -3865,7 +3909,9 @@ impl Session {
             self.fps.overhead = self.overhead_cam().is_some();
             drop(net_scope);
             let voice_scope = perf::detail("jeu : dont voix et sono");
-            self.update_voice(input, dt, typing);
+            // (v492) La télé en plein écran : le clavier est à sa page, mais on parle encore
+            // (la touche du micro ne sert à rien dans une page, hors d'un champ de texte).
+            self.update_voice(input, dt, chat_typing || self.editing_on_screen());
             // (v388) Haut-parleurs, micro, son des écrans selon la distance.
             self.update_pa(dt);
             drop(voice_scope);
@@ -4442,7 +4488,27 @@ impl Session {
             .collect();
         self.displays.set_owners(&owners);
         let fps = self.game.mode == GameMode::Fps;
-        let use_key = if fps { Action::FpsUse } else { Action::Use };
+        // (Essais : `MINELIB_TELE`, un écran posé là où l'on regarde, puis mis en plein écran.)
+        if let Some((taille, plein)) = test_tele().filter(|_| actif && self.loading.is_none()) {
+            static FAIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if self.screens.is_empty() {
+                let (eye, dir) = (self.aim_eye(), self.player.look_dir());
+                if let Some(hit) =
+                    minelib_world::raycast::raycast(&self.world, eye.into(), dir.into(), REACH)
+                {
+                    self.place_screen(hit, taille);
+                }
+            } else if plein && !FAIT.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                if let Some(id) = self.screens.first().map(|s| s.id()) {
+                    self.tele_entrer(id);
+                    self.tele_mot = crate::tele::MOT_S;
+                }
+            }
+        }
+        // (v492) Devant un écran : « cliquer » dans sa page et le « taper » (`screen_inputs`).
+        let mut e = self.screen_inputs(input);
+        crate::tele::passe(&mut self.tele_coups, dt);
+        self.tele_mot = (self.tele_mot - dt).max(0.0);
         // Écran regardé (même de loin : il a le plus d'images par seconde) ; on n'agit
         // dessus que si sa hitbox est à portée de main.
         let look = if self.shown.is_empty() {
@@ -4450,9 +4516,38 @@ impl Session {
         } else {
             self.aimed_screen(SCREEN_LOOK)
         };
+        // (v492) Au doigt : l'écran devant soi (là où l'on regarde, pas sous un doigt), de
+        // face et à portée : le bouton « plein écran » des commandes tactiles, et ce bouton
+        // touché.
+        if self.touch_aim.is_none() {
+            self.tele_devant = look
+                .filter(|a| actif && !fps && a.1 <= REACH && a.2[0] >= 0.0)
+                .map(|a| ids[a.0]);
+        }
+        if std::mem::take(&mut self.tele_bouton) {
+            if let Some(id) = self.tele_devant.filter(|id| ids.contains(id)) {
+                self.tele_entrer(id);
+            }
+        }
+        // (v492) La télé en plein écran : c'est elle qu'on vise, là où est le curseur (ou le
+        // doigt : une tape clique, glisser fait défiler).
+        let plein = self.tele_suivi(input, dt, &ids);
+        if let Some(tape) = plein.as_ref().and_then(|p| p.doigt) {
+            e = EcranEntrees {
+                clic: tape,
+                clic_tenu: tape,
+                coup: false,
+                coup_tenu: false,
+            };
+        }
+        let look = match &plein {
+            Some(p) => Some((p.rang, 0.0, p.uv)),
+            None => look,
+        };
+        self.displays.set_plein(plein.as_ref().map(|p| ids[p.rang]));
         self.screen_aim = None;
         if actif
-            && input.grabbed
+            && (input.grabbed || plein.is_some())
             && !typing
             && !self.inventory.open
             && self.game.mode != GameMode::Spectator
@@ -4460,9 +4555,12 @@ impl Session {
         {
             // (v353) Un joueur ou un PNJ devant l'écran : c'est lui qu'on touche (« je ne dois
             // pas pouvoir casser en tapant un joueur devant l'écran »).
-            self.screen_aim = look
-                .filter(|a| a.1 <= REACH)
-                .filter(|a| self.corps_devant(a.1).is_none());
+            self.screen_aim = if plein.is_some() {
+                look
+            } else {
+                look.filter(|a| a.1 <= REACH)
+                    .filter(|a| self.corps_devant(a.1).is_none())
+            };
         }
         self.schedule_screens(look.map(|a| ids[a.0]));
         // (v210) L'écran regardé, et quelle part de lui est à l'image : seul celui-là peut
@@ -4470,8 +4568,9 @@ impl Session {
         let regarde = look.filter(|_| actif).and_then(|(i, _, _)| {
             let s = self.shown.get(i)?;
             let (_, view, _) = self.view_camera();
+            // (v492 : le champ de vision de l'image, celui du plein écran compris.)
             let proj = Mat4::perspective_infinite_reverse_rh(
-                self.fov.to_radians(),
+                self.frame_fov().to_radians(),
                 self.screen_size.0 / self.screen_size.1.max(1.0),
                 0.05,
             );
@@ -4489,15 +4588,67 @@ impl Session {
             self.screen_last = Some(id);
         }
         // (v247) « Quand je tape l'écran avec l'éclair, ça ne doit pas le casser, et bien jeter
-        // le sort » : la Foudre de Zeus en main, le clic gauche est pour elle (`handle_blocks`).
+        // le sort » : la Foudre de Zeus en main, le coup est pour elle (`handle_blocks`).
         let zeus_held = self.inventory.selected_item() == Some(Item::Zeus);
+        // (v492) Ce que le volet de la télé en plein écran demande au jeu : le tchat (son
+        // bouton est là pour que sa touche ne gêne pas : le clavier est à la page), la sortie.
+        for (id, quoi) in self.displays.take_jeu() {
+            if self.tele_plein != Some(id) {
+                continue;
+            }
+            match quoi {
+                crate::screen::Jeu::Tchat => {
+                    let _ = self.chat.try_open(&Input::default(), true, false);
+                }
+                crate::screen::Jeu::Sortir => self.tele_sortir(),
+            }
+        }
+        // (v492) Plein écran, au doigt : la croix qui en sort (montrée tant qu'on touche
+        // l'écran) ; un clic sur une bande noire n'est pas pour la page.
+        let mut pour_la_page = true;
+        if let Some(p) = plein.as_ref().filter(|_| actif && !typing) {
+            pour_la_page = p.dedans;
+            if e.clic && p.croix {
+                pour_la_page = false;
+                if p.croix_visible {
+                    self.tele_sortir();
+                }
+            }
+        }
         if let Some((i, _, uv)) = self.screen_aim {
             let near = !fps;
             // (v353) L'écran d'un autre : son ami ou un OP s'en sert et peut le retirer (il le
             // retire chez lui : ce qu'il lâche tombe là) ; les autres, non.
             let peut = self.peut_controler(i);
             let owner = self.shown.get(i).and_then(|s| s.1.clone());
-            if near && self.keys.pressed(input, Action::Attack) && !zeus_held {
+            // (v492) « Cliquer » : le clic gauche, toujours (au doigt : une tape). (v444)
+            // Accroupi, l'écran ne réagit pas : seule la touche pour s'accroupir bloque son
+            // clic (« seule la touche sneak peut bloquer les actions sur l'écran »).
+            let clic = e.clic
+                && pour_la_page
+                && uv[0] >= 0.0
+                && (fps || !self.keys.held(input, Action::Sneak));
+            // (v492) « Taper » l'écran : une fois, il passe en plein écran ; une autre fois, on
+            // en sort ; trois fois de suite, il est cassé. Un mot en bas le dit après un coup
+            // ou deux.
+            let casse = near
+                && e.coup
+                && !zeus_held
+                && match crate::tele::coup(&mut self.tele_coups, ids[i]) {
+                    crate::tele::Geste::Casse => true,
+                    crate::tele::Geste::Bascule => {
+                        if self.tele_plein == Some(ids[i]) {
+                            self.tele_sortir();
+                        } else if uv[0] >= 0.0 {
+                            self.tele_entrer(ids[i]);
+                        }
+                        self.tele_mot = crate::tele::MOT_S;
+                        self.screen_broke = true;
+                        false
+                    }
+                };
+            if casse {
+                self.tele_sortir();
                 match owner {
                     Some(owner) if peut => {
                         let id = ids[i];
@@ -4528,16 +4679,14 @@ impl Session {
                     None => self.break_screen(i),
                 }
                 self.screen_broke = true;
-            } else if near
-                && !peut
-                && self.keys.pressed(input, use_key)
-                && uv[0] >= 0.0
-                && (fps || !self.keys.held(input, Action::Sneak))
-            {
+            } else if near && e.coup && !zeus_held {
+                // (Un coup ou deux : fait plus haut.)
+            } else if near && !peut && clic {
                 if let Some(owner) = owner {
                     self.refus_ecran(&owner, "s'en servir");
                 }
             } else if near
+                && plein.is_none()
                 && self.keys.pressed(input, Action::Pick)
                 // (v416) Lampe torche, micro, baguette : leur action au clic molette, aussi
                 // devant un écran (`handle_blocks`) ; les autres objets copient l'écran.
@@ -4545,12 +4694,7 @@ impl Session {
             {
                 let size = self.shown.get(i).map_or(crate::screen::NORMAL, |s| s.0.size);
                 self.give_picked(Item::Screen(size));
-            } else if self.keys.pressed(input, use_key)
-                && uv[0] >= 0.0
-                // (v444) Accroupi, l'écran ne réagit pas : seule la touche pour s'accroupir
-                // bloque son clic (« seule la touche sneak peut bloquer les actions sur
-                // l'écran »).
-                && (fps || !self.keys.held(input, Action::Sneak))
+            } else if clic
                 // En mode FPS, « utiliser » est une lettre : elle va dans le champ de texte.
                 && !(fps && editing)
             {
@@ -4566,7 +4710,12 @@ impl Session {
         // qu'il montre une vidéo : flèches gauche et droite pour reculer ou avancer de 5 s,
         // haut et bas pour son volume, Entrée pour la pause (comme Espace sur YouTube). Pas
         // une touche que le joueur a donnée à une action du jeu.
-        if actif && input.grabbed && !typing && !editing && !self.inventory.open {
+        if actif
+            && (input.grabbed || plein.is_some())
+            && !typing
+            && !editing
+            && !self.inventory.open
+        {
             let vise = look.filter(|a| a.1 <= SCREEN_KEYS && a.2[0] >= 0.0);
             if let Some((i, _, _)) = vise {
                 if self.peut_controler(i) {
@@ -4584,18 +4733,28 @@ impl Session {
                 self.displays.wheel(id, uv, (input.scroll * 120.0) as i32);
             }
         }
-        // Clavier dans le champ de texte de l'écran visé.
+        // (v492) Plein écran, au doigt : glisser fait défiler la page.
+        if let (Some(p), Some((id, uv))) = (&plein, aimed) {
+            if p.defile != 0 {
+                self.displays.wheel(id, uv, p.defile);
+            }
+        }
+        // Clavier dans le champ de texte de l'écran visé. (v492) En plein écran, hors d'un
+        // champ de texte : les raccourcis de la page (Ctrl + C copie ce qu'on a sélectionné à
+        // la souris…) ; « le navigateur passe en mode clavier souris sur PC en plein écran ».
         if let Some((id, _)) = aimed.filter(|_| editing) {
-            self.screen_keyboard(input, dt, id);
+            self.screen_keyboard(input, dt, id, true);
+        } else if let Some((id, _)) = aimed.filter(|_| plein.is_some()) {
+            self.screen_keyboard(input, dt, id, false);
         }
         if let Some(id) = self.screen_touch {
-            if !self.keys.held(input, use_key) {
+            if !e.clic_tenu {
                 let uv = aimed.filter(|a| a.0 == id).map(|a| a.1);
                 self.displays.release(id, uv);
                 self.screen_touch = None;
             }
         }
-        if self.screen_broke && !self.keys.held(input, Action::Attack) {
+        if self.screen_broke && !e.coup_tenu {
             self.screen_broke = false;
         }
         // (v243) Où le regard coupe chaque écran, à toute distance : les boutons d'un écran
@@ -4610,7 +4769,13 @@ impl Session {
                 .iter()
                 .map(|(s, _)| {
                     let a = s.anchor();
-                    (s.id(), crate::screen::ray_uv(&a, eye, dir), crate::screen::screen_dist(&a, eye))
+                    // (v492) En plein écran : là où est le curseur (collé au bord gauche, il
+                    // est « sorti » de l'écran : y revenir ouvre le volet, comme le regard).
+                    let ray = match &plein {
+                        Some(p) if ids.get(p.rang) == Some(&s.id()) => Some(p.rayon),
+                        _ => crate::screen::ray_uv(&a, eye, dir),
+                    };
+                    (s.id(), ray, crate::screen::screen_dist(&a, eye))
                 })
                 .collect();
             self.displays.rays(&rays);
@@ -4760,7 +4925,14 @@ impl Session {
 
     /// Clavier dans le champ de texte de l'écran `id` : texte tapé et touches spéciales
     /// (effacer, flèches… répétées si elles restent tenues ; Ctrl+A/C/V/X/Y/Z).
-    fn screen_keyboard(&mut self, input: &Input, dt: f32, id: u32) {
+    fn screen_keyboard(&mut self, input: &Input, dt: f32, id: u32, champ: bool) {
+        // (v492) `champ` faux (la télé en plein écran, hors d'un champ de texte) : seulement
+        // les raccourcis de la page (Ctrl + A, C, V, X, Y, Z) ; les flèches et Entrée y sont
+        // à la vidéo (`touches_video`), et une lettre n'y écrit rien.
+        if !champ {
+            self.screen_shortcuts(input, id);
+            return;
+        }
         let text: String = input.text.chars().filter(|c| !c.is_control()).collect();
         if !text.is_empty() {
             self.displays.text(id, &text);
@@ -4806,14 +4978,25 @@ impl Session {
             }
         }
         if ctrl {
-            for k in input.pressed_keys() {
-                let Some(label) = input.key_labels.get(&k) else {
-                    continue;
-                };
-                let l = label.to_lowercase();
-                if matches!(l.as_str(), "a" | "c" | "v" | "x" | "y" | "z") {
-                    self.displays.key(id, &format!("ctrl+{l}"));
-                }
+            self.screen_shortcuts(input, id);
+        }
+    }
+
+    /// Les raccourcis d'une page (Ctrl + A, C, V, X, Y, Z ; Alt Gr n'est pas Ctrl), envoyés à
+    /// la page de l'écran `id`.
+    fn screen_shortcuts(&mut self, input: &Input, id: u32) {
+        let ctrl = (input.held(KeyCode::ControlLeft) || input.held(KeyCode::ControlRight))
+            && !input.held(KeyCode::AltRight);
+        if !ctrl {
+            return;
+        }
+        for k in input.pressed_keys() {
+            let Some(label) = input.key_labels.get(&k) else {
+                continue;
+            };
+            let l = label.to_lowercase();
+            if matches!(l.as_str(), "a" | "c" | "v" | "x" | "y" | "z") {
+                self.displays.key(id, &format!("ctrl+{l}"));
             }
         }
     }
@@ -4849,11 +5032,217 @@ impl Session {
     }
 
     /// Le clavier est-il à la page d'un écran (on écrit dans un de ses champs de texte) ?
+    /// (v492) La télé en plein écran : toujours (« le navigateur passe en mode clavier souris
+    /// sur PC en plein écran ») ; le jeu ne garde que ses touches de fonction.
     fn typing_on_screen(&self) -> bool {
+        self.tele_plein.is_some() || self.editing_on_screen()
+    }
+
+    /// (v492) Écrit-on dans un champ de texte de la page de l'écran visé ?
+    fn editing_on_screen(&self) -> bool {
         self.screen_aim
             .filter(|a| a.2[0] >= 0.0)
             .and_then(|a| self.shown.get(a.0))
             .is_some_and(|s| self.displays.editing(s.0.id()))
+    }
+
+    /// (v492) La télé est-elle en plein écran ? (La souris est alors libre : c'est celle de
+    /// la page.)
+    pub fn tele_en_plein(&self) -> bool {
+        self.tele_plein.is_some()
+    }
+
+    /// (v492) L'écran `id` passe en plein écran.
+    fn tele_entrer(&mut self, id: u32) {
+        self.tele_plein = Some(id);
+        self.tele_calme = 0.0;
+        self.tele_glisse = None;
+        self.tele_curseur = None;
+        self.tele_vie = (i32::from(self.game.health), self.hurt);
+    }
+
+    /// (v492) Sort du plein écran (un appui en cours dans la page est relâché).
+    pub fn tele_sortir(&mut self) {
+        let Some(id) = self.tele_plein.take() else {
+            return;
+        };
+        if self.screen_touch == Some(id) {
+            self.displays.release(id, None);
+            self.screen_touch = None;
+        }
+        self.tele_glisse = None;
+    }
+
+    /// (v492) Où est posé l'écran en plein écran.
+    fn tele_ancre(&self) -> Option<minelib_render::ScreenAnchor> {
+        let id = self.tele_plein?;
+        self.shown
+            .iter()
+            .find(|s| s.0.id() == id)
+            .map(|s| s.0.anchor())
+    }
+
+    /// (v492) La place de l'écran en plein écran dans une fenêtre de `size` pixels
+    /// (`tele::cadre`) ; `None` : pas de plein écran.
+    fn tele_cadre(&self, size: (f32, f32)) -> Option<[f32; 4]> {
+        let a = self.tele_ancre()?;
+        Some(crate::tele::cadre(size, a.size[0] / a.size[1].max(1e-3)))
+    }
+
+    /// (v492) La caméra de la télé en plein écran (`tele::camera`).
+    fn tele_cam(&self) -> Option<(Vec3, Mat4, Vec3)> {
+        let a = self.tele_ancre()?;
+        let aspect = self.screen_size.0 / self.screen_size.1.max(1.0);
+        Some(crate::tele::camera(&a, aspect))
+    }
+
+    /// (v492) La caméra n'est pas aux yeux du joueur : la caméra libre de l'éditeur de
+    /// lumières, la télé en plein écran. Il est alors dessiné là où il est, pas autour d'elle.
+    fn camera_libre(&self) -> bool {
+        self.light_editor.free_cam.is_some() || self.tele_plein.is_some()
+    }
+
+    /// (v492) Devant un écran, deux gestes, tels que Viendax les a demandés : « sur clavier
+    /// souris, quoi qu'il arrive le clic gauche reste le clic pour cliquer ; si le clic pour
+    /// casser est sur la souris, il devient quoi qu'il arrive clic droit ». « Cliquer » dans la
+    /// page : le clic gauche, quelles que soient les touches réglées ; au doigt, une tape.
+    /// « Taper » l'écran : la touche réglée pour casser si elle est au clavier, sinon le clic
+    /// droit ; au doigt, rester appuyé. En mode FPS, rien ne change : « utiliser » clique dans
+    /// la page (le clic gauche tire) et on ne casse rien.
+    fn screen_inputs(&self, input: &Input) -> EcranEntrees {
+        if self.game.mode == GameMode::Fps {
+            return EcranEntrees {
+                clic: self.keys.pressed(input, Action::FpsUse),
+                clic_tenu: self.keys.held(input, Action::FpsUse),
+                coup: false,
+                coup_tenu: false,
+            };
+        }
+        if self.touch_live {
+            return EcranEntrees {
+                clic: self.touch_tap,
+                clic_tenu: self.touch_tap,
+                coup: self.touch_hit,
+                coup_tenu: self.touch_hold,
+            };
+        }
+        let (coup, coup_tenu) = match self.keys.get(Action::Attack) {
+            Some(crate::keys::Bind::Key(_)) => (
+                self.keys.pressed(input, Action::Attack),
+                self.keys.held(input, Action::Attack),
+            ),
+            _ => (
+                self.keys.mouse_pressed(input, Mouse::Right),
+                self.keys.mouse_held(input, Mouse::Right),
+            ),
+        };
+        EcranEntrees {
+            clic: self.keys.mouse_pressed(input, Mouse::Left),
+            clic_tenu: self.keys.mouse_held(input, Mouse::Left),
+            coup,
+            coup_tenu,
+        }
+    }
+
+    /// (v492) La télé en plein écran, à chaque image. Ce qui en sort (avec un coup, le bouton
+    /// du volet et, au doigt, la croix ; pas Échap, qui est à la page) : un dégât reçu (« si on
+    /// prend un dégât, ça nous sort instant de la télé plein écran »), l'écran parti ou trop
+    /// loin, une autre interface, un autre mode. Puis ce qu'on y vise : le point de la page
+    /// sous le curseur ; au doigt, une tape clique là où elle touche, glisser fait défiler, et
+    /// la croix qui sort du plein écran se montre tant qu'on touche l'écran (« les boutons sur
+    /// tactile doivent se cacher si on ne touche pas l'écran »).
+    fn tele_suivi(&mut self, input: &Input, dt: f32, ids: &[u32]) -> Option<Plein> {
+        let vie = (i32::from(self.game.health), self.hurt);
+        let blesse = vie.0 < self.tele_vie.0 || vie.1 > self.tele_vie.1 + 1e-3;
+        self.tele_vie = vie;
+        let id = self.tele_plein?;
+        let rang = ids.iter().position(|x| *x == id);
+        let loin = rang.and_then(|i| self.shown.get(i)).is_none_or(|s| {
+            crate::screen::screen_dist(&s.0.anchor(), self.player.eye()) > REACH + 1.5
+        });
+        if blesse
+            || loin
+            || matches!(self.game.mode, GameMode::Fps | GameMode::Spectator)
+            || self.inventory.open
+            || self.light_editor.open
+            || self.machine_page.is_some()
+            || self.loading.is_some()
+        {
+            self.tele_sortir();
+            return None;
+        }
+        let rang = rang?;
+        let size = self.screen_size;
+        let cadre = self.tele_cadre(size)?;
+        let croix_visible = self.tele_calme < crate::tele::BOUTONS_S;
+        // Les doigts : le premier posé est suivi jusqu'à ce qu'il se lève.
+        let dp = minelib_platform::density();
+        let (mut tape, mut defile) = (None, 0.0f32);
+        let au_doigt = !input.fingers.is_empty() || self.tele_glisse.is_some();
+        for d in &input.fingers {
+            use minelib_platform::FingerPhase;
+            match d.phase {
+                FingerPhase::Down => {
+                    if self.tele_glisse.is_none() {
+                        self.tele_glisse = Some((d.id, d.pos, d.pos, false));
+                    }
+                }
+                FingerPhase::Move => {
+                    if let Some(g) = self.tele_glisse.as_mut().filter(|g| g.0 == d.id) {
+                        if g.3 {
+                            defile += d.pos.1 - g.2 .1;
+                        } else if (d.pos.0 - g.1 .0).hypot(d.pos.1 - g.1 .1) > 12.0 * dp {
+                            g.3 = true;
+                        }
+                        g.2 = d.pos;
+                    }
+                }
+                FingerPhase::Up | FingerPhase::Cancel => {
+                    if let Some(g) = self.tele_glisse.filter(|g| g.0 == d.id) {
+                        if !g.3 && d.phase == FingerPhase::Up {
+                            tape = Some(g.1);
+                        }
+                        self.tele_glisse = None;
+                    }
+                }
+            }
+        }
+        self.tele_calme = if au_doigt { 0.0 } else { self.tele_calme + dt };
+        let pos = tape
+            .or(input.cursor)
+            .unwrap_or((size.0 / 2.0, size.1 / 2.0));
+        let (uv, sur_la_page) = crate::tele::point(cadre, pos);
+        let dedans = sur_la_page && (tape.is_some() || input.cursor.is_some());
+        // La croix : au doigt seulement (à la souris : le clic droit, Échap).
+        let (centre, r) = crate::tactile::fermer(&self.touch_frame(size));
+        let croix =
+            (pos.0 - centre.0).hypot(pos.1 - centre.1) <= r * 1.3 && (au_doigt || croix_visible);
+        // Une molette de 120 fait défiler la page de 100 de ses pixels ; le doigt qui monte
+        // fait descendre la page.
+        let page = crate::screen::PAGE_SIZE.1 as f32 / cadre[3].max(1.0);
+        // Pour le volet : le curseur sorti de la fenêtre par la gauche (jeu en fenêtre) a quitté
+        // l'écran par son bord gauche, comme le curseur collé à ce bord en plein écran.
+        let pour_volet = match input.cursor {
+            Some(p) => {
+                self.tele_curseur = Some(p);
+                pos
+            }
+            None => match self.tele_curseur {
+                Some(p) if p.0 < cadre[0] + cadre[2] * 0.15 => (cadre[0] - 8.0, p.1),
+                Some(p) => p,
+                None => pos,
+            },
+        };
+        Some(Plein {
+            rang,
+            uv,
+            dedans,
+            rayon: crate::tele::rayon(cadre, pour_volet),
+            doigt: au_doigt.then_some(tape.is_some()),
+            defile: (defile * page * 1.2).round() as i32,
+            croix,
+            croix_visible,
+        })
     }
 
     /// Échap pendant qu'on écrit dans la page d'un écran : le champ de texte perd le focus
@@ -4861,6 +5250,13 @@ impl Session {
     pub fn screen_escape(&mut self) {
         // (v377) Échap ferme d'abord la page d'une machine de soirée.
         if self.machine_page.take().is_some() {
+            return;
+        }
+        // (v492) La télé en plein écran : « Échap pour sortir, non : seulement un clic droit » ;
+        // « Échap sert pour sortir du plein écran dans une vidéo, par exemple : tu la laisses
+        // au navigateur ». La touche va à sa page ; rien d'autre.
+        if let Some(id) = self.tele_plein {
+            self.displays.echap(id);
             return;
         }
         let id = self
@@ -5922,6 +6318,17 @@ impl Session {
             return;
         }
         let screen_aimed = self.screen_aim.is_some_and(|a| a.1 <= REACH);
+        // (v492) « Attaquer », pour la Foudre de Zeus : devant un écran, le coup qu'on lui
+        // donne (`screen_inputs`) ; ailleurs, la touche réglée.
+        let coup = if screen_aimed {
+            let e = self.screen_inputs(input);
+            (e.coup, e.coup_tenu)
+        } else {
+            (
+                self.keys.pressed(input, Action::Attack),
+                self.keys.held(input, Action::Attack),
+            )
+        };
         if screen_aimed {
             // (v441) « On doit pas pouvoir placer de bloc à travers l'écran tout court » ; « c'est
             // le bouton configuré pour s'accroupir qui ne doit pas réagir avec la télé » (Viendax,
@@ -5929,12 +6336,10 @@ impl Session {
             // ni devant, ni derrière, ni par le côté. (v247) Seule la Foudre de Zeus en main : le
             // clic gauche la lance, même sur un écran. (v295) Un clic bref (appuyé et relâché
             // dans la même image) aussi.
+            // (v492) Devant un écran, le clic gauche clique dans sa page : la Foudre part avec le
+            // coup (le clic droit, si « casser » est à la souris : voir `screen_inputs`).
             let zeus_blow = self.game.mode != GameMode::Fps
-                && zeus_click(
-                    self.inventory.selected_item(),
-                    self.keys.pressed(input, Action::Attack),
-                    self.keys.held(input, Action::Attack),
-                );
+                && zeus_click(self.inventory.selected_item(), coup.0, coup.1);
             if !zeus_blow {
                 return;
             }
@@ -6099,19 +6504,15 @@ impl Session {
         // bloc avec l'éclair, ça doit être impossible » : un clic bref, appuyé et relâché dans
         // la même image (une image lente), n'était pas « tenu » : la foudre ne partait pas et
         // le clic cassait le bloc visé. Appuyé ou tenu, le clic est pour elle (`zeus_click`).
-        if zeus_click(
-            self.inventory.selected_item(),
-            keys.pressed(input, Action::Attack),
-            keys.held(input, Action::Attack),
-        ) {
+        if zeus_click(self.inventory.selected_item(), coup.0, coup.1) {
             // (v241) Objet légendaire : chargé ou non, le coup n'est pas le même.
             if self.legend_on() {
-                if keys.pressed(input, Action::Attack) && self.storm.cooldown <= 0.0 {
+                if coup.0 && self.storm.cooldown <= 0.0 {
                     self.zeus_blow();
                 }
                 return;
             }
-            if keys.pressed(input, Action::Attack) && self.storm.cooldown <= 0.0 {
+            if coup.0 && self.storm.cooldown <= 0.0 {
                 // (v235) Un PNJ visé : la foudre tombe sur lui (`aimed`). (v238) Elle le blesse
                 // en tombant, comme un joueur, et le fait sauter (`Crowd::struck`) : plus de
                 // coup de poing en plus.
@@ -7897,7 +8298,7 @@ impl Session {
         // non). Avant, la main de la première personne le tenait à sa place à elle.
         let on = self.holding_zeus();
         let third = if fps { 0 } else { self.perspective };
-        if third == 0 && self.light_editor.free_cam.is_none() {
+        if third == 0 && !self.camera_libre() {
             let (_, view, _) = self.view_camera();
             let aspect = self.screen_size.0 / self.screen_size.1.max(1.0);
             let proj =
@@ -7920,7 +8321,7 @@ impl Session {
         // (v241) « On voit l'éclair dans le dos du joueur, comme la bombe en FPS, quand il
         // ne l'a pas en main mais dans son inventaire » : le sien, vu de derrière (à la
         // première personne on ne voit pas son dos).
-        if !on && self.zeus_on_back() && (third != 0 || self.light_editor.free_cam.is_some()) {
+        if !on && self.zeus_on_back() && (third != 0 || self.camera_libre()) {
             let mut pose = self.own_pose(crate::player_model::Held::Zeus);
             pose.held = None;
             if let Some(place) = crate::player_model::zeus_back_frame(&pose) {
@@ -8315,7 +8716,7 @@ impl Session {
         } else {
             self.perspective
         };
-        if third == 0 && self.light_editor.free_cam.is_none() {
+        if third == 0 && !self.camera_libre() {
             let (_, view, _) = self.view_camera();
             self.first_person_zeus(view).transform_point3(top)
         } else {
@@ -8538,9 +8939,7 @@ impl Session {
     /// la caméra libre de l'éditeur de lumières) ? Son modèle est alors reculé selon le regard
     /// (`player_model::first_person_feet`).
     fn sees_own_body(&self) -> bool {
-        self.game.mode != GameMode::Fps
-            && self.perspective == 0
-            && self.light_editor.free_cam.is_none()
+        self.game.mode != GameMode::Fps && self.perspective == 0 && !self.camera_libre()
     }
 
     /// (v201) Pose du joueur qui tient `held` : où est ce qu'il tient, d'où part sa lumière.
@@ -8713,6 +9112,10 @@ impl Session {
 
     /// Position de la caméra libre de l'éditeur de lumières, sinon les yeux du joueur.
     fn camera_pos(&self) -> Vec3 {
+        // (v492) La télé en plein écran : sa caméra.
+        if let Some(c) = self.tele_cam() {
+            return c.0;
+        }
         if self.light_editor.free_cam.is_none() {
             // (v474) La caméra de haut (`deathcam`) : là où elle est.
             if let Some(c) = self.overhead_cam() {
@@ -8787,6 +9190,9 @@ impl Session {
         self.touch_aim = None;
         self.touch_live = false;
         self.touch_close = false;
+        self.touch_tap = false;
+        self.touch_hit = false;
+        self.touch_hold = false;
         // (v491) Les actions sans touche des doigts de l'image d'avant ne valent plus.
         self.keys.set_direct(&[], &[]);
         // (Essais : dessinées sans écran tactile, voir `MINELIB_TACTILE` ; « plus » : avec le
@@ -8854,6 +9260,14 @@ impl Session {
         if !fps {
             self.touch_aim = sortie.tape.or(sortie.appui);
         }
+        // (v492) Pour les écrans : une tape clique dans la page, rester appuyé les tape ; le
+        // bouton « plein écran » de la télé devant soi.
+        self.touch_tap = sortie.tape.is_some();
+        self.touch_hit = sortie.appui_debut;
+        self.touch_hold = sortie.appui.is_some();
+        if sortie.boutons.contains(&crate::tactile::Bouton::Tele) {
+            self.tele_bouton = true;
+        }
         self.touch_live = true;
         // (v491) Les actions des doigts : par les touches réglées (dans les entrées rendues),
         // et directement pour celles qui n'ont pas de touche (une grenade précise, l'arme
@@ -8897,6 +9311,7 @@ impl Session {
             },
             utiliser: fps && self.use_offered(),
             discret: self.hud_off(),
+            tele: !fps && self.tele_devant.is_some(),
         }
     }
 
@@ -8952,7 +9367,7 @@ impl Session {
     /// mode FPS (elle avance accroupi : on vise ce qu'on voit au viseur), les yeux du joueur
     /// sinon (troisième personne, mode FPS, caméra libre).
     fn aim_eye(&self) -> Vec3 {
-        let first = self.perspective == 0 && self.light_editor.free_cam.is_none();
+        let first = self.perspective == 0 && !self.camera_libre();
         if first && self.game.mode != GameMode::Fps {
             self.first_person_eye()
         } else {
@@ -8976,6 +9391,10 @@ impl Session {
     fn view_camera(&self) -> (Vec3, Mat4, Vec3) {
         if let Some(c) = self.light_editor.free_cam {
             return (c.pos, c.view(), c.look());
+        }
+        // (v492) La télé en plein écran : la caméra en face d'elle, là où elle remplit l'image.
+        if let Some(c) = self.tele_cam() {
+            return c;
         }
         // (v474) Mort sans personne à regarder, la bombe posée : la caméra de haut.
         if let Some(c) = self.overhead_cam() {
@@ -12013,6 +12432,10 @@ impl Session {
     /// Champ de vision de l'image (degrés) : en mode FPS, celui de la lunette quand on vise
     /// ((v209) en spectateur, celle du joueur regardé).
     fn frame_fov(&self) -> f32 {
+        // (v492) La télé en plein écran : le champ de sa caméra.
+        if self.tele_ancre().is_some() {
+            return crate::tele::FOV;
+        }
         let fps_mode = self.game.mode == GameMode::Fps;
         // (v474) La caméra de haut : le champ de vision de base.
         if self.overhead_cam().is_some() {
@@ -15320,6 +15743,48 @@ impl Session {
 
     pub fn draw_hud(&self, ui: &mut Ui, size: (f32, f32), input: &Input, debug: bool) {
         let s = (size.1 / 360.0).floor().max(1.0);
+        // (v492) La télé en plein écran : rien du jeu par-dessus, des bandes noires là où la
+        // fenêtre n'a pas sa forme ; le tchat seulement ouvert (« pas visible de base » : son
+        // bouton est dans le volet de la télé) ; au doigt, la croix qui en sort tant qu'on
+        // touche l'écran.
+        if let Some(c) = self.tele_cadre(size) {
+            let noir = [0.0, 0.0, 0.0, 1.0];
+            ui.rect(0.0, 0.0, c[0], size.1, noir);
+            ui.rect(c[0] + c[2], 0.0, size.0 - c[0] - c[2], size.1, noir);
+            ui.rect(c[0], 0.0, c[2], c[1], noir);
+            ui.rect(c[0], c[1] + c[3], c[2], size.1 - c[1] - c[3], noir);
+            self.draw_tele_mot(ui, size, s, true);
+            // (v444) La pub qui fait attendre tout le monde : son étiquette, noir sur blanc,
+            // ici dans le coin haut droit de l'image (dans le monde, elle est au-dessus de la
+            // télé : hors de l'image en plein écran).
+            if let Some((_, reste)) = self
+                .party
+                .pubs_qui_retiennent()
+                .into_iter()
+                .find(|p| Some(p.0) == self.tele_plein)
+            {
+                let t = pub_label(reste);
+                let (tw, pad) = (Ui::text_width(&t, s), 3.0 * s);
+                let (x0, y0) = (c[0] + c[2] - tw - 2.0 * pad - 4.0 * s, c[1] + 4.0 * s);
+                ui.rect(
+                    x0,
+                    y0,
+                    tw + 2.0 * pad,
+                    8.0 * s + 2.0 * pad,
+                    [1.0, 1.0, 1.0, 1.0],
+                );
+                ui.text(x0 + pad, y0 + pad, s, [0.0, 0.0, 0.0, 1.0], t);
+            }
+            if self.chat.open {
+                self.chat.draw(ui, size);
+                if self.touch_close {
+                    crate::tactile::dessine_fermer(ui, &self.touch_frame(size));
+                }
+            } else if self.tele_calme < crate::tele::BOUTONS_S {
+                crate::tactile::dessine_fermer(ui, &self.touch_frame(size));
+            }
+            return;
+        }
         if self.hud_off() {
             self.draw_build_names(ui, size, s);
             // (v359) « En F1, si j'ouvre l'inventaire, je dois le voir » : l'inventaire ouvert
@@ -15454,6 +15919,7 @@ impl Session {
             let list = self.machine_list;
             crate::machines::Page::new(size, m.kind).draw(ui, m, input.cursor, note, auto, test, list);
         }
+        self.draw_tele_mot(ui, size, s, false);
         self.chat.draw(ui, size);
         // (v490) Les commandes tactiles (deux joysticks transparents, boutons), par-dessus.
         if self.touch_live {
@@ -15461,6 +15927,29 @@ impl Session {
         } else if self.touch_close {
             crate::tactile::dessine_fermer(ui, &self.touch_frame(size));
         }
+    }
+
+    /// (v492) « Si on tape une fois ou 2, affiche un message en bas : taper 3 fois pour
+    /// casser » : le mot, en bas de l'écran, quelques secondes après un coup donné à un écran.
+    fn draw_tele_mot(&self, ui: &mut Ui, size: (f32, f32), s: f32, plein: bool) {
+        if self.tele_mot <= 0.0 {
+            return;
+        }
+        let a = (self.tele_mot / 0.4).clamp(0.0, 1.0);
+        let t = "Tape 3 fois pour casser";
+        let tw = Ui::text_width(t, s);
+        let bas = minelib_platform::safe_insets()[3];
+        // (Au-dessus de la barre d'objets et des cœurs ; en plein écran : tout en bas.)
+        let y = size.1 - bas - if plein { 18.0 } else { 52.0 } * s;
+        let x = (size.0 - tw) / 2.0;
+        ui.rect(
+            x - 4.0 * s,
+            y - 3.0 * s,
+            tw + 8.0 * s,
+            14.0 * s,
+            [0.0, 0.0, 0.0, 0.6 * a],
+        );
+        ui.text(x, y, s, [1.0, 1.0, 1.0, a], t);
     }
 
     /// (v401) La page d'une lyre : les réglages de sa lumière (`Editor::lyre_panel` : les
@@ -15959,7 +16448,8 @@ impl Session {
         // Vue F5 : caméra à 4 blocs derrière (ou devant) les yeux, comme dans Minecraft,
         // rapprochée si un bloc est sur le chemin. Pas en mode FPS. Caméra libre de
         // l'éditeur de lumières : le joueur reste où il est, et se voit.
-        let free = self.light_editor.free_cam.is_some();
+        // (v492) La télé en plein écran : pareil (la caméra est devant l'écran).
+        let free = self.camera_libre();
         let third = if fps_mode {
             0
         } else if free {
@@ -16019,7 +16509,9 @@ impl Session {
                 .map(|b| (b.0, b.1, crate::player_model::cell_point(&pose, b.0, b.1)))
                 .collect();
         }
-        let visible = self.game.mode != GameMode::Spectator;
+        // (v492) La télé en plein écran : son propre corps n'est pas dessiné (devant un écran
+        // géant, la caméra est à plus d'un bloc de lui : il passerait dans l'image).
+        let visible = self.game.mode != GameMode::Spectator && self.tele_plein.is_none();
         // (v474) Mort dans une partie FPS, sans personne à regarder : plus de corps, donc ni
         // ombre, ni reflet, ni place dans les rayons de lumière (vue de la caméra de haut, son
         // ombre restait debout là où il était tombé).
@@ -17937,6 +18429,19 @@ fn test_click(dt: f32) -> bool {
     at.iter().any(|t| before < *t && *t <= *clock)
 }
 
+/// (v492) Essais : MINELIB_TELE=<taille 0 à 3>[,plein] : un écran de cette taille est posé sur
+/// le bloc qu'on regarde en arrivant (s'il n'y en a aucun) ; « ,plein » : il passe en plein
+/// écran (captures de la télé en plein écran).
+fn test_tele() -> Option<(u8, bool)> {
+    static TELE: std::sync::OnceLock<Option<(u8, bool)>> = std::sync::OnceLock::new();
+    *TELE.get_or_init(|| {
+        let v = std::env::var("MINELIB_TELE").ok()?;
+        let mut it = v.split(',').map(str::trim);
+        let taille: u8 = it.next()?.parse().ok()?;
+        Some((taille.min(3), it.next() == Some("plein")))
+    })
+}
+
 /// (v290) Essais : MINELIB_POSE=<moment du pas, rad>,<ampleur 0 à 1>[,1] : notre corps figé à
 /// ce moment de la marche, sans avancer (captures des genoux et des coudes) ; « ,1 » : la
 /// touche « s'accroupir » comptée tenue.
@@ -19205,6 +19710,36 @@ fn draw_icon(ui: &mut Ui, x: f32, y: f32, s: f32, icon: &[&str; 7], color: [f32;
     }
 }
 
+/// (v492) Devant un écran, à cette image : « cliquer » dans sa page (pressé, tenu) et le
+/// « taper » (pressé, tenu). Voir `Session::screen_inputs`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct EcranEntrees {
+    clic: bool,
+    clic_tenu: bool,
+    coup: bool,
+    coup_tenu: bool,
+}
+
+/// (v492) La télé en plein écran, à cette image (`Session::tele_suivi`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Plein {
+    /// Son rang dans `shown`.
+    rang: usize,
+    /// Le point de sa page sous le curseur (0 à 1), et si le curseur est bien sur la page (pas
+    /// sur une bande noire, pas hors de la fenêtre).
+    uv: [f32; 2],
+    dedans: bool,
+    /// Le même point, pour le volet de l'écran (`tele::rayon`).
+    rayon: [f32; 2],
+    /// On y joue au doigt à cette image (`Some`), et une tape vient d'y être faite.
+    doigt: Option<bool>,
+    /// Le doigt a glissé : de combien la page défile (unités de molette).
+    defile: i32,
+    /// Le curseur (ou la tape) est sur la croix qui sort du plein écran, et elle était montrée.
+    croix: bool,
+    croix_visible: bool,
+}
+
 /// (v491) Le côté de la minimap du FPS, en pixels (`s` : l'échelle de l'interface).
 fn radar_size(size: (f32, f32), s: f32) -> f32 {
     (72.0 * s).min(size.1 * 0.3)
@@ -20031,14 +20566,37 @@ mod pick_tests {
     fn only_the_sneak_key_blocks_a_screen() {
         let src = include_str!("session.rs");
         let screens = body(src, "fn update_screens(");
+        // (v492) Le clic dans la page est le clic gauche (`screen_inputs`), et non « utiliser » :
+        // « cliquer » (`clic`) attend toujours que « s'accroupir » ne soit pas tenu, et le clic
+        // sur la page comme le refus sur l'écran d'un autre passent par lui.
+        let clic = &screens[screens.find("let clic = e.clic").unwrap()..];
+        let clic = &clic[..clic.find(';').unwrap()];
+        assert!(
+            clic.contains("(fps || !self.keys.held(input, Action::Sneak))"),
+            "{clic}"
+        );
         let press = &screens[..screens.find("self.displays.press(ids[i], uv);").unwrap()];
-        let press = &press[press.rfind("} else if self.keys.pressed(input, use_key)").unwrap()..];
-        assert!(press.contains("(fps || !self.keys.held(input, Action::Sneak))"), "{press}");
+        let press = &press[press.rfind("} else if").unwrap()..];
+        assert!(press.starts_with("} else if clic"), "{press}");
         let refus = &screens[..screens.find("self.refus_ecran(&owner, \"s'en servir\");").unwrap()];
         let refus = &refus[refus.rfind("} else if near").unwrap()..];
-        assert!(refus.contains("(fps || !self.keys.held(input, Action::Sneak))"), "{refus}");
-        for autre in ["Action::Sprint", "KeyCode::ShiftLeft", "KeyCode::ShiftRight", "ControlLeft", "AltLeft"] {
-            assert!(!screens.contains(autre), "{autre} ne bloque rien sur un écran");
+        assert!(refus.contains("&& !peut && clic"), "{refus}");
+        assert_eq!(
+            screens.matches("Action::Sneak").count(),
+            1,
+            "s'accroupir : là seulement"
+        );
+        for autre in [
+            "Action::Sprint",
+            "KeyCode::ShiftLeft",
+            "KeyCode::ShiftRight",
+            "ControlLeft",
+            "AltLeft",
+        ] {
+            assert!(
+                !screens.contains(autre),
+                "{autre} ne bloque rien sur un écran"
+            );
         }
         let blocks = body(src, "fn handle_blocks(");
         assert!(!blocks.contains("place_through"));
@@ -20046,6 +20604,72 @@ mod pick_tests {
         let garde = &garde[..garde.find("\n        }\n").unwrap()];
         assert!(!garde.contains("Sneak"), "{garde}");
         assert!(garde.contains("if !zeus_blow {\n                return;"), "{garde}");
+    }
+
+    /// (v492) « Sur l'écran, sur clavier souris, quoi qu'il arrive le clic gauche reste le clic
+    /// pour cliquer. Si le clic pour casser est sur la souris, il devient quoi qu'il arrive
+    /// clic droit » ; « si on prend un dégât, ça nous sort instant de la télé plein écran » ;
+    /// « les touches de fonction doivent fonctionner normalement » (Viendax, 12 décembre). Lu
+    /// dans le code : devant un écran, « cliquer » est le bouton gauche et « taper » le bouton
+    /// droit, sauf si « casser » est une touche du clavier ; `update_screens` ne lit plus ni
+    /// « casser » ni « utiliser » lui-même ; un dégât sort du plein écran ; en plein écran, le
+    /// jeu ne reçoit que les touches qui n'écrivent rien, la souris est libre, et Échap est à la
+    /// page (« Échap pour sortir, non : seulement un clic droit »).
+    #[test]
+    fn the_left_click_clicks_a_screen_and_the_break_click_is_the_right_one() {
+        let src = include_str!("session.rs");
+        let entrees = body(src, "fn screen_inputs(");
+        let souris = &entrees[entrees
+            .find("let (coup, coup_tenu) = match self.keys.get(Action::Attack)")
+            .unwrap()..];
+        let clavier = &souris[souris.find("Some(crate::keys::Bind::Key(_)) =>").unwrap()
+            ..souris.find("_ => (").unwrap()];
+        assert!(
+            clavier.contains("self.keys.pressed(input, Action::Attack)"),
+            "{clavier}"
+        );
+        let autre = &souris[souris.find("_ => (").unwrap()..];
+        let autre = &autre[..autre.find("};").unwrap()];
+        assert!(
+            autre.contains("Mouse::Right") && !autre.contains("Mouse::Left"),
+            "{autre}"
+        );
+        let clic = &souris[souris.find("EcranEntrees {").unwrap()..];
+        assert!(
+            clic.contains("clic: self.keys.mouse_pressed(input, Mouse::Left)"),
+            "{clic}"
+        );
+        assert!(
+            clic.contains("clic_tenu: self.keys.mouse_held(input, Mouse::Left)"),
+            "{clic}"
+        );
+        let screens = body(src, "fn update_screens(");
+        for lu in ["Action::Attack", "Action::Use", "use_key"] {
+            assert!(!screens.contains(lu), "update_screens lit encore {lu}");
+        }
+        assert!(screens.contains("crate::tele::Geste::Casse => true"));
+        let suivi = body(src, "fn tele_suivi(");
+        assert!(suivi.contains("let blesse = vie.0 < self.tele_vie.0 || vie.1 > self.tele_vie.1"));
+        assert!(
+            suivi.contains("if blesse\n"),
+            "un dégât sort du plein écran"
+        );
+        let update = body(src, "    pub fn update(&mut self, input: &Input, dt: f32");
+        assert!(update.contains("input.only_keys(|k| writes_nothing(crate::keys::Bind::Key(k)))"));
+        let ecrit = body(src, "fn typing_on_screen(");
+        assert!(
+            ecrit.contains("self.tele_plein.is_some() ||"),
+            "le clavier est à la page en plein écran"
+        );
+        let echap = body(src, "pub fn screen_escape(");
+        assert!(echap.contains("self.displays.echap(id);") && !echap.contains("tele_sortir"));
+        let main = include_str!("main.rs");
+        let ui = &main[main.find("fn ui_open(&self) -> bool {").unwrap()..];
+        let ui = &ui[..ui.find("\n    }\n").unwrap()];
+        assert!(
+            ui.contains("|| s.tele_en_plein()"),
+            "la souris est libre en plein écran"
+        );
     }
 
     /// (v444) « Je dois pouvoir faire F5 en regardant l'écran » (Viendax, 5 décembre) : quand le

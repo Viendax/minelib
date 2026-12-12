@@ -335,6 +335,24 @@ enum Nav {
     Suivant,
 }
 
+/// (v492) Un bouton du volet qui parle au jeu, pas à la page (la télé en plein écran) :
+/// ouvrir le tchat, sortir du plein écran.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Jeu {
+    Tchat,
+    Sortir,
+}
+
+/// (v492) L'ordre d'un de ces boutons (`{"jeu":"tchat"|"sortir"}`).
+fn ordre_jeu(json: &str) -> Option<Jeu> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    match v.get("jeu")?.as_str()? {
+        "tchat" => Some(Jeu::Tchat),
+        "sortir" => Some(Jeu::Sortir),
+        _ => None,
+    }
+}
+
 /// (v289) L'ordre d'un bouton du haut du volet
 /// (`{"nav":"google"|"twitch"|"retour"|"suivant"}`).
 fn ordre_nav(json: &str) -> Option<Nav> {
@@ -353,8 +371,9 @@ fn ordre_nav(json: &str) -> Option<Nav> {
 /// restent), le rang de celle en cours (`c`, -1 sans rien ; (v441) la longueur de `f` quand
 /// plus rien n'est en cours après les vues), si elle est en pause (`p`) et si
 /// la page de l'écran la montre (`i`) — sinon un clic sur elle la reprend —, les pages où
-/// aller (`h` : 1 retour, 2 suivant), la recherche ouverte (`r` : son site, ou rien) et si
-/// l'on est en ligne (`l`).
+/// aller (`h` : 1 retour, 2 suivant), la recherche ouverte (`r` : son site, ou rien), si
+/// l'on est en ligne (`l`), et (v492) si l'écran est en plein écran (`t` : le volet montre
+/// alors le bouton du tchat et celui qui en sort).
 fn etat_volet(t: &Tab) -> String {
     let file: Vec<&str> = t
         .file
@@ -366,7 +385,8 @@ fn etat_volet(t: &Tab) -> String {
     let ici = cur.is_some() && crate::watch::video_of(&t.addr).as_ref() == cur;
     let r = t.cote.as_ref().filter(|c| c.voulue).map_or("", |c| c.site);
     serde_json::json!({
-        "f": file, "c": c, "p": t.pause, "e": t.fini, "i": ici, "h": t.history, "r": r, "l": t.en_ligne
+        "f": file, "c": c, "p": t.pause, "e": t.fini, "i": ici, "h": t.history, "r": r, "l": t.en_ligne,
+        "t": t.grand
     })
     .to_string()
 }
@@ -817,6 +837,8 @@ const H: u32 = 360;
 /// Taille des pages du navigateur (16:9).
 const PAGE_W: u32 = 1280;
 const PAGE_H: u32 = 720;
+/// (v492) La taille d'une page, pour le jeu (le doigt qui fait défiler la télé en plein écran).
+pub const PAGE_SIZE: (u32, u32) = (PAGE_W, PAGE_H);
 /// Page ouverte sur un nouvel écran.
 pub const HOME_URL: &str = "https://www.youtube.com/";
 /// (v458) En ligne, à l'arrivée dans un monde : le temps au plus qu'une page neuve attend la
@@ -1037,6 +1059,8 @@ pub struct Displays {
     /// (v253) Ordres des pages depuis le dernier `take_orders` : (écran, JSON, (v257) venu
     /// de la recherche à côté).
     orders: Vec<(u32, String, bool)>,
+    /// (v492) Ce que les boutons du volet demandent au jeu (l'écran, quoi).
+    jeu: Vec<(u32, Jeu)>,
     /// (v210) Écran regardé (lecture automatique permise, un seul à la fois), et temps
     /// avant de lui redonner l'accord.
     regarde: Option<u32>,
@@ -1150,6 +1174,7 @@ impl Displays {
             filtre: "blanche",
             blocked: Vec::new(),
             orders: Vec::new(),
+            jeu: Vec::new(),
             regarde: None,
             regarde_in: 0.0,
             muet: false,
@@ -1251,6 +1276,19 @@ impl Displays {
     /// d'attente (voir `watch::Party::order`).
     pub fn take_orders(&mut self) -> Vec<(u32, String, bool)> {
         std::mem::take(&mut self.orders)
+    }
+
+    /// (v492) Ce que les boutons du volet ont demandé au jeu depuis la dernière fois.
+    pub fn take_jeu(&mut self) -> Vec<(u32, Jeu)> {
+        std::mem::take(&mut self.jeu)
+    }
+
+    /// (v492) L'écran qui est en plein écran (`None` : aucun) : son volet montre le bouton du
+    /// tchat et celui qui en sort.
+    pub fn set_plein(&mut self, id: Option<u32>) {
+        for (i, tab) in self.tabs.iter_mut() {
+            tab.grand = id == Some(*i);
+        }
     }
 
     /// (v257) Ouvre (`on`) ou ferme la recherche à côté du lecteur de l'écran `id` (le bouton
@@ -1955,6 +1993,15 @@ impl Displays {
         }
     }
 
+    /// (v492) Échap dans la page de l'écran `id` (la télé en plein écran le laisse au
+    /// navigateur) : la touche va à la page, et si la page est en plein écran (une vidéo de
+    /// YouTube agrandie), elle en sort, comme dans un navigateur (la touche envoyée par le jeu
+    /// n'y suffit pas toujours : elle arrive à la page, pas au navigateur lui-même).
+    pub fn echap(&mut self, id: u32) {
+        self.key(id, "escape");
+        self.eval(id, PLEIN_DEFAIRE_JS);
+    }
+
     /// Lance le script `js` dans la page de l'écran `id` (regarder ensemble : temps et
     /// pause de la vidéo).
     pub fn eval(&mut self, id: u32, js: &str) {
@@ -2497,7 +2544,11 @@ impl Displays {
                             Event::Ordre(o) => match (ordre_recherche(&o), ordre_nav(&o)) {
                                 (Some(site), _) => recherches.push((*sid, site)),
                                 (None, Some(nav)) => navs.push((*sid, nav)),
-                                (None, None) => self.orders.push((*sid, o, false)),
+                                // (v492) Le tchat, la sortie du plein écran : au jeu.
+                                (None, None) => match ordre_jeu(&o) {
+                                    Some(j) => self.jeu.push((*sid, j)),
+                                    None => self.orders.push((*sid, o, false)),
+                                },
                             },
                             Event::Editing(_)
                             | Event::State(_)
@@ -3076,6 +3127,9 @@ struct Tab {
     /// lecteur), que la page se range à sa droite au lieu d'être dessous.
     largeur: u32,
     en_ligne: bool,
+    /// (v492) L'écran prend toute l'image du jeu (`Displays::set_plein` ; à ne pas confondre
+    /// avec `plein` : le plein écran du lecteur de YouTube dans sa page).
+    grand: bool,
     /// (v257) Où est allé le dernier appui (v289 : la page, la recherche ou le volet).
     appui: Cible,
     /// (v213) Il y a une page précédente (1), une page suivante (2) : sans elles, les
@@ -3155,6 +3209,7 @@ impl Tab {
             fini: false,
             largeur: PAGE_W,
             en_ligne: false,
+            grand: false,
             appui: Cible::Page,
             history: 0,
             want_awake: true,
@@ -4882,6 +4937,25 @@ console.log(JSON.stringify({{log,yt:vids[0].k2&&vids[0].k2.gain.v,cdn:vids[1].__
         assert_eq!(e["h"], 1);
         assert_eq!(e["r"], "");
         assert_eq!(e["l"], true);
+        // (v492) En plein écran : le volet montre le tchat et la sortie.
+        assert_eq!(e["t"], false);
+        t.grand = true;
+        let e: serde_json::Value = serde_json::from_str(&etat_volet(&t)).unwrap();
+        assert_eq!(e["t"], true);
+        assert_eq!(ordre_jeu(r#"{"jeu":"tchat"}"#), Some(Jeu::Tchat));
+        assert_eq!(ordre_jeu(r#"{"jeu":"sortir"}"#), Some(Jeu::Sortir));
+        assert_eq!(ordre_jeu(r#"{"jeu":"autre"}"#), None);
+        assert_eq!(ordre_jeu(r#"{"nav":"google"}"#), None);
+        let html = crate::edge::scripts::VOLET_HTML;
+        assert!(
+            html.contains("$('jeu').hidden=e.t!==true;"),
+            "la rangée du jeu hors du plein écran"
+        );
+        assert!(html.contains("ordre({jeu:'tchat'})") && html.contains("ordre({jeu:'sortir'})"));
+        assert!(
+            html.find("id=\"jeu\"").unwrap() < html.find("id=\"nav\"").unwrap(),
+            "le tchat est tout en haut du volet"
+        );
         t.cote = Some(Cote::new(5, "vm", RECHERCHE_VIDEO));
         let e: serde_json::Value = serde_json::from_str(&etat_volet(&t)).unwrap();
         assert_eq!(e["r"], "vm");

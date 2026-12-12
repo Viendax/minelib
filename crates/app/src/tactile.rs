@@ -105,6 +105,9 @@ pub enum Bouton {
     Non,
     /// (v491) Le menu « … » des actions rares.
     Plus,
+    /// (v492) Construction : la télé devant soi en plein écran (« un bouton donc pour mettre
+    /// l'écran en plein écran sur mobile »), tant qu'il y en a une à portée.
+    Tele,
 }
 
 /// (v491) Un endroit de l'interface du jeu qui se touche (la barre des armes du FPS) : son
@@ -143,6 +146,9 @@ pub struct Cadre {
     /// (v491) L'interface est masquée (F1 au clavier) : rien ne se dessine, sauf le bouton
     /// « … », à peine visible, pour pouvoir la remettre ; les gestes continuent.
     pub discret: bool,
+    /// (v492) Construction : une télé dont on voit l'image est devant soi, à portée : le
+    /// bouton « plein écran ».
+    pub tele: bool,
 }
 
 /// Ce que les doigts demandent pour cette image.
@@ -548,6 +554,7 @@ impl Tactile {
                 Bouton::Non => [1.0, 0.4, 0.35],
                 Bouton::Micro if self.micro => [0.45, 1.0, 0.5],
                 Bouton::Utiliser if c.utiliser => [1.0, 0.85, 0.35],
+                Bouton::Tele => [1.0, 0.85, 0.35],
                 _ => [1.0, 1.0, 1.0],
             };
             disque(ui, (cx, cy), rayon, [0.0, 0.0, 0.0, 0.22 * a]);
@@ -758,6 +765,10 @@ pub fn boutons(c: &Cadre) -> Vec<(Bouton, (f32, f32), f32)> {
             (saut.0 - 2.0 * gros - ecart, y1 - gros),
             gros,
         ));
+        // (v492) La télé devant soi en plein écran : au-dessus de sauter.
+        if c.tele {
+            v.push((Bouton::Tele, (saut.0, saut.1 - gros - ecart - moyen), moyen));
+        }
     }
     // En haut à droite, deux rangées, de droite à gauche (le milieu du haut de l'écran reste
     // au jeu : le score du FPS, le message du haut) : pause, tchat, infos ; dessous : le
@@ -1163,6 +1174,15 @@ fn icone(ui: &mut Ui, b: Bouton, c: (f32, f32), r: f32, couleur: [f32; 4], dp: f
         }
         // Non : une croix.
         Bouton::Non => croix(ui, c, u * 0.7, t, couleur),
+        // Plein écran : les quatre coins d'un cadre.
+        Bouton::Tele => {
+            let (l, h, k) = (u * 1.05, u * 0.8, u * 0.5);
+            for (sx, sy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let (x, y) = (c.0 + sx * l, c.1 + sy * h);
+                ui.rect(x.min(x - sx * k), y - t * 0.4, k, t * 0.8, couleur);
+                ui.rect(x - t * 0.4, y.min(y - sy * k), t * 0.8, k, couleur);
+            }
+        }
         // Le menu « … » : trois points.
         Bouton::Plus => {
             for i in -1..=1 {
@@ -1211,6 +1231,7 @@ mod tests {
             zones: Vec::new(),
             utiliser: false,
             discret: false,
+            tele: false,
         }
     }
 

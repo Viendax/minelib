@@ -326,6 +326,9 @@ pub fn key_event(name: &str) -> Option<Touche> {
         "right" => t(0x27, "ArrowRight", "ArrowRight", None, c(None, "moveRightAndModifySelection", "moveWordRight", "moveWordRightAndModifySelection"), m),
         "down" => t(0x28, "ArrowDown", "ArrowDown", None, c(None, "moveDownAndModifySelection", "moveParagraphForward", "moveParagraphForwardAndModifySelection"), m),
         "delete" => t(0x2E, "Delete", "Delete", None, (m & CTRL != 0).then_some("deleteWordForward"), m),
+        // (v492) Échap, seul : en plein écran, la télé le laisse à la page (« Échap sert pour
+        // sortir du plein écran dans une vidéo, par exemple : tu la laisses au navigateur »).
+        "escape" if m == 0 => t(0x1B, "Escape", "Escape", None, None, 0),
         _ => return None,
     })
 }
@@ -592,6 +595,14 @@ mod tests {
         assert_eq!(e["modifiers"], 8);
         assert!(e.get("commands").is_none());
         assert!(key_json("ctrl+tab").is_none() && key_json("shift+z").is_none());
+        // (v492) Échap, seul : la télé en plein écran le laisse à la page.
+        let e = j("escape");
+        assert_eq!(
+            (e["key"].as_str(), e["windowsVirtualKeyCode"].as_i64(), e["modifiers"].as_i64()),
+            (Some("Escape"), Some(27), Some(0))
+        );
+        assert!(e.get("text").is_none() && e.get("commands").is_none());
+        assert!(key_json("ctrl+escape").is_none() && key_json("shift+escape").is_none());
         // (v354) F seul : un appui sans texte (le raccourci de YouTube), rien ne s'écrit.
         let e = j("f");
         assert_eq!((e["type"].as_str(), e["key"].as_str(), e["modifiers"].as_i64()), (Some("rawKeyDown"), Some("f"), Some(0)));
