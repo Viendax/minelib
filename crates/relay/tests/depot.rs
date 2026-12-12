@@ -65,7 +65,8 @@ fn a_skin_and_an_account_follow_their_owner_through_the_recovery_key() {
     let _ = std::fs::remove_dir_all(&dir);
     let gardiens = [faux::lance(), faux::lance(), faux::lance()];
     // Un gardien sur trois ne suit pas les demandes d'effacement (au vrai, un sur dix).
-    gardiens[2].etat.lock().unwrap().sourd = true;
+    // (v493 : le deuxième, un des deux qui gardent les objets ; le troisième n'en reçoit pas.)
+    gardiens[1].etat.lock().unwrap().sourd = true;
     let points: Vec<Point> = gardiens
         .iter()
         .zip(["a", "b", "c"])
@@ -97,8 +98,10 @@ fn a_skin_and_an_account_follow_their_owner_through_the_recovery_key() {
     assert_eq!(cle1.len(), 29, "{cle1}");
     assert_eq!(format!("{:?}", Event::RecoveryKey(Secret(cle1.clone()))), "RecoveryKey(Secret(…))", "jamais dans un journal");
     // Deux objets scellés (le skin, la sauvegarde de secours), posés chez les gardiens.
+    // (v493) Chez deux gardiens, pas plus : « 2 suffit (pour les joueurs aussi) ».
     until("objets rangés au dépôt du premier relais", || r1.depot_place().0 == 2);
-    until("objets posés chez les gardiens", || gardiens.iter().all(|g| g.etat.lock().unwrap().gardes.len() == 2));
+    until("objets posés chez deux gardiens", || gardiens[..2].iter().all(|g| g.etat.lock().unwrap().gardes.len() == 2));
+    assert!(gardiens[2].etat.lock().unwrap().gardes.is_empty(), "le troisième n'a rien reçu");
     // Ce que voient les gardiens ne dit rien : ni pseudo, ni skin, ni clé.
     for g in &gardiens {
         for ev in g.etat.lock().unwrap().gardes.values() {
@@ -116,10 +119,10 @@ fn a_skin_and_an_account_follow_their_owner_through_the_recovery_key() {
         _ => unreachable!(),
     };
     assert_ne!(cle1, cle2);
-    until("ancienne sauvegarde effacée chez les gardiens qui suivent", || {
-        gardiens[..2].iter().all(|g| g.etat.lock().unwrap().gardes.len() == 2)
-            && gardiens[2].etat.lock().unwrap().gardes.len() == 4
+    until("ancienne sauvegarde effacée chez le gardien qui suit", || {
+        gardiens[0].etat.lock().unwrap().gardes.len() == 2 && gardiens[1].etat.lock().unwrap().gardes.len() == 4
     });
+    assert!(gardiens[2].etat.lock().unwrap().gardes.is_empty(), "le troisième n'a toujours rien");
 
     // Sur le premier relais, qui connaît Fox : l'ancienne clé ne trouve plus rien ; la nouvelle
     // lui donne un nouveau mot de passe, et retire sa double authentification (téléphone perdu).

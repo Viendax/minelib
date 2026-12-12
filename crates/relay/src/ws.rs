@@ -285,6 +285,9 @@ pub mod faux {
         /// Ne suit pas les demandes d'effacement : les garde comme des objets (comme un
         /// gardien sur dix, au vrai).
         pub sourd: bool,
+        /// (v493) Met ce temps (ms) à répondre à chaque dépôt et à chaque demande : un
+        /// gardien lent.
+        pub lent_ms: u64,
     }
 
     pub struct Faux {
@@ -356,6 +359,10 @@ pub mod faux {
             let Ok(serde_json::Value::Array(a)) = serde_json::from_slice::<serde_json::Value>(&d) else {
                 continue;
             };
+            let lent = etat.lock().unwrap().lent_ms;
+            if lent > 0 && matches!(a.first().and_then(|v| v.as_str()), Some("EVENT" | "REQ")) {
+                std::thread::sleep(std::time::Duration::from_millis(lent));
+            }
             match a.first().and_then(|v| v.as_str()) {
                 Some("EVENT") => {
                     let Ok(ev) = serde_json::from_value::<Event>(a[1].clone()) else { continue };

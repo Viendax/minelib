@@ -338,8 +338,20 @@ pub const MIN_ESSAIS: f32 = 10.0;
 pub const DEMI_VIE: f32 = 200.0;
 /// Chance tolérée de perdre toutes les copies d'un objet entre deux redépôts.
 pub const PERTE_TOLEREE: f32 = 1e-3;
-pub const COPIES_MIN: usize = 3;
-pub const COPIES_MAX: usize = 6;
+/// (v493) Deux copies, ni plus ni moins (trois à six avant, selon la tenue des gardiens) :
+/// « pense aussi à ne pas sauvegarder sur 1000 serveurs la même information, 2 suffit (pour
+/// les joueurs aussi) ; si une sauvegarde tombe tu recopies sur un autre serveur directement
+/// (regarde que les deux serveurs ne soient pas situés dans le même datacenter en priorité) »
+/// (Viendax, 12 décembre 2026). Ce qui tient la promesse : le relais revoit ses copies toutes
+/// les `VEILLE_S`, et recopie aussitôt ailleurs celle qu'un gardien ne rend plus.
+pub const COPIES_MIN: usize = 2;
+pub const COPIES_MAX: usize = 2;
+/// (v493) Tous les combien un relais redemande à chaque gardien ce qu'il lui a confié.
+pub const VEILLE_S: u64 = 6 * 3_600;
+/// (v493) Chez combien de gardiens, les mieux prouvés d'abord, un relais cherche d'abord un
+/// objet qu'il n'a pas (puis chez tous les autres s'il n'y est pas : deux copies seulement,
+/// posées par un autre relais chez ses meilleurs à lui).
+pub const CHERCHER_CHEZ: usize = 8;
 /// Ce qu'on suppose d'un gardien dont on ne sait rien.
 pub const A_PRIORI: f32 = 0.5;
 const Z: f32 = 1.96;
@@ -795,17 +807,22 @@ mod tests {
         assert!(!prouve_meilleur(&t, &neuf));
     }
 
+    /// (v493) Deux copies, quoi qu'on sache des gardiens (« 2 suffit », Viendax,
+    /// 12 décembre 2026) : ce n'est plus leur nombre qui protège un objet, mais la veille
+    /// (`VEILLE_S`) et la recopie de celle qui tombe.
     #[test]
-    fn the_number_of_copies_follows_what_is_proven() {
-        // Rien de prouvé : le plafond.
-        assert_eq!(copies(&[A_PRIORI; 16]), COPIES_MAX);
-        // Des gardiens prouvés à 90 % : trois suffisent (0,1³ = un sur mille).
-        assert_eq!(copies(&[0.9; 16]), 3);
-        // À 80 % : cinq (0,2⁵ = 0,0003).
-        assert_eq!(copies(&[0.8; 16]), 5);
-        // Jamais moins de trois, même parfaits.
-        assert_eq!(copies(&[1.0; 16]), COPIES_MIN);
-        assert_eq!(copies(&[0.99, 0.99]), COPIES_MIN);
+    fn two_copies_whatever_is_proven() {
+        assert_eq!((COPIES_MIN, COPIES_MAX), (2, 2));
+        for prouves in [[A_PRIORI; 16], [0.9; 16], [0.8; 16], [1.0; 16]] {
+            assert_eq!(copies(&prouves), 2);
+        }
+        assert_eq!(copies(&[0.99, 0.99]), 2);
+        // Deux gardiens choisis : ni le même hébergeur, ni le même pays.
+        let tous: Vec<&Point> = POINTS.iter().collect();
+        let deux = choisir(&tous, copies(&[A_PRIORI; 16]));
+        assert_eq!(deux.len(), 2);
+        assert_ne!(deux[0].groupe, deux[1].groupe);
+        assert_ne!(deux[0].pays, deux[1].pays);
     }
 
     #[test]

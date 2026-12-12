@@ -56,6 +56,10 @@ use minelib_world::{BlockId, ChunkPos, World, CHUNK_SIZE};
 
 /// « Se synchronisent avec le son des télés jusqu'à 16 blocs. » (v388) « La télé dessert tous
 /// les blocs machine jusqu'à 32 blocs, finalement » (Viendax, 29 novembre, 13 h 59).
+/// (v493) **La seule distance à changer** : les haut-parleurs qui diffusent la télé
+/// (`pa::TV_SPEAKER_REACH`) et ceux qui diffusent un micro (`pa::SPEAKER_REACH`) la suivent,
+/// comme les textes du jeu qui la disent (« si je la change, cette distance change aussi »,
+/// Viendax, 12 décembre 2026).
 pub const HEAR: f32 = 32.0;
 /// On cherche les machines jusqu'à tant de blocs de la caméra (les rayons des lasers se voient
 /// de loin), et on les dessine en volume, on les laisse éclairer, jusqu'à tant.

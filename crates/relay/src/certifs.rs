@@ -23,7 +23,7 @@
 //! les autres, même quand le PC de celui qui l'a certifiée est éteint.
 //!
 //! **Pour les bénévoles.** Une carte certifiée fait 1 à 6 morceaux (25 à 170 Ko en écriture
-//! compacte), posés chez `stockes::COPIES` gardiens, dans leur débit de l'heure ; une carte de
+//! compacte), posés chez `stockes::COPIES_LISTES` gardiens, dans leur débit de l'heure ; une carte de
 //! plus d'un Mio comprimée n'est pas posée. Une copie n'est reposée que si le dépôt n'en a pas
 //! de plus récente que vingt jours.
 //!
@@ -569,7 +569,8 @@ fn pose(state: &Mutex<State>) {
     let chez = {
         let mut st = state.lock().unwrap();
         let tous = st.depot.meilleurs(stockes::LECTEURS);
-        st.depot.debit_pour(&tous, objets.len() as u32, stockes::COPIES, now)
+        st.depot
+            .debit_pour(&tous, objets.len() as u32, stockes::COPIES_LISTES, now)
     };
     let n = if chez.is_empty() { 0 } else { crate::depot::poser_chez(&chez, &objets) };
     let mut st = state.lock().unwrap();

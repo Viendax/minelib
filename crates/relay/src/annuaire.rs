@@ -279,7 +279,7 @@ fn pose(state: &Mutex<State>) {
             return;
         };
         let tous = st.depot.meilleurs(stockes::LECTEURS);
-        let urls = st.depot.debit_pour(&tous, 1, stockes::COPIES, now);
+        let urls = st.depot.debit_pour(&tous, 1, stockes::COPIES_LISTES, now);
         if urls.is_empty() {
             return;
         }

@@ -40,20 +40,53 @@ pub fn translate(text: &str) -> Option<String> {
     if let Some(t) = lookup(lang, text) {
         return Some(t.to_string());
     }
+    if let Some(t) = lookup_n(lang, text) {
+        return Some(t);
+    }
     // « Libellé : valeur » : chaque côté traduit s'il est connu.
     let (a, b) = text.split_once(" : ")?;
-    let ta = lookup(lang, a);
-    let tb = lookup(lang, b);
+    let ta = lookup(lang, a)
+        .map(str::to_string)
+        .or_else(|| lookup_n(lang, a));
+    let tb = lookup(lang, b)
+        .map(str::to_string)
+        .or_else(|| lookup_n(lang, b));
     if ta.is_none() && tb.is_none() {
         return None;
     }
     let sep = if lang == 0 { " : " } else { ": " };
-    Some(format!("{}{sep}{}", ta.unwrap_or(a), tb.unwrap_or(b)))
+    Some(format!(
+        "{}{sep}{}",
+        ta.as_deref().unwrap_or(a),
+        tb.as_deref().unwrap_or(b)
+    ))
 }
 
 pub(crate) fn lookup(lang: usize, fr: &str) -> Option<&'static str> {
     let row = TABLE.iter().find(|r| r[0] == fr)?;
     row.get(lang).copied().filter(|t| !t.is_empty())
+}
+
+/// (v493) Ce mot (ou cette phrase) dans la langue `lang` ; tel quel s'il n'est pas traduit.
+pub(crate) fn word_in(lang: usize, fr: &str) -> String {
+    lookup(lang, fr).unwrap_or(fr).to_string()
+}
+
+/// (v493) Un texte à nombre (`{n}` dans la table) dans la langue `lang`, avec ce nombre.
+pub(crate) fn with_n_in(lang: usize, fr: &str, n: &str) -> String {
+    lookup(lang, fr).unwrap_or(fr).replace("{n}", n)
+}
+
+/// (v493) Un texte qui dit un nombre que le jeu peut changer (une distance réglée par une
+/// constante) : cherché avec `{n}` à la place de son premier nombre, qui est remis dans la
+/// traduction.
+fn lookup_n(lang: usize, fr: &str) -> Option<String> {
+    let a = fr.find(|c: char| c.is_ascii_digit())?;
+    let b = fr[a..]
+        .find(|c: char| !c.is_ascii_digit())
+        .map_or(fr.len(), |i| a + i);
+    let cle = format!("{}{{n}}{}", &fr[..a], &fr[b..]);
+    lookup(lang, &cle).map(|t| t.replace("{n}", &fr[a..b]))
 }
 
 /// Français, anglais, espagnol, allemand, italien, portugais, néerlandais.
@@ -3023,13 +3056,40 @@ const TABLE: &[[&str; 7]] = &[
         "Aan",
     ],
     [
-        "les haut-parleurs à 16 blocs diffusent ta voix",
-        "speakers within 16 blocks broadcast your voice",
-        "los altavoces a 16 bloques difunden tu voz",
-        "Lautsprecher in 16 Blöcken übertragen deine Stimme",
-        "gli altoparlanti entro 16 blocchi diffondono la tua voce",
-        "os altifalantes a 16 blocos difundem a tua voz",
-        "luidsprekers binnen 16 blokken zenden je stem uit",
+        "aucun haut-parleur à {n} blocs",
+        "no speaker within {n} blocks",
+        "ningún altavoz a {n} bloques",
+        "kein Lautsprecher in {n} Blöcken",
+        "nessun altoparlante entro {n} blocchi",
+        "nenhum altifalante a {n} blocos",
+        "geen luidspreker binnen {n} blokken",
+    ],
+    [
+        "1 haut-parleur le diffuse",
+        "1 speaker broadcasts it",
+        "1 altavoz lo difunde",
+        "1 Lautsprecher überträgt es",
+        "1 altoparlante lo diffonde",
+        "1 altifalante difunde-o",
+        "1 luidspreker zendt het uit",
+    ],
+    [
+        "{n} haut-parleurs le diffusent",
+        "{n} speakers broadcast it",
+        "{n} altavoces lo difunden",
+        "{n} Lautsprecher übertragen es",
+        "{n} altoparlanti lo diffondono",
+        "{n} altifalantes difundem-no",
+        "{n} luidsprekers zenden het uit",
+    ],
+    [
+        "les haut-parleurs à {n} blocs diffusent ta voix",
+        "speakers within {n} blocks broadcast your voice",
+        "los altavoces a {n} bloques difunden tu voz",
+        "Lautsprecher in {n} Blöcken übertragen deine Stimme",
+        "gli altoparlanti entro {n} blocchi diffondono la tua voce",
+        "os altifalantes a {n} blocos difundem a tua voz",
+        "luidsprekers binnen {n} blokken zenden je stem uit",
     ],
     [
         "Allumé, la molette règle son volume (50 % au départ)",
@@ -3100,6 +3160,25 @@ mod tests {
         {
             assert!(translate(fr).is_some(), "{fr}");
         }
+        // (v493) Un texte qui dit une distance que le jeu peut changer : le nombre suit.
+        assert_eq!(
+            translate("Allumé : les haut-parleurs à 32 blocs diffusent ta voix").as_deref(),
+            Some("On: speakers within 32 blocks broadcast your voice")
+        );
+        assert_eq!(
+            translate("les haut-parleurs à 48 blocs diffusent ta voix").as_deref(),
+            Some("speakers within 48 blocks broadcast your voice")
+        );
+        assert_eq!(
+            with_n_in(1, "{n} haut-parleurs le diffusent", "3"),
+            "3 speakers broadcast it"
+        );
+        assert_eq!(
+            with_n_in(0, "aucun haut-parleur à {n} blocs", "32"),
+            "aucun haut-parleur à 32 blocs"
+        );
+        assert_eq!(word_in(0, "Micro allumé"), "Micro allumé");
+        assert_ne!(word_in(1, "Micro allumé"), "Micro allumé");
         set("fr");
         assert_eq!(translate("Jouer"), None);
         set("xx");

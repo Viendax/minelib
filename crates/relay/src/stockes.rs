@@ -68,8 +68,32 @@ pub const PIECE: usize = 30 * 1024;
 pub const PAQUET_MAX: usize = 4 << 20;
 /// Taille d'un paquet décomprimé, au plus (un paquet piégé ne remplit pas la mémoire).
 pub const BRUT_MAX: usize = 96 << 20;
-/// Chez combien de gardiens une version est posée (on lit chez `LECTEURS`).
-pub const COPIES: usize = 5;
+/// Chez combien de gardiens une version est posée (on lit chez `LECTEURS`). (v493) Deux, dans
+/// deux groupes différents (pas le même hébergeur), au lieu de cinq : « pense aussi à ne pas
+/// sauvegarder sur 1000 serveurs la même information, 2 suffit […] si une sauvegarde tombe tu
+/// recopies sur un autre serveur directement (regarde que les deux serveurs ne soient pas
+/// situés dans le même datacenter en priorité) » (Viendax, 12 décembre 2026). Ce qui manque
+/// chez l'un des deux est reposé à la version suivante, ou à la ronde (`RONDE_S`).
+pub const COPIES: usize = 2;
+/// (v493) La liste des mondes publics d'un relais (`annuaire`) et les copies des cartes
+/// certifiées (`certifs`) restent chez cinq gardiens, comme avant : de petits objets, ou
+/// partagés par tous les relais, que chacun lit chez ses huit gardiens les mieux prouvés
+/// (pas chez tous) et que rien ne revoit encore entre deux poses. À passer à deux quand ils
+/// auront leur veille et leur recopie, comme les mondes et les objets des comptes.
+pub const COPIES_LISTES: usize = 5;
+/// (v493) Tous les combien un relais revoit, chez les gardiens, la dernière version de chacun
+/// de ses mondes endormis (la ronde) : s'il lui reste moins de `COPIES` copies, elle est
+/// reposée tout de suite chez un autre.
+pub const RONDE_S: u64 = if cfg!(test) { 3 } else { 3600 };
+/// (v493) Un morceau que ce relais sait avoir posé chez un gardien n'y repart pas avant ce
+/// temps (le même que `RAFRAICHIR_S` : chez un gardien, un morceau vit `VIE_S` après sa pose ;
+/// reposé au moins toutes les deux semaines, il n'y finit jamais).
+pub const POSES_VALENT_S: u64 = if cfg!(test) { 3600 } else { 7 * 86_400 };
+/// (v493) À chaque version posée chez un gardien, autant de morceaux qu'il est censé avoir
+/// déjà lui sont redemandés (pris au hasard) : s'il n'en rend pas un, il repart de zéro.
+pub const TEMOINS: usize = 2;
+/// (v493) Où ce relais garde ce qu'il sait posé chez chaque gardien (`Poses`).
+const POSES_FICHIER: &str = "mondes_poses.bin";
 /// Durée d'un bail, et tous les combien il est refait tant que le monde est ouvert.
 pub const BAIL_S: u64 = if cfg!(test) { 6 } else { 600 };
 pub const BAIL_REFAIT_S: u64 = if cfg!(test) { 2 } else { 200 };
@@ -257,26 +281,185 @@ fn empreinte(b: &[u8]) -> [u8; 32] {
 /// Un paquet coupé : ses morceaux, leurs empreintes, sa taille (comprimé).
 pub type Decoupe = (Vec<Vec<u8>>, Vec<[u8; 32]>, u64);
 
+/// (v493) Taille brute visée d'un groupe de zones (voir `ranger`) : comprimé, un groupe tient
+/// le plus souvent dans un ou deux morceaux.
+pub const GROUPE_BRUT: usize = 160 * 1024;
+
+/// (v493) Le groupe de zones de chaque entrée (son rang, dans l'ordre du paquet rangé). Les
+/// zones sont partagées comme un arbre à quatre branches sur leurs coordonnées : tout le monde
+/// dans un groupe s'il pèse moins de `GROUPE_BRUT`, sinon coupé en quatre (par le bit le plus
+/// haut des coordonnées), et ainsi de suite jusqu'à une zone seule. Le partage ne dépend que de
+/// ce que pèse chaque coin du monde : ce qu'on fait dans une zone ne change que son groupe (ou,
+/// quand il passe `GROUPE_BRUT`, le coupe en quatre).
+fn groupes(entries: &[Entry]) -> Vec<u32> {
+    let mut zones: std::collections::BTreeMap<[i32; 2], usize> = std::collections::BTreeMap::new();
+    for e in entries {
+        *zones.entry(e.0).or_default() += e.2.len() + 8;
+    }
+    let v: Vec<([i32; 2], usize)> = zones.into_iter().collect();
+    let mut rang: HashMap<[i32; 2], u32> = HashMap::new();
+    let mut n = 0;
+    partage(&v, 32, &mut rang, &mut n);
+    entries
+        .iter()
+        .map(|e| rang.get(&e.0).copied().unwrap_or(0))
+        .collect()
+}
+
+/// (Une zone et ce que pèsent ses entrées.)
+type Zone = ([i32; 2], usize);
+
+fn partage(zones: &[Zone], niveau: u32, rang: &mut HashMap<[i32; 2], u32>, n: &mut u32) {
+    if zones.is_empty() {
+        return;
+    }
+    let total: usize = zones.iter().map(|z| z.1).sum();
+    if total <= GROUPE_BRUT || niveau == 0 || zones.len() == 1 {
+        for z in zones {
+            rang.insert(z.0, *n);
+        }
+        *n += 1;
+        return;
+    }
+    let k = niveau - 1;
+    let mut enfants: std::collections::BTreeMap<(i32, i32), Vec<Zone>> =
+        std::collections::BTreeMap::new();
+    for z in zones {
+        enfants
+            .entry((z.0[0] >> k, z.0[1] >> k))
+            .or_default()
+            .push(*z);
+    }
+    for e in enfants.values() {
+        partage(e, k, rang, n);
+    }
+}
+
+/// (v493) Range les entrées du paquet par groupe de zones (`groupes`), puis par zone et par
+/// rang (deux entrées de même zone et de même rang gardent leur ordre). Dans une zone, l'ordre
+/// des rangs est celui où le relais les rejoue ; d'une zone à l'autre, l'ordre ne compte pas
+/// (un bloc, un objet au sol, un coffre ne sont que dans une zone ; au réveil, le relais range
+/// déjà les zones dans un ordre quelconque). Deux copies du même monde donnent ainsi les mêmes
+/// octets, dans le même ordre, d'où que vienne la copie : `decouper` en fait les mêmes
+/// morceaux, et seuls ceux des groupes où l'on a joué changent d'une version à l'autre.
+pub fn ranger(p: &mut Paquet) {
+    let g = groupes(&p.entries);
+    let mut ordre: Vec<usize> = (0..p.entries.len()).collect();
+    ordre.sort_by_key(|&i| (g[i], p.entries[i].0, p.entries[i].1, i));
+    if ordre.iter().enumerate().all(|(i, o)| i == *o) {
+        return;
+    }
+    let mut avant: Vec<Option<Entry>> = std::mem::take(&mut p.entries)
+        .into_iter()
+        .map(Some)
+        .collect();
+    p.entries = ordre.into_iter().filter_map(|i| avant[i].take()).collect();
+}
+
 /// Un paquet en octets, comprimé, coupé en morceaux, avec leurs empreintes.
+///
+/// (v493) Les mêmes octets qu'avant (le paquet, puis sa suite), dans un seul flux comprimé
+/// qu'un relais d'avant lit comme avant (`recoller` n'a pas changé) ; mais comprimé par
+/// tranches indépendantes, et coupé en morceaux tranche par tranche : son début (sa fiche et
+/// le nombre d'entrées), chaque groupe de zones de son historique (`ranger`), sa carte, et le
+/// reste (réglages, sacs, état). Une tranche qui n'a pas changé donne les mêmes morceaux,
+/// octet pour octet : ils sont déjà chez les gardiens, et ne repartent pas (`Poses`). Avant,
+/// la moindre entrée de plus changeait tous les morceaux, et chaque version repartait entière.
 pub fn decouper(p: &Paquet) -> Option<Decoupe> {
+    let tranches = tranches(p)?;
+    let brut: usize = tranches.iter().map(Vec::len).sum();
+    if brut > BRUT_MAX {
+        return None;
+    }
+    let mut morceaux: Vec<Vec<u8>> = Vec::new();
+    let mut taille = 0usize;
+    let derniere = tranches.len().saturating_sub(1);
+    for (i, t) in tranches.iter().enumerate() {
+        let b = comprimer(t, i == derniere)?;
+        taille += b.len();
+        if taille > PAQUET_MAX {
+            return None;
+        }
+        morceaux.extend(b.chunks(PIECE).map(<[u8]>::to_vec));
+    }
+    let hashes = morceaux.iter().map(|m| empreinte(m)).collect();
+    Some((morceaux, hashes, taille as u64))
+}
+
+/// (v493) Une tranche comprimée seule (rien de ce qui la précède ne compte : les mêmes octets
+/// donnent toujours le même résultat). `fin` : la dernière, qui ferme le flux ; les autres
+/// finissent sur un octet entier, sans le fermer : mises bout à bout, elles font un seul flux.
+fn comprimer(tranche: &[u8], fin: bool) -> Option<Vec<u8>> {
     use std::io::Write;
-    let mut brut = postcard::to_allocvec(p).ok()?;
+    let mut z = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+    z.write_all(tranche).ok()?;
+    if fin {
+        return z.finish().ok();
+    }
+    z.flush().ok()?;
+    Some(z.get_ref().clone())
+}
+
+/// (v493) Les octets du paquet (les mêmes que `postcard::to_allocvec`, puis sa suite), en
+/// tranches : sa fiche et le nombre de ses entrées ; ses entrées, groupe de zones par groupe
+/// de zones si elles sont rangées (`ranger`), d'un bloc sinon ; sa carte ; le reste. Vérifié
+/// contre l'écriture d'un bloc : au moindre écart, une seule tranche (comme avant).
+fn tranches(p: &Paquet) -> Option<Vec<Vec<u8>>> {
+    let mut entier = postcard::to_allocvec(p).ok()?;
     // (v460) Sa suite, juste après (rien pour une suite vide : les mêmes octets qu'avant).
     if !p.suite.sections.is_empty() {
-        brut.extend(postcard::to_allocvec(&p.suite).ok()?);
+        entier.extend(postcard::to_allocvec(&p.suite).ok()?);
     }
-    if brut.len() > BRUT_MAX {
-        return None;
+    let par_tranches = || -> Option<Vec<Vec<u8>>> {
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        let mut t = postcard::to_extend(&p.info, Vec::new()).ok()?;
+        t = postcard::to_extend(&p.entries.len(), t).ok()?;
+        out.push(std::mem::take(&mut t));
+        let g = groupes(&p.entries);
+        let ranges = g.windows(2).all(|w| w[0] <= w[1]);
+        for (i, e) in p.entries.iter().enumerate() {
+            if ranges && i > 0 && g[i] != g[i - 1] {
+                out.push(std::mem::take(&mut t));
+            }
+            t = postcard::to_extend(e, t).ok()?;
+        }
+        out.push(std::mem::take(&mut t));
+        out.push(postcard::to_extend(&p.map, Vec::new()).ok()?);
+        t = postcard::to_extend(&p.settings, t).ok()?;
+        t = postcard::to_extend(&p.seed, t).ok()?;
+        t = postcard::to_extend(&p.terrain, t).ok()?;
+        t = postcard::to_extend(&p.bags, t).ok()?;
+        t = postcard::to_extend(&p.modes, t).ok()?;
+        t = postcard::to_extend(&p.keeper, t).ok()?;
+        t = postcard::to_extend(&p.peak, t).ok()?;
+        t = postcard::to_extend(&p.opened, t).ok()?;
+        t = postcard::to_extend(&p.active, t).ok()?;
+        if !p.suite.sections.is_empty() {
+            t = postcard::to_extend(&p.suite, t).ok()?;
+        }
+        out.push(t);
+        out.retain(|t| !t.is_empty());
+        Some(out)
+    };
+    // Bout à bout, les tranches doivent redonner les octets de l'écriture d'un bloc.
+    let pareil = |t: &[Vec<u8>]| {
+        let mut ou = 0;
+        t.iter().all(|x| {
+            let ok = entier.get(ou..ou + x.len()) == Some(&x[..]);
+            ou += x.len();
+            ok
+        }) && ou == entier.len()
+    };
+    match par_tranches() {
+        Some(t) if pareil(&t) => Some(t),
+        _ => {
+            log::warn!(
+                "monde « {} » : ses tranches ne redonnent pas ses octets, posé d'un bloc",
+                p.info.name
+            );
+            Some(vec![entier])
+        }
     }
-    let mut z = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
-    z.write_all(&brut).ok()?;
-    let b = z.finish().ok()?;
-    if b.len() > PAQUET_MAX {
-        return None;
-    }
-    let morceaux: Vec<Vec<u8>> = b.chunks(PIECE).map(<[u8]>::to_vec).collect();
-    let hashes = morceaux.iter().map(|m| empreinte(m)).collect();
-    Some((morceaux, hashes, b.len() as u64))
 }
 
 /// Les morceaux remis ensemble (dans l'ordre de la tête) : le paquet.
@@ -468,6 +651,18 @@ pub fn bail_gagnant<'a>(baux: &'a [(Bail, [u8; 32])], c: &Confiance, now: u64) -
         })
 }
 
+/// (v493) La plus haute version qu'un bail annonce pour ce monde, et la fin de ce bail : le
+/// relais qui l'a signé (le relais du monde, ou un connu) l'avait posée ou prise au dépôt
+/// quand il a refait son bail, ou l'a posée en le rendant. Elle n'est que chez `COPIES`
+/// gardiens, les baux chez tous ceux où l'on lit : qui ne trouve qu'une version d'avant sait
+/// ainsi qu'il lui en manque une, au lieu de rouvrir le monde tel qu'il était avant.
+pub fn version_annoncee(baux: &[(Bail, [u8; 32])], c: &Confiance, now: u64) -> Option<(u64, u64)> {
+    baux.iter()
+        .filter(|(b, signe)| c.compte(signe, &b.relay) && b.since <= now + 60 && b.version > 0)
+        .map(|(b, _)| (b.version, b.until))
+        .max()
+}
+
 /// Un bail perdu : un relais (autre que `moi`) s'est éteint en servant ce monde (son bail
 /// n'est ni rendu ni refait), et aucune version posée depuis ne le couvre (de lui, faite
 /// après le début de son bail ; d'un autre, faite après sa fin ; ou, v466, d'un autre, faite
@@ -553,6 +748,332 @@ pub struct Stockes {
     /// (v470) Ceux que ce relais tenait quand il s'est arrêté (son jeu aussi, et le relais de
     /// secours avec lui) : leurs baux sont rendus au prochain tour du fil des mondes au dépôt.
     pub a_rendre: Vec<(String, [u8; 32])>,
+    /// (v493) Ce que ce relais sait posé chez chaque gardien (`Poses`).
+    pub poses: Poses,
+    /// (v493) Dernière ronde de chaque monde endormi (clé → quand, secondes), et celles en
+    /// cours.
+    pub rondes: HashMap<String, u64>,
+    pub en_ronde: HashSet<String>,
+    /// (v493) Combien de fois de suite ce monde a été trouvé, ou posé, chez moins de `COPIES`
+    /// gardiens : sa ronde suivante vient plus tôt (`ronde_dans`), de moins en moins.
+    pub manques: HashMap<String, u32>,
+    /// (v493) La date de la dernière tête scellée pour chaque monde (`date_tete`).
+    dates: HashMap<String, u64>,
+}
+
+/// (v493) Dans combien de temps revoir un monde trouvé `manques` fois de suite chez moins de
+/// `COPIES` gardiens : une minute, puis deux, quatre… jusqu'à `RONDE_S`.
+pub fn ronde_dans(manques: u32) -> u64 {
+    if manques == 0 {
+        return RONDE_S;
+    }
+    let minute = if cfg!(test) { 1 } else { 60 };
+    (minute << (manques - 1).min(10)).min(RONDE_S)
+}
+
+/// (v493) Les morceaux des mondes que ce relais sait posés chez chaque gardien, et quand
+/// (gardé dans un fichier, `mondes_poses.bin` : au lancement suivant du jeu, rien ne repart
+/// pour rien). Un morceau a pour adresse son empreinte : le même morceau d'une version à
+/// l'autre (`decouper` : tout ce qui n'a pas changé) n'a pas à repartir. Avant, chaque version
+/// reposait tous ses morceaux chez tous ses gardiens : 42 morceaux et 1 249 Ko, 35 à 39 s à la
+/// fermeture du jeu pour « Nouveau monde 18 » (journaux de Viendax, 10 et 11 décembre 2026),
+/// même quand rien n'avait changé.
+#[derive(Default)]
+pub struct Poses {
+    /// Monde → gardien (adresse) → morceau (empreinte) → quand il y a été posé.
+    par_monde: HashMap<String, HashMap<String, HashMap<[u8; 32], u64>>>,
+    /// Monde → gardien → quand une pose y a raté, ou qu'il n'a plus rendu un morceau (en
+    /// mémoire seulement) : il passe après les autres pendant `DOUTE_S`.
+    doutes: HashMap<String, HashMap<String, u64>>,
+    path: Option<PathBuf>,
+}
+
+/// (v493) Un gardien chez qui une pose de ce monde vient de rater passe après les autres
+/// pendant ce temps (sinon, toujours parmi les mieux prouvés, il serait repris à chaque fois).
+pub const DOUTE_S: u64 = if cfg!(test) { 20 } else { 3600 };
+
+/// (Le fichier de `Poses` : par monde, par gardien, ses morceaux et quand ils y ont été posés.)
+type PosesGardien = (String, Vec<([u8; 32], u64)>);
+type PosesFichier = Vec<(String, Vec<PosesGardien>)>;
+
+impl Poses {
+    fn ouvrir(path: PathBuf) -> Self {
+        let f: PosesFichier = std::fs::read(&path)
+            .ok()
+            .and_then(|b| postcard::from_bytes(&b).ok())
+            .unwrap_or_default();
+        let par_monde = f
+            .into_iter()
+            .map(|(m, g)| {
+                (
+                    m,
+                    g.into_iter()
+                        .map(|(u, p)| (u, p.into_iter().collect()))
+                        .collect(),
+                )
+            })
+            .collect();
+        Self {
+            par_monde,
+            doutes: HashMap::new(),
+            path: Some(path),
+        }
+    }
+
+    fn sauver(&self) {
+        let Some(path) = &self.path else { return };
+        let mut f: PosesFichier = self
+            .par_monde
+            .iter()
+            .map(|(m, g)| {
+                let mut g: Vec<PosesGardien> = g
+                    .iter()
+                    .map(|(u, p)| {
+                        let mut p: Vec<([u8; 32], u64)> = p.iter().map(|(h, t)| (*h, *t)).collect();
+                        p.sort();
+                        (u.clone(), p)
+                    })
+                    .collect();
+                g.sort();
+                (m.clone(), g)
+            })
+            .collect();
+        f.sort();
+        if let Ok(b) = postcard::to_allocvec(&f) {
+            let _ = crate::accounts::write_atomic(path, &b);
+        }
+    }
+
+    /// Les morceaux de `pieces` (leur rang) à envoyer au gardien `url` : ceux que ce relais ne
+    /// sait pas chez lui, et ceux qu'il y a posés il y a `POSES_VALENT_S` ou plus (ils y
+    /// repartent, pour ne jamais y finir).
+    pub fn manquants(&self, monde: &str, url: &str, pieces: &[[u8; 32]], now: u64) -> Vec<usize> {
+        let connus = self.par_monde.get(monde).and_then(|m| m.get(url));
+        pieces
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| {
+                connus
+                    .and_then(|c| c.get(*h))
+                    .is_none_or(|quand| now.saturating_sub(*quand) >= POSES_VALENT_S)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Des morceaux de `pieces` que ce gardien est censé avoir déjà (pas ceux de rang `sauf`,
+    /// qu'on lui envoie), `n` au plus, pris au hasard : à lui redemander (`TEMOINS`).
+    pub fn temoins(
+        &self,
+        monde: &str,
+        url: &str,
+        pieces: &[[u8; 32]],
+        sauf: &[usize],
+        n: usize,
+    ) -> Vec<[u8; 32]> {
+        let Some(connus) = self.par_monde.get(monde).and_then(|m| m.get(url)) else {
+            return Vec::new();
+        };
+        let mut v: Vec<[u8; 32]> = pieces
+            .iter()
+            .enumerate()
+            .filter(|(i, h)| !sauf.contains(i) && connus.contains_key(*h))
+            .map(|(_, h)| *h)
+            .collect();
+        v.sort();
+        v.dedup();
+        let mut out = Vec::new();
+        while out.len() < n && !v.is_empty() {
+            out.push(v.swap_remove(rand::random::<usize>() % v.len()));
+        }
+        out
+    }
+
+    /// Le gardien `url` a pris et rendu à la relecture les morceaux `poses` de la version dont
+    /// les morceaux sont `pieces` : ceux-là sont notés, ceux d'une version d'avant qui n'en
+    /// font plus partie sont oubliés.
+    pub fn note(&mut self, monde: &str, url: &str, pieces: &[[u8; 32]], poses: &[usize], now: u64) {
+        let c = self
+            .par_monde
+            .entry(monde.to_string())
+            .or_default()
+            .entry(url.to_string())
+            .or_default();
+        c.retain(|h, _| pieces.contains(h));
+        for i in poses {
+            if let Some(h) = pieces.get(*i) {
+                c.insert(*h, now);
+            }
+        }
+        self.sauver();
+    }
+
+    /// La ronde a retrouvé cette version chez ce gardien (sa tête, et un morceau redemandé) :
+    /// les morceaux que ce relais ne savait pas chez lui y sont notés posés à `quand` (la
+    /// dernière pose de cette version : une version posée avant la v493 l'était en entier).
+    /// Ce qu'il savait déjà garde sa date.
+    pub fn retrouve(&mut self, monde: &str, url: &str, pieces: &[[u8; 32]], quand: u64) {
+        let c = self
+            .par_monde
+            .entry(monde.to_string())
+            .or_default()
+            .entry(url.to_string())
+            .or_default();
+        let mut neuf = false;
+        for h in pieces {
+            if !c.contains_key(h) {
+                c.insert(*h, quand);
+                neuf = true;
+            }
+        }
+        if neuf {
+            self.sauver();
+        }
+    }
+
+    /// Les gardiens chez qui ce relais a déjà posé des morceaux de ce monde, celui qui en a
+    /// le plus de `pieces` d'abord.
+    pub fn gardiens(&self, monde: &str, pieces: &[[u8; 32]], now: u64) -> Vec<String> {
+        let mut v: Vec<(usize, String)> = self
+            .par_monde
+            .get(monde)
+            .into_iter()
+            .flatten()
+            .map(|(url, _)| (self.manquants(monde, url, pieces, now).len(), url.clone()))
+            .collect();
+        v.sort();
+        v.into_iter().map(|(_, u)| u).collect()
+    }
+
+    /// Ce gardien n'a plus rien de sûr de ce monde (une pose ratée chez lui, un morceau qu'il
+    /// ne rend plus) : tout lui repart la prochaine fois, et il passe après les autres pendant
+    /// `DOUTE_S`.
+    pub fn doute(&mut self, monde: &str, url: &str, now: u64) {
+        self.doutes
+            .entry(monde.to_string())
+            .or_default()
+            .insert(url.to_string(), now);
+        if self
+            .par_monde
+            .get_mut(monde)
+            .is_some_and(|m| m.remove(url).is_some())
+        {
+            self.sauver();
+        }
+    }
+
+    /// Une pose de ce monde a-t-elle raté chez ce gardien depuis moins de `DOUTE_S` ?
+    pub fn en_doute(&self, monde: &str, url: &str, now: u64) -> bool {
+        self.doutes
+            .get(monde)
+            .and_then(|m| m.get(url))
+            .is_some_and(|quand| now.saturating_sub(*quand) < DOUTE_S)
+    }
+
+    /// La version vient d'être posée chez ces gardiens-là, et ils suffisent : ce que ce relais
+    /// savait chez d'autres est oublié (leurs copies, d'une version d'avant, y finiront).
+    pub fn garde_seulement(&mut self, monde: &str, urls: &[String]) {
+        let Some(m) = self.par_monde.get_mut(monde) else {
+            return;
+        };
+        let avant = m.len();
+        m.retain(|u, _| urls.contains(u));
+        if m.len() != avant {
+            self.sauver();
+        }
+    }
+
+    /// Le monde n'est plus au dépôt (retiré, oublié).
+    pub fn oublie(&mut self, monde: &str) {
+        self.doutes.remove(monde);
+        if self.par_monde.remove(monde).is_some() {
+            self.sauver();
+        }
+    }
+}
+
+/// (v493) Où poser une version : `candidats` sont les gardiens du mieux prouvé au moins bien
+/// (`depot::meilleurs`), `deja` ceux qui ont déjà des morceaux de ce monde (celui qui en a le
+/// plus d'abord). On garde ceux qui l'ont déjà (rien à leur renvoyer que ce qui a changé),
+/// puis les mieux prouvés ; jamais deux chez le même hébergeur tant qu'un autre choix existe,
+/// et, s'il y a le choix, pas deux dans le même pays (`lieu` : l'hébergeur et le pays d'un
+/// gardien, `depot::POINTS` ; « regarde que les deux serveurs ne soient pas situés dans le
+/// même datacenter en priorité »). `lent` : le score de rapidité (`depot::lent`). Un gardien lent ne garde sa
+/// place que s'il n'y en a pas de plus rapide : « si un monde est sur 2 stockages lents il
+/// doit se copier sur un plus rapide quand possible » (Viendax, 12 décembre 2026) ; un seul
+/// remplacé à la fois (le monde lui repart en entier), et jamais quand `presse` (le jeu se
+/// ferme : on ne pose que le peu qui a changé, chez ceux qui ont déjà le reste). Rend au plus
+/// `k` gardiens parmi ceux que `prend` accepte (son débit de l'heure).
+pub fn ou_poser(
+    candidats: &[String],
+    deja: &[String],
+    lieu: &dyn Fn(&str) -> (String, String),
+    lent: &dyn Fn(&str) -> bool,
+    presse: bool,
+    k: usize,
+    prend: &mut dyn FnMut(&str) -> bool,
+) -> Vec<String> {
+    let autres: Vec<&String> = candidats.iter().filter(|u| !deja.contains(u)).collect();
+    let mut pris: Vec<String> = Vec::new();
+    // (Un gardien qui a dit non n'est pas redemandé.)
+    let mut refuses: HashSet<String> = HashSet::new();
+    // `independant` : 2, ni le même hébergeur ni le même pays qu'un gardien déjà pris ; 1, pas
+    // le même hébergeur ; 0, n'importe lequel. (Un hébergeur inconnu ne compte pour aucun ;
+    // un pays vide, une façade, compte pour un pays, comme dans `depot::choisir`.)
+    let mut ajoute = |u: &String, independant: u8, pris: &mut Vec<String>| -> bool {
+        if pris.len() >= k || pris.contains(u) || refuses.contains(u) {
+            return false;
+        }
+        let (g, p) = lieu(u);
+        if independant >= 1 && !g.is_empty() && pris.iter().any(|x| lieu(x).0 == g) {
+            return false;
+        }
+        if independant >= 2 && pris.iter().any(|x| lieu(x).1 == p) {
+            return false;
+        }
+        if prend(u) {
+            pris.push(u.clone());
+            true
+        } else {
+            refuses.insert(u.clone());
+            false
+        }
+    };
+    // D'abord ni le même hébergeur ni le même pays ; puis, s'il en manque, le même pays ; puis
+    // n'importe lequel plutôt qu'une copie de moins. (Ceux qui l'ont déjà ne sont pas écartés
+    // pour leur pays : ils gardent leur place.)
+    for independant in [2u8, 1, 0] {
+        if presse {
+            for u in deja {
+                ajoute(u, independant.min(1), &mut pris);
+            }
+        } else {
+            for u in deja.iter().filter(|u| !lent(u)) {
+                ajoute(u, independant.min(1), &mut pris);
+            }
+            // Un seul gardien rapide passe devant ceux qui l'ont et sont lents.
+            if independant == 2 && deja.iter().any(|u| lent(u)) {
+                let mut devant = false;
+                for niveau in [2u8, 1] {
+                    for u in autres.iter().filter(|u| !lent(u)) {
+                        if !devant && ajoute(u, niveau, &mut pris) {
+                            devant = true;
+                        }
+                    }
+                }
+            }
+            for u in deja.iter().filter(|u| lent(u)) {
+                ajoute(u, independant.min(1), &mut pris);
+            }
+        }
+        for u in autres.iter().filter(|u| !lent(u)) {
+            ajoute(u, independant, &mut pris);
+        }
+        for u in autres.iter().filter(|u| lent(u)) {
+            ajoute(u, independant, &mut pris);
+        }
+    }
+    pris
 }
 
 /// (v470) Les versions d'un monde ouvert ici, posées au dépôt pendant qu'on y joue : sa
@@ -582,11 +1103,13 @@ impl Stockes {
             .ok()
             .and_then(|b| postcard::from_bytes(&b).ok())
             .unwrap_or_default();
+        let poses = Poses::ouvrir(path.with_file_name(POSES_FICHIER));
         let s = Self {
             path,
             mondes: f.mondes.into_iter().collect(),
             signes: f.signes.into_iter().collect(),
             a_rendre,
+            poses,
             ..Default::default()
         };
         // Ce qu'on savait d'autres relais vaut pour tout ce programme.
@@ -617,6 +1140,24 @@ impl Stockes {
             .get(key)
             .copied()
             .or_else(|| self.a_rendre.iter().find(|(k, _)| k == key).map(|(_, h)| *h))
+    }
+
+    /// (v493) La date à donner à la prochaine tête de ce monde : maintenant, et toujours après
+    /// celle d'avant. Chez un gardien, une tête en remplace une autre à la même adresse
+    /// seulement si elle est plus récente, à la seconde près : deux versions scellées dans la
+    /// même seconde (une version posée pendant qu'on joue, puis le jeu fermé aussitôt), et la
+    /// seconde n'y remplaçait pas la première ; elle n'était relue nulle part, et comptait pour
+    /// pas posée (son bail restait).
+    pub fn date_tete(&mut self, key: &str, now: u64) -> u64 {
+        let avant = self
+            .dates
+            .get(key)
+            .copied()
+            .unwrap_or(0)
+            .max(self.mondes.get(key).map_or(0, |m| m.posee));
+        let date = now.max(avant + 1);
+        self.dates.insert(key.to_string(), date);
+        date
     }
 
     pub fn save(&self) {
@@ -870,6 +1411,411 @@ mod tests {
         assert_eq!(relu, sans);
         assert_eq!(brut_sans, postcard::to_allocvec(&sans).unwrap(), "les octets d'avant");
         assert_ne!(pieces, pieces_sans);
+    }
+
+    /// Un monde de `zones` × `zones` zones, `par_zone` entrées dans chacune (à moitié du
+    /// bruit : elles se compriment de moitié), dans l'ordre où un relais les garde : les zones
+    /// dans un ordre quelconque, chaque zone dans l'ordre de ses rangs.
+    fn monde(zones: i32, par_zone: u64) -> Paquet {
+        let mut p = paquet(0);
+        let mut rang = 0;
+        for x in 0..zones {
+            for z in 0..zones {
+                // (Un ordre quelconque : les zones ne se suivent pas.)
+                let zone = [
+                    (x * 7 + 3) % zones - zones / 2,
+                    (z * 5 + 1) % zones - zones / 2,
+                ];
+                for _ in 0..par_zone {
+                    rang += 1;
+                    let mut d = bruit(rang, 300);
+                    d.extend(vec![7u8; 300]);
+                    p.entries.push((zone, rang, d));
+                }
+            }
+        }
+        p
+    }
+
+    /// (v493) « Qu'on puisse quitter instantanément le jeu sans attendre » (Viendax,
+    /// 12 décembre 2026) : d'une version à l'autre, seuls les morceaux des groupes de zones où
+    /// l'on a joué changent (et le début et la fin du paquet) ; tous les autres sont les
+    /// mêmes, octet pour octet : ils sont déjà chez les gardiens. Avant, une entrée de plus
+    /// les changeait tous (42 morceaux et 35 à 39 s à chaque fermeture, journaux du
+    /// 10 décembre). Le flux reste celui qu'un relais d'avant sait lire.
+    #[test]
+    fn only_the_pieces_of_the_places_played_in_change_from_one_version_to_the_next() {
+        let mut v1 = monde(24, 8);
+        ranger(&mut v1);
+        let (m1, h1, t1) = decouper(&v1).unwrap();
+        assert!(h1.len() >= 30, "{} morceaux", h1.len());
+        assert!(m1.iter().all(|m| !m.is_empty() && m.len() <= PIECE));
+        // Pas beaucoup plus de morceaux que d'un bloc (un par 30 Kio, plus les fins de tranche).
+        assert!(
+            h1.len() as u64 <= t1 / PIECE as u64 * 2 + 8,
+            "{} morceaux pour {} Kio",
+            h1.len(),
+            t1 / 1024
+        );
+        // Relu comme le fait un relais d'avant : un seul flux, les octets du paquet.
+        let relire = |m: &[Vec<u8>]| {
+            use std::io::Read;
+            let mut brut = Vec::new();
+            flate2::read::DeflateDecoder::new(&m.concat()[..])
+                .read_to_end(&mut brut)
+                .unwrap();
+            brut
+        };
+        assert_eq!(relire(&m1), postcard::to_allocvec(&v1).unwrap());
+        // On joue dans une zone : trois entrées de plus, ajoutées à la fin de la copie.
+        let mut v2 = v1.clone();
+        for i in 0..3 {
+            v2.entries.push(([2, -3], 100_000 + i, bruit(999 + i, 400)));
+        }
+        v2.active = 99;
+        ranger(&mut v2);
+        let (m2, h2, _) = decouper(&v2).unwrap();
+        assert_eq!(relire(&m2), postcard::to_allocvec(&v2).unwrap());
+        let neufs = h2.iter().filter(|h| !h1.contains(h)).count();
+        assert!(neufs <= 5, "{neufs} morceaux changés sur {}", h2.len());
+        assert!(
+            h2.len() - neufs >= h1.len() - 5,
+            "les autres sont les mêmes"
+        );
+        // Rien n'a changé que l'état du monde (sa fin) : un seul morceau change.
+        let mut v3 = v2.clone();
+        v3.opened = 12;
+        let (_, h3, _) = decouper(&v3).unwrap();
+        assert_eq!(h3.iter().filter(|h| !h2.contains(h)).count(), 1);
+        assert_eq!(h3[..h3.len() - 1], h2[..h2.len() - 1]);
+        // Le même monde, gardé dans un autre ordre (les zones mélangées, comme à chaque réveil) :
+        // rangé, les mêmes morceaux.
+        let mut autre = v2.clone();
+        autre.entries.reverse();
+        autre.entries.sort_by_key(|e| (e.0[1], e.0[0], e.1));
+        assert_ne!(autre.entries, v2.entries);
+        ranger(&mut autre);
+        assert_eq!(autre, v2);
+        assert_eq!(decouper(&autre).unwrap().1, h2);
+        // Pas rangé : coupé quand même, et relu pareil (ses entrées d'un bloc).
+        let mut vrac = v2.clone();
+        vrac.entries.reverse();
+        let (mv, hv, tv) = decouper(&vrac).unwrap();
+        assert_eq!(relire(&mv), postcard::to_allocvec(&vrac).unwrap());
+        let m: HashMap<[u8; 32], Vec<u8>> = hv.iter().copied().zip(mv.iter().cloned()).collect();
+        let t = Tete {
+            pieces: hv,
+            size: tv,
+            ..tete(&vrac, [1; 32], 1, 1, 100).0
+        };
+        assert_eq!(recoller(&t, &m).unwrap(), vrac);
+    }
+
+    /// (v493) Où poser : chez ceux qui l'ont déjà, puis les mieux prouvés ; jamais deux du même
+    /// hébergeur tant qu'un autre choix existe ; un gardien lent laisse sa place à un plus
+    /// rapide, un seul à la fois, et jamais quand le jeu se ferme.
+    #[test]
+    fn a_version_goes_to_two_guardians_of_different_hosts_the_fast_ones_first() {
+        let u = |n: &[&str]| -> Vec<String> { n.iter().map(|x| x.to_string()).collect() };
+        let candidats = u(&["a1", "a2", "b1", "c1", "d1"]);
+        // (Chacun son pays ici : seul l'hébergeur compte ; les pays sont essayés plus bas.)
+        let groupe = |x: &str| (x[..1].to_string(), x.to_string());
+        let aucun = |_: &str| false;
+        let pose = |deja: &[&str], lent: &dyn Fn(&str) -> bool, presse: bool| {
+            ou_poser(&candidats, &u(deja), &groupe, lent, presse, 2, &mut |_| {
+                true
+            })
+        };
+        // Rien nulle part : les deux mieux prouvés d'hébergeurs différents (pas a1 et a2).
+        assert_eq!(pose(&[], &aucun, false), u(&["a1", "b1"]));
+        // Ceux qui l'ont déjà gardent leur place, même moins bien prouvés.
+        assert_eq!(pose(&["c1", "d1"], &aucun, false), u(&["c1", "d1"]));
+        // Il n'en reste qu'un : lui, et le mieux prouvé d'un autre hébergeur.
+        assert_eq!(pose(&["c1"], &aucun, false), u(&["c1", "a1"]));
+        assert_eq!(pose(&["a2"], &aucun, false), u(&["a2", "b1"]));
+        // Un gardien qui n'en veut plus cette heure-ci : le suivant.
+        assert_eq!(
+            ou_poser(&candidats, &[], &groupe, &aucun, false, 2, &mut |x| x
+                != "a1"),
+            u(&["a2", "b1"])
+        );
+        // Un seul hébergeur en tout : deux chez lui plutôt qu'un seul.
+        assert_eq!(
+            ou_poser(
+                &u(&["a1", "a2"]),
+                &[],
+                &groupe,
+                &aucun,
+                false,
+                2,
+                &mut |_| true
+            ),
+            u(&["a1", "a2"])
+        );
+        // « Si un monde est sur 2 stockages lents il doit se copier sur un plus rapide » : un
+        // plus rapide passe devant, un seul à la fois ; le monde reste chez un de ses gardiens.
+        let lents = |x: &str| x == "c1" || x == "d1";
+        assert_eq!(pose(&["c1", "d1"], &lents, false), u(&["a1", "c1"]));
+        // La fois d'après (il est chez a1 et c1, le lent) : le lent est remplacé à son tour.
+        assert_eq!(pose(&["a1", "c1"], &lents, false), u(&["a1", "b1"]));
+        // Tous lents : personne n'est plus rapide, rien ne bouge.
+        assert_eq!(pose(&["c1", "d1"], &|_| true, false), u(&["c1", "d1"]));
+        // Le jeu se ferme : chez ceux qui l'ont déjà, lents ou non (rien d'entier ne repart).
+        assert_eq!(pose(&["c1", "d1"], &lents, true), u(&["c1", "d1"]));
+        // Un nouveau gardien n'est pas pris parmi les lents tant qu'il y en a d'autres.
+        assert_eq!(
+            pose(&[], &|x| x == "a1" || x == "a2", false),
+            u(&["b1", "c1"])
+        );
+        // Les pays : pas deux dans le même s'il y a le choix (a et b en France, c en Suisse).
+        let pays = |x: &str| {
+            (
+                x[..1].to_string(),
+                if x.starts_with('c') { "CH" } else { "FR" }.to_string(),
+            )
+        };
+        let trois = u(&["a1", "b1", "c1"]);
+        assert_eq!(
+            ou_poser(&trois, &[], &pays, &aucun, false, 2, &mut |_| true),
+            u(&["a1", "c1"])
+        );
+        // Pas le choix (c1 n'en veut plus) : deux hébergeurs du même pays.
+        assert_eq!(
+            ou_poser(&trois, &[], &pays, &aucun, false, 2, &mut |x| x != "c1"),
+            u(&["a1", "b1"])
+        );
+        // Ceux qui l'ont déjà gardent leur place, même dans le même pays.
+        assert_eq!(
+            ou_poser(
+                &trois,
+                &u(&["a1", "b1"]),
+                &pays,
+                &aucun,
+                false,
+                2,
+                &mut |_| true
+            ),
+            u(&["a1", "b1"])
+        );
+    }
+
+    /// (v493) Ce que ce relais sait posé chez un gardien n'y repart pas ; ce qui a changé, ce
+    /// qui date de `POSES_VALENT_S` et ce dont on doute, si. Gardé d'un lancement à l'autre.
+    #[test]
+    fn only_the_pieces_a_guardian_lacks_are_sent_again() {
+        let dir = std::env::temp_dir().join(format!("minelib-poses-{}", rand::random::<u32>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join(POSES_FICHIER);
+        let h = |i: u8| [i; 32];
+        let v1 = vec![h(1), h(2), h(3)];
+        let mut p = Poses::ouvrir(f.clone());
+        assert_eq!(p.manquants("m", "g1", &v1, 100), vec![0, 1, 2]);
+        p.note("m", "g1", &v1, &[0, 1, 2], 100);
+        assert!(p.manquants("m", "g1", &v1, 200).is_empty());
+        assert_eq!(
+            p.manquants("m", "g2", &v1, 200),
+            vec![0, 1, 2],
+            "un autre gardien n'a rien"
+        );
+        assert_eq!(
+            p.manquants("autre", "g1", &v1, 200),
+            vec![0, 1, 2],
+            "ni un autre monde"
+        );
+        // La version suivante : un morceau de plus, un changé.
+        let v2 = vec![h(1), h(9), h(3), h(4)];
+        assert_eq!(p.manquants("m", "g1", &v2, 200), vec![1, 3]);
+        p.note("m", "g1", &v2, &[1, 3], 200);
+        assert!(p.manquants("m", "g1", &v2, 300).is_empty());
+        // Relu d'un fichier : pareil (le morceau 2, qui n'en fait plus partie, est oublié).
+        let mut p = Poses::ouvrir(f.clone());
+        assert!(p.manquants("m", "g1", &v2, 300).is_empty());
+        assert_eq!(p.manquants("m", "g1", &v1, 300), vec![1]);
+        assert_eq!(p.gardiens("m", &v2, 300), vec!["g1".to_string()]);
+        // Des témoins : pris parmi ce qu'il a déjà, jamais parmi ce qu'on lui envoie.
+        let t = p.temoins("m", "g1", &v2, &[1, 3], 2);
+        assert_eq!(t.len(), 2);
+        assert!(t.iter().all(|x| *x == h(1) || *x == h(3)));
+        assert!(p.temoins("m", "g2", &v2, &[], 2).is_empty());
+        // Posés il y a `POSES_VALENT_S` : ils repartent (les deux premiers datent de 100).
+        assert_eq!(
+            p.manquants("m", "g1", &v2, 100 + POSES_VALENT_S),
+            vec![0, 2]
+        );
+        assert_eq!(
+            p.manquants("m", "g1", &v2, 200 + POSES_VALENT_S),
+            vec![0, 1, 2, 3]
+        );
+        // La ronde le retrouve chez un gardien que ce relais ne connaissait pas : noté à la
+        // date de sa dernière pose ; ce qu'il savait déjà garde sa date.
+        p.retrouve("m", "g3", &v2, 250);
+        assert!(p.manquants("m", "g3", &v2, 300).is_empty());
+        p.retrouve("m", "g1", &v2, 999_999);
+        assert_eq!(
+            p.manquants("m", "g1", &v2, 100 + POSES_VALENT_S),
+            vec![0, 2]
+        );
+        // Une pose ratée : plus rien de sûr chez lui, et il passe après les autres un moment.
+        p.doute("m", "g1", 400);
+        assert_eq!(p.manquants("m", "g1", &v2, 401), vec![0, 1, 2, 3]);
+        assert!(
+            p.en_doute("m", "g1", 401)
+                && !p.en_doute("m", "g1", 400 + DOUTE_S)
+                && !p.en_doute("m", "g3", 401)
+        );
+        // Posée chez assez de gardiens : les autres sont oubliés.
+        p.note("m", "g4", &v2, &[0, 1, 2, 3], 500);
+        p.garde_seulement("m", &["g3".to_string(), "g4".to_string()]);
+        assert_eq!(p.gardiens("m", &v2, 500).len(), 2);
+        p.oublie("m");
+        assert!(Poses::ouvrir(f).gardiens("m", &v2, 500).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (v493) Un bail annonce la dernière version que son relais a posée : qui ne trouve
+    /// qu'une version d'avant chez les gardiens sait qu'il lui en manque une. Un bail d'un
+    /// inconnu ne compte pas.
+    #[test]
+    fn a_lease_tells_which_version_was_posted() {
+        let home = [1; 32];
+        let c = Confiance {
+            home,
+            racine: [11; 32],
+            cles: [([2; 32], [22; 32])].into_iter().collect(),
+        };
+        let bail = |relay: u8, version: u64, rendu: bool, until: u64| Bail {
+            home,
+            world: "m".into(),
+            relay: [relay; 32],
+            node: [0; 32],
+            since: 100,
+            until,
+            version,
+            rendu,
+        };
+        assert_eq!(version_annoncee(&[], &c, 1000), None);
+        let baux = vec![
+            (bail(1, 4, true, 500), [11; 32]),
+            (bail(2, 7, true, 900), [22; 32]),
+            // Un inconnu, ou une signature qui n'est pas celle du relais nommé : rien.
+            (bail(3, 50, true, 950), [33; 32]),
+            (bail(2, 60, true, 950), [11; 32]),
+        ];
+        assert_eq!(version_annoncee(&baux, &c, 1000), Some((7, 900)));
+        // Un bail qui n'annonce rien (jamais posé) ne compte pas.
+        assert_eq!(
+            version_annoncee(&[(bail(1, 0, false, 500), [11; 32])], &c, 1000),
+            None
+        );
+    }
+
+    /// (Mesure, à la main : combien de morceaux, et combien changent.)
+    #[test]
+    #[ignore]
+    fn mesure_pieces() {
+        for (zones, par_zone) in [(8, 8), (24, 8), (40, 4), (12, 60)] {
+            let mut v1 = monde(zones, par_zone);
+            ranger(&mut v1);
+            let (m1, h1, t1) = decouper(&v1).unwrap();
+            let groupes_n = *groupes(&v1.entries).iter().max().unwrap() + 1;
+            let mut v2 = v1.clone();
+            for i in 0..3 {
+                v2.entries.push(([1, 1], 100_000 + i, bruit(999 + i, 400)));
+            }
+            ranger(&mut v2);
+            let (m2, h2, _) = decouper(&v2).unwrap();
+            let neufs: Vec<usize> = h2
+                .iter()
+                .zip(&m2)
+                .filter(|(h, _)| !h1.contains(h))
+                .map(|(_, m)| m.len())
+                .collect();
+            let mut v3 = v2.clone();
+            for z in 0..5 {
+                v3.entries.push((
+                    [z * 3 - 6, 2 - z],
+                    200_000 + z as u64,
+                    bruit(77 + z as u64, 400),
+                ));
+            }
+            ranger(&mut v3);
+            let (m3, h3, _) = decouper(&v3).unwrap();
+            let neufs3: Vec<usize> = h3
+                .iter()
+                .zip(&m3)
+                .filter(|(h, _)| !h2.contains(h))
+                .map(|(_, m)| m.len())
+                .collect();
+            println!(
+                "{zones}x{zones} zones, {par_zone}/zone : {} Kio comprimé, {} groupes, {} morceaux (d'un bloc : {}), plus petit {} o ; \
+                 1 zone touchée : {} morceaux ({} Kio) ; 5 zones : {} morceaux ({} Kio)",
+                t1 / 1024,
+                groupes_n,
+                h1.len(),
+                t1.div_ceil(PIECE as u64),
+                m1.iter().map(Vec::len).min().unwrap(),
+                neufs.len(),
+                neufs.iter().sum::<usize>() / 1024,
+                neufs3.len(),
+                neufs3.iter().sum::<usize>() / 1024,
+            );
+        }
+    }
+
+    /// (v493) Les groupes de zones : un petit monde d'un bloc ; un gros, coupé en quatre
+    /// autant qu'il faut ; une zone seule plus grosse que tout reste un groupe. Dans une
+    /// zone, l'ordre des rangs est gardé, même pour deux entrées de même rang.
+    #[test]
+    fn zones_are_grouped_by_place_and_keep_their_order() {
+        let petit = monde(4, 2);
+        assert!(groupes(&petit.entries).iter().all(|g| *g == 0));
+        let gros = monde(24, 8);
+        let g = groupes(&gros.entries);
+        let n = *g.iter().max().unwrap() + 1;
+        assert!(n >= 8, "{n} groupes");
+        // Chaque groupe sous la taille visée (aucune zone ne la passe seule ici).
+        for k in 0..n {
+            let poids: usize = gros
+                .entries
+                .iter()
+                .zip(&g)
+                .filter(|(_, x)| **x == k)
+                .map(|(e, _)| e.2.len() + 8)
+                .sum();
+            assert!(poids <= GROUPE_BRUT, "groupe {k} : {poids}");
+        }
+        // Une zone, un groupe.
+        for (e, x) in gros.entries.iter().zip(&g) {
+            assert!(gros
+                .entries
+                .iter()
+                .zip(&g)
+                .all(|(f, y)| f.0 != e.0 || x == y));
+        }
+        // Une zone énorme : un groupe à elle.
+        let mut p = paquet(0);
+        p.entries = (0..10).map(|i| ([5, 5], i, bruit(i, 50_000))).collect();
+        p.entries.push(([5, 6], 11, vec![1; 10]));
+        let g = groupes(&p.entries);
+        assert!(g[..10].iter().all(|x| *x == g[0]) && g[10] != g[0]);
+        // Deux entrées de même zone et de même rang gardent leur ordre ; les rangs se suivent.
+        let mut p = paquet(0);
+        p.entries = vec![
+            ([1, 1], 5, vec![1]),
+            ([0, 0], 9, vec![2]),
+            ([1, 1], 5, vec![3]),
+            ([1, 1], 2, vec![4]),
+        ];
+        ranger(&mut p);
+        assert_eq!(
+            p.entries,
+            vec![
+                ([0, 0], 9, vec![2]),
+                ([1, 1], 2, vec![4]),
+                ([1, 1], 5, vec![1]),
+                ([1, 1], 5, vec![3])
+            ]
+        );
     }
 
     /// Un paquet coupé en morceaux, scellé, puis relu morceau par morceau : le même paquet ;

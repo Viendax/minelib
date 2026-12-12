@@ -1,5 +1,5 @@
 //! (v388) Sonorisation : la voix d'un joueur dont le micro est allumé, diffusée par les
-//! haut-parleurs à 16 blocs de lui (« tous jusqu'à 16 blocs de moi, calcule bien le son comme
+//! haut-parleurs à portée de lui (v493 : la distance de `machines::HEAR` ; « tous jusqu'à 16 blocs de moi, calcule bien le son comme
 //! dans la réalité », Viendax, 29 novembre), jusqu'à deux fois la portée de la voix (96 blocs),
 //! avec « l'effet un peu réverbéré, exactement le même que quand on parle dans un micro sur
 //! scène ; l'effet s'amplifie réalistement avec des mesures en fonction de la distance ».
@@ -28,9 +28,13 @@ use std::time::{Duration, Instant};
 use glam::Vec3;
 use minelib_world::{registry, ChunkPos, World, CHUNK_SIZE};
 
-/// Les haut-parleurs à tant de blocs d'un micro allumé le diffusent. (Ceux d'un écran :
-/// `TV_SPEAKER_REACH`.)
-pub const SPEAKER_REACH: f32 = 16.0;
+/// Les haut-parleurs à tant de blocs d'un micro allumé le diffusent. (v493) La même distance
+/// que celle où les machines de soirée se relient à la télé (`machines::HEAR`), et pas un
+/// nombre à part (16 avant) : « les haut-parleurs à (le même nombre de blocs de distance que
+/// les machines qui se connectent à la télé ; si je la change, cette distance change aussi)
+/// blocs de toi » (Viendax, 12 décembre 2026). **Qui change cette distance change
+/// `machines::HEAR`, et seulement elle.**
+pub const SPEAKER_REACH: f32 = crate::machines::HEAR;
 /// Portée d'un haut-parleur : deux fois celle de la voix (48 blocs).
 pub const RANGE: f32 = 96.0;
 /// Vitesse du son (blocs, c'est-à-dire mètres, par seconde).
@@ -110,8 +114,9 @@ pub const TV_RANGE: f32 = 48.0;
 /// (v394) « La télé dessert tous les blocs machine jusqu'à 32 blocs finalement, dont les
 /// enceintes » (Viendax, 29 novembre, 15 h 43) : les haut-parleurs à 32 blocs d'un écran
 /// diffusent son son (16 avant), comme les machines de soirée le suivent jusqu'à 32 blocs
-/// (`machines::HEAR`). Ceux d'un micro restent à 16 blocs (`SPEAKER_REACH`).
-pub const TV_SPEAKER_REACH: f32 = 32.0;
+/// (`machines::HEAR`). (v493) Ceux d'un micro aussi (`SPEAKER_REACH`) : une seule distance,
+/// celle de `machines::HEAR`.
+pub const TV_SPEAKER_REACH: f32 = crate::machines::HEAR;
 
 /// (v388) Le son d'un écran en `tv`, entendu en `ear` (0 à 1) : le sien (droit jusqu'à 48
 /// blocs, comme la voix), et celui des haut-parleurs à `TV_SPEAKER_REACH` blocs de lui (32
@@ -564,14 +569,17 @@ mod tests {
         assert!(near.cutoff > 7000.0 && far.cutoff < 5500.0 && far.cutoff > 4000.0);
         assert!(tap(ear, right, Vec3::new(0.0, 0.0, -96.5), 0.5).is_none());
         assert!(tap(ear, right, Vec3::new(0.0, 0.0, -5.0), 0.0).is_none());
-        // Seuls les haut-parleurs à 16 blocs du micro, les plus forts d'abord, 16 au plus.
+        // Seuls les haut-parleurs à portée du micro (`SPEAKER_REACH`, la distance des machines
+        // de la télé), les plus forts d'abord, 16 au plus.
         let mic = Vec3::new(0.0, 0.0, -30.0);
         let many: Vec<Vec3> = (0..40).map(|k| Vec3::new(k as f32 - 20.0, 0.0, -30.0)).collect();
         let t = taps(mic, ear, right, &many, 0.5);
         assert_eq!(t.len(), MAX_TAPS);
         assert!(t.windows(2).all(|w| force(&w[0]) >= force(&w[1]) - 1e-6));
-        let away = [Vec3::new(0.0, 0.0, -50.0)];
+        let away = [Vec3::new(0.0, 0.0, -30.0 - SPEAKER_REACH - 0.5)];
         assert!(taps(mic, ear, right, &away, 0.5).is_empty());
+        let just_in = [Vec3::new(0.0, 0.0, -30.0 - SPEAKER_REACH + 0.5)];
+        assert_eq!(taps(mic, ear, right, &just_in, 0.5).len(), 1);
     }
 
     /// (v388) Le son d'un écran : droit jusqu'à 48 blocs ; un haut-parleur à 16 blocs de lui le
@@ -597,11 +605,32 @@ mod tests {
         assert!((both / one - 2f32.sqrt()).abs() < 1e-4);
         assert!(tv_gain(ear(1.0), tv, &two) <= 1.0);
         // (v394) Jusqu'à 32 blocs de l'écran, un haut-parleur le diffuse (16 avant) ; plus
-        // loin, non. Ceux d'un micro restent à 16 blocs.
+        // loin, non. (v493) Ceux d'un micro : la même distance, celle où les machines se
+        // relient à la télé (`machines::HEAR`) ; qui la change les change tous.
         assert!(tv_gain(ear(70.0), tv, &[Vec3::new(20.0, 0.0, 0.0)]) > 0.4);
-        assert!(tv_gain(ear(70.0), tv, &[Vec3::new(31.9, 0.0, 0.0)]) > 0.6);
-        assert_eq!(tv_gain(ear(70.0), tv, &[Vec3::new(32.2, 0.0, 0.0)]), 0.0);
-        assert!(taps(Vec3::ZERO, ear(70.0), Vec3::X, &[Vec3::new(20.0, 0.0, 0.0)], 0.5).is_empty());
+        let h = crate::machines::HEAR;
+        assert!(tv_gain(ear(70.0), tv, &[Vec3::new(h - 0.1, 0.0, 0.0)]) > 0.6);
+        assert_eq!(tv_gain(ear(70.0), tv, &[Vec3::new(h + 0.2, 0.0, 0.0)]), 0.0);
+        assert_eq!((SPEAKER_REACH, TV_SPEAKER_REACH), (h, h));
+        assert_eq!(
+            taps(
+                Vec3::ZERO,
+                ear(70.0),
+                Vec3::X,
+                &[Vec3::new(h - 0.1, 0.0, 0.0)],
+                0.5
+            )
+            .len(),
+            1
+        );
+        assert!(taps(
+            Vec3::ZERO,
+            ear(70.0),
+            Vec3::X,
+            &[Vec3::new(h + 0.2, 0.0, 0.0)],
+            0.5
+        )
+        .is_empty());
     }
 
     /// (v388) Les haut-parleurs sont retrouvés dans les chunks chargés autour de la caméra
@@ -621,7 +650,15 @@ mod tests {
         s.scan(&w, Vec3::new(0.0, 10.0, 0.0), 0.0);
         assert_eq!(s.found, vec![Vec3::new(3.5, 10.5, 4.5)]);
         assert_eq!(s.near(Vec3::new(10.0, 10.0, 4.0)).len(), 1);
-        assert!(s.near(Vec3::new(30.0, 10.0, 4.0)).is_empty());
+        // (v493) Sa portée pour un micro : celle des machines (`machines::HEAR`).
+        assert_eq!(
+            s.near(Vec3::new(3.5 + SPEAKER_REACH - 1.0, 10.5, 4.5))
+                .len(),
+            1
+        );
+        assert!(s
+            .near(Vec3::new(3.5 + SPEAKER_REACH + 1.0, 10.5, 4.5))
+            .is_empty());
         w.set(3, 10, 4, minelib_world::BlockId::AIR);
         s.scan(&w, Vec3::new(0.0, 10.0, 0.0), 0.1);
         assert_eq!(s.found.len(), 1, "relevé deux fois par seconde seulement");

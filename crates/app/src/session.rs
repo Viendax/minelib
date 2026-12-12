@@ -7217,14 +7217,24 @@ impl Session {
             Item::Mic => {
                 self.mic_on = !self.mic_on;
                 self.fps.sounds.push((crate::audio::Sfx::Dry, 0.0, FLASHLIGHT_CLICK));
+                // (v493) Allumé : combien de haut-parleurs vont diffuser la voix d'ici (ceux
+                // à `pa::SPEAKER_REACH` blocs, la distance des machines de la télé), pour
+                // qu'on sache si l'on est assez près d'eux.
+                let n = self.speakers.near(self.player.eye()).len();
                 self.screen_note = Some((
                     if self.mic_on {
-                        format!("Micro allumé : {:.0} %", crate::mic::volume(self.mic_step) * 100.0)
+                        crate::mic::on_note(crate::mic::volume(self.mic_step), n)
                     } else {
                         "Micro éteint".to_string()
                     },
-                    1.5,
+                    if self.mic_on { 3.0 } else { 1.5 },
                 ));
+                if self.mic_on {
+                    log::info!(
+                        "micro allumé : {n} haut-parleur(s) à {:.0} blocs diffusent la voix (touche Parler tenue)",
+                        crate::pa::SPEAKER_REACH
+                    );
+                }
             }
             // Baguette : la sélection est effacée.
             Item::Wand if self.we.pos1.is_some() || self.we.pos2.is_some() => {
@@ -14191,7 +14201,12 @@ impl Session {
                     "/give petit_ecran | grand_ecran | ecran_geant : les autres tailles d'écran",
                     "/give tête <pseudo> [nombre] : la tête d'un joueur, avec son skin",
                     "/give lampe : une lampe torche (clic droit : l'allumer ou l'éteindre)",
-                    "/give micro : un micro (clic molette : l'allumer ; les haut-parleurs à 16 blocs diffusent ta voix) ; /give speaker : un haut-parleur",
+                    // (v493) La distance des machines de la télé (`machines::HEAR`), dite
+                    // telle qu'elle est.
+                    &format!(
+                        "/give micro : un micro (clic molette : l'allumer ; les haut-parleurs à {:.0} blocs diffusent ta voix) ; /give speaker : un haut-parleur",
+                        crate::pa::SPEAKER_REACH
+                    ),
                     "/yt [recherche | adresse] : YouTube sur les écrans vidéo",
                     "/lumieres : éditeur de lumières (touche L) ; /lumieres effacer : les retire",
                     "/npc reflets [on|off] : les joueurs reflétés dans l'eau (essai, allumé)",
@@ -14909,7 +14924,7 @@ impl Session {
     /// par seconde) ; le son des écrans selon la distance (« 48 blocs, comme la voix », deux
     /// fois plus loin par un haut-parleur à 32 blocs d'eux, v394 : `pa::tv_gain`) ; le micro qu'on
     /// tient (dit aux autres par la voix) ; la voix des joueurs au micro allumé, que diffusent
-    /// les haut-parleurs à 16 blocs d'eux, entendue d'ici comme en vrai (`pa::taps` : retard,
+    /// les haut-parleurs à portée d'eux (`pa::SPEAKER_REACH`), entendue d'ici comme en vrai (`pa::taps` : retard,
     /// direction, force, air, réverbération). Pas sa propre voix (pas de retour).
     fn update_pa(&mut self, dt: f32) {
         let cam = self.camera_pos();
@@ -15006,7 +15021,7 @@ impl Session {
             // sert pas plus par message), et les clés ne s'échangent qu'avec ceux qui
             // sont à portée ou près de l'être.
             let me = self.player.pos;
-            // (v388) Micro allumé en main : les haut-parleurs à 16 blocs de moi diffusent ma
+            // (v388) Micro allumé en main : les haut-parleurs à portée de moi (`pa::SPEAKER_REACH`) diffusent ma
             // voix jusqu'à 96 blocs d'eux. Ceux qui sont à leur portée m'entendent aussi (et
             // ont ma clé avant d'y arriver, comme pour la voix).
             let pa = if self.mic_live() {

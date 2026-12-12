@@ -6305,6 +6305,46 @@ fn local_servers(st: &State, kind: u8, who: Option<&str>) -> Vec<proto::ServerEn
     list
 }
 
+/// (v493) « Faire que le jeu gère le multi-compte, pas deux fois le même compte en jeu en même
+/// temps, juste. Ça ne doit pas gêner pour se connecter au jeu, ou le jeu, qu'on soit connecté
+/// 2 fois au même compte avec deux PC différents » (Viendax, 12 décembre 2026, fichier de
+/// tâches « Réseau-Sécu »). Un compte peut être connecté à ce relais autant de fois qu'il veut
+/// (rien n'est refusé, ni coupé, à la connexion) ; il ne **joue** qu'à un endroit à la fois :
+/// quand la connexion `id` entre dans une partie ou un monde, les autres connexions du même
+/// compte qui jouaient ici en sortent, avec la raison (elles restent connectées, au menu). Le
+/// dernier entré joue : c'est le PC devant lequel le joueur est. Pas ses connexions de garant
+/// (qui ne jouent pas), ni celles qui ne font que garantir une partie.
+///
+/// Sur ce relais seulement : deux relais ne savent pas l'un de l'autre qui joue chez eux.
+fn one_game_per_account(st: &mut State, id: u64, pseudo: &str) {
+    let autres: Vec<u64> = st
+        .conns
+        .iter()
+        .filter(|(i, c)| {
+            **i != id
+                && !c.kicked
+                && !c.garant_only
+                && c.pseudo
+                    .as_deref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(pseudo))
+                && c.room.is_some_and(|r| {
+                    st.rooms
+                        .get(&r)
+                        .is_some_and(|room| !room.hidden.contains(i))
+                })
+        })
+        .map(|(&i, _)| i)
+        .collect();
+    for i in autres {
+        leave_room(st, i);
+        if let Some(c) = st.conns.get(&i) {
+            let reason = "Ce compte vient d'entrer en jeu sur un autre appareil : il ne joue qu'à un endroit à la fois.".to_string();
+            transport::push(&c.tx, &Response::Kicked { reason });
+        }
+        log::info!("« {pseudo} » entre en jeu par une autre connexion : sa connexion {i} quitte la partie où elle jouait");
+    }
+}
+
 /// (v311) Le créateur supprime son monde (`Request::DeleteWorld`) : ses joueurs en sortent
 /// (comme exclus, avec la raison), lui en dernier, ce qui ferme le monde par le chemin
 /// ordinaire ; puis le relais oublie ses réglages et il quitte le registre.
@@ -8515,6 +8555,8 @@ fn open_room(
         c.room = Some(rid);
         c.joined = Instant::now();
     }
+    // (v493) Un compte ne joue qu'à un endroit à la fois (`one_game_per_account`).
+    one_game_per_account(st, id, pseudo);
     // Monde de construction : ses zones froides dormiront sur le disque du relais.
     if kind == 1 {
         let dir = st.cfg.dir.join("zones").join(rid.to_string());
@@ -8738,7 +8780,13 @@ fn join_room(st: &mut State, id: u64, pseudo: &str, room: u64) -> Response {
         c.room = Some(room);
         c.joined = Instant::now();
     }
-    if let Some(c) = st.conns.get(&host) {
+    // (v493) Un compte ne joue qu'à un endroit à la fois : ses autres connexions qui jouaient
+    // ici sortent de leur partie (celle-ci est déjà dedans : la partie ne se vide pas).
+    one_game_per_account(st, id, pseudo);
+    // (Si l'hôte était l'autre connexion de ce compte, la partie vient de changer d'hôte : le
+    // nouveau a reçu la liste de ses joueurs, celui-ci compris.)
+    let meme_hote = st.rooms.get(&room).is_some_and(|r| r.host == host);
+    if let Some(c) = st.conns.get(&host).filter(|_| meme_hote) {
         transport::push(
             &c.tx,
             &Response::PeerJoined {
@@ -9093,6 +9141,10 @@ fn stockes_thread(state: std::sync::Weak<Mutex<State>>, coupe: Arc<std::sync::at
             if tour.is_multiple_of(30) && !st.stockes.fermeture {
                 keys.extend(stockes_pending(&st, now));
             }
+            // (v493) La ronde : un monde endormi revu chez ses gardiens (un par minute au plus).
+            if tour.is_multiple_of(if cfg!(test) { 1 } else { 30 }) && !st.stockes.fermeture {
+                stockes_ronde(&mut st, now);
+            }
             keys.sort();
             keys.dedup();
             for key in keys {
@@ -9106,6 +9158,19 @@ fn stockes_thread(state: std::sync::Weak<Mutex<State>>, coupe: Arc<std::sync::at
 /// (v432) Le bail de ce relais pour le monde `key`, scellé : refait (jusqu'à dans `BAIL_S`),
 /// ou rendu (`rendre` : il s'est endormi ici, sa nouvelle version est posée).
 fn bail_objet(st: &State, key: &str, now: u64, rendre: bool) -> Option<stockes::Objet> {
+    bail_objet_de(st, key, now, rendre, None)
+}
+
+/// (v493) `version` : celle que ce bail annonce, si ce n'est pas la dernière que ce relais a
+/// posée ou prise (un bail rendu avec une nouvelle version annonce celle-là : qui ne la
+/// trouve pas chez les gardiens sait qu'elle existe, `stockes::version_annoncee`).
+fn bail_objet_de(
+    st: &State,
+    key: &str,
+    now: u64,
+    rendre: bool,
+    version: Option<u64>,
+) -> Option<stockes::Objet> {
     // (v459) Rendu : daté au moins une seconde après son dernier renouvellement. Chez les
     // gardiens, chaque relais n'a qu'un bail par monde, le plus récent ; un bail refait et
     // rendu dans la même seconde pouvait rester refait (jamais rendu).
@@ -9124,7 +9189,7 @@ fn bail_objet(st: &State, key: &str, now: u64, rendre: bool) -> Option<stockes::
         node: st.fast.own_node().unwrap_or([0; 32]),
         since: st.stockes.baux.get(key).map_or(now, |b| b.0),
         until: if rendre { now } else { now + stockes::BAIL_S },
-        version: st.stockes.mondes.get(key).map_or(0, |m| m.version),
+        version: version.unwrap_or_else(|| st.stockes.mondes.get(key).map_or(0, |m| m.version)),
         rendu: rendre,
     };
     let signer = SigningKey::from_bytes(&st.id.sign_seed);
@@ -9152,9 +9217,21 @@ fn stockes_bail(st: &mut State, key: &str, now: u64, rendre: bool) {
         b.1 = now;
     }
     st.stockes.en_bail.insert(key.to_string());
+    // (v493) Rendu quand le jeu se ferme : on n'attend pas tous les gardiens
+    // (`depot::poser_chez_assez`).
+    let presse = rendre && st.stockes.fermeture;
     let (me, key) = (st.me.clone(), key.to_string());
     std::thread::spawn(move || {
-        let n = depot::poser_chez(&urls, &[objet]);
+        let n = if presse {
+            depot::poser_chez_assez(
+                &urls,
+                &[objet],
+                urls.len().div_ceil(2),
+                depot::GRACE_FERMETURE,
+            )
+        } else {
+            depot::poser_chez(&urls, &[objet])
+        };
         if n == 0 {
             log::warn!("monde {key} : bail pas posé (aucun gardien du dépôt ne l'a pris)");
         }
@@ -9219,9 +9296,147 @@ fn stockes_pending(st: &State, now: u64) -> Vec<String> {
     v
 }
 
+/// (v493) Une ronde ratée (aucun gardien joint) est refaite au bout de ce temps.
+const RONDE_REESSAI_S: u64 = if cfg!(test) { 1 } else { 600 };
+
+/// (v493) La ronde : « 2 suffit […] si une sauvegarde tombe tu recopies sur un autre serveur
+/// directement », et « si un monde est sur 2 stockages lents il doit se copier sur un plus
+/// rapide quand possible » (Viendax, 12 décembre 2026). Un monde endormi à la fois, parmi
+/// ceux dont ce relais a fait la dernière version (celui dont la ronde est due depuis le plus
+/// longtemps : toutes les `stockes::RONDE_S`, plus tôt quand il lui manque une copie,
+/// `stockes::ronde_dans`) : sa version est relue chez tous les gardiens ; à ceux qui en
+/// rendent la tête, un de ses morceaux pris au hasard est redemandé (un gardien qui ne le rend
+/// pas ne compte pas). S'il reste moins de `stockes::COPIES` gardiens qui la tiennent, ou s'ils
+/// sont tous lents alors qu'un autre ne l'est pas (`depot::lent`), elle est reposée tout de
+/// suite (`stockes_publish` : la même tête, chez ceux qui l'ont et chez un autre, qui reçoit
+/// tout). Sur un fil à part, jamais verrou tenu.
+fn stockes_ronde(st: &mut State, now: u64) {
+    use stockes as s;
+    let own = st.id.noise_public;
+    // Quand sa ronde est due : notée à sa dernière pose ou à sa dernière ronde ; sinon (ce
+    // relais vient de démarrer) une `RONDE_S` après sa dernière pose.
+    let due = |st: &State, k: &str, m: &s::Suivi| {
+        st.stockes
+            .rondes
+            .get(k)
+            .copied()
+            .unwrap_or(m.posee + s::RONDE_S)
+    };
+    let Some((key, suivi)) = st
+        .worlds
+        .sleeping()
+        .into_iter()
+        .filter(|w| open_world_room(st, &w.key).is_none())
+        .filter(|w| {
+            !st.stockes.en_pose.contains(&w.key)
+                && !st.stockes.a_poser.contains(&w.key)
+                && !st.stockes.en_ronde.contains(&w.key)
+                && !st.servers.whitelist_on(&w.key)
+                && !st.stockes.retire(&w.key)
+        })
+        .filter_map(|w| {
+            st.stockes
+                .mondes
+                .get(&w.key)
+                .map(|m| (w.key.clone(), m.clone()))
+        })
+        .filter(|(k, m)| {
+            m.relay == own
+                && m.posee > 0
+                && m.tete.as_ref().is_some_and(|t| !t.retire())
+                && st
+                    .kept
+                    .meta(k)
+                    .is_some_and(|meta| !meta.open && meta.saved == m.copie)
+                && due(st, k, m) <= now
+        })
+        .min_by_key(|(k, m)| due(st, k, m))
+    else {
+        return;
+    };
+    let Some(tete) = suivi.tete.clone() else {
+        return;
+    };
+    let lecteurs = st.depot.tous();
+    let candidats = st.depot.meilleurs(s::LECTEURS);
+    st.stockes.en_ronde.insert(key.clone());
+    let me = st.me.clone();
+    std::thread::spawn(move || {
+        let now = unix_now();
+        let lu = s::lire(&lecteurs, &tete.home, &key, now);
+        let e = suivi.empreinte;
+        let ont_tete: Vec<String> = lu
+            .par
+            .iter()
+            .filter(|(_, t)| t.contains(&e))
+            .map(|(u, _)| u.clone())
+            .collect();
+        // Un morceau au hasard, redemandé à chacun de ceux qui rendent la tête.
+        let sujet = s::sujet(&tete.home, &tete.world);
+        let tiennent: Vec<String> = ont_tete
+            .into_iter()
+            .filter(|u| {
+                if tete.pieces.is_empty() {
+                    return true;
+                }
+                let h = tete.pieces[rand::random::<usize>() % tete.pieces.len()];
+                s::lire_morceaux_de(std::slice::from_ref(u), &sujet, &[h], now, &mut |_, _| {})
+                    .is_some()
+            })
+            .collect();
+        let Some(state) = me.upgrade() else { return };
+        let mut st = state.lock().unwrap();
+        st.stockes.en_ronde.remove(&key);
+        if !lu.joint {
+            // Aucun gardien joint : on ne sait rien, à refaire bientôt.
+            st.stockes.rondes.insert(key, now + RONDE_REESSAI_S);
+            return;
+        }
+        // (Une autre version est partie entre-temps : elle vient d'être posée et relue.)
+        if st.stockes.mondes.get(&key).is_none_or(|m| m.empreinte != e) {
+            return;
+        }
+        for (u, _) in &lu.par {
+            if tiennent.contains(u) {
+                st.stockes
+                    .poses
+                    .retrouve(&key, u, &tete.pieces, suivi.posee.min(now));
+            } else {
+                st.stockes.poses.doute(&key, u, now);
+            }
+        }
+        let manque = tiennent.len() < s::COPIES;
+        let lents = !tiennent.is_empty()
+            && tiennent.iter().all(|u| depot::lent(u, &candidats))
+            && candidats
+                .iter()
+                .any(|u| !tiennent.contains(u) && !depot::lent(u, &candidats));
+        if manque {
+            *st.stockes.manques.entry(key.clone()).or_default() += 1;
+        } else {
+            st.stockes.manques.remove(&key);
+        }
+        let dans = s::ronde_dans(st.stockes.manques.get(&key).copied().unwrap_or(0));
+        st.stockes.rondes.insert(key.clone(), now + dans);
+        if manque || lents {
+            log::info!(
+                "monde « {} » : sa version {} n'est tenue que par {} gardien(s) du dépôt{} : recopiée chez un autre",
+                tete.name,
+                tete.version,
+                tiennent.len(),
+                if manque { "" } else { ", tous lents" }
+            );
+            st.stockes.a_poser.insert(key);
+        }
+    });
+}
+
 /// (v432) Ce que le dépôt de ce relais ne doit plus garder pour ce monde (supprimé, ou plus
 /// public) : il cesse d'en poser des versions (celles posées finissent à leur date de fin).
 fn stockes_forget(st: &mut State, key: &str) {
+    st.stockes.poses.oublie(key);
+    st.stockes.rondes.remove(key);
+    st.stockes.manques.remove(key);
     if st.stockes.mondes.remove(key).is_some() {
         st.stockes.save();
         log::info!("monde {key} : plus posé au dépôt");
@@ -9289,7 +9504,8 @@ fn stockes_retire(st: &mut State, key: &str, raison: stockes::Retrait, rendre: b
         gros: raison == Retrait::Gros,
     };
     let signer = SigningKey::from_bytes(&st.id.sign_seed);
-    let Some(objets) = stockes::sceller_version(&signer, &st.id.sign_seed, &tete, &[], now) else {
+    let date = st.stockes.date_tete(key, now);
+    let Some(objets) = stockes::sceller_version(&signer, &st.id.sign_seed, &tete, &[], date) else {
         return;
     };
     st.depot.compte_debit(&urls, 1 + rendu.is_some() as u32, now);
@@ -9349,9 +9565,7 @@ fn paquet_de(st: &State, key: &str, w: &mondes::World) -> Option<(gardes::Meta, 
     settings.bans.sort();
     settings.modes.sort();
     let seed = st.servers.world_seed(key);
-    Some((
-        meta,
-        s::Paquet {
+    let mut paquet = s::Paquet {
             info,
             entries,
             map,
@@ -9373,8 +9587,11 @@ fn paquet_de(st: &State, key: &str, w: &mondes::World) -> Option<(gardes::Meta, 
                 suite.put(s::SECTION_EVIDES, &st.servers.resting(key).to_vec());
                 suite
             },
-        },
-    ))
+    };
+    // (v493) Rangé par groupes de zones (`stockes::ranger`) : les mêmes morceaux d'une version
+    // à l'autre partout où rien n'a changé.
+    s::ranger(&mut paquet);
+    Some((meta, paquet))
 }
 
 /// (v470) Ce qu'a le monde ouvert `key` en ce moment, pour savoir s'il a changé depuis sa
@@ -9487,6 +9704,8 @@ fn stockes_instantane(st: &mut State, key: &str, now: u64) {
     let prev = st.stockes.mondes.get(key).cloned();
     let node = st.fast.own_node().unwrap_or([0; 32]);
     let sign_seed = st.id.sign_seed;
+    // (v493) Sa tête : toujours datée après celle d'avant (`Stockes::date_tete`).
+    let date = st.stockes.date_tete(key, now);
     st.stockes.en_pose.insert(key.to_string());
     let (me, key) = (st.me.clone(), key.to_string());
     std::thread::spawn(move || {
@@ -9514,6 +9733,12 @@ fn stockes_instantane(st: &mut State, key: &str, now: u64) {
         });
         // Trop gros (ou illisible) : il le dira en s'endormant (retiré du dépôt si c'est un
         // monde d'ici).
+        // (v493) Rangé par groupes de zones : seuls les morceaux des groupes où l'on a joué
+        // changent d'une version à l'autre (`stockes::ranger`).
+        let paquet = paquet.map(|mut p| {
+            s::ranger(&mut p);
+            p
+        });
         let Some((p, (morceaux, pieces, size))) = paquet.and_then(|p| s::decouper(&p).map(|d| (p, d))) else {
             fini(&me, &key);
             return;
@@ -9536,32 +9761,34 @@ fn stockes_instantane(st: &mut State, key: &str, now: u64) {
         };
         let signer = SigningKey::from_bytes(&sign_seed);
         let tous: Vec<(usize, Vec<u8>)> = morceaux.into_iter().enumerate().collect();
-        let Some(objets) = s::sceller_version(&signer, &sign_seed, &tete, &tous, now) else {
+        let Some(objets) = s::sceller_version(&signer, &sign_seed, &tete, &tous, date) else {
             fini(&me, &key);
             return;
         };
-        let urls = {
+        // (v493) Chez `COPIES` gardiens, et à chacun seulement les morceaux qu'il n'a pas déjà.
+        let lots = {
             let Some(state) = me.upgrade() else { return };
             let mut st = state.lock().unwrap();
-            let candidats = st.depot.meilleurs(s::LECTEURS);
-            let urls = st.depot.debit_pour_moitie(&candidats, objets.len() as u32, s::COPIES, unix_now());
-            if urls.is_empty() {
+            let lots = stockes_lots(&mut st, &key, &tete, &objets, unix_now(), true, false);
+            if lots.is_empty() {
                 st.stockes.en_pose.remove(&key);
                 log::debug!("monde « {} » : version d'un monde ouvert pas posée (débit de l'heure), plus tard", tete.name);
                 return;
             }
-            urls
+            lots
         };
-        let n = depot::poser_chez(&urls, &objets);
+        let pris = depot::poser_lots(lots_a_poser(&lots), None);
         let Some(state) = me.upgrade() else { return };
         let mut st = state.lock().unwrap();
         st.stockes.en_pose.remove(&key);
+        let envoyes = stockes_lots_pris(&mut st, &key, &tete.pieces, &lots, &pris, unix_now());
+        let n = pris.0.len();
         if n == 0 {
             log::warn!("monde {key} : version {} (ouvert) pas posée au dépôt (aucun gardien ne l'a prise)", tete.version);
             return;
         }
         log::info!(
-            "monde « {} » posé au dépôt pendant qu'on y joue : version {}, {} morceaux ({} Ko), chez {n} gardiens",
+            "monde « {} » posé au dépôt pendant qu'on y joue : version {}, {} morceaux ({} Ko), dont {envoyes} à envoyer, chez {n} gardiens",
             tete.name,
             tete.version,
             tete.pieces.len(),
@@ -9587,6 +9814,135 @@ fn stockes_instantane(st: &mut State, key: &str, now: u64) {
         r.contenu = contenu;
         r.posees += 1;
     });
+}
+
+/// (v493) Un lot par gardien : son adresse, les objets à lui envoyer, les rangs des morceaux
+/// qui en font partie, et des morceaux qu'il est censé garder déjà (leurs adresses), à lui
+/// redemander.
+type Lot = (String, Vec<stockes::Objet>, Vec<usize>, Vec<[u8; 32]>);
+
+/// (v493) Où poser la version `tete`, dont les objets scellés sont `objets` (un par morceau,
+/// dans l'ordre, puis la tête), et quoi envoyer à chacun : `stockes::COPIES` gardiens
+/// (`stockes::ou_poser`), à chacun la tête et les seuls morceaux que ce relais ne sait pas
+/// déjà chez lui (`stockes::Poses`). Compté dans leur débit de l'heure (`moitie` : la moitié
+/// au plus, pour un monde ouvert ; `force` : au-delà, à la fermeture du jeu). Vide : aucun
+/// gardien ne peut le prendre maintenant.
+fn stockes_lots(
+    st: &mut State,
+    key: &str,
+    tete: &stockes::Tete,
+    objets: &[stockes::Objet],
+    now: u64,
+    moitie: bool,
+    force: bool,
+) -> Vec<Lot> {
+    let Some(tete_objet) = objets.last() else {
+        return Vec::new();
+    };
+    let pieces = &tete.pieces;
+    // Les mieux prouvés ; ceux chez qui une pose de ce monde vient de rater passent après.
+    let mut candidats = st.depot.meilleurs(stockes::LECTEURS);
+    candidats.sort_by_key(|u| st.stockes.poses.en_doute(key, u, now));
+    // Ceux qui en ont déjà des morceaux gardent leur place, même sortis des mieux prouvés
+    // (tant qu'ils sont des gardiens de ce relais).
+    let tous = st.depot.tous();
+    let deja: Vec<String> = st
+        .stockes
+        .poses
+        .gardiens(key, pieces, now)
+        .into_iter()
+        .filter(|u| tous.contains(u))
+        .collect();
+    let connus: Vec<String> = candidats
+        .iter()
+        .chain(deja.iter().filter(|u| !candidats.contains(u)))
+        .cloned()
+        .collect();
+    let lieux: HashMap<String, (String, String)> = connus
+        .iter()
+        .map(|u| (u.clone(), st.depot.lieu_de(u)))
+        .collect();
+    let manque: HashMap<String, Vec<usize>> = connus
+        .iter()
+        .map(|u| (u.clone(), st.stockes.poses.manquants(key, u, pieces, now)))
+        .collect();
+    let depot = &mut st.depot;
+    let urls = stockes::ou_poser(
+        &candidats,
+        &deja,
+        &|u| lieux.get(u).cloned().unwrap_or_default(),
+        &|u| depot::lent(u, &connus),
+        force,
+        stockes::COPIES,
+        &mut |u| {
+            depot.debit_un(
+                u,
+                manque.get(u).map_or(0, Vec::len) as u32 + 1,
+                now,
+                moitie,
+                force,
+            )
+        },
+    );
+    let sujet = stockes::sujet(&tete.home, &tete.world);
+    urls.into_iter()
+        .map(|u| {
+            let m = manque.get(&u).cloned().unwrap_or_default();
+            let mut evs: Vec<stockes::Objet> =
+                m.iter().filter_map(|i| objets.get(*i).cloned()).collect();
+            evs.push(tete_objet.clone());
+            let temoins = st
+                .stockes
+                .poses
+                .temoins(key, &u, pieces, &m, stockes::TEMOINS)
+                .iter()
+                .map(|h| stockes::adresse_morceau(&sujet, h))
+                .collect();
+            (u, evs, m, temoins)
+        })
+        .collect()
+}
+
+/// (v493) Ce que les gardiens ont pris d'une version (`depot::poser_lots`) : noté chez ceux
+/// qui ont tout pris et rendu (`pris`) ; un gardien qui a raté, ou qui ne rend plus un morceau
+/// qu'il était censé garder (`rates`), n'a plus rien de sûr de ce monde : tout lui repart la
+/// prochaine fois. (Celui qu'on n'a pas attendu, à la fermeture du jeu, garde ce qu'on savait
+/// chez lui.) Moins de `stockes::COPIES` gardiens l'ont prise : sa ronde vient plus tôt (elle
+/// la recopie chez un autre). Rend le plus grand nombre de morceaux envoyés à l'un d'eux
+/// (pour le journal).
+fn stockes_lots_pris(
+    st: &mut State,
+    key: &str,
+    pieces: &[[u8; 32]],
+    lots: &[Lot],
+    (pris, rates): &(Vec<String>, Vec<String>),
+    now: u64,
+) -> usize {
+    let mut envoyes = 0;
+    for (url, _, morceaux, _) in lots {
+        if pris.contains(url) {
+            st.stockes.poses.note(key, url, pieces, morceaux, now);
+            envoyes = envoyes.max(morceaux.len());
+        } else if rates.contains(url) {
+            st.stockes.poses.doute(key, url, now);
+        }
+    }
+    if pris.len() >= stockes::COPIES {
+        st.stockes.manques.remove(key);
+        st.stockes.poses.garde_seulement(key, pris);
+    } else {
+        *st.stockes.manques.entry(key.to_string()).or_default() += 1;
+    }
+    let dans = stockes::ronde_dans(st.stockes.manques.get(key).copied().unwrap_or(0));
+    st.stockes.rondes.insert(key.to_string(), now + dans);
+    envoyes
+}
+
+/// (v493) Les lots, tels que `depot::poser_lots` les prend.
+fn lots_a_poser(lots: &[Lot]) -> Vec<depot::LotPose> {
+    lots.iter()
+        .map(|l| (l.0.clone(), l.1.clone(), l.3.clone()))
+        .collect()
 }
 
 /// (v432) Pose la version du monde endormi `key` chez les gardiens du dépôt (une nouvelle si
@@ -9668,22 +10024,22 @@ fn stockes_publish(st: &mut State, key: &str, now: u64) {
     });
     let signer = SigningKey::from_bytes(&st.id.sign_seed);
     let tous: Vec<(usize, Vec<u8>)> = morceaux.into_iter().enumerate().collect();
-    let Some(objets) = s::sceller_version(&signer, &st.id.sign_seed, &tete, &tous, now) else {
+    // (v493) Sa tête : toujours datée après celle d'avant (`Stockes::date_tete`).
+    let date = st.stockes.date_tete(key, now);
+    let Some(objets) = s::sceller_version(&signer, &st.id.sign_seed, &tete, &tous, date) else {
         return;
     };
     // Chez qui : les mieux prouvés qui peuvent encore en prendre autant cette heure-ci.
     // (v459) Pendant la fermeture du jeu : les mieux prouvés, au-delà du débit de l'heure (une
     // fois, à la fermeture : sinon la version attendrait le prochain lancement du jeu, et
     // personne ne rouvrirait le monde ailleurs d'ici là).
+    // (v493) `COPIES` gardiens, ceux qui ont déjà ses morceaux d'abord, et à chacun seulement
+    // ce qu'il n'a pas : une version qui suit de près la précédente n'envoie que sa tête et
+    // ses derniers morceaux (la fermeture du jeu n'attend plus tout le monde).
     let candidats = st.depot.meilleurs(s::LECTEURS);
-    let urls = if st.stockes.fermeture {
-        let urls: Vec<String> = candidats.iter().take(s::COPIES).cloned().collect();
-        st.depot.compte_debit(&urls, objets.len() as u32, now);
-        urls
-    } else {
-        st.depot.debit_pour(&candidats, objets.len() as u32, s::COPIES, now)
-    };
-    if urls.is_empty() {
+    let fermeture = st.stockes.fermeture;
+    let lots = stockes_lots(st, key, &tete, &objets, now, false, fermeture);
+    if lots.is_empty() {
         log::info!(
             "monde « {} » : les gardiens du dépôt en ont assez reçu cette heure-ci, posé plus tard",
             paquet.info.name
@@ -9695,7 +10051,11 @@ fn stockes_publish(st: &mut State, key: &str, now: u64) {
         }
         return;
     }
-    let rendre = bail.then(|| bail_objet(st, key, now, true)).flatten();
+    // (v493) Son bail rendu annonce cette version-là (posé chez tous les gardiens où l'on lit,
+    // alors que la version n'est que chez `COPIES` d'entre eux).
+    let rendre = bail
+        .then(|| bail_objet_de(st, key, now, true, Some(tete.version)))
+        .flatten();
     if rendre.is_some() {
         st.depot.compte_debit(&candidats, 1, now);
     }
@@ -9721,6 +10081,12 @@ fn stockes_publish(st: &mut State, key: &str, now: u64) {
     };
     let lecteurs = st.depot.tous();
     let base = prev.as_ref().map(|p| (p.version, p.empreinte, p.saved, p.relay));
+    // (v493) Une version que ce relais a faite et posée il y a moins de la moitié de sa durée
+    // de vie : si plus aucun gardien n'en a la tête, ils l'ont perdue (une tête qui retire le
+    // monde, posée chez `LECTEURS` gardiens, y serait encore), et elle est reposée.
+    let perdue = prev.as_ref().is_some_and(|p| {
+        p.relay == own && p.posee > 0 && now.saturating_sub(p.posee) < s::VIE_S / 2
+    });
     st.stockes.en_pose.insert(key.to_string());
     let (me, key, copie) = (st.me.clone(), key.to_string(), meta.saved);
     std::thread::spawn(move || {
@@ -9745,6 +10111,12 @@ fn stockes_publish(st: &mut State, key: &str, now: u64) {
                 Some(b) if b.tete.retire() => Suite::Effacer,
                 Some(b) if b.empreinte == e => Suite::Poser,
                 // Plus rien au dépôt : la même n'est pas reposée (rien ne revient de lui-même).
+                // (v493) Sauf celle que ce relais a faite lui-même il y a peu, quand assez de
+                // gardiens répondent pour qu'une tête qui retire le monde ne puisse pas leur
+                // manquer à tous : elle n'est que chez `COPIES` gardiens, qui l'ont perdue.
+                None if reprise && perdue && lu.par.len() + stockes::LECTEURS > lecteurs.len() => {
+                    Suite::Poser
+                }
                 None if reprise => Suite::PlusTard(Some(now)),
                 None => Suite::Poser,
                 Some(b) if reprise && stockes::plus_recente(b, Some((tete.version, e, tete.saved, tete.relay))) => {
@@ -9800,17 +10172,33 @@ fn stockes_publish(st: &mut State, key: &str, now: u64) {
                 return;
             }
         }
-        let n = depot::poser_chez(&urls, &objets);
+        // (v493) Le jeu se ferme : on n'attend pas un gardien lent ou muet une fois qu'un autre
+        // a tout pris (`depot::GRACE_FERMETURE`), ni tous les gardiens pour le bail rendu.
+        let pris = depot::poser_lots(
+            lots_a_poser(&lots),
+            fermeture.then_some(depot::GRACE_FERMETURE),
+        );
+        let n = pris.0.len();
         // Le bail n'est rendu qu'une fois la nouvelle version posée : un relais qui le voit
         // rendu lit aussi cette version.
         if n > 0 {
             if let Some(b) = &rendre {
-                depot::poser_chez(&candidats, std::slice::from_ref(b));
+                if fermeture {
+                    depot::poser_chez_assez(
+                        &candidats,
+                        std::slice::from_ref(b),
+                        candidats.len().div_ceil(2),
+                        depot::GRACE_FERMETURE,
+                    );
+                } else {
+                    depot::poser_chez(&candidats, std::slice::from_ref(b));
+                }
             }
         }
         let Some(state) = me.upgrade() else { return };
         let mut st = state.lock().unwrap();
         st.stockes.en_pose.remove(&key);
+        let envoyes = stockes_lots_pris(&mut st, &key, &tete.pieces, &lots, &pris, unix_now());
         if n == 0 {
             log::warn!("monde {key} : version {} pas posée au dépôt (aucun gardien ne l'a prise)", tete.version);
             return;
@@ -9819,7 +10207,7 @@ fn stockes_publish(st: &mut State, key: &str, now: u64) {
             st.stockes.baux.remove(&key);
         }
         log::info!(
-            "monde « {} » posé au dépôt : version {}, {} morceaux ({} Ko), chez {n} gardiens",
+            "monde « {} » posé au dépôt : version {}, {} morceaux ({} Ko), dont {envoyes} à envoyer, chez {n} gardiens",
             tete.name,
             tete.version,
             tete.pieces.len(),
@@ -10044,6 +10432,38 @@ fn stockes_job(j: StockesJob) {
                      éteint, et ce PC-là s'est arrêté net (plantage, coupure) avant d'en envoyer la \
                      dernière version au dépôt. Il se rouvre dès que ce PC relance le jeu ; sinon, \
                      ici, dans {dans}, sans ce qui y a été fait là-bas."
+                )
+            };
+            refus(&m, &j);
+            return;
+        }
+    }
+    // (v493) Un bail annonce une version plus haute que tout ce qu'on lit (elle n'est que chez
+    // `COPIES` gardiens, qui ne répondent pas, ou l'ont perdue) : on ne rouvre pas une version
+    // d'avant à sa place. Ailleurs, on attend qu'elle revienne (son relais la repose à sa
+    // ronde) ; son relais à lui attend un jour, puis reprend sa copie sans elle (comme pour un
+    // relais qui s'est éteint en le servant).
+    let vue = best
+        .as_ref()
+        .map_or(0, |b| b.tete.version)
+        .max(j.ici.map_or(0, |i| i.0));
+    if let Some((v, depuis)) = stockes::version_annoncee(&lu.baux, c, now).filter(|(v, _)| *v > vue)
+    {
+        let passe = now.saturating_sub(depuis);
+        if autre || !j.local || passe < stockes::PERDU_ATTENTE_S {
+            let m = if autre || !j.local {
+                format!(
+                    "La dernière version de ce monde (la {v}) n'est pas lisible chez les gardiens du                      dépôt pour le moment : réessaie dans un moment. Elle y revient aussi dès que le                      PC qui l'a posée relance le jeu."
+                )
+            } else {
+                let reste = stockes::PERDU_ATTENTE_S - passe;
+                let dans = if reste >= 3600 {
+                    format!("{} h", reste.div_ceil(3600))
+                } else {
+                    format!("{} min", reste.div_ceil(60).max(1))
+                };
+                format!(
+                    "Ce monde a été ouvert sur le relais d'un autre PC, et la version qu'il en a                      posée au dépôt (la {v}) n'y est pas lisible pour le moment. Réessaie dans un                      moment : elle y revient aussi dès que ce PC relance le jeu ; sinon, ici, dans                      {dans}, sans ce qui y a été fait là-bas."
                 )
             };
             refus(&m, &j);
@@ -15290,25 +15710,33 @@ mod tests {
         h
     }
 
-    /// (v432) De bout en bout, avec de faux gardiens du dépôt : le monde public de Foxy s'endort
-    /// sur son relais (B), qui en pose une version au dépôt. B s'éteint. Fox, sur le relais A
-    /// (qui a parlé à B : il connaît sa clé de signature), le réveille depuis le dépôt ; un ami
-    /// l'y rejoint. B revient : Foxy ne peut pas le rouvrir chez lui tant qu'il est ouvert sur A
-    /// (bail). Fox et l'ami s'en vont : A pose la version 2 et rend son bail. Foxy le rouvre
-    /// sur B, depuis cette version 2 (avec son record de deux joueurs).
+    /// (v493) « Pense aussi à ne pas sauvegarder sur 1000 serveurs la même information, 2
+    /// suffit […] si une sauvegarde tombe tu recopies sur un autre serveur directement (regarde
+    /// que les deux serveurs ne soient pas situés dans le même datacenter en priorité) », « un
+    /// score pour la rapidité des stockages : si un monde est sur 2 stockages lents il doit se
+    /// copier sur un plus rapide quand possible », « qu'on puisse quitter instantanément le jeu
+    /// sans attendre » (Viendax, 12 décembre 2026). De bout en bout, avec de faux gardiens :
+    /// un monde de vingt morceaux et plus est posé chez deux gardiens d'hébergeurs différents ;
+    /// rouvert, à peine touché puis quitté, il ne leur renvoie que ce qui a changé ; un des deux
+    /// perd tout : la ronde le recopie chez un troisième ; les deux deviennent lents : il est
+    /// recopié chez un plus rapide ; et un relais qui ne trouve chez les gardiens qu'une version
+    /// d'avant ne la rouvre pas à la place de la dernière (annoncée par le bail rendu).
     #[test]
-    fn a_public_world_whose_relay_is_off_wakes_elsewhere_from_the_depot_and_comes_back_newer() {
-        let gardiens: Vec<ws::faux::Faux> = (0..3).map(|_| ws::faux::lance()).collect();
+    fn a_world_is_kept_by_two_guardians_recopied_when_one_falls_and_never_reopened_older() {
+        let gardiens: Vec<ws::faux::Faux> = (0..5).map(|_| ws::faux::lance()).collect();
+        // Les deux premiers chez le même hébergeur.
+        let hebergeurs = ["a", "a", "b", "c", "d"];
         let points: Vec<minelib_net::depot::Point> = gardiens
             .iter()
             .enumerate()
             .map(|(i, g)| minelib_net::depot::Point {
                 url: Box::leak(g.url.clone().into_boxed_str()),
                 pays: "",
-                groupe: Box::leak(format!("g{i}").into_boxed_str()),
+                groupe: hebergeurs[i],
             })
             .collect();
-        let root = std::env::temp_dir().join(format!("minelib-depot-monde-{}", rand::random::<u32>()));
+        let root =
+            std::env::temp_dir().join(format!("minelib-depot-deux-{}", rand::random::<u32>()));
         let relay = |name: &str| {
             let h = start(Config {
                 dir: root.join(name),
@@ -15347,7 +15775,6 @@ mod tests {
             wait(&c, |e| matches!(e, Event::LoggedIn { .. }));
             c
         };
-        // Réveil par le dépôt : le jeu redemande tant que le relais répond « pas encore ».
         let wake = |c: &Client, home: [u8; 32], world: &str| -> Result<String, String> {
             let t = Instant::now();
             loop {
@@ -15364,6 +15791,586 @@ mod tests {
                         None => std::thread::sleep(Duration::from_millis(5)),
                     }
                     assert!(t.elapsed() < Duration::from_secs(60), "réveil : délai dépassé");
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        };
+        // Des octets qui ne se compriment pas.
+        let bruit = |graine: u64, n: usize| -> Vec<u8> {
+            let mut x = graine
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (0..n)
+                .map(|_| {
+                    x = x
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    (x >> 33) as u8
+                })
+                .collect()
+        };
+        // Foxy, sur son relais B : un monde où l'on a beaucoup construit, qu'il quitte.
+        let hb = relay("B");
+        let foxy = login(&hb, "Foxy", true);
+        let map = game::MapPackage {
+            seed: 4,
+            generator: "flat".into(),
+            ..Default::default()
+        }
+        .to_bytes();
+        let sig = game::signature(&map);
+        foxy.send(Cmd::UploadMap {
+            sig,
+            name: "monde".into(),
+            bytes: map,
+            fps: false,
+        });
+        wait(&foxy, |e| matches!(e, Event::MapUploaded(_)));
+        foxy.send(Cmd::Host {
+            kind: 1,
+            name: "Île".into(),
+            map: "monde".into(),
+            map_sig: sig,
+            max_players: 0,
+            seed: 4,
+            terrain: 0,
+        });
+        wait(&foxy, |e| matches!(e, Event::Hosted(_)));
+        let key = {
+            let mut st = hb.state.lock().unwrap();
+            let rid = *st.rooms.iter().find(|(_, r)| r.kind == 1).unwrap().0;
+            let room = st.rooms.get_mut(&rid).unwrap();
+            for i in 0..200u64 {
+                room.build.mirror_to(
+                    [(i % 5) as i32 * 9, (i % 4) as i32 * 9],
+                    &bruit(i, 3000),
+                    &[],
+                );
+            }
+            room.server.clone()
+        };
+        foxy.send(Cmd::Leave);
+        let pose = |h: &Handle, version: u64| {
+            let st = h.state.lock().unwrap();
+            st.stockes
+                .mondes
+                .get(&key)
+                .is_some_and(|m| m.version >= version && m.posee > 0)
+                && !st.stockes.en_pose.contains(&key)
+                && !st.stockes.a_poser.contains(&key)
+                && !st.stockes.baux.contains_key(&key)
+        };
+        until("version 1 posée par B", 30, &|| pose(&hb, 1));
+        let sujet = stockes::sujet(&hb.public, &key);
+        let tete_d = crypto::hex(&stockes::adresse_tete(&sujet));
+        // Ce que le gardien `i` a de ce monde : adresse → identifiant de l'événement.
+        let chez = |i: usize| -> HashMap<String, String> {
+            gardiens[i]
+                .etat
+                .lock()
+                .unwrap()
+                .gardes
+                .iter()
+                .map(|((_, d), e)| (d.clone(), e.id.clone()))
+                .collect()
+        };
+        let tiennent = || -> Vec<usize> {
+            (0..gardiens.len())
+                .filter(|i| chez(*i).contains_key(&tete_d))
+                .collect()
+        };
+        let morceaux = |h: &Handle| -> Vec<String> {
+            let st = h.state.lock().unwrap();
+            st.stockes.mondes[&key]
+                .pieces
+                .iter()
+                .map(|p| crypto::hex(&stockes::adresse_morceau(&sujet, p)))
+                .collect()
+        };
+        let complet = |i: usize, pieces: &[String]| {
+            let c = chez(i);
+            c.contains_key(&tete_d) && pieces.iter().all(|d| c.contains_key(d))
+        };
+        // Chez deux gardiens, pas plus, d'hébergeurs différents ; les autres n'en ont rien.
+        let v1 = morceaux(&hb);
+        assert!(v1.len() >= 20, "{} morceaux", v1.len());
+        let deux = tiennent();
+        assert_eq!(deux.len(), stockes::COPIES, "{deux:?}");
+        assert_ne!(hebergeurs[deux[0]], hebergeurs[deux[1]], "{deux:?}");
+        assert!(deux.iter().all(|i| complet(*i, &v1)));
+        for i in (0..gardiens.len()).filter(|i| !deux.contains(i)) {
+            assert!(
+                v1.iter().all(|d| !chez(i).contains_key(d)),
+                "le gardien {i} n'a aucun morceau"
+            );
+        }
+        let avant: Vec<HashMap<String, String>> = deux.iter().map(|i| chez(*i)).collect();
+        let depots_avant: Vec<usize> = deux
+            .iter()
+            .map(|i| gardiens[*i].etat.lock().unwrap().depots)
+            .collect();
+        // (La version 1 telle qu'un gardien la garde : sa tête et ses morceaux.)
+        let v1_objets: Vec<((String, String), minelib_net::nostr::Event)> = {
+            let e = gardiens[deux[0]].etat.lock().unwrap();
+            e.gardes
+                .iter()
+                .filter(|((_, d), _)| *d == tete_d || v1.contains(d))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        };
+        let v1_tete = avant[0][&tete_d].clone();
+        // Foxy le rouvre, y pose deux choses au même endroit, le quitte.
+        assert_eq!(wake(&foxy, [0; 32], &key).as_deref(), Ok("Foxy"));
+        {
+            let mut st = hb.state.lock().unwrap();
+            let rid = *st.rooms.iter().find(|(_, r)| r.server == key).unwrap().0;
+            let room = st.rooms.get_mut(&rid).unwrap();
+            room.build.mirror_to([0, 0], &bruit(1000, 500), &[]);
+            room.build.mirror_to([0, 0], &bruit(1001, 500), &[]);
+        }
+        foxy.send(Cmd::Leave);
+        until("version 2 posée par B, bail rendu", 30, &|| pose(&hb, 2));
+        // Les mêmes gardiens ; presque tous ses morceaux sont ceux d'avant, pas reposés (le
+        // même événement qu'avant chez le gardien), et il n'est parti que peu de chose.
+        let v2 = morceaux(&hb);
+        assert_eq!(tiennent(), deux);
+        let gardes = v2.iter().filter(|d| v1.contains(d)).count();
+        assert!(
+            gardes + 6 >= v1.len(),
+            "{gardes} morceaux gardés sur {}",
+            v1.len()
+        );
+        assert!(v2.iter().any(|d| !v1.contains(d)), "un morceau a changé");
+        for (n, i) in deux.iter().enumerate() {
+            assert!(complet(*i, &v2));
+            let c = chez(*i);
+            let memes = v2
+                .iter()
+                .filter(|d| avant[n].get(*d).is_some_and(|id| c.get(*d) == Some(id)))
+                .count();
+            assert_eq!(memes, gardes, "gardien {i} : aucun morceau d'avant reposé");
+            // (Ses dépôts depuis : les morceaux changés, les têtes, et les baux du monde
+            // ouvert ; loin de ses {} morceaux.)
+            let depots = gardiens[*i].etat.lock().unwrap().depots - depots_avant[n];
+            assert!(
+                depots < v2.len(),
+                "gardien {i} : {depots} dépôts pour la version 2"
+            );
+        }
+        // Un des deux perd tout : la ronde recopie le monde chez un autre (d'un autre hébergeur
+        // que celui qui reste).
+        let (tombe, reste) = (deux[0], deux[1]);
+        gardiens[tombe].etat.lock().unwrap().gardes.clear();
+        until("recopié chez un autre", 40, &|| {
+            let t = tiennent();
+            t.len() >= stockes::COPIES && t.iter().all(|i| complet(*i, &v2)) && t.contains(&reste)
+        });
+        let apres = tiennent();
+        let neuf = *apres.iter().find(|i| **i != reste).unwrap();
+        assert_ne!(hebergeurs[neuf], hebergeurs[reste], "{apres:?}");
+        assert_eq!(
+            hb.state.lock().unwrap().stockes.mondes[&key].version,
+            2,
+            "la même version, recopiée"
+        );
+        until("ronde finie", 20, &|| {
+            pose(&hb, 2) && !hb.state.lock().unwrap().stockes.en_ronde.contains(&key)
+        });
+        // Ses deux gardiens deviennent lents, un autre ne l'est pas : recopié chez un plus
+        // rapide.
+        let lents = tiennent();
+        let rapide = (0..gardiens.len())
+            .find(|i| !lents.contains(i) && hebergeurs[*i] != "a")
+            .unwrap();
+        for (i, g) in gardiens.iter().enumerate() {
+            let t = if lents.contains(&i) { 4.0 } else { 0.1 };
+            depot::impose_rapidite(&g.url, depot::Mesure::Morceau, t, 5);
+        }
+        until("recopié chez un plus rapide", 40, &|| {
+            tiennent()
+                .iter()
+                .any(|i| !lents.contains(i) && complet(*i, &v2))
+        });
+        assert!(!lents.contains(&rapide) || tiennent().len() > lents.len());
+        until("ronde finie", 20, &|| {
+            pose(&hb, 2) && !hb.state.lock().unwrap().stockes.en_ronde.contains(&key)
+        });
+        // A connaît B. B s'éteint. Chez les gardiens, il ne reste que la version 1 (chez un
+        // gardien qui ne l'a jamais remplacée), et le bail rendu de B, qui annonce la 2 : A ne
+        // rouvre pas le monde tel qu'il était avant.
+        let ha = relay("A");
+        let sign_b = minelib_net::client::relay_sign(&hb.addr.to_string(), hb.public).unwrap();
+        let sign_a = minelib_net::client::relay_sign(&ha.addr.to_string(), ha.public).unwrap();
+        SIGNES.lock().unwrap().insert(hb.public, sign_b);
+        SIGNES.lock().unwrap().insert(ha.public, sign_a);
+        until("A apprend les clés", 10, &|| ha.state.lock().unwrap().stockes.signes.contains_key(&hb.public));
+        drop(foxy);
+        hb.stop();
+        // La tête de la version 2 a disparu de chez tous les gardiens ; un autre garde encore
+        // la version 1 entière.
+        for g in &gardiens {
+            g.etat
+                .lock()
+                .unwrap()
+                .gardes
+                .retain(|(_, d), _| *d != tete_d);
+        }
+        let vieux = (0..gardiens.len())
+            .find(|i| !tiennent().contains(i))
+            .unwrap();
+        gardiens[vieux]
+            .etat
+            .lock()
+            .unwrap()
+            .gardes
+            .extend(v1_objets.iter().cloned());
+        assert!(
+            complet(vieux, &v1),
+            "la version 1 est lisible chez un gardien"
+        );
+        let fox = login(&ha, "Fox", true);
+        let refus = wake(&fox, hb.public, &key).unwrap_err();
+        assert!(refus.contains("(la 2) n'est pas lisible"), "{refus}");
+        assert!(
+            ha.state.lock().unwrap().kept.meta(&key).is_none(),
+            "rien n'est pris de la version d'avant"
+        );
+        // B relance le jeu : sa ronde ne trouve plus sa version chez personne, et la repose.
+        let hb2 = relay("B");
+        let tete_2 = |i: usize| chez(i).get(&tete_d).is_some_and(|id| *id != v1_tete);
+        until("version 2 reposée par B", 40, &|| {
+            (0..gardiens.len())
+                .filter(|i| tete_2(*i) && complet(*i, &v2))
+                .count()
+                >= stockes::COPIES
+        });
+        until("ronde finie", 20, &|| {
+            pose(&hb2, 2) && !hb2.state.lock().unwrap().stockes.en_ronde.contains(&key)
+        });
+        hb2.stop();
+        // Fox le rouvre sur A : la version 2, avec ce que Foxy y a posé en dernier.
+        assert_eq!(wake(&fox, hb.public, &key).as_deref(), Ok("Fox"));
+        {
+            let st = ha.state.lock().unwrap();
+            assert_eq!(st.stockes.mondes[&key].version, 2);
+            let (_, entries) = st.kept.read(&key).unwrap();
+            assert_eq!(entries.len(), 202, "ses 200 entrées et les deux dernières");
+        }
+        drop(fox);
+        ha.stop();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// (v493) « Qu'on puisse quitter instantanément le jeu sans attendre » (Viendax,
+    /// 12 décembre 2026 ; ses journaux : 35,5 s et 38,9 s à chaque fermeture, pour reposer les
+    /// 42 morceaux du monde chez 5 gardiens). Le jeu se ferme pendant que Foxy est dans son
+    /// monde (une vingtaine de morceaux), où il vient de poser une chose ; un de ses deux
+    /// gardiens met trois secondes à répondre à chaque échange. Le monde est rangé en moins de
+    /// quatre secondes : il ne part que ce qui a changé, et on n'attend pas le gardien lent
+    /// une fois que l'autre a tout pris (ni tous les gardiens pour le bail rendu). Au lancement
+    /// suivant, la ronde remet la version chez deux gardiens.
+    #[test]
+    fn closing_the_game_sends_only_what_changed_and_does_not_wait_for_a_slow_guardian() {
+        let gardiens: Vec<ws::faux::Faux> = (0..3).map(|_| ws::faux::lance()).collect();
+        let points: Vec<minelib_net::depot::Point> = gardiens
+            .iter()
+            .enumerate()
+            .map(|(i, g)| minelib_net::depot::Point {
+                url: Box::leak(g.url.clone().into_boxed_str()),
+                pays: "",
+                groupe: Box::leak(format!("g{i}").into_boxed_str()),
+            })
+            .collect();
+        let root =
+            std::env::temp_dir().join(format!("minelib-depot-fermeture-{}", rand::random::<u32>()));
+        let relay = |name: &str| {
+            let h = start(Config {
+                dir: root.join(name),
+                bind: "127.0.0.1:0".into(),
+                pow_bits: 4,
+                name: name.into(),
+            })
+            .unwrap();
+            h.depot_points(points.clone());
+            h.depot_outside_here(true);
+            h
+        };
+        let until = |what: &str, secs: u64, f: &dyn Fn() -> bool| {
+            let t = Instant::now();
+            while !f() {
+                assert!(t.elapsed() < Duration::from_secs(secs), "{what} : délai dépassé");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let wake = |c: &Client, world: &str| -> Result<String, String> {
+            let t = Instant::now();
+            loop {
+                c.send(Cmd::WakeStored {
+                    home: [0; 32],
+                    world: world.to_string(),
+                });
+                loop {
+                    match c.poll() {
+                        Some(Event::Joined { host, .. }) => return Ok(host),
+                        Some(Event::Error(m)) => return Err(m),
+                        Some(Event::Fetching { .. }) => break,
+                        Some(_) => {}
+                        None => std::thread::sleep(Duration::from_millis(5)),
+                    }
+                    assert!(
+                        t.elapsed() < Duration::from_secs(60),
+                        "réveil : délai dépassé"
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        };
+        let bruit = |graine: u64, n: usize| -> Vec<u8> {
+            let mut x = graine
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (0..n)
+                .map(|_| {
+                    x = x
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    (x >> 33) as u8
+                })
+                .collect()
+        };
+        let hb = relay("B");
+        let foxy = Client::spawn(hb.addr.to_string(), Some(hb.public));
+        foxy.send(Cmd::Register {
+            pseudo: "Foxy".into(),
+            password: "motdepasse".into(),
+        });
+        wait(&foxy, |e| matches!(e, Event::LoggedIn { .. }));
+        let map = game::MapPackage {
+            seed: 4,
+            generator: "flat".into(),
+            ..Default::default()
+        }
+        .to_bytes();
+        let sig = game::signature(&map);
+        foxy.send(Cmd::UploadMap {
+            sig,
+            name: "monde".into(),
+            bytes: map,
+            fps: false,
+        });
+        wait(&foxy, |e| matches!(e, Event::MapUploaded(_)));
+        foxy.send(Cmd::Host {
+            kind: 1,
+            name: "Île".into(),
+            map: "monde".into(),
+            map_sig: sig,
+            max_players: 0,
+            seed: 4,
+            terrain: 0,
+        });
+        wait(&foxy, |e| matches!(e, Event::Hosted(_)));
+        let key = {
+            let mut st = hb.state.lock().unwrap();
+            let rid = *st.rooms.iter().find(|(_, r)| r.kind == 1).unwrap().0;
+            let room = st.rooms.get_mut(&rid).unwrap();
+            for i in 0..200u64 {
+                room.build.mirror_to(
+                    [(i % 5) as i32 * 9, (i % 4) as i32 * 9],
+                    &bruit(i, 3000),
+                    &[],
+                );
+            }
+            room.server.clone()
+        };
+        foxy.send(Cmd::Leave);
+        let pose = |h: &Handle, version: u64| {
+            let st = h.state.lock().unwrap();
+            st.stockes
+                .mondes
+                .get(&key)
+                .is_some_and(|m| m.version >= version && m.posee > 0)
+                && !st.stockes.en_pose.contains(&key)
+                && !st.stockes.a_poser.contains(&key)
+                && !st.stockes.baux.contains_key(&key)
+        };
+        until("version 1 posée par B", 30, &|| pose(&hb, 1));
+        let sujet = stockes::sujet(&hb.public, &key);
+        let tete_d = crypto::hex(&stockes::adresse_tete(&sujet));
+        let chez = |i: usize| -> HashMap<String, String> {
+            gardiens[i]
+                .etat
+                .lock()
+                .unwrap()
+                .gardes
+                .iter()
+                .map(|((_, d), e)| (d.clone(), e.id.clone()))
+                .collect()
+        };
+        let tiennent = || -> Vec<usize> {
+            (0..gardiens.len())
+                .filter(|i| chez(*i).contains_key(&tete_d))
+                .collect()
+        };
+        let morceaux = |h: &Handle| -> Vec<String> {
+            let st = h.state.lock().unwrap();
+            st.stockes.mondes[&key]
+                .pieces
+                .iter()
+                .map(|p| crypto::hex(&stockes::adresse_morceau(&sujet, p)))
+                .collect()
+        };
+        let complet = |i: usize, pieces: &[String]| {
+            let c = chez(i);
+            c.contains_key(&tete_d) && pieces.iter().all(|d| c.contains_key(d))
+        };
+        let deux = tiennent();
+        assert_eq!(deux.len(), stockes::COPIES);
+        assert!(morceaux(&hb).len() >= 20);
+        let tete_1 = chez(deux[0])[&tete_d].clone();
+        // Foxy y revient et y pose une chose ; un de ses deux gardiens devient lent.
+        assert_eq!(wake(&foxy, &key).as_deref(), Ok("Foxy"));
+        until("bail de B posé", 20, &|| {
+            let st = hb.state.lock().unwrap();
+            st.stockes.baux.get(&key).is_some_and(|b| b.1 > 0) && !st.stockes.en_bail.contains(&key)
+        });
+        {
+            let mut st = hb.state.lock().unwrap();
+            let rid = *st.rooms.iter().find(|(_, r)| r.server == key).unwrap().0;
+            st.rooms
+                .get_mut(&rid)
+                .unwrap()
+                .build
+                .mirror_to([0, 0], &bruit(1000, 500), &[]);
+        }
+        let (vif, lent) = (deux[0], deux[1]);
+        gardiens[lent].etat.lock().unwrap().lent_ms = 3000;
+        // Le jeu se ferme pendant qu'il y joue.
+        let t = Instant::now();
+        assert_eq!(hb.put_away_worlds().left, 1);
+        let t0 = Instant::now();
+        while hb.worlds_out() != 0 {
+            if t0.elapsed() > Duration::from_secs(20) {
+                let st = hb.state.lock().unwrap();
+                panic!(
+                    "pas rangé : a_poser {:?} en_pose {:?} en_bail {:?} repris {:?} baux {:?} version {:?}",
+                    st.stockes.a_poser,
+                    st.stockes.en_pose,
+                    st.stockes.en_bail,
+                    st.stockes.repris,
+                    st.stockes.baux,
+                    st.stockes.mondes.get(&key).map(|m| m.version)
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let duree = t.elapsed();
+        assert!(duree < Duration::from_secs(4), "fermeture en {duree:?}");
+        // Sa version 2 est chez le gardien rapide, entière, et son bail est rendu.
+        let v2 = morceaux(&hb);
+        {
+            let st = hb.state.lock().unwrap();
+            assert_eq!(st.stockes.mondes[&key].version, 2);
+            assert!(!st.stockes.baux.contains_key(&key), "bail rendu");
+        }
+        assert!(complet(vif, &v2) && chez(vif)[&tete_d] != tete_1);
+        hb.kill();
+        drop(foxy);
+        hb.stop();
+        drop(hb);
+        // Le jeu relancé (le gardien lent ne l'est plus) : la ronde la remet chez deux.
+        gardiens[lent].etat.lock().unwrap().lent_ms = 0;
+        let hb = relay("B");
+        until("version 2 chez deux gardiens", 40, &|| {
+            (0..gardiens.len())
+                .filter(|i| complet(*i, &v2) && chez(*i)[&tete_d] != tete_1)
+                .count()
+                >= stockes::COPIES
+        });
+        hb.stop();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// (v432) De bout en bout, avec de faux gardiens du dépôt : le monde public de Foxy s'endort
+    /// sur son relais (B), qui en pose une version au dépôt. B s'éteint. Fox, sur le relais A
+    /// (qui a parlé à B : il connaît sa clé de signature), le réveille depuis le dépôt ; un ami
+    /// l'y rejoint. B revient : Foxy ne peut pas le rouvrir chez lui tant qu'il est ouvert sur A
+    /// (bail). Fox et l'ami s'en vont : A pose la version 2 et rend son bail. Foxy le rouvre
+    /// sur B, depuis cette version 2 (avec son record de deux joueurs).
+    #[test]
+    fn a_public_world_whose_relay_is_off_wakes_elsewhere_from_the_depot_and_comes_back_newer() {
+        let gardiens: Vec<ws::faux::Faux> = (0..3).map(|_| ws::faux::lance()).collect();
+        let points: Vec<minelib_net::depot::Point> = gardiens
+            .iter()
+            .enumerate()
+            .map(|(i, g)| minelib_net::depot::Point {
+                url: Box::leak(g.url.clone().into_boxed_str()),
+                pays: "",
+                groupe: Box::leak(format!("g{i}").into_boxed_str()),
+            })
+            .collect();
+        let root =
+            std::env::temp_dir().join(format!("minelib-depot-monde-{}", rand::random::<u32>()));
+        let relay = |name: &str| {
+            let h = start(Config {
+                dir: root.join(name),
+                bind: "127.0.0.1:0".into(),
+                pow_bits: 4,
+                name: name.into(),
+            })
+            .unwrap();
+            h.depot_points(points.clone());
+            h.depot_outside_here(true);
+            h
+        };
+        let until = |what: &str, secs: u64, f: &dyn Fn() -> bool| {
+            let t = Instant::now();
+            while !f() {
+                assert!(
+                    t.elapsed() < Duration::from_secs(secs),
+                    "{what} : délai dépassé"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        let login = |h: &Handle, pseudo: &str, register: bool| {
+            let c = Client::spawn(h.addr.to_string(), Some(h.public));
+            if register {
+                c.send(Cmd::Register {
+                    pseudo: pseudo.into(),
+                    password: "motdepasse".into(),
+                });
+            } else {
+                c.send(Cmd::Login {
+                    pseudo: pseudo.into(),
+                    password: "motdepasse".into(),
+                    totp: None,
+                    backup: None,
+                    device: None,
+                });
+            }
+            wait(&c, |e| matches!(e, Event::LoggedIn { .. }));
+            c
+        };
+        // Réveil par le dépôt : le jeu redemande tant que le relais répond « pas encore ».
+        let wake = |c: &Client, home: [u8; 32], world: &str| -> Result<String, String> {
+            let t = Instant::now();
+            loop {
+                c.send(Cmd::WakeStored {
+                    home,
+                    world: world.to_string(),
+                });
+                loop {
+                    match c.poll() {
+                        Some(Event::Joined { host, .. }) => return Ok(host),
+                        Some(Event::Error(m)) => return Err(m),
+                        Some(Event::Fetching { .. }) => break,
+                        Some(_) => {}
+                        None => std::thread::sleep(Duration::from_millis(5)),
+                    }
+                    assert!(
+                        t.elapsed() < Duration::from_secs(60),
+                        "réveil : délai dépassé"
+                    );
                 }
                 std::thread::sleep(Duration::from_millis(200));
             }
@@ -15397,37 +16404,89 @@ mod tests {
         wait(&foxy, |e| matches!(e, Event::Hosted(_)));
         let key = {
             let st = hb.state.lock().unwrap();
-            st.rooms.values().find(|r| r.kind == 1).unwrap().server.clone()
+            st.rooms
+                .values()
+                .find(|r| r.kind == 1)
+                .unwrap()
+                .server
+                .clone()
         };
         foxy.send(Cmd::Leave);
         until("version 1 posée par B", 30, &|| {
-            hb.state.lock().unwrap().stockes.mondes.get(&key).is_some_and(|m| m.version == 1 && m.posee > 0)
+            hb.state
+                .lock()
+                .unwrap()
+                .stockes
+                .mondes
+                .get(&key)
+                .is_some_and(|m| m.version == 1 && m.posee > 0)
         });
-        assert!(gardiens.iter().all(|g| !g.etat.lock().unwrap().gardes.is_empty()));
+        // (v493) Chez deux gardiens (`stockes::COPIES`), pas plus : « 2 suffit ».
+        let tete_d =
+            minelib_net::crypto::hex(&stockes::adresse_tete(&stockes::sujet(&hb.public, &key)));
+        let chez = gardiens
+            .iter()
+            .filter(|g| g.etat.lock().unwrap().gardes.keys().any(|k| k.1 == tete_d))
+            .count();
+        assert_eq!(chez, stockes::COPIES);
         // A a parlé à B (relais fédérés) : il connaît sa clé de signature.
         let ha = relay("A");
         let sign_b = minelib_net::client::relay_sign(&hb.addr.to_string(), hb.public).unwrap();
         let sign_a = minelib_net::client::relay_sign(&ha.addr.to_string(), ha.public).unwrap();
         SIGNES.lock().unwrap().insert(hb.public, sign_b);
         SIGNES.lock().unwrap().insert(ha.public, sign_a);
-        until("A apprend les clés", 10, &|| ha.state.lock().unwrap().stockes.signes.contains_key(&hb.public));
+        until("A apprend les clés", 10, &|| {
+            ha.state
+                .lock()
+                .unwrap()
+                .stockes
+                .signes
+                .contains_key(&hb.public)
+        });
         // B s'éteint.
         drop(foxy);
         hb.stop();
         // Fox, sur A : le monde de Foxy, réveillé depuis le dépôt.
         let fox = login(&ha, "Fox", true);
         assert_eq!(wake(&fox, hb.public, &key).as_deref(), Ok("Fox"));
-        let rid = ha.state.lock().unwrap().rooms.iter().find(|(_, r)| r.server == key).map(|(&r, _)| r).unwrap();
+        let rid = ha
+            .state
+            .lock()
+            .unwrap()
+            .rooms
+            .iter()
+            .find(|(_, r)| r.server == key)
+            .map(|(&r, _)| r)
+            .unwrap();
         let ami = login(&ha, "Ami", true);
         ami.send(Cmd::Join(rid));
         wait(&ami, |e| matches!(e, Event::Joined { .. }));
-        until("bail de A posé", 20, &|| ha.state.lock().unwrap().stockes.baux.get(&key).is_some_and(|b| b.1 > 0) && !ha.state.lock().unwrap().stockes.en_bail.contains(&key));
+        until("bail de A posé", 20, &|| {
+            ha.state
+                .lock()
+                .unwrap()
+                .stockes
+                .baux
+                .get(&key)
+                .is_some_and(|b| b.1 > 0)
+                && !ha.state.lock().unwrap().stockes.en_bail.contains(&key)
+        });
         // B revient : tant que le monde est ouvert sur A, Foxy ne peut pas le rouvrir chez lui.
         let hb2 = relay("B");
-        until("B apprend les clés", 10, &|| hb2.state.lock().unwrap().stockes.signes.contains_key(&ha.public));
+        until("B apprend les clés", 10, &|| {
+            hb2.state
+                .lock()
+                .unwrap()
+                .stockes
+                .signes
+                .contains_key(&ha.public)
+        });
         let foxy = login(&hb2, "Foxy", false);
         let refus = wake(&foxy, [0; 32], &key).unwrap_err();
-        assert!(refus.contains("ouvert sur le relais d'un autre PC"), "{refus}");
+        assert!(
+            refus.contains("ouvert sur le relais d'un autre PC"),
+            "{refus}"
+        );
         // Fox et l'ami s'en vont : A pose la version 2, puis rend son bail.
         {
             let mut st = ha.state.lock().unwrap();
@@ -15440,7 +16499,11 @@ mod tests {
         fox.send(Cmd::Leave);
         until("version 2 posée par A, bail rendu", 30, &|| {
             let st = ha.state.lock().unwrap();
-            st.stockes.mondes.get(&key).is_some_and(|m| m.version == 2 && m.posee > 0) && !st.stockes.baux.contains_key(&key)
+            st.stockes
+                .mondes
+                .get(&key)
+                .is_some_and(|m| m.version == 2 && m.posee > 0)
+                && !st.stockes.baux.contains_key(&key)
         });
         // Foxy le rouvre sur B : depuis la version 2, jouée sur A.
         assert_eq!(wake(&foxy, [0; 32], &key).as_deref(), Ok("Foxy"));
@@ -15472,11 +16535,20 @@ mod tests {
         assert!(refus.contains("n'est plus public"), "{refus}");
         until("copie de A effacée", 10, &|| {
             let st = ha.state.lock().unwrap();
-            st.worlds.get(&key).is_none() && !st.stockes.au_depot(&key) && st.kept.meta(&key).is_none()
+            st.worlds.get(&key).is_none()
+                && !st.stockes.au_depot(&key)
+                && st.kept.meta(&key).is_none()
         });
         // Un troisième relais, qui connaît B : il ne le rouvre pas non plus.
         let hc = relay("C");
-        until("C apprend les clés", 10, &|| hc.state.lock().unwrap().stockes.signes.contains_key(&hb.public));
+        until("C apprend les clés", 10, &|| {
+            hc.state
+                .lock()
+                .unwrap()
+                .stockes
+                .signes
+                .contains_key(&hb.public)
+        });
         let eve = login(&hc, "Eve", true);
         let refus = wake(&eve, hb.public, &key).unwrap_err();
         assert!(refus.contains("n'est plus public"), "{refus}");
@@ -15484,10 +16556,14 @@ mod tests {
         foxy.send(Cmd::Leave);
         until("endormi sur B", 10, &|| {
             let st = hb2.state.lock().unwrap();
-            st.worlds.get(&key).is_some_and(|w| w.asleep.is_some()) && !st.stockes.baux.contains_key(&key)
+            st.worlds.get(&key).is_some_and(|w| w.asleep.is_some())
+                && !st.stockes.baux.contains_key(&key)
         });
         assert_eq!(wake(&foxy, [0; 32], &key).as_deref(), Ok("Foxy"));
-        assert!(hb2.state.lock().unwrap().stockes.retire(&key), "toujours retiré");
+        assert!(
+            hb2.state.lock().unwrap().stockes.retire(&key),
+            "toujours retiré"
+        );
         // Foxy le supprime : le dépôt le dit aussi (C : « supprimé »).
         foxy.send(Cmd::DeleteWorld(None));
         wait(&foxy, |e| matches!(e, Event::Kicked(_)));
@@ -15506,7 +16582,16 @@ mod tests {
         assert!(refus.contains("supprimé par son créateur"), "{refus}");
         // Ce que voient les gardiens : ni le nom du monde, ni les pseudos.
         for g in &gardiens {
-            let tout = serde_json::to_string(&g.etat.lock().unwrap().gardes.values().cloned().collect::<Vec<_>>()).unwrap();
+            let tout = serde_json::to_string(
+                &g.etat
+                    .lock()
+                    .unwrap()
+                    .gardes
+                    .values()
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
             assert!(!tout.contains("Foxy") && !tout.contains("Île") && !tout.contains(&key));
         }
         drop((fox, fox2, ami, foxy, eve));
@@ -15534,7 +16619,8 @@ mod tests {
                 groupe: Box::leak(format!("g{i}").into_boxed_str()),
             })
             .collect();
-        let root = std::env::temp_dir().join(format!("minelib-depot-perdu-{}", rand::random::<u32>()));
+        let root =
+            std::env::temp_dir().join(format!("minelib-depot-perdu-{}", rand::random::<u32>()));
         let relay = |name: &str| {
             let h = start(Config {
                 dir: root.join(name),
@@ -15550,7 +16636,10 @@ mod tests {
         let until = |what: &str, secs: u64, f: &dyn Fn() -> bool| {
             let t = Instant::now();
             while !f() {
-                assert!(t.elapsed() < Duration::from_secs(secs), "{what} : délai dépassé");
+                assert!(
+                    t.elapsed() < Duration::from_secs(secs),
+                    "{what} : délai dépassé"
+                );
                 std::thread::sleep(Duration::from_millis(50));
             }
         };
@@ -16677,15 +17766,21 @@ mod tests {
         // Le débit : jamais plus de la moitié de l'heure d'un gardien pour ces versions-là.
         {
             let mut st = h.state.lock().unwrap();
-            let urls = vec!["wss://a".to_string(), "wss://b".to_string()];
+            let urls = ["wss://a".to_string(), "wss://b".to_string()];
             let now = unix_now();
             let mut pris = 0;
-            while !st.depot.debit_pour_moitie(&urls[..1], 10, 1, now).is_empty() {
+            while st.depot.debit_un(&urls[0], 10, now, true, false) {
                 pris += 10;
             }
             assert_eq!(pris, 120);
             assert_eq!(st.depot.debit_pour(&urls[..1], 120, 1, now).len(), 1, "le reste passe encore");
-            assert!(st.depot.debit_pour_moitie(&urls, 10, 2, now) == vec!["wss://b".to_string()]);
+            assert!(!st.depot.debit_un(&urls[0], 10, now, true, false));
+            assert!(
+                st.depot.debit_un(&urls[1], 10, now, true, false),
+                "un autre gardien a encore sa moitié"
+            );
+            // (v459, v493) À la fermeture du jeu : au-delà du débit de l'heure.
+            assert!(st.depot.debit_un(&urls[0], 10, now, false, true));
         }
         drop(c);
         h.stop();
@@ -17663,6 +18758,273 @@ mod tests {
         drop((fox, foxy));
         hb2.stop();
         ha.stop();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// (v493) Sur le vrai réseau, chez les vrais gardiens du dépôt (à lancer à la main avec
+    /// `--ignored --nocapture`) : un monde d'une dizaine de morceaux est posé chez deux
+    /// gardiens ; rouvert, une chose y est posée, et le jeu se ferme pendant qu'on y joue : ce
+    /// qui part, chez qui, et en combien de temps. Un second relais le rouvre ensuite depuis le
+    /// dépôt (tout y est). Puis tout ce qui a été posé est effacé. Peu d'objets, petits : les
+    /// gardiens sont des bénévoles.
+    #[test]
+    #[ignore]
+    fn real_network_a_world_kept_by_two_guardians_closes_quickly() {
+        let t0 = Instant::now();
+        let say = |m: &str| println!("[{:6.1} s] {m}", t0.elapsed().as_secs_f32());
+        let n: u16 = rand::random();
+        let (foxy_name, fox_name) = (format!("EssaiB{n:04x}"), format!("EssaiA{n:04x}"));
+        let root =
+            std::env::temp_dir().join(format!("minelib-vrai-deux-{}", rand::random::<u32>()));
+        let relay = |name: &str| {
+            let h = start(Config {
+                dir: root.join(name),
+                bind: "127.0.0.1:0".into(),
+                pow_bits: 4,
+                name: format!("Relais d'essai {name}"),
+            })
+            .unwrap();
+            h.depot_outside_here(true);
+            h
+        };
+        let until = |what: &str, secs: u64, f: &dyn Fn() -> bool| {
+            let t = Instant::now();
+            while !f() {
+                assert!(
+                    t.elapsed() < Duration::from_secs(secs),
+                    "{what} : délai dépassé"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let wake = |c: &Client, home: [u8; 32], world: &str| -> Result<String, String> {
+            let t = Instant::now();
+            loop {
+                c.send(Cmd::WakeStored {
+                    home,
+                    world: world.to_string(),
+                });
+                loop {
+                    match c.poll() {
+                        Some(Event::Joined { host, .. }) => return Ok(host),
+                        Some(Event::Error(m)) => return Err(m),
+                        Some(Event::Fetching { .. }) => break,
+                        Some(_) => {}
+                        None => std::thread::sleep(Duration::from_millis(5)),
+                    }
+                    assert!(
+                        t.elapsed() < Duration::from_secs(120),
+                        "réveil : délai dépassé"
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        };
+        let bruit = |graine: u64, n: usize| -> Vec<u8> {
+            let mut x = graine
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (0..n)
+                .map(|_| {
+                    x = x
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    (x >> 33) as u8
+                })
+                .collect()
+        };
+        let hb = relay("B");
+        let seed_b = hb.state.lock().unwrap().id.sign_seed;
+        let foxy = Client::spawn(hb.addr.to_string(), Some(hb.public));
+        foxy.send(Cmd::Register {
+            pseudo: foxy_name.clone(),
+            password: "motdepasse".into(),
+        });
+        wait(&foxy, |e| matches!(e, Event::LoggedIn { .. }));
+        let map = game::MapPackage {
+            seed: 6,
+            generator: "flat".into(),
+            ..Default::default()
+        }
+        .to_bytes();
+        let sig = game::signature(&map);
+        foxy.send(Cmd::UploadMap {
+            sig,
+            name: "monde".into(),
+            bytes: map,
+            fps: false,
+        });
+        wait(&foxy, |e| matches!(e, Event::MapUploaded(_)));
+        foxy.send(Cmd::Host {
+            kind: 1,
+            name: format!("Monde d'essai {n:04x}"),
+            map: "monde".into(),
+            map_sig: sig,
+            max_players: 0,
+            seed: 6,
+            terrain: 0,
+        });
+        wait(&foxy, |e| matches!(e, Event::Hosted(_)));
+        let key = {
+            let mut st = hb.state.lock().unwrap();
+            let rid = *st.rooms.iter().find(|(_, r)| r.kind == 1).unwrap().0;
+            let room = st.rooms.get_mut(&rid).unwrap();
+            for i in 0..80u64 {
+                room.build.mirror_to(
+                    [(i % 5) as i32 * 9, (i % 4) as i32 * 9],
+                    &bruit(i, 3000),
+                    &[],
+                );
+            }
+            room.server.clone()
+        };
+        let etat = |h: &Handle, quoi: &str| {
+            let st = h.state.lock().unwrap();
+            let m = &st.stockes.mondes[&key];
+            let chez = st.stockes.poses.gardiens(&key, &m.pieces, unix_now());
+            let lieux: Vec<String> = chez
+                .iter()
+                .map(|u| {
+                    let (g, p) = st.depot.lieu_de(u);
+                    let r =
+                        |s| depot::rapidite(u, s).map_or("?".to_string(), |v| format!("{v:.2}"));
+                    format!(
+                        "{} ({g}, {p} ; lecture {} s, petit objet {} s, morceau {} s)",
+                        u.trim_start_matches("wss://"),
+                        r(depot::Mesure::Lecture),
+                        r(depot::Mesure::Petit),
+                        r(depot::Mesure::Morceau)
+                    )
+                })
+                .collect();
+            println!(
+                "         {quoi} : version {}, {} morceaux, {} Kio ; chez {}",
+                m.version,
+                m.pieces.len(),
+                m.tete.as_ref().map_or(0, |t| t.size) / 1024,
+                lieux.join(" et ")
+            );
+            m.pieces.clone()
+        };
+        let pose = |h: &Handle, version: u64| {
+            let st = h.state.lock().unwrap();
+            st.stockes
+                .mondes
+                .get(&key)
+                .is_some_and(|m| m.version >= version && m.posee > 0)
+                && !st.stockes.en_pose.contains(&key)
+                && !st.stockes.a_poser.contains(&key)
+                && !st.stockes.baux.contains_key(&key)
+        };
+        let t = Instant::now();
+        foxy.send(Cmd::Leave);
+        until("version 1 posée par B", 150, &|| pose(&hb, 1));
+        say(&format!(
+            "B : monde endormi, version 1 posée en entier en {:.1} s",
+            t.elapsed().as_secs_f32()
+        ));
+        let v1 = etat(&hb, "version 1");
+        {
+            let st = hb.state.lock().unwrap();
+            let chez = st.stockes.poses.gardiens(&key, &v1, unix_now());
+            assert_eq!(chez.len(), stockes::COPIES, "{chez:?}");
+            assert_ne!(
+                st.depot.lieu_de(&chez[0]).0,
+                st.depot.lieu_de(&chez[1]).0,
+                "deux hébergeurs"
+            );
+        }
+        // Foxy y revient, y pose une chose ; le jeu se ferme pendant qu'il y joue.
+        let t = Instant::now();
+        assert_eq!(
+            wake(&foxy, [0; 32], &key).as_deref(),
+            Ok(foxy_name.as_str())
+        );
+        until("bail de B posé", 60, &|| {
+            let st = hb.state.lock().unwrap();
+            st.stockes.baux.get(&key).is_some_and(|b| b.1 > 0) && !st.stockes.en_bail.contains(&key)
+        });
+        say(&format!(
+            "B : rouvert chez lui, bail posé chez les gardiens en {:.1} s",
+            t.elapsed().as_secs_f32()
+        ));
+        {
+            let mut st = hb.state.lock().unwrap();
+            let rid = *st.rooms.iter().find(|(_, r)| r.server == key).unwrap().0;
+            st.rooms
+                .get_mut(&rid)
+                .unwrap()
+                .build
+                .mirror_to([0, 0], &bruit(1000, 500), &[]);
+        }
+        let t = Instant::now();
+        assert_eq!(hb.put_away_worlds().left, 1);
+        until("rangé avant de partir", 120, &|| hb.worlds_out() == 0);
+        let fermeture = t.elapsed();
+        let v2 = etat(&hb, "version 2");
+        let neufs = v2.iter().filter(|p| !v1.contains(p)).count();
+        say(&format!(
+            "B : LE JEU SE FERME : monde rangé en {:.2} s ({neufs} morceau(x) à envoyer sur {}, bail rendu)",
+            fermeture.as_secs_f32(),
+            v2.len()
+        ));
+        {
+            let st = hb.state.lock().unwrap();
+            assert_eq!(st.stockes.mondes[&key].version, 2);
+            assert!(!st.stockes.baux.contains_key(&key), "bail rendu");
+            println!("         {}", st.depot.etat());
+        }
+        assert!(neufs <= 4, "{neufs} morceaux changés");
+        // Un second relais, qui connaît B : il le rouvre depuis le dépôt, tout y est.
+        let ha = relay("A");
+        let seed_a = ha.state.lock().unwrap().id.sign_seed;
+        let sign_b = minelib_net::client::relay_sign(&hb.addr.to_string(), hb.public).unwrap();
+        let sign_a = minelib_net::client::relay_sign(&ha.addr.to_string(), ha.public).unwrap();
+        SIGNES.lock().unwrap().insert(hb.public, sign_b);
+        SIGNES.lock().unwrap().insert(ha.public, sign_a);
+        until("A apprend les clés", 10, &|| {
+            ha.state
+                .lock()
+                .unwrap()
+                .stockes
+                .signes
+                .contains_key(&hb.public)
+        });
+        let b_key = hb.public;
+        hb.kill();
+        drop(foxy);
+        hb.stop();
+        drop(hb);
+        let fox = Client::spawn(ha.addr.to_string(), Some(ha.public));
+        fox.send(Cmd::Register {
+            pseudo: fox_name.clone(),
+            password: "motdepasse".into(),
+        });
+        wait(&fox, |e| matches!(e, Event::LoggedIn { .. }));
+        let t = Instant::now();
+        assert_eq!(wake(&fox, b_key, &key).as_deref(), Ok(fox_name.as_str()));
+        {
+            let st = ha.state.lock().unwrap();
+            assert_eq!(st.stockes.mondes[&key].version, 2);
+            assert_eq!(
+                st.kept.read(&key).unwrap().1.len(),
+                81,
+                "ses 80 entrées et la dernière"
+            );
+        }
+        say(&format!(
+            "A : rouvert depuis le dépôt en {:.1} s (lecture, morceaux, bail) : tout y est",
+            t.elapsed().as_secs_f32()
+        ));
+        // (A s'arrête là, sans rien reposer : peu d'objets chez les bénévoles.) Tout ce que
+        // les deux relais ont posé est effacé chez les gardiens.
+        drop(fox);
+        ha.kill();
+        ha.stop();
+        let (trouves, gardiens, restent) = effacer_chez_les_gardiens(&[seed_b, seed_a]);
+        say(&format!(
+            "effacé : {trouves} objets trouvés chez les gardiens, demandes prises par {gardiens} gardiens, {restent} sans demande juste après"
+        ));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -20640,6 +22002,138 @@ mod tests {
             _ => unreachable!(),
         }
         drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (v493) « Pas deux fois le même compte en jeu en même temps, juste. Ça ne doit pas gêner
+    /// pour se connecter au jeu […] qu'on soit connecté 2 fois au même compte avec deux PC
+    /// différents » (Viendax, 12 décembre 2026). Alice se connecte une seconde fois (un autre
+    /// PC) : rien n'est refusé, ni coupé ; les deux sont au menu. Elle ouvre un monde sur le
+    /// premier, Bob y entre ; elle y entre par le second : le premier sort du monde, avec la
+    /// raison, et reste connecté ; le monde continue, Bob n'en sort pas. Puis elle ouvre une
+    /// autre partie par le premier : le second sort du monde.
+    #[test]
+    fn the_same_account_plays_in_one_place_at_a_time() {
+        let dir = std::env::temp_dir().join(format!("minelib-un-jeu-{}", rand::random::<u32>()));
+        let h = start(Config {
+            dir: dir.clone(),
+            bind: "127.0.0.1:0".into(),
+            pow_bits: 4,
+            name: "essai".into(),
+        })
+        .unwrap();
+        let addr = h.addr.to_string();
+        let login = |pseudo: &str, register: bool| {
+            let c = Client::spawn(addr.clone(), Some(h.public));
+            if register {
+                c.send(Cmd::Register {
+                    pseudo: pseudo.into(),
+                    password: "motdepasse".into(),
+                });
+            } else {
+                c.send(Cmd::Login {
+                    pseudo: pseudo.into(),
+                    password: "motdepasse".into(),
+                    totp: None,
+                    backup: None,
+                    device: None,
+                });
+            }
+            wait(&c, |e| matches!(e, Event::LoggedIn { .. }));
+            c
+        };
+        let en_jeu = |pseudo: &str| -> Vec<Option<u64>> {
+            let st = h.state.lock().unwrap();
+            let mut v: Vec<(u64, Option<u64>)> = st
+                .conns
+                .iter()
+                .filter(|(_, c)| {
+                    c.pseudo
+                        .as_deref()
+                        .is_some_and(|p| p.eq_ignore_ascii_case(pseudo))
+                })
+                .map(|(i, c)| (*i, c.room))
+                .collect();
+            v.sort();
+            v.into_iter().map(|(_, r)| r).collect()
+        };
+        let alice1 = login("Alice", true);
+        let bob = login("Bob", true);
+        // Le même compte, une seconde fois : connecté, sans rien couper.
+        let alice2 = login("Alice", false);
+        assert_eq!(
+            en_jeu("Alice"),
+            vec![None, None],
+            "deux connexions, au menu"
+        );
+        alice1.send(Cmd::Host {
+            kind: 1,
+            name: "Château".into(),
+            map: "monde".into(),
+            map_sig: [6; 32],
+            max_players: 0,
+            seed: 0,
+            terrain: 0,
+        });
+        let room = match wait(&alice1, |e| matches!(e, Event::Hosted(_))) {
+            Event::Hosted(r) => r,
+            _ => unreachable!(),
+        };
+        bob.send(Cmd::Join(room));
+        wait(&bob, |e| matches!(e, Event::Joined { .. }));
+        assert_eq!(en_jeu("Alice"), vec![Some(room), None]);
+        // Elle entre dans son monde par le second PC : le premier en sort, avec la raison.
+        alice2.send(Cmd::Join(room));
+        wait(&alice2, |e| matches!(e, Event::Joined { .. }));
+        match wait(&alice1, |e| matches!(e, Event::Kicked(_))) {
+            Event::Kicked(m) => assert!(m.contains("sur un autre appareil"), "{m}"),
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            en_jeu("Alice"),
+            vec![None, Some(room)],
+            "une seule en jeu, les deux connectées"
+        );
+        {
+            let st = h.state.lock().unwrap();
+            let r = &st.rooms[&room];
+            assert_eq!(r.player_count(), 2, "Alice (une fois) et Bob");
+            assert!(st
+                .conns
+                .values()
+                .any(|c| c.pseudo.as_deref() == Some("Bob") && c.room == Some(room)));
+        }
+        // Le premier PC ouvre une autre partie : c'est le second qui sort du monde.
+        alice1.send(Cmd::Host {
+            kind: 1,
+            name: "Cabane".into(),
+            map: "monde".into(),
+            map_sig: [6; 32],
+            max_players: 0,
+            seed: 0,
+            terrain: 0,
+        });
+        let cabane = match wait(&alice1, |e| matches!(e, Event::Hosted(_))) {
+            Event::Hosted(r) => r,
+            _ => unreachable!(),
+        };
+        match wait(&alice2, |e| matches!(e, Event::Kicked(_))) {
+            Event::Kicked(m) => assert!(m.contains("sur un autre appareil"), "{m}"),
+            _ => unreachable!(),
+        }
+        assert_eq!(en_jeu("Alice"), vec![Some(cabane), None]);
+        // Le Château continue avec Bob.
+        assert!(h
+            .state
+            .lock()
+            .unwrap()
+            .rooms
+            .get(&room)
+            .is_some_and(|r| r.player_count() == 1));
+        // Bob, lui, n'a jamais été sorti.
+        assert!(bob.poll().is_none_or(|e| !matches!(e, Event::Kicked(_))));
+        drop((alice1, alice2, bob));
+        h.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

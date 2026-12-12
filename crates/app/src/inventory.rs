@@ -43,7 +43,7 @@ pub enum Item {
     /// visée, le plein la repose (voir `bucket`).
     Bucket(Option<Fluid>),
     /// (v388) Micro : clic molette l'allume ou l'éteint (son voyant passe du rouge au vert) ;
-    /// allumé, les haut-parleurs à 16 blocs diffusent la voix (voir `mic`, `pa`).
+    /// allumé, les haut-parleurs à portée (`pa::SPEAKER_REACH`) diffusent la voix (voir `mic`, `pa`).
     Mic,
 }
 
@@ -327,7 +327,15 @@ impl Item {
             }
             Item::Mic => {
                 lines.push(("Clic molette : l'allumer ou l'éteindre (voyant vert ou rouge)".into(), WHITE));
-                lines.push(("Allumé : les haut-parleurs à 16 blocs diffusent ta voix".into(), WHITE));
+                // (v493) La distance des machines de la télé (`machines::HEAR`), dite telle
+                // qu'elle est.
+                lines.push((
+                    format!(
+                        "Allumé : les haut-parleurs à {:.0} blocs diffusent ta voix",
+                        crate::pa::SPEAKER_REACH
+                    ),
+                    WHITE,
+                ));
                 lines.push(("Allumé, la molette règle son volume (50 % au départ)".into(), GREY));
             }
             Item::Torch(None) => {

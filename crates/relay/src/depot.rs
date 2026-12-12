@@ -113,6 +113,12 @@ pub enum Tache {
     Chercher { adresse: [u8; 32], urls: Vec<String> },
     /// Porter une demande d'effacement (signée par le déposant) chez ces gardiens.
     Effacer { evenement: String, urls: Vec<String> },
+    /// (v493) La veille : redemander à ce gardien ce qu'on lui a confié (adresse, identifiant),
+    /// sur une seule connexion.
+    Veiller {
+        url: String,
+        objets: Vec<([u8; 32], String)>,
+    },
 }
 
 /// Ce qu'il en rapporte.
@@ -123,7 +129,23 @@ pub enum Rendu {
     /// (compté comme perdu).
     Revu { adresse: [u8; 32], id: String, url: String, echeance: u8, la: Option<bool> },
     Trouve { adresse: [u8; 32], evenements: Vec<String> },
+    /// (v493) Ce que la veille a vu chez ce gardien : pour chaque objet, s'il le rend encore ;
+    /// `joint` : il a répondu (sinon on ne sait pas).
+    Veille {
+        url: String,
+        objets: Vec<([u8; 32], String, bool)>,
+        joint: bool,
+    },
 }
+
+/// (v493) Une veille ratée (gardien injoignable) est refaite au bout de ce temps ; au bout de
+/// `MUET_MAX` de suite, ce qu'on lui avait confié est recopié ailleurs.
+const VEILLE_REESSAI_S: u64 = 3_600;
+const MUET_MAX: u32 = 3;
+/// (v493) Un gardien qui vient de perdre un objet ne le reprend pas avant ce temps.
+const PERDU_S: u64 = 86_400;
+/// (v493) Objets redemandés à un gardien par veille, au plus.
+const VEILLE_LOT: usize = 64;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Pose {
@@ -152,6 +174,12 @@ pub struct Store {
     effaces: Vec<Efface>,
     /// Demandes d'effacement à porter dehors, et chez qui.
     a_effacer: VecDeque<(String, Vec<String>)>,
+    /// (v493) La veille : quand chaque copie (adresse, gardien) a été vue pour la dernière
+    /// fois (en mémoire : au lancement, tout est revu) ; gardiens restés muets (combien de
+    /// veilles de suite) ; copies perdues (adresse, gardien → quand).
+    veilles: HashMap<([u8; 32], String), u64>,
+    muets: HashMap<String, u32>,
+    perdus: HashMap<([u8; 32], String), u64>,
 }
 
 fn fichier(dir: &Path, adresse: &[u8; 32], auteur: &str) -> PathBuf {
@@ -178,6 +206,9 @@ impl Store {
             sale: false,
             effaces: Vec::new(),
             a_effacer: VecDeque::new(),
+            veilles: HashMap::new(),
+            muets: HashMap::new(),
+            perdus: HashMap::new(),
         };
         for f in std::fs::read_dir(&s.dir).into_iter().flatten().flatten() {
             if f.path().extension().is_some_and(|e| e == "obj") {
@@ -282,14 +313,6 @@ impl Store {
         self.debit_pour_au_plus(urls, n, k, now, DEBIT_PAR_HEURE)
     }
 
-    /// (v470) Comme `debit_pour`, sans passer la moitié du débit de l'heure d'aucun gardien :
-    /// les versions d'un monde ouvert (`stockes::INSTANTANE_S`) laissent toujours de la place au
-    /// reste (versions des mondes qui s'endorment, baux, skins, cartes…). Un gros monde part
-    /// donc moins souvent.
-    pub fn debit_pour_moitie(&mut self, urls: &[String], n: u32, k: usize, now: u64) -> Vec<String> {
-        self.debit_pour_au_plus(urls, n, k, now, DEBIT_PAR_HEURE / 2)
-    }
-
     fn debit_pour_au_plus(&mut self, urls: &[String], n: u32, k: usize, now: u64, plafond: u32) -> Vec<String> {
         let heure = now / 3600;
         let mut pris = Vec::new();
@@ -307,6 +330,39 @@ impl Store {
             }
         }
         pris
+    }
+
+    /// (v493) Ce gardien peut-il encore prendre `n` objets cette heure-ci, sous `plafond` ? Si
+    /// oui, ils sont comptés dans son débit (`moitie` : la moitié du débit de l'heure au plus,
+    /// comme `debit_pour_moitie` ; `force` : comptés même au-delà, comme à la fermeture du jeu).
+    pub fn debit_un(&mut self, url: &str, n: u32, now: u64, moitie: bool, force: bool) -> bool {
+        let heure = now / 3600;
+        let plafond = if moitie {
+            DEBIT_PAR_HEURE / 2
+        } else {
+            DEBIT_PAR_HEURE
+        };
+        let d = self.debit.entry(url.to_string()).or_insert((heure, 0));
+        if d.0 != heure {
+            *d = (heure, 0);
+        }
+        if force || d.1 + n <= plafond {
+            d.1 += n;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// (v493) L'hébergeur et le pays d'un gardien : deux gardiens du même hébergeur tombent
+    /// ensemble. Vides : inconnus.
+    pub fn lieu_de(&self, url: &str) -> (String, String) {
+        self.points
+            .iter()
+            .find(|p| p.url == url)
+            .map_or((String::new(), String::new()), |p| {
+                (p.groupe.to_string(), p.pays.to_string())
+            })
     }
 
     /// (v432) Tous les gardiens (adresses), les mieux prouvés d'abord : pour lire (une demande
@@ -563,7 +619,10 @@ impl Store {
         };
         self.retient(*adresse, auteur, d.created_at, now);
         if self.dehors {
-            for u in self.gardiens(now) {
+            // (Les meilleurs du moment : quatre, comme avant la v493 en moyenne.)
+            let meilleurs = self.meilleurs(4);
+            self.compte_debit(&meilleurs, 1, now);
+            for u in meilleurs {
                 if !urls.contains(&u) {
                     urls.push(u);
                 }
@@ -625,18 +684,65 @@ impl Store {
         self.jauges.get(url).copied().unwrap_or_default()
     }
 
-    /// Les gardiens où poser maintenant : du mieux prouvé au moins bien, en nombre calculé
-    /// (`depot::copies`), indépendants (`depot::choisir`), et pas au-delà de leur débit.
-    fn gardiens(&mut self, now: u64) -> Vec<String> {
+    /// Les gardiens où poser maintenant l'objet `id` rangé à cette adresse : `depot::copies`
+    /// (deux), indépendants (`depot::choisir` : ni le même hébergeur, ni le même pays), et pas
+    /// au-delà de leur débit. (v493) D'abord ceux qui gardent déjà ce qui est à cette adresse
+    /// (cette version, ou celle d'avant, qu'elle y remplace) : un objet ne s'étale pas sur de
+    /// nouveaux gardiens à chaque redépôt. Puis les mieux prouvés, les rapides d'abord
+    /// (`lent`), et en dernier celui qui vient de le perdre. Ne sont rendus que ceux à qui il
+    /// faut l'envoyer : pas celui qui a déjà cet objet-là depuis moins de `REFAIRE_S` (après
+    /// une perte, seul le nouveau gardien le reçoit).
+    fn gardiens_pour(&mut self, adresse: &[u8; 32], id: &str, now: u64) -> Vec<String> {
         let heure = now / 3600;
-        let mut tries: Vec<&Point> = self
+        let libre = |p: &&Point| {
+            self.debit
+                .get(p.url)
+                .is_none_or(|(h, n)| *h != heure || *n < DEBIT_PAR_HEURE)
+        };
+        let perdu = |u: &str| {
+            self.perdus
+                .get(&(*adresse, u.to_string()))
+                .is_some_and(|t| now.saturating_sub(*t) < PERDU_S)
+        };
+        // (Pas celui chez qui un dépôt de cet objet vient de rater : il passe en dernier.)
+        let mut ont: Vec<(u64, &str)> = self
+            .suivis
+            .iter()
+            .filter(|s| s.adresse == *adresse && !perdu(&s.url))
+            .map(|s| (s.pose, s.url.as_str()))
+            .collect();
+        ont.sort_by_key(|a| std::cmp::Reverse(a.0));
+        let mut tries: Vec<&Point> = Vec::new();
+        for (_, u) in &ont {
+            if let Some(p) = self.points.iter().find(|p| p.url == *u).filter(libre) {
+                if !tries.iter().any(|q| q.url == p.url) {
+                    tries.push(p);
+                }
+            }
+        }
+        let tous: Vec<String> = self.points.iter().map(|p| p.url.to_string()).collect();
+        let mut autres: Vec<&Point> = self
             .points
             .iter()
-            .filter(|p| self.debit.get(p.url).is_none_or(|(h, n)| *h != heure || *n < DEBIT_PAR_HEURE))
+            .filter(|p| !tries.iter().any(|q| q.url == p.url))
+            .filter(libre)
             .collect();
-        tries.sort_by(|a, b| depot::par_preuve(&self.jauge(a.url), &self.jauge(b.url)));
+        autres.sort_by(|a, b| depot::par_preuve(&self.jauge(a.url), &self.jauge(b.url)));
+        autres.sort_by_key(|p| (perdu(p.url), lent(p.url, &tous)));
+        tries.extend(autres);
         let prouves: Vec<f32> = tries.iter().map(|p| self.jauge(p.url).prouve()).collect();
-        let urls: Vec<String> = depot::choisir(&tries, depot::copies(&prouves)).iter().map(|p| p.url.to_string()).collect();
+        let urls: Vec<String> = depot::choisir(&tries, depot::copies(&prouves))
+            .iter()
+            .map(|p| p.url.to_string())
+            .filter(|u| {
+                !self.suivis.iter().any(|s| {
+                    s.adresse == *adresse
+                        && s.id == id
+                        && s.url == *u
+                        && now.saturating_sub(s.pose) < depot::REFAIRE_S
+                })
+            })
+            .collect();
         for u in &urls {
             let d = self.debit.entry(u.clone()).or_insert((heure, 0));
             if d.0 != heure {
@@ -645,6 +751,46 @@ impl Store {
             d.1 += 1;
         }
         urls
+    }
+
+    /// (v493) Ce gardien ne rend plus l'objet `id` qu'on lui avait confié à cette adresse
+    /// (une veille, une échéance) : « si une sauvegarde tombe tu recopies sur un autre serveur
+    /// directement » (Viendax, 12 décembre 2026). Sa tenue le note ; il n'est plus compté
+    /// parmi ceux qui l'ont ; l'objet repart tout de suite chez un autre (`a_poser`), pas chez
+    /// lui avant `PERDU_S`.
+    fn perte(&mut self, adresse: [u8; 32], id: &str, url: &str, now: u64) {
+        let Some(i) = self
+            .suivis
+            .iter()
+            .position(|s| s.adresse == adresse && s.id == id && s.url == url)
+        else {
+            return;
+        };
+        let echeance = self.suivis[i].echeance;
+        self.suivis.remove(i);
+        self.veilles.remove(&(adresse, url.to_string()));
+        self.sale = true;
+        // Remplacé depuis par une version plus récente, ou effacé d'ici : le gardien n'a plus
+        // à l'avoir, ce n'est pas une perte.
+        let vivant = self
+            .objets
+            .get(&adresse)
+            .is_some_and(|v| v.iter().any(|m| m.id == id));
+        if !vivant {
+            return;
+        }
+        self.jauges
+            .entry(url.to_string())
+            .or_default()
+            .revu(echeance as usize, false);
+        self.perdus.insert((adresse, url.to_string()), now);
+        log::info!(
+            "dépôt : {} ne rend plus un objet qu'il gardait : recopié chez un autre gardien",
+            url.trim_start_matches("wss://")
+        );
+        if !self.a_poser.contains(&adresse) {
+            self.a_poser.push_front(adresse);
+        }
     }
 
     /// Ce qu'il y a à faire dehors maintenant (quelques tâches à la fois).
@@ -678,7 +824,7 @@ impl Store {
                 .collect();
             for (id, auteur) in a_nous {
                 let Some(g) = self.lit(&adresse, &auteur) else { continue };
-                let urls = self.gardiens(now);
+                let urls = self.gardiens_pour(&adresse, &id, now);
                 if !urls.is_empty() {
                     taches.push(Tache::Poser { adresse, id, evenement: g.evenement, urls });
                 }
@@ -695,16 +841,51 @@ impl Store {
                 dus += 1;
             }
         }
+        // (v493) La veille : un gardien à la fois, celui dont une copie attend depuis le plus
+        // longtemps ; tout ce qu'il garde pour ce relais et qui n'a pas été vu depuis
+        // `VEILLE_S` lui est redemandé d'un coup.
+        let vue = |s: &Suivi| {
+            self.veilles
+                .get(&(s.adresse, s.url.clone()))
+                .copied()
+                .unwrap_or(0)
+        };
+        if let Some(url) = self
+            .suivis
+            .iter()
+            .filter(|s| now >= vue(s) + depot::VEILLE_S)
+            .min_by_key(|s| vue(s))
+            .map(|s| s.url.clone())
+        {
+            let objets: Vec<([u8; 32], String)> = self
+                .suivis
+                .iter()
+                .filter(|s| s.url == url && now >= vue(s) + depot::VEILLE_S)
+                .take(VEILLE_LOT)
+                .map(|s| (s.adresse, s.id.clone()))
+                .collect();
+            // (Pas redemandés au tour suivant, pendant que la réponse arrive.)
+            for (a, _) in &objets {
+                self.veilles.insert(
+                    (*a, url.clone()),
+                    now.saturating_sub(depot::VEILLE_S) + VEILLE_REESSAI_S,
+                );
+            }
+            taches.push(Tache::Veiller { url, objets });
+        }
         // Les demandes d'effacement à porter.
         if let Some((evenement, urls)) = self.a_effacer.pop_front() {
             taches.push(Tache::Effacer { evenement, urls });
         }
-        // Ce qu'on nous a demandé et qu'on n'a pas.
+        // Ce qu'on nous a demandé et qu'on n'a pas. (v493) Chez tous les gardiens, les mieux
+        // prouvés d'abord (`fais` : les `CHERCHER_CHEZ` premiers, puis les autres s'il n'y
+        // est pas) : il n'y en a plus que deux copies, chez les meilleurs du relais qui l'a
+        // posé, pas forcément ceux de ce relais-ci.
         if let Some(adresse) = self.a_chercher.pop_front() {
-            let mut tries: Vec<&Point> = self.points.iter().collect();
-            tries.sort_by(|a, b| depot::par_preuve(&self.jauge(a.url), &self.jauge(b.url)));
-            let urls = depot::choisir(&tries, depot::COPIES_MIN).iter().map(|p| p.url.to_string()).collect();
-            taches.push(Tache::Chercher { adresse, urls });
+            taches.push(Tache::Chercher {
+                adresse,
+                urls: self.tous(),
+            });
         }
         taches
     }
@@ -716,6 +897,36 @@ impl Store {
             Rendu::Pose { adresse, id, url, reussi } => {
                 self.jauges.entry(url.clone()).or_default().depose(reussi);
                 if !reussi {
+                    // (v493) Deux copies seulement : un dépôt raté est refait chez un autre
+                    // gardien, tant qu'il en reste un chez qui il n'a pas raté depuis `PERDU_S`
+                    // (sinon : au prochain redépôt).
+                    self.perdus.insert((adresse, url), now);
+                    let tenus = self
+                        .suivis
+                        .iter()
+                        .filter(|s| s.adresse == adresse && s.id == id)
+                        .count();
+                    let reste = self.points.iter().any(|p| {
+                        !self
+                            .suivis
+                            .iter()
+                            .any(|s| s.adresse == adresse && s.id == id && s.url == p.url)
+                            && self
+                                .perdus
+                                .get(&(adresse, p.url.to_string()))
+                                .is_none_or(|t| now.saturating_sub(*t) >= PERDU_S)
+                    });
+                    let vivant = self
+                        .objets
+                        .get(&adresse)
+                        .is_some_and(|v| v.iter().any(|m| m.id == id));
+                    if vivant
+                        && reste
+                        && tenus < depot::COPIES_MIN
+                        && !self.a_poser.contains(&adresse)
+                    {
+                        self.a_poser.push_back(adresse);
+                    }
                     return;
                 }
                 let mut a_ecrire = None;
@@ -730,6 +941,9 @@ impl Store {
                     }
                 }
                 self.suivis.retain(|s| !(s.adresse == adresse && s.url == url));
+                // (v493) Posé et relu à l'instant : vu ; il ne l'a plus perdu.
+                self.veilles.insert((adresse, url.clone()), now);
+                self.perdus.remove(&(adresse, url.clone()));
                 if self.suivis.len() < SUIVIS_MAX {
                     self.suivis.push(Suivi { adresse, id, url, pose: now, echeance: 0 });
                 }
@@ -746,11 +960,43 @@ impl Store {
                     return;
                 }
                 let la = la.unwrap_or(false);
-                self.jauges.entry(url).or_default().revu(echeance as usize, la);
-                if la && (echeance as usize) + 1 < depot::ECHEANCES.len() {
+                if !la {
+                    // (v493) Perdu (ou gardien injoignable à l'échéance) : recopié ailleurs.
+                    self.perte(adresse, &id, &url, now);
+                    return;
+                }
+                self.veilles.insert((adresse, url.clone()), now);
+                self.jauges
+                    .entry(url)
+                    .or_default()
+                    .revu(echeance as usize, true);
+                if (echeance as usize) + 1 < depot::ECHEANCES.len() {
                     self.suivis[i].echeance = echeance + 1;
                 } else {
                     self.suivis.remove(i);
+                }
+            }
+            Rendu::Veille { url, objets, joint } => {
+                if !joint {
+                    // Injoignable : on ne sait pas. Redemandé dans `VEILLE_REESSAI_S` ; muet
+                    // `MUET_MAX` veilles de suite, ce qu'il gardait est recopié ailleurs.
+                    let n = self.muets.entry(url.clone()).or_default();
+                    *n += 1;
+                    if *n >= MUET_MAX {
+                        self.muets.remove(&url);
+                        for (adresse, id, _) in objets {
+                            self.perte(adresse, &id, &url, now);
+                        }
+                    }
+                    return;
+                }
+                self.muets.remove(&url);
+                for (adresse, id, la) in objets {
+                    if la {
+                        self.veilles.insert((adresse, url.clone()), now);
+                    } else {
+                        self.perte(adresse, &id, &url, now);
+                    }
                 }
             }
             Rendu::Trouve { adresse, evenements } => {
@@ -813,7 +1059,43 @@ impl Store {
             .take(3)
             .map(|(u, t)| format!("{} prouvé à {:.0} % ({:.0} dépôts)", u.trim_start_matches("wss://"), t.prouve() * 100.0, t.depot.essais()))
             .collect();
-        format!("dépôt : {n} objets, {} Ko, {} suivis ; {}", o / 1024, self.suivis.len(), meilleurs.join(", "))
+        // (v493) Leur rapidité : les trois plus rapides mesurés depuis le lancement, et le
+        // plus lent.
+        let mut v: Vec<(String, f32)> = self
+            .points
+            .iter()
+            .filter_map(|p| rapidite(p.url, Mesure::Petit).map(|r| (p.url.to_string(), r)))
+            .collect();
+        v.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let court = |u: &str| {
+            u.trim_start_matches("wss://")
+                .trim_start_matches("ws://")
+                .to_string()
+        };
+        let mut vite: Vec<String> = v
+            .iter()
+            .take(3)
+            .map(|(u, r)| format!("{} {r:.2} s", court(u)))
+            .collect();
+        if v.len() > 3 {
+            if let Some((u, r)) = v.last() {
+                vite.push(format!("le plus lent : {} {r:.2} s", court(u)));
+            }
+        }
+        let vite = if vite.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " ; rapidité (temps pour y poser un petit objet) : {}",
+                vite.join(", ")
+            )
+        };
+        format!(
+            "dépôt : {n} objets, {} Ko, {} suivis ; {}{vite}",
+            o / 1024,
+            self.suivis.len(),
+            meilleurs.join(", ")
+        )
     }
 }
 
@@ -838,6 +1120,104 @@ fn demande(ws: &mut ws::Ws, adresse: &[u8; 32]) -> std::io::Result<Vec<nostr::Ev
         }
     }
 }
+
+// ───────────────────────────── La rapidité d'un gardien ─────────────────────────────
+
+/// (v493) « Un score pour la rapidité des stockages : si un monde est sur 2 stockages lents
+/// il doit se copier sur un plus rapide quand possible » (Viendax, 12 décembre 2026). Le
+/// score d'un gardien : le temps qu'il met, en secondes, mesuré à chaque échange avec lui par
+/// tout ce relais, et lissé (chaque mesure compte pour un quart). Trois mesures, tenues à
+/// part, parce qu'on ne compare que ce qui se ressemble : une lecture (se connecter, une
+/// demande, sa réponse : faite à tous les gardiens à la fois) ; un petit objet posé (se
+/// connecter, le poser, le relire : un bail, posé chez tous) ; un morceau de monde posé dans
+/// un lot (le poser, le relire, sans la connexion). En mémoire seulement : la route et l'heure
+/// changent, c'est remesuré à chaque lancement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mesure {
+    Lecture = 0,
+    Petit = 1,
+    Morceau = 2,
+}
+
+/// (Par gardien et par sorte : le temps lissé, et le nombre de mesures.)
+type Rapidites = HashMap<String, [Option<(f32, u32)>; 3]>;
+
+fn rapidites() -> &'static std::sync::Mutex<Rapidites> {
+    static T: std::sync::OnceLock<std::sync::Mutex<Rapidites>> = std::sync::OnceLock::new();
+    T.get_or_init(Default::default)
+}
+
+/// (v493) Un échange de cette sorte avec ce gardien a pris ce temps (secondes). Une mesure ne
+/// compte jamais pour plus de trois fois le temps lissé : un raté isolé ne fait pas d'un
+/// gardien rapide un gardien lent ; cinq de suite, si.
+pub fn mesure(url: &str, sorte: Mesure, secondes: f32) {
+    if let Ok(mut t) = rapidites().lock() {
+        let v = &mut t.entry(url.to_string()).or_default()[sorte as usize];
+        *v = Some(match *v {
+            None => (secondes, 1),
+            Some((x, n)) => (x + (secondes.min(x * 3.0) - x) * 0.25, n.saturating_add(1)),
+        });
+    }
+}
+
+/// (v493) Ce gardien n'a pas répondu, ou a refusé : compté comme un échange de `ATTENTE` (il
+/// passe derrière ceux qui répondent).
+pub fn mesure_rate(url: &str, sorte: Mesure) {
+    mesure(url, sorte, ATTENTE.as_secs_f32());
+}
+
+/// (v493) Le score de rapidité de ce gardien pour cette sorte d'échange : des secondes (plus
+/// petit : plus rapide) ; rien tant qu'il n'a pas été mesuré.
+pub fn rapidite(url: &str, sorte: Mesure) -> Option<f32> {
+    rapidites()
+        .lock()
+        .ok()
+        .and_then(|t| t.get(url).and_then(|v| v[sorte as usize]).map(|v| v.0))
+}
+
+/// (v493) En dessous, un gardien n'est jamais dit lent : une demi-seconde pour une lecture,
+/// 0,6 s pour un petit objet posé (connexion comprise), 0,2 s par morceau posé. Mesuré sur
+/// le vrai réseau le 12 décembre 2026, depuis le portable de Viendax : un petit objet posé
+/// en 0,12 à 0,21 s chez les trois plus rapides, 0,43 s chez un autre, 0,82 s chez le plus
+/// lent ; un morceau en 0,05 s chez l'un des deux gardiens du monde d'essai, 0,39 s chez
+/// l'autre (qui n'a pas fini dans le temps laissé à la fermeture du jeu).
+pub const LENT_S: [f32; 3] = [0.5, 0.6, 0.2];
+/// (v493) Et jamais sur moins de trois mesures.
+pub const LENT_MESURES: u32 = 3;
+
+/// (v493) Ce gardien est-il lent parmi ceux-là ? Oui si, pour une sorte d'échange au moins, il
+/// a été mesuré (`LENT_MESURES` fois au moins) au-dessus de `LENT_S` et à plus de deux fois
+/// le temps du plus rapide mesuré d'entre eux pour la même sorte. Jamais sur un temps seul :
+/// une ligne lente (celle de ce PC) les ralentit tous, et aucun n'est alors plus lent qu'un
+/// autre. Un gardien jamais mesuré n'est pas dit lent.
+pub fn lent(url: &str, parmi: &[String]) -> bool {
+    let Ok(t) = rapidites().lock() else {
+        return false;
+    };
+    let Some(lui) = t.get(url) else { return false };
+    (0..3).any(|s| {
+        let Some((v, n)) = lui[s] else { return false };
+        let meilleur = parmi
+            .iter()
+            .filter_map(|u| t.get(u).and_then(|x| x[s]))
+            .map(|x| x.0)
+            .fold(v, f32::min);
+        n >= LENT_MESURES && v > LENT_S[s] && v > 2.0 * meilleur
+    })
+}
+
+/// (Essais : ce gardien est mesuré à ce temps pour cette sorte d'échange, `n` fois.)
+#[cfg(test)]
+pub fn impose_rapidite(url: &str, sorte: Mesure, secondes: f32, n: u32) {
+    if let Ok(mut t) = rapidites().lock() {
+        t.entry(url.to_string()).or_default()[sorte as usize] = Some((secondes, n));
+    }
+}
+
+/// (v493) En dessous de cette taille (son JSON), un objet posé seul compte pour un petit
+/// objet (`Mesure::Petit`) ; un lot dont les objets font plus en moyenne compte pour des
+/// morceaux (`Mesure::Morceau`).
+const PETIT_OBJET: usize = 4096;
 
 /// (v432) Chez un seul gardien, sur une seule connexion : ce qu'il a à ces adresses, par lots
 /// de 8 ; `lot` reçoit ce que rend chaque lot. S'arrête au premier lot sans réponse.
@@ -873,8 +1253,15 @@ pub fn lire_lots_chez(url: &str, adresses: &[[u8; 32]], lot: &mut dyn FnMut(&[no
 
 /// (v432) Pose plusieurs objets chez un gardien sur une seule connexion : un à la fois (on
 /// attend son accord avant le suivant), puis tout est relu. Vrai : tous y sont.
-fn pose_lot_chez(url: &str, evs: &[([u8; 32], String, String)]) -> std::io::Result<bool> {
+/// (v493) `temoins` : des adresses qu'il est censé garder déjà (des morceaux de la même
+/// version, posés avant) lui sont redemandées ensuite ; s'il n'en rend pas une : faux.
+fn pose_lot_chez(
+    url: &str,
+    evs: &[([u8; 32], String, String)],
+    temoins: &[[u8; 32]],
+) -> std::io::Result<bool> {
     let mut ws = ws::connect(url, ATTENTE)?;
+    let debut = Instant::now();
     let tout = (|| -> std::io::Result<bool> {
         for (_, id, ev) in evs {
             ws.send(&format!(r#"["EVENT",{ev}]"#))?;
@@ -912,11 +1299,72 @@ fn pose_lot_chez(url: &str, evs: &[([u8; 32], String, String)]) -> std::io::Resu
         }
         Ok(true)
     })();
+    // (v493) Sa rapidité pour des morceaux : le temps du lot (dépôts et relecture, sans la
+    // connexion), par objet.
+    if !evs.is_empty() && evs.iter().map(|e| e.2.len()).sum::<usize>() / evs.len() >= PETIT_OBJET {
+        match tout {
+            Ok(true) => mesure(
+                url,
+                Mesure::Morceau,
+                debut.elapsed().as_secs_f32() / evs.len() as f32,
+            ),
+            _ => mesure_rate(url, Mesure::Morceau),
+        }
+    }
+    let tout = match tout {
+        Ok(true) if !temoins.is_empty() => temoins_rendus(&mut ws, temoins),
+        t => t,
+    };
     ws.close();
     tout
 }
 
+/// (v493) Ce gardien rend-il quelque chose à chacune de ces adresses ?
+fn temoins_rendus(ws: &mut ws::Ws, temoins: &[[u8; 32]]) -> std::io::Result<bool> {
+    for lot in temoins.chunks(8) {
+        let d: Vec<String> = lot.iter().map(|a| crypto::hex(a)).collect();
+        ws.send(&nostr::frame_req("t", &nostr::filter_d(&d)))?;
+        let fin = Instant::now() + ATTENTE;
+        let mut rendus = std::collections::HashSet::new();
+        loop {
+            match ws.recv(fin)?.as_deref().map(nostr::parse) {
+                Some(nostr::Message::Event(_, ev)) => {
+                    if let Some(a) = nostr::tag(&ev, "d") {
+                        rendus.insert(a.to_string());
+                    }
+                }
+                Some(nostr::Message::Eose(_)) => break,
+                Some(nostr::Message::Closed(..)) | None => return Ok(false),
+                Some(_) => {}
+            }
+        }
+        let _ = ws.send(&nostr::frame_close("t"));
+        if !d.iter().all(|a| rendus.contains(a)) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn pose_chez(url: &str, adresse: &[u8; 32], id: &str, evenement: &str) -> std::io::Result<bool> {
+    let debut = Instant::now();
+    let r = pose_chez_sans_mesure(url, adresse, id, evenement);
+    // (v493) Sa rapidité pour un petit objet : se connecter, le poser, le relire.
+    if evenement.len() < PETIT_OBJET {
+        match r {
+            Ok(true) => mesure(url, Mesure::Petit, debut.elapsed().as_secs_f32()),
+            _ => mesure_rate(url, Mesure::Petit),
+        }
+    }
+    r
+}
+
+fn pose_chez_sans_mesure(
+    url: &str,
+    adresse: &[u8; 32],
+    id: &str,
+    evenement: &str,
+) -> std::io::Result<bool> {
     let mut ws = ws::connect(url, ATTENTE)?;
     ws.send(&format!(r#"["EVENT",{evenement}]"#))?;
     let fin = Instant::now() + ATTENTE;
@@ -946,7 +1394,11 @@ pub fn lire_chez_par(urls: &[String], adresses: &[[u8; 32]]) -> Vec<(String, Vec
     for url in urls.iter().cloned() {
         let (tx, d) = (tx.clone(), d.clone());
         std::thread::spawn(move || {
-            let Ok(mut ws) = ws::connect(&url, ATTENTE) else { return };
+            let debut = Instant::now();
+            let Ok(mut ws) = ws::connect(&url, ATTENTE) else {
+                mesure_rate(&url, Mesure::Lecture);
+                return;
+            };
             let mut trouves = Vec::new();
             let mut fini = false;
             if ws.send(&nostr::frame_req("d", &nostr::filter_d(&d))).is_ok() {
@@ -964,6 +1416,13 @@ pub fn lire_chez_par(urls: &[String], adresses: &[[u8; 32]]) -> Vec<(String, Vec
                 }
             }
             ws.close();
+            // (v493) Sa rapidité pour une lecture : le temps de cette demande, connexion
+            // comprise (la même demande part chez tous les gardiens à la fois).
+            if fini {
+                mesure(&url, Mesure::Lecture, debut.elapsed().as_secs_f32());
+            } else {
+                mesure_rate(&url, Mesure::Lecture);
+            }
             let _ = tx.send((url, trouves, fini));
         });
     }
@@ -997,7 +1456,7 @@ pub fn poser_chez(urls: &[String], evenements: &[([u8; 32], String, String)]) ->
             // (Plusieurs : sur une seule connexion, un à la fois, puis tout relu.)
             let tous = match evs.as_slice() {
                 [(adresse, id, ev)] => pose_chez(&url, adresse, id, ev).unwrap_or(false),
-                _ => pose_lot_chez(&url, &evs).unwrap_or(false),
+                _ => pose_lot_chez(&url, &evs, &[]).unwrap_or(false),
             };
             let _ = tx.send(tous);
         });
@@ -1007,6 +1466,103 @@ pub fn poser_chez(urls: &[String], evenements: &[([u8; 32], String, String)]) ->
     let fin = Instant::now() + ATTENTE * (2 + evenements.len() as u32).min(40);
     while let Ok(ok) = rx.recv_timeout(fin.saturating_duration_since(Instant::now())) {
         n += ok as usize;
+    }
+    n
+}
+
+/// (v493) Ce qui part chez un gardien pour une version : son adresse, les objets à lui poser
+/// (ceux qu'il n'a pas encore), et des adresses qu'il est censé garder déjà, à lui redemander
+/// (`pose_lot_chez`).
+pub type LotPose = (String, Vec<([u8; 32], String, String)>, Vec<[u8; 32]>);
+
+/// (v493) Quand le jeu se ferme : une fois qu'un gardien a tout pris, les autres n'ont plus
+/// que ce temps pour finir (« qu'on puisse quitter instantanément le jeu sans attendre »,
+/// Viendax, 12 décembre 2026). Un gardien lent ou muet ne retient plus la fermeture ; ce qui
+/// lui manque lui repart au lancement suivant (la ronde).
+pub const GRACE_FERMETURE: Duration = Duration::from_millis(1500);
+
+/// (v493) Comme `poser_chez`, avec pour chaque gardien ses propres événements : rend les
+/// gardiens qui ont pris tous les leurs, les ont rendus à la relecture, et rendent aussi ce
+/// qu'ils étaient censés garder déjà ; puis ceux qui ont raté. `presse` : une fois qu'un
+/// gardien a réussi, les autres n'ont plus que ce temps (ceux qui n'ont pas fini ne sont ni
+/// dans les uns ni dans les autres : on ne sait pas). Jamais verrou tenu.
+pub fn poser_lots(lots: Vec<LotPose>, presse: Option<Duration>) -> (Vec<String>, Vec<String>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let plus_long = lots
+        .iter()
+        .map(|(_, e, t)| e.len() + t.len())
+        .max()
+        .unwrap_or(0);
+    for (url, evs, temoins) in lots {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let tous = match evs.as_slice() {
+                [] => true,
+                [(adresse, id, ev)] if temoins.is_empty() => {
+                    pose_chez(&url, adresse, id, ev).unwrap_or(false)
+                }
+                _ => pose_lot_chez(&url, &evs, &temoins).unwrap_or(false),
+            };
+            let _ = tx.send((url, tous));
+        });
+    }
+    drop(tx);
+    let (mut pris, mut rates) = (Vec::new(), Vec::new());
+    let fin = Instant::now() + ATTENTE * (2 + plus_long as u32).min(40);
+    let mut premier: Option<Instant> = None;
+    loop {
+        let limite = match (presse, premier) {
+            (Some(grace), Some(t)) => fin.min(t + grace),
+            _ => fin,
+        };
+        let Ok((url, ok)) = rx.recv_timeout(limite.saturating_duration_since(Instant::now()))
+        else {
+            break;
+        };
+        if ok {
+            pris.push(url);
+            premier.get_or_insert_with(Instant::now);
+        } else {
+            rates.push(url);
+        }
+    }
+    (pris, rates)
+}
+
+/// (v493) Comme `poser_chez`, sans attendre tout le monde : rend dès que `assez` gardiens les
+/// ont gardés, ou `grace` après le premier (les autres finissent sans qu'on les attende).
+/// Pour le bail rendu quand le jeu se ferme : chez un gardien, chaque relais n'a qu'un bail
+/// par monde, le dernier ; qui lit chez tous voit qu'il est rendu dès qu'un seul le dit.
+pub fn poser_chez_assez(
+    urls: &[String],
+    evenements: &[([u8; 32], String, String)],
+    assez: usize,
+    grace: Duration,
+) -> usize {
+    let (tx, rx) = std::sync::mpsc::channel();
+    for url in urls {
+        let (tx, evs, url) = (tx.clone(), evenements.to_vec(), url.clone());
+        std::thread::spawn(move || {
+            let tous = match evs.as_slice() {
+                [(adresse, id, ev)] => pose_chez(&url, adresse, id, ev).unwrap_or(false),
+                _ => pose_lot_chez(&url, &evs, &[]).unwrap_or(false),
+            };
+            let _ = tx.send(tous);
+        });
+    }
+    drop(tx);
+    let mut n = 0;
+    let fin = Instant::now() + ATTENTE * (2 + evenements.len() as u32).min(40);
+    let mut premier: Option<Instant> = None;
+    while n < assez.max(1) {
+        let limite = premier.map_or(fin, |t: Instant| fin.min(t + grace));
+        let Ok(ok) = rx.recv_timeout(limite.saturating_duration_since(Instant::now())) else {
+            break;
+        };
+        if ok {
+            n += 1;
+            premier.get_or_insert_with(Instant::now);
+        }
     }
     n
 }
@@ -1048,19 +1604,65 @@ pub fn fais(t: Tache) -> Vec<Rendu> {
             Vec::new()
         }
         Tache::Chercher { adresse, urls } => {
+            // (v493) Tous ensemble (plus un par un) : d'abord chez les `CHERCHER_CHEZ`
+            // premiers ; s'il n'y est pas, chez les autres.
             let mut vus: HashMap<String, String> = HashMap::new();
-            for url in urls {
-                let Ok(mut ws) = ws::connect(&url, ATTENTE) else { continue };
-                if let Ok(v) = demande(&mut ws, &adresse) {
-                    for e in v {
+            for lot in urls.chunks(depot::CHERCHER_CHEZ) {
+                for (_, evs, _) in lire_chez_par(lot, &[adresse]) {
+                    for e in evs {
                         if let Ok(texte) = serde_json::to_string(&e) {
                             vus.entry(e.id.clone()).or_insert(texte);
                         }
                     }
                 }
-                ws.close();
+                if !vus.is_empty() {
+                    break;
+                }
             }
             vec![Rendu::Trouve { adresse, evenements: vus.into_values().collect() }]
+        }
+        Tache::Veiller { url, objets } => {
+            let vus = (|| -> std::io::Result<Vec<([u8; 32], String, bool)>> {
+                let mut ws = ws::connect(&url, ATTENTE)?;
+                let mut out = Vec::new();
+                for lot in objets.chunks(16) {
+                    let d: Vec<String> = lot.iter().map(|(a, _)| crypto::hex(a)).collect();
+                    ws.send(&nostr::frame_req("w", &nostr::filter_d(&d)))?;
+                    let fin = Instant::now() + ATTENTE;
+                    let mut ids = std::collections::HashSet::new();
+                    loop {
+                        match ws.recv(fin)?.as_deref().map(nostr::parse) {
+                            Some(nostr::Message::Event(_, ev)) => {
+                                ids.insert(ev.id.clone());
+                            }
+                            Some(nostr::Message::Eose(_)) => break,
+                            Some(nostr::Message::Closed(..)) | None => {
+                                return Err(std::io::Error::other("le gardien ne répond pas"));
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                    let _ = ws.send(&nostr::frame_close("w"));
+                    out.extend(lot.iter().map(|(a, id)| (*a, id.clone(), ids.contains(id))));
+                }
+                ws.close();
+                Ok(out)
+            })();
+            match vus {
+                Ok(objets) => vec![Rendu::Veille {
+                    url,
+                    objets,
+                    joint: true,
+                }],
+                Err(_) => {
+                    let objets = objets.into_iter().map(|(a, id)| (a, id, false)).collect();
+                    vec![Rendu::Veille {
+                        url,
+                        objets,
+                        joint: false,
+                    }]
+                }
+            }
         }
     }
 }
@@ -1206,11 +1808,26 @@ mod tests {
     /// De bout en bout avec de faux gardiens : le skin posé sur un relais est déposé dehors,
     /// relu, suivi ; un second relais qui ne connaît rien le retrouve par ces gardiens ; un
     /// gardien qui perd ce qu'on lui confie est vu, et passe derrière.
+    ///
+    /// (v493) « 2 suffit (pour les joueurs aussi) ; si une sauvegarde tombe tu recopies sur un
+    /// autre serveur directement » (Viendax, 12 décembre 2026) : deux copies, pas plus ; un
+    /// gardien qui refuse, ou qui ne rend plus l'objet (à l'échéance, ou à la veille), est
+    /// remplacé aussitôt par un autre ; celui qui l'a déjà ne le reçoit pas une seconde fois.
     #[test]
     fn a_skin_stored_on_one_relay_is_found_from_another_through_outside_keepers() {
-        let (bon, oublieux, ferme) = (ws::faux::lance(), ws::faux::lance(), ws::faux::lance());
+        let (bon, oublieux, ferme, secours) = (
+            ws::faux::lance(),
+            ws::faux::lance(),
+            ws::faux::lance(),
+            ws::faux::lance(),
+        );
         ferme.etat.lock().unwrap().refuse = Some("blocked: not on white-list".into());
-        let points = vec![point(&bon.url, "a"), point(&oublieux.url, "b"), point(&ferme.url, "c")];
+        let points = vec![
+            point(&bon.url, "a"),
+            point(&oublieux.url, "b"),
+            point(&ferme.url, "c"),
+            point(&secours.url, "d"),
+        ];
         let fox = SigningKey::from_bytes(&[1; 32]);
         let pk = fox.verifying_key().to_bytes();
         let (d1, d2) = (dossier("relais1"), dossier("relais2"));
@@ -1222,11 +1839,14 @@ mod tests {
         assert_eq!(bon.etat.lock().unwrap().depots, 0);
         r1.set_dehors(true);
         assert_eq!(tourne(&mut r1, T0 + 1), 1);
-        // Posé et relu chez deux gardiens ; le troisième refuse : c'est compté.
+        // Posé et relu chez deux gardiens, pas plus : les autres n'ont rien reçu.
         assert_eq!(bon.etat.lock().unwrap().gardes.len(), 1);
         assert_eq!(oublieux.etat.lock().unwrap().gardes.len(), 1);
         assert_eq!(r1.jauge(&bon.url).depot.essais(), 1.0);
-        assert!(r1.jauge(&ferme.url).depot.bornes().1 < 0.9);
+        assert_eq!(
+            ferme.etat.lock().unwrap().depots + secours.etat.lock().unwrap().depots,
+            0
+        );
         assert_eq!(r1.suivis.len(), 2);
         // Le même contenu redonné le lendemain : rien n'est refait (ni ici, ni dehors).
         assert_eq!(r1.put("Fox", &pk, &skin_de(&fox, b"mon skin", T0 + 86_400), [7; 8], T0 + 86_400), Ok(Pose::Inchange));
@@ -1235,9 +1855,10 @@ mod tests {
         let vu = serde_json::to_string(&bon.etat.lock().unwrap().gardes.values().next().unwrap().clone()).unwrap();
         assert!(!vu.contains("mon skin") && !vu.contains("Fox") && !vu.contains(&crypto::hex(&pk)));
 
-        // Un autre relais, vide : on lui demande le skin de Fox (il connaît sa clé publique).
+        // Un autre relais, vide, qui préfère d'autres gardiens (les deux copies sont chez ses
+        // derniers) : on lui demande le skin de Fox (il connaît sa clé publique).
         let mut r2 = Store::open(d2.clone());
-        r2.set_points(points.clone());
+        r2.set_points(points.iter().rev().cloned().collect());
         r2.set_dehors(true);
         assert!(r2.lire(depot::SKIN, &pk, T0 + 200).is_none());
         // La recherche est partie ; la même demande aussitôt n'en relance pas une autre.
@@ -1264,9 +1885,69 @@ mod tests {
         assert!(r1.jauge(&oublieux.url).tenu[0].bornes().1 < 0.9);
         assert_eq!(r1.suivis.len(), 1);
         assert_eq!(r1.suivis[0].echeance, 1);
+        // (v493) Recopié aussitôt chez un autre : le premier essayé refuse (c'est compté), le
+        // suivant le prend. Celui qui l'a toujours ne le reçoit pas une seconde fois, et celui
+        // qui vient de le perdre ne le reprend pas.
+        let (depots_bon, depots_oublieux) = (
+            bon.etat.lock().unwrap().depots,
+            oublieux.etat.lock().unwrap().depots,
+        );
+        assert_eq!(tourne(&mut r1, apres + 5), 1);
+        assert!(r1.jauge(&ferme.url).depot.bornes().1 < 0.9);
+        assert_eq!(r1.suivis.len(), 1, "refusé : toujours une seule copie");
+        assert_eq!(tourne(&mut r1, apres + 10), 1);
+        assert_eq!(secours.etat.lock().unwrap().gardes.len(), 1);
+        assert_eq!(r1.suivis.len(), 2);
+        assert_eq!(bon.etat.lock().unwrap().depots, depots_bon);
+        assert_eq!(oublieux.etat.lock().unwrap().depots, depots_oublieux);
+        assert_eq!(
+            tourne(&mut r1, apres + 15),
+            0,
+            "deux copies : plus rien à faire"
+        );
+        // La veille : six heures après, ce que garde chaque gardien lui est redemandé (ici
+        // l'ancien ; le nouveau est revu par son échéance d'une heure). Tout y est.
+        let veille = apres + 10 + depot::VEILLE_S;
+        assert_eq!(tourne(&mut r1, veille), 2);
+        assert_eq!(tourne(&mut r1, veille + 5), 0);
+        // Six heures plus tard : les deux, un gardien par tour.
+        let veille = veille + depot::VEILLE_S;
+        assert_eq!(tourne(&mut r1, veille), 1);
+        assert_eq!(tourne(&mut r1, veille + 5), 1);
+        assert_eq!(tourne(&mut r1, veille + 10), 0);
+        assert_eq!(r1.suivis.len(), 2);
+        // Un gardien injoignable à la veille : on ne sait pas, rien n'est refait ; trois
+        // veilles de suite, ce qu'il gardait est recopié ailleurs.
+        let muet = secours.url.clone();
+        let objets: Vec<([u8; 32], String, bool)> = r1
+            .suivis
+            .iter()
+            .filter(|s| s.url == muet)
+            .map(|s| (s.adresse, s.id.clone(), false))
+            .collect();
+        for n in 1..=MUET_MAX {
+            r1.rendu(
+                veille + 20,
+                Rendu::Veille {
+                    url: muet.clone(),
+                    objets: objets.clone(),
+                    joint: false,
+                },
+            );
+            assert_eq!(
+                r1.suivis.iter().filter(|s| s.url == muet).count(),
+                usize::from(n < MUET_MAX),
+                "veille {n}"
+            );
+        }
+        assert_eq!(r1.suivis.len(), 1);
+        // (Recopié chez celui qui l'avait perdu il y a plus d'un jour, ou chez un autre : ici
+        // tous les autres l'ont perdu ou refusé depuis peu ; le premier d'entre eux est repris.)
+        assert_eq!(tourne(&mut r1, veille + 25), 1);
         // Sept jours après le dépôt : redéposé de lui-même, y compris chez celui qui avait perdu.
         r1.suivis.clear();
-        assert!(tourne(&mut r1, T0 + 1 + depot::REFAIRE_S) >= 1);
+        r1.perdus.clear();
+        assert!(tourne(&mut r1, veille + 30 + depot::REFAIRE_S) >= 1);
         assert_eq!(oublieux.etat.lock().unwrap().gardes.len(), 1);
         // Le carnet survit à un redémarrage.
         r1.sauve();

@@ -1,7 +1,8 @@
 //! (v388) Micro : un objet qu'on tient en main (« un micro et un bloc de haut-parleur ; si
 //! j'ai le micro dans les mains, je peux clic molette pour l'allumer, un voyant passe de rouge à
-//! vert dessus », Viendax, 29 novembre). Allumé, quand on parle, les haut-parleurs à 16 blocs
-//! de soi diffusent sa voix, deux fois plus loin, comme une sonorisation de scène (voir
+//! vert dessus », Viendax, 29 novembre). Allumé, quand on parle, les haut-parleurs à portée de
+//! soi (`pa::SPEAKER_REACH` : la distance des machines de la télé, 16 blocs avant la v493)
+//! diffusent sa voix, deux fois plus loin, comme une sonorisation de scène (voir
 //! `pa.rs`). La molette règle son volume tant qu'il est allumé (50 % au départ) ; éteint, elle
 //! change d'objet comme d'habitude. Un modèle en volume, comme la lampe torche (mêmes places :
 //! en main, en F5, dans les miroirs, chez les autres joueurs, au sol).
@@ -127,9 +128,62 @@ pub fn volume(step: u8) -> f32 {
     f32::from(step.min(STEPS)) / f32::from(STEPS)
 }
 
+/// (v493) La ligne sous le viseur quand le micro s'allume : son volume, et combien de
+/// haut-parleurs vont diffuser la voix d'ici (ceux à `pa::SPEAKER_REACH` blocs).
+pub fn on_note(volume: f32, speakers: usize) -> String {
+    on_note_in(crate::i18n::current(), volume, speakers)
+}
+
+/// La même, dans la langue `lang` (`i18n`).
+fn on_note_in(lang: usize, volume: f32, speakers: usize) -> String {
+    use crate::i18n::{with_n_in, word_in};
+    let tail = match speakers {
+        0 => with_n_in(
+            lang,
+            "aucun haut-parleur à {n} blocs",
+            &format!("{:.0}", crate::pa::SPEAKER_REACH),
+        ),
+        1 => word_in(lang, "1 haut-parleur le diffuse"),
+        n => with_n_in(lang, "{n} haut-parleurs le diffusent", &n.to_string()),
+    };
+    let sep = if lang == 0 { " : " } else { ": " };
+    format!(
+        "{}{sep}{:.0} %, {tail}",
+        word_in(lang, "Micro allumé"),
+        volume * 100.0
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (v493) La ligne du micro qu'on allume dit combien de haut-parleurs vont diffuser la
+    /// voix, et la distance (celle des machines de la télé) quand il n'y en a aucun.
+    #[test]
+    fn turning_the_mic_on_says_how_many_speakers_will_broadcast() {
+        assert_eq!(
+            on_note_in(0, 0.5, 0),
+            format!(
+                "Micro allumé : 50 %, aucun haut-parleur à {:.0} blocs",
+                crate::machines::HEAR
+            )
+        );
+        assert_eq!(
+            on_note_in(0, 0.5, 1),
+            "Micro allumé : 50 %, 1 haut-parleur le diffuse"
+        );
+        assert_eq!(
+            on_note_in(0, 1.0, 3),
+            "Micro allumé : 100 %, 3 haut-parleurs le diffusent"
+        );
+        // En anglais : tout est traduit.
+        assert!(
+            on_note_in(1, 1.0, 3).ends_with("100 %, 3 speakers broadcast it"),
+            "{}",
+            on_note_in(1, 1.0, 3)
+        );
+    }
 
     /// Le micro tient dans sa case (comme la lampe torche, pour être tenu comme elle) ; son
     /// voyant est rouge éteint, vert allumé (et brille) ; la molette règle son volume par
