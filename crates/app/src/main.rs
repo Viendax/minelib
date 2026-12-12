@@ -54,6 +54,14 @@
 //!   MINELIB_TOURNE=<amplitude°>,<période s>  la vue oscille de gauche à droite (essais des
 //!                               rayons quand la caméra tourne vite)
 //!   MINELIB_TAILLE=<l>x<h>      taille de la fenêtre au lancement (essais ; 1280x720 sinon)
+//!   MINELIB_BORDS=<g>,<h>,<d>,<b> (v490) bords sûrs d'un téléphone donnés à un PC, en pixels
+//!                               (gauche, haut, droite, bas : encoche, coins, trait d'accueil ;
+//!                               un iPhone 13 couché : 141,0,141,63) (essais des interfaces)
+//!   MINELIB_TACTILE=1           (v490) les commandes tactiles dessinées sans écran tactile
+//!                               (essais : captures des joysticks et des boutons)
+//!   MINELIB_DENSITE=<px par dp> (v490) finesse d'écran d'un téléphone donnée à un PC (2.625 :
+//!                               un téléphone de 1 080 pixels de haut) (essais : la taille des
+//!                               boutons tactiles)
 //!   MINELIB_PAS_FIXE=<n>        chaque image fait avancer le jeu de 1/<n> s, quel que soit le
 //!                               temps qu'elle a pris (essais : les déplacements d'une image à
 //!                               l'autre d'une machine à <n> FPS, sous un rendu lent)
@@ -133,6 +141,7 @@ mod mic;
 mod pa;
 mod mcimport;
 mod menu;
+mod tactile;
 // (v477) Téléphones : le lancement Android (`android_main`) et le presse-papier de secours.
 mod mobile;
 mod multiplayer;
@@ -4153,18 +4162,21 @@ impl Game {
     /// (v445) L'écran de chargement d'un monde qu'on rejoint, avant que sa partie n'existe :
     /// à la place du menu d'où on l'a rejoint. Échap : on n'y va plus.
     fn joining_screen(&mut self, input: &Input, size: (u32, u32)) {
+        let code = self.accounts.join_code_asked();
+        let mut sous = 0.0;
         if let Some(j) = &self.joining {
-            world_loading_screen(&mut self.ui, input, size, None, Some(j), self.time);
+            let room = if code.is_some() { JOIN_CODE_ROOM } else { 0.0 };
+            sous = world_loading_screen(&mut self.ui, input, size, None, Some(j), self.time, room);
         }
         // (v478) Le relais du PC où est le monde demande le code de double authentification (ce
         // PC n'y est pas encore de confiance) : il se tape ici, et part dès ses 6 chiffres.
         // Avant, rien ne le disait, et le chargement ne finissait jamais.
-        if let Some(wrong) = self.accounts.join_code_asked() {
+        if let Some(wrong) = code {
             let mut send = None;
             if let Some(j) = &mut self.joining {
                 menu::edit_text(&mut j.code, input, 6);
                 j.code.retain(|ch| ch.is_ascii_digit());
-                join_code_prompt(&mut self.ui, input, size, &j.code, wrong, self.time);
+                join_code_prompt(&mut self.ui, input, size, sous, &j.code, wrong, self.time);
                 if j.code.len() == 6 {
                     send = j.code.parse::<u32>().ok();
                     j.code.clear();
@@ -5075,17 +5087,14 @@ impl Game {
     }
 
     fn loading_screen(&mut self, input: &Input, size: (u32, u32)) {
+        let time = self.time;
         let mut c = Ctx::new(&mut self.ui, input, size);
-        c.background();
         let s = c.s;
-        c.text_center(
-            "Conversion du monde Minecraft...",
-            c.h * 0.42,
-            s * 2.0,
-            WHITE,
-        );
+        // (v490) Comme tout chargement : le logo, le nom, la barre en bas (`loading_frame`).
+        let y = loading_frame(&mut c, None, time, 24.0);
+        c.text_center("Conversion du monde Minecraft...", y, s, WHITE);
         let small = (s / 2.0).floor().max(1.0);
-        c.text_center("Les fichiers d'origine ne sont pas modifiés ; la sauvegarde se fera au format Minelib.", c.h * 0.42 + 26.0 * s, small, GREY);
+        c.text_center("Les fichiers d'origine ne sont pas modifiés ; la sauvegarde se fera au format Minelib.", y + 14.0 * s, small, GREY);
     }
 
     fn pause_menu(&mut self, input: &Input, size: (u32, u32)) {
@@ -7204,17 +7213,27 @@ impl Game {
             self.message = None;
             return;
         }
-        let s = (size.1 as f32 / 300.0).floor().max(1.0);
-        let tw = Ui::text_width(text, s);
+        // (v490) « Un message trop grand en haut de l'écran, mets-le à la ligne, PC et mobile,
+        // en faisant attention aux zones non affichées » : il tient dans la largeur (celle que
+        // l'encoche et les coins d'un téléphone laissent, voir `on_frame`), sur autant de lignes
+        // qu'il faut ; avant, une seule ligne, qui sortait de l'écran des deux côtés.
+        let s = (size.1 as f32 / 300.0).floor().clamp(1.0, 6.0);
+        // (Traduit d'abord : c'est le texte affiché qui doit tenir.)
+        let lines = menu::wrap(&minelib_render::tr(text), size.0 as f32 - 24.0 * s, s);
+        let tw = lines.iter().map(|l| Ui::text_width(l, s)).fold(0.0, f32::max);
         let x = (size.0 as f32 - tw) / 2.0;
+        let pas = 10.0 * s;
         self.ui.rect(
             x - 6.0 * s,
             4.0 * s,
             tw + 12.0 * s,
-            14.0 * s,
+            4.0 * s + pas * lines.len() as f32,
             [0.0, 0.0, 0.0, 0.8],
         );
-        self.ui.text(x, 7.0 * s, s, RED, text.clone());
+        for (i, l) in lines.iter().enumerate() {
+            let lx = (size.0 as f32 - Ui::text_width(l, s)) / 2.0;
+            self.ui.text(lx, 7.0 * s + pas * i as f32, s, RED, l.clone());
+        }
     }
 }
 
@@ -7224,6 +7243,8 @@ impl GameLoop for Game {
             .startup_pack
             .take()
             .unwrap_or_else(|| ResourcePack::builtin().expect("pack intégré"));
+        // (v490) En jeu, les doigts sont lus par le jeu lui-même (`tactile`).
+        minelib_platform::set_game_touch(true);
         // (v228) La carte choisie dans les paramètres graphiques.
         minelib_render::prefer_integrated(self.options.igpu);
         // (v443) Image sans déchirure, ou montrée tout de suite (paramètres graphiques).
@@ -7562,6 +7583,46 @@ impl GameLoop for Game {
         let size = renderer.size();
         let sizef = (size.0 as f32, size.1 as f32);
         self.ui.clear();
+        // (v490) Les commandes tactiles en jeu (`tactile`) : les doigts de l'image deviennent les
+        // touches réglées, la rotation de la vue et les clics que tout le reste de l'image lit
+        // (la pause par Échap, F3, le tchat, la partie). Dans une interface (menu, inventaire,
+        // tchat), rien : le doigt y est la souris. Sur PC, aucun doigt : rien ne change.
+        let interface = self.ui_open();
+        let tactile = self
+            .session
+            .as_mut()
+            .and_then(|s| s.touch_inputs(input, sizef, dt, interface));
+        let input: &Input = tactile.as_ref().unwrap_or(input);
+        // (v490) « Aucun affichage important […] au niveau d'où se trouvent les encoches caméra
+        // […] qu'on ne se retrouve jamais avec un bouton inatteignable ou du texte impossible à
+        // lire » (Viendax, 12 décembre) : sur téléphone, tous les menus se dessinent dans les
+        // bords sûrs de l'écran (`minelib_platform::safe_insets` : hors de l'encoche, des coins
+        // arrondis et du trait d'accueil), d'un seul geste : ils reçoivent pour taille l'écran
+        // moins ces bords, leur dessin est décalé d'autant (`Ui::set_safe`), et leur curseur
+        // compte depuis là. Seuls les fonds couvrent tout l'écran. Sur PC : rien ne change.
+        #[cfg(target_os = "android")]
+        mobile::android_frame(size);
+        let mut bords = minelib_platform::safe_insets();
+        // Le clavier à l'écran couvre le bas : les menus remontent juste assez pour que le
+        // champ de texte qui a la main reste visible au-dessus (« je suis bloqué dans le clavier
+        // dès que j'en ouvre un », v484 : il se ferme ; ici, on voit ce qu'on tape).
+        let monte = minelib_platform::keyboard_shift(
+            minelib_platform::take_focused_field(),
+            minelib_platform::keyboard_inset(),
+            sizef.1,
+            (sizef.1 / 30.0).max(12.0),
+        );
+        let decale;
+        let (input_m, size_m): (&Input, (u32, u32)) = if bords == [0.0; 4] && monte == 0.0 {
+            (input, size)
+        } else {
+            let w = (sizef.0 - bords[0] - bords[2]).max(320.0) as u32;
+            let h = (sizef.1 - bords[1] - bords[3]).max(200.0) as u32;
+            bords[1] -= monte;
+            bords[3] += monte;
+            decale = input.shifted(bords[0], bords[1]);
+            (&decale, (w, h))
+        };
 
         if self.keys.pressed(input, keys::Action::Debug)
             && !self.session.as_ref().is_some_and(|s| s.chat.open)
@@ -7853,14 +7914,18 @@ impl GameLoop for Game {
                 }
             }
             if let Some(view) = loading {
+                // (v490 : dans les bords sûrs de l'écran, comme les menus.)
+                self.ui.set_safe(bords);
                 world_loading_screen(
                     &mut self.ui,
-                    input,
-                    size,
+                    input_m,
+                    size_m,
                     Some(&view),
                     self.joining.as_ref(),
                     self.time,
+                    0.0,
                 );
+                self.ui.set_safe([0.0; 4]);
             }
             // (v311) `/deleteworld` vient d'être tapé : l'écran de confirmation.
             if self
@@ -7872,16 +7937,17 @@ impl GameLoop for Game {
                 self.delete_code_needed = false;
                 self.screen = Screen::DeleteWorld;
             }
+            self.ui.set_safe(bords);
             match self.screen {
-                Screen::DeleteWorld => self.delete_world_screen(input, size),
-                Screen::Paused => self.pause_menu(input, size),
-                Screen::Packs => self.packs_screen(input, size, true),
-                Screen::Settings => self.settings_screen(input, size, true),
-                Screen::Graphics => self.graphics_screen(input, size, true, &mut renderer),
-                Screen::Lights => self.lights_screen(input, size, true),
-                Screen::Controls => self.controls_screen(input, size, true),
-                Screen::Sound => self.sound_screen(input, size, true),
-                Screen::Advanced => self.advanced_screen(input, size, true),
+                Screen::DeleteWorld => self.delete_world_screen(input_m, size_m),
+                Screen::Paused => self.pause_menu(input_m, size_m),
+                Screen::Packs => self.packs_screen(input_m, size_m, true),
+                Screen::Settings => self.settings_screen(input_m, size_m, true),
+                Screen::Graphics => self.graphics_screen(input_m, size_m, true, &mut renderer),
+                Screen::Lights => self.lights_screen(input_m, size_m, true),
+                Screen::Controls => self.controls_screen(input_m, size_m, true),
+                Screen::Sound => self.sound_screen(input_m, size_m, true),
+                Screen::Advanced => self.advanced_screen(input_m, size_m, true),
                 _ => {}
             }
             // Monde ouvert dans les toutes premières secondes du jeu : les shaders lourds
@@ -7890,9 +7956,10 @@ impl GameLoop for Game {
                 let s = (sizef.1 / 300.0).floor().max(1.0);
                 let t = "Préparation des shaders…";
                 let w = Ui::text_width(t, s);
-                self.ui.text((sizef.0 - w) / 2.0, sizef.1 * 0.4, s, GOLD, t);
+                self.ui.text((size_m.0 as f32 - w) / 2.0, size_m.1 as f32 * 0.4, s, GOLD, t);
             }
-            self.draw_message(size, dt);
+            self.draw_message(size_m, dt);
+            self.ui.set_safe([0.0; 4]);
             if let Some(s) = &self.session {
                 self.last_stats = s.render(
                     &mut renderer,
@@ -7915,36 +7982,38 @@ impl GameLoop for Game {
             let joining = self.session.is_none() && self.joining.is_some();
             // (v459) La fermeture du jeu : son écran, à la place de tout autre.
             let closing = self.closing.is_some();
+            self.ui.set_safe(bords);
             if closing {
-                self.closing_screen(input, size);
+                self.closing_screen(input_m, size_m);
             } else if joining {
-                self.joining_screen(input, size);
+                self.joining_screen(input_m, size_m);
             }
             match self.screen {
                 _ if joining || closing => {}
-                Screen::Title => self.title_screen(input, size),
-                Screen::Solo => self.solo_screen(input, size),
-                Screen::NewWorld => self.new_world_screen(input, size),
-                Screen::Packs => self.packs_screen(input, size, false),
-                Screen::Settings => self.settings_screen(input, size, false),
-                Screen::Graphics => self.graphics_screen(input, size, false, &mut renderer),
-                Screen::Lights => self.lights_screen(input, size, false),
-                Screen::Controls => self.controls_screen(input, size, false),
-                Screen::Sound => self.sound_screen(input, size, false),
-                Screen::Advanced => self.advanced_screen(input, size, false),
+                Screen::Title => self.title_screen(input_m, size_m),
+                Screen::Solo => self.solo_screen(input_m, size_m),
+                Screen::NewWorld => self.new_world_screen(input_m, size_m),
+                Screen::Packs => self.packs_screen(input_m, size_m, false),
+                Screen::Settings => self.settings_screen(input_m, size_m, false),
+                Screen::Graphics => self.graphics_screen(input_m, size_m, false, &mut renderer),
+                Screen::Lights => self.lights_screen(input_m, size_m, false),
+                Screen::Controls => self.controls_screen(input_m, size_m, false),
+                Screen::Sound => self.sound_screen(input_m, size_m, false),
+                Screen::Advanced => self.advanced_screen(input_m, size_m, false),
                 // (Seulement dans un monde : hors d'un monde, retour à l'accueil.)
                 Screen::DeleteWorld => self.screen = Screen::Title,
-                Screen::Loading => self.loading_screen(input, size),
-                Screen::Multiplayer => self.multiplayer_screen(input, size),
-                Screen::Servers(kind) => self.servers_screen(input, size, kind),
-                Screen::Account(page) => self.account_screen(input, size, page),
-                Screen::HostPick => self.host_pick_screen(input, size),
-                Screen::WorldLimit => self.world_limit_screen(input, size),
-                Screen::FpsHome => self.fps_home_screen(input, size),
-                Screen::SoloMaps => self.solo_maps_screen(input, size),
+                Screen::Loading => self.loading_screen(input_m, size_m),
+                Screen::Multiplayer => self.multiplayer_screen(input_m, size_m),
+                Screen::Servers(kind) => self.servers_screen(input_m, size_m, kind),
+                Screen::Account(page) => self.account_screen(input_m, size_m, page),
+                Screen::HostPick => self.host_pick_screen(input_m, size_m),
+                Screen::WorldLimit => self.world_limit_screen(input_m, size_m),
+                Screen::FpsHome => self.fps_home_screen(input_m, size_m),
+                Screen::SoloMaps => self.solo_maps_screen(input_m, size_m),
                 Screen::Playing | Screen::Paused => self.screen = Screen::Title,
             }
-            self.draw_message(size, dt);
+            self.draw_message(size_m, dt);
+            self.ui.set_safe([0.0; 4]);
             renderer.render_ui(&self.ui);
         }
         // Conversion après avoir affiché au moins une image de l'écran d'attente.
@@ -8116,6 +8185,10 @@ impl Game {
 /// d'avant la partie (réveil, connexion, carte…), puis celles du chargement (`view`) sous
 /// elles. Avant que la partie n'existe (`view` absent), on ne sait pas combien de temps ça
 /// prendra : la barre va et vient (`time`).
+/// (v490) Le logo au milieu, le nom dessous, la barre en bas (`loading_frame`), et entre les
+/// deux ce qu'on attend. `sous` : la place à garder sous ses lignes (en unités de l'interface :
+/// le code de double authentification, `join_code_prompt`). Rend la hauteur (pixels) sous sa
+/// dernière ligne.
 fn world_loading_screen(
     ui: &mut Ui,
     input: &Input,
@@ -8123,26 +8196,24 @@ fn world_loading_screen(
     view: Option<&session::LoadingView>,
     joining: Option<&Joining>,
     time: f32,
-) {
-    const BAR: [f32; 4] = [0.35, 0.85, 0.4, 1.0];
+    sous: f32,
+) -> f32 {
     let mut c = Ctx::new(ui, input, size);
-    c.background();
     let s = c.s;
-    c.text_center("Chargement du monde…", c.h * 0.42, s * 2.0, WHITE);
-    if let Some(name) = joining.map(|j| j.name.as_str()).filter(|n| !n.is_empty()) {
-        c.text_center(&format!("« {name} »"), c.h * 0.42 - 14.0 * s, s, GREY);
+    // Ses lignes : le titre, le nom du monde, l'étape d'avant la partie, celles du chargement.
+    let name = joining.map(|j| j.name.as_str()).filter(|n| !n.is_empty());
+    let wait = view.and_then(|v| v.waiting(minelib_render::tr));
+    let lines = 1 + usize::from(name.is_some())
+        + usize::from(joining.is_some())
+        + usize::from(view.is_some())
+        + usize::from(wait.is_some());
+    let mut line = loading_frame(&mut c, view.map(|v| v.bar), time, lines as f32 * 12.0 + sous);
+    c.text_center("Chargement du monde…", line, s, WHITE);
+    line += 12.0 * s;
+    if let Some(name) = name {
+        c.text_center(&format!("« {name} »"), line, s, GREY);
+        line += 12.0 * s;
     }
-    let (w, h) = (160.0 * s, 4.0 * s);
-    let (x, y) = ((c.w - w) / 2.0, c.h * 0.42 + 26.0 * s);
-    c.ui.rect(x, y, w, h, [0.0, 0.0, 0.0, 0.6]);
-    match view {
-        Some(view) => c.ui.rect(x, y, w * view.bar.clamp(0.0, 1.0), h, BAR),
-        None => {
-            let (part, k) = waiting_bar(time);
-            c.ui.rect(x + w * (1.0 - part) * k, y, w * part, h, BAR);
-        }
-    }
-    let mut line = y + h + 10.0 * s;
     if let Some(j) = joining {
         c.text_center(&j.line(minelib_render::tr), line, s, GREY);
         line += 12.0 * s;
@@ -8151,15 +8222,61 @@ fn world_loading_screen(
         Some(view) => {
             let steps = view.steps(minelib_render::tr);
             c.text_center(&steps, line, s, GREY);
-            if let Some(wait) = view.waiting(minelib_render::tr) {
-                c.text_center(&wait, line + 12.0 * s, s, GREY);
+            line += 12.0 * s;
+            if let Some(wait) = wait {
+                c.text_center(&wait, line, s, GREY);
+                line += 12.0 * s;
             }
         }
         None => {
             let small = (s / 2.0).floor().max(1.0);
-            c.text_center("Échap : annuler", c.h - 16.0 * s, small, GREY);
+            c.text_center("Échap : annuler", c.h - 34.0 * s, small, GREY);
         }
     }
+    line
+}
+
+/// (v490) « Quand le jeu charge : au mieux une barre de chargement en bas et le logo du jeu au
+/// milieu, comme sur le lanceur, minelib écrit en dessous » (Viendax, 12 décembre). Le fond
+/// des menus, le logo (`gui/logo`), le nom aux couleurs du logo, et en bas la barre, aux mêmes
+/// couleurs (`part` : de 0 à 1 ; sans : on ne sait pas combien de temps ça prendra, un morceau
+/// va et vient). `texte` : la hauteur (unités de l'interface) de ce qui sera écrit sous le nom :
+/// le logo, le nom et ce texte sont centrés ensemble au-dessus de la barre. Rend la hauteur
+/// (pixels) où écrire la première ligne.
+fn loading_frame(c: &mut Ctx, part: Option<f32>, time: f32, texte: f32) -> f32 {
+    c.background();
+    let s = c.s;
+    // La barre : en bas, sur six dixièmes de la largeur.
+    let (w, h) = ((c.w * 0.6).min(420.0 * s), 4.0 * s);
+    let (x, y) = ((c.w - w) / 2.0, c.h - 20.0 * s);
+    c.ui.rect(x - s, y - s, w + 2.0 * s, h + 2.0 * s, [0.0, 0.0, 0.0, 0.6]);
+    let (from, to) = match part {
+        Some(p) => (0.0, p.clamp(0.0, 1.0)),
+        None => {
+            let (part, k) = waiting_bar(time);
+            ((1.0 - part) * k, (1.0 - part) * k + part)
+        }
+    };
+    const N: usize = 40;
+    for i in 0..N {
+        let (a, b) = (i as f32 / N as f32, (i + 1) as f32 / N as f32);
+        let (a, b) = (a.max(from), b.min(to));
+        if b > a {
+            c.ui.rect(x + w * a, y, w * (b - a), h, menu::logo_color(i, N));
+        }
+    }
+    // Le logo : un multiple entier de ses pixels (net), près du quart de la hauteur ; plus
+    // petit s'il le faut pour que tout tienne au-dessus de la barre.
+    let logo = minelib_render::textures::LOGO_SIZE as f32;
+    let dessous = (6.0 + 16.0 + 10.0 + texte) * s;
+    let place = y - 8.0 * s - dessous;
+    let k = (c.h / logo / 3.4).floor().min((place / logo).floor()).max(1.0);
+    let cote = logo * k;
+    let top = ((y - cote - dessous) / 2.0).max(2.0 * s);
+    c.ui.image("gui/logo", (c.w - cote) / 2.0, top, cote, cote, WHITE);
+    let nom = top + cote + 6.0 * s;
+    c.logo_title("MINELIB", c.w / 2.0, nom, s * 2.0);
+    nom + 26.0 * s
 }
 
 /// (v445) La barre d'un chargement dont on ne connaît pas la durée : un morceau (part de la
@@ -8172,11 +8289,19 @@ fn waiting_bar(time: f32) -> (f32, f32) {
 /// (v478) Sous les étapes de l'écran de chargement (`world_loading_screen`) : le code de double
 /// authentification que demande le relais du PC où est le monde, tel que le joueur le tape
 /// (`wrong` : le dernier était faux).
-fn join_code_prompt(ui: &mut Ui, input: &Input, size: (u32, u32), code: &str, wrong: bool, time: f32) {
+fn join_code_prompt(
+    ui: &mut Ui,
+    input: &Input,
+    size: (u32, u32),
+    y: f32,
+    code: &str,
+    wrong: bool,
+    time: f32,
+) {
     let mut c = Ctx::new(ui, input, size);
     let s = c.s;
     let small = (s / 2.0).floor().max(1.0);
-    let y = c.h * 0.42 + 66.0 * s;
+    let y = y + 4.0 * s;
     c.text_center(JOIN_CODE_HINT, y, small, GREY);
     if wrong {
         c.text_center(JOIN_CODE_WRONG, y + 10.0 * small, small, RED);
@@ -8184,6 +8309,10 @@ fn join_code_prompt(ui: &mut Ui, input: &Input, size: (u32, u32), code: &str, wr
     let cx = c.w / 2.0;
     c.text_field(JOIN_CODE_LABEL, code, "", cx, y + 36.0 * s, 120.0, true, time);
 }
+
+/// (v490) La place que prend `join_code_prompt` sous les lignes de l'écran de chargement
+/// (unités de l'interface).
+const JOIN_CODE_ROOM: f32 = 62.0;
 
 /// (v478) Les textes de `join_code_prompt`.
 const JOIN_CODE_HINT: &str =
@@ -8794,7 +8923,8 @@ mod joining_tests {
         // L'écran est dessiné à la place du menu d'où on rejoint, et ses étapes restent
         // affichées pendant le chargement du monde.
         let frame = body("fn on_frame(&mut self");
-        assert!(frame.contains("self.joining_screen(input, size);"));
+        // (v490 : dans les bords sûrs de l'écran, voir `on_frame`.)
+        assert!(frame.contains("self.joining_screen(input_m, size_m);"));
         assert!(frame.contains("_ if joining || closing => {}"));
         assert!(frame.contains("self.joining.as_ref(),"));
     }

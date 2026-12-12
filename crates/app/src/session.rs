@@ -886,6 +886,18 @@ pub struct Session {
     clic_apres_tab: bool,
     /// Taille de la fenêtre (pour les curseurs de volume).
     screen_size: (f32, f32),
+    /// (v490) Les commandes tactiles de la partie (joysticks, boutons, poser et casser au
+    /// doigt : `tactile`).
+    pub tactile: crate::tactile::Tactile,
+    /// (v490) Où le doigt vise à cette image (pixels), quand il pose ou casse : le bloc touché,
+    /// pas celui du centre de l'écran (voir `with_touch_aim`).
+    touch_aim: Option<(f32, f32)>,
+    /// (v490) Les commandes tactiles sont en service à cette image (pas d'interface ouverte) :
+    /// elles se dessinent, et le contour du bloc visé n'est montré que sous le doigt.
+    touch_live: bool,
+    /// (v490) Au doigt, quelque chose est ouvert par-dessus le jeu (inventaire, coffre, tchat,
+    /// achat) : le bouton ✕ qui le ferme est montré (`tactile::fermer`).
+    touch_close: bool,
     /// Mort en ligne : coéquipier suivi (pseudo) et rang dans la liste.
     spectating: Option<String>,
     /// (v209) Spectateur : l'écran du joueur regardé (vie, armes, arme en main), montré
@@ -1611,6 +1623,10 @@ impl Session {
         log::info!("monde « {} » (graine {})", data.meta.name, data.meta.seed);
         Ok(Self {
             test_smoke_timer: 0.0,
+            tactile: Default::default(),
+            touch_aim: None,
+            touch_live: false,
+            touch_close: false,
             test_fire_timer: 0.0,
             test_blast_timer: 0.0,
             test_traces_timer: 0.0,
@@ -3053,7 +3069,8 @@ impl Session {
             drop(dz_2887);
             // Éditeur de lumières ouvert : les écrans ne se touchent pas.
             let screens_scope = perf::detail("jeu : dont écrans");
-            self.update_screens(input, dt, chat_typing || editing, true);
+            // (v490) Au doigt : l'écran touché, pas celui du centre.
+            self.with_touch_aim(|s| s.update_screens(input, dt, chat_typing || editing, true));
             drop(screens_scope);
             let dz_2919 = perf::detail("jeu : dont inventaire"); // (v436) à-coups de la logique
             self.inventory.update(dt);
@@ -3977,7 +3994,8 @@ impl Session {
             }
             self.hand_light = self.light_at_player(held);
             if !editing {
-                self.handle_blocks(input, dt);
+                // (v490) Au doigt : on pose et on casse ce qu'on touche.
+                self.with_touch_aim(|s| s.handle_blocks(input, dt));
                 self.update_items(input, typing);
             }
             if self.inventory.open {
@@ -8752,6 +8770,126 @@ impl Session {
             eye += dir * len.min(room);
         }
         eye
+    }
+
+    /// (v490) Les commandes tactiles : ce que les doigts de cette image demandent, rendu
+    /// comme des entrées ordinaires (touches réglées tenues, vue tournée, clics « utiliser » et
+    /// « attaquer ») à donner à tout le reste de l'image à la place de `input`. `None` sans
+    /// écran tactile (aucun doigt vu) et dans une interface (`interface` : menu, inventaire,
+    /// tchat, achat : le doigt y est la souris).
+    pub fn touch_inputs(
+        &mut self,
+        input: &Input,
+        size: (f32, f32),
+        dt: f32,
+        interface: bool,
+    ) -> Option<Input> {
+        self.touch_aim = None;
+        self.touch_live = false;
+        self.touch_close = false;
+        // (Essais : dessinées sans écran tactile, voir `MINELIB_TACTILE`.)
+        let essai = std::env::var_os("MINELIB_TACTILE").is_some();
+        if essai {
+            self.tactile.montre();
+        }
+        if input.fingers.is_empty() && !self.tactile.visible() {
+            return None;
+        }
+        if interface {
+            self.tactile.lache();
+            // Au doigt, rien ne fermait l'inventaire, un coffre, le tchat ni le menu d'achat
+            // (au clavier : E ou Échap) : un bouton ✕, qui vaut Échap. Le clic qui le touche
+            // ne va à rien d'autre (il ne lâche pas l'objet tenu hors de l'inventaire).
+            // (L'éditeur de lumières a sa propre croix, sur son panneau.)
+            self.touch_close = self.inventory.open || self.chat.open || self.fps.buy_open;
+            if self.touch_close
+                && input.mouse_pressed(Mouse::Left)
+                && input
+                    .cursor
+                    .is_some_and(|p| crate::tactile::sur_fermer(&self.touch_frame(size), p))
+            {
+                let mut i = input.clone();
+                i.drop_mouse_buttons();
+                i.hold(KeyCode::Escape, true);
+                return Some(i);
+            }
+            return None;
+        }
+        // Le joueur reprend le clavier ou la souris (un clavier branché au téléphone, ou sur
+        // PC) : les commandes tactiles se cachent, jusqu'au prochain doigt posé.
+        if !essai
+            && input.fingers.is_empty()
+            && !self.tactile.tenu()
+            && input.keyboard_or_mouse_used()
+        {
+            self.tactile.cache();
+            return None;
+        }
+        // Sur un PC à écran tactile, Windows fait aussi un clic de chaque toucher : en jeu,
+        // seul le doigt compte.
+        let sans_clic;
+        let input =
+            if !minelib_platform::MOBILE && (!input.fingers.is_empty() || self.tactile.tenu()) {
+                let mut i = input.clone();
+                i.drop_mouse_buttons();
+                sans_clic = i;
+                &sans_clic
+            } else {
+                input
+            };
+        let fps = self.game.mode == GameMode::Fps;
+        let cadre = self.touch_frame(size);
+        let sortie = self.tactile.image(&input.fingers, &cadre, dt);
+        if let Some(i) = sortie.case {
+            self.inventory.select(i);
+        }
+        // En construction, on pose et on casse là où le doigt touche ; en FPS, on tire au
+        // viseur.
+        if !fps {
+            self.touch_aim = sortie.tape.or(sortie.appui);
+        }
+        self.touch_live = true;
+        Some(crate::tactile::Tactile::entrees(
+            &sortie, input, &self.keys, fps,
+        ))
+    }
+
+    /// (v490) Ce que les commandes tactiles doivent savoir de la partie à cette image.
+    fn touch_frame(&self, size: (f32, f32)) -> crate::tactile::Cadre {
+        let fps = self.game.mode == GameMode::Fps;
+        crate::tactile::Cadre {
+            size,
+            bords: minelib_platform::safe_insets(),
+            dp: minelib_platform::density(),
+            fps,
+            achat: fps && self.fps.can_buy_now(),
+            vol: self.player.flying,
+            barre: (!fps && !self.hud_off()).then(|| Inventory::hotbar_rect(size)),
+        }
+    }
+
+    /// (v490) Fait `f` comme si le joueur regardait là où vise le doigt (`touch_aim`) : tout ce
+    /// que `f` vise (bloc, cadre, écran, PNJ) est ce que le doigt touche, pas ce qui est au
+    /// centre de l'écran. Le regard du joueur est remis ensuite (sauf si `f` l'a changé
+    /// lui-même). Sans doigt qui vise : `f`, sans rien toucher. (Vu de derrière ou de face, F5,
+    /// le rayon part des yeux du joueur dans la direction du doigt : un peu à côté de près.)
+    fn with_touch_aim<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let Some(pos) = self.touch_aim else {
+            return f(self);
+        };
+        let garde = (self.player.yaw, self.player.pitch);
+        let (lacet, tangage) =
+            crate::tactile::visee(pos, self.screen_size, self.player.look_dir(), self.fov);
+        let vise = (
+            lacet.rem_euclid(std::f32::consts::TAU),
+            tangage.clamp(-1.55, 1.55),
+        );
+        (self.player.yaw, self.player.pitch) = vise;
+        let r = f(self);
+        if (self.player.yaw, self.player.pitch) == vise {
+            (self.player.yaw, self.player.pitch) = garde;
+        }
+        r
     }
 
     /// (v278) D'où l'on vise (blocs, écrans, cadres) : la caméra à la première personne hors
@@ -15088,7 +15226,8 @@ impl Session {
             let c = 15.0 * s;
             // Mode FPS : viseur façon CS dessiné par le HUD FPS. Éditeur de lumières : la
             // souris est libre, pas de viseur.
-            if self.game.mode != GameMode::Fps && !self.light_editor.open {
+            // (v490) Au doigt : pas de viseur non plus, on pose et on casse ce qu'on touche.
+            if self.game.mode != GameMode::Fps && !self.light_editor.open && !self.touch_live {
                 ui.image(
                     "gui/crosshair",
                     (size.0 - c) / 2.0,
@@ -15120,7 +15259,7 @@ impl Session {
             if self.game.mode == GameMode::Survival {
                 let slot = 20.0 * s;
                 let x0 = (size.0 - slot * inventory::HOTBAR as f32) / 2.0;
-                let y = size.1 - slot - 4.0 * s - 10.0 * s;
+                let y = size.1 - slot - 4.0 * s - 10.0 * s - inventory::bas_sur();
                 let h = self.game.health;
                 for i in 0..(MAX_HEALTH / 2) {
                     let sprite = match h.saturating_sub(i * 2) {
@@ -15185,6 +15324,12 @@ impl Session {
             crate::machines::Page::new(size, m.kind).draw(ui, m, input.cursor, note, auto, test, list);
         }
         self.chat.draw(ui, size);
+        // (v490) Les commandes tactiles (deux joysticks transparents, boutons), par-dessus.
+        if self.touch_live {
+            self.tactile.dessine(ui, &self.touch_frame(size));
+        } else if self.touch_close {
+            crate::tactile::dessine_fermer(ui, &self.touch_frame(size));
+        }
     }
 
     /// (v401) La page d'une lyre : les réglages de sa lumière (`Editor::lyre_panel` : les
@@ -16632,10 +16777,12 @@ impl Session {
         model.extend_from_slice(&moved);
         // Le contour visé : en dehors du mode FPS, de l'éditeur de lumières et de l'interface
         // masquée ; (v480) celui d'un écran à part (dessiné sans le décalage sous-pixel).
+        // (v490) Au doigt : seulement le bloc que le doigt touche (pas celui du centre).
         let outlined = grabbed
             && self.game.mode != GameMode::Fps
             && !self.light_editor.open
-            && !self.hud_off();
+            && !self.hud_off()
+            && (!self.touch_live || self.touch_aim.is_some());
         let screen_box = self
             .screen_aim
             .filter(|a| a.1 <= REACH)

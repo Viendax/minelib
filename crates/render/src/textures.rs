@@ -507,6 +507,8 @@ pub fn downsample(img: &Rgba) -> Rgba {
 pub const ATLAS_SIZE: u32 = 2048;
 /// La police 8×8 occupe le coin (0, 0) : 16 × 16 cases de 8 px.
 pub const FONT_CELL: u32 = 8;
+/// (v490) Côté du logo du jeu dans l'atlas (`gui/logo`), en pixels.
+pub const LOGO_SIZE: u32 = 128;
 
 /// Éléments d'interface chargés depuis `textures/gui/`.
 pub const GUI_SPRITES: &[&str] = &[
@@ -572,6 +574,20 @@ pub fn build_gui_atlas(pack: &ResourcePack, font: &[u8]) -> GuiAtlas {
         }
     }
     let mut sprites = HashMap::new();
+    // (v490) Le logo du jeu (écran de chargement) : à droite de la police, dans la bande que
+    // le rangement n'utilise pas (il commence sous elle) : aucune icône n'en perd sa place.
+    if let Some(logo) =
+        minelib_assets::logo().filter(|l| l.width == LOGO_SIZE && l.height == LOGO_SIZE)
+    {
+        let (px, py) = (136u32, 0u32);
+        for y in 0..logo.height {
+            let src = ((y * logo.width) * 4) as usize;
+            let dst = (((py + y) * ATLAS_SIZE + px) * 4) as usize;
+            image.data[dst..dst + (logo.width * 4) as usize]
+                .copy_from_slice(&logo.data[src..src + (logo.width * 4) as usize]);
+        }
+        sprites.insert("gui/logo".to_string(), [px, py, logo.width, logo.height]);
+    }
     let mut packer = Packer {
         x: 0,
         y: 129,
@@ -979,6 +995,15 @@ mod tests {
         let pack = ResourcePack::builtin().unwrap();
         let a = build_gui_atlas(&pack, &vec![0; 128 * 128]);
         assert!(a.sprites.contains_key("gui/button"));
+        // (v490) Le logo du jeu : à côté de la police, sans toucher à la place des icônes.
+        let logo = a.sprites["gui/logo"];
+        assert_eq!(logo, [136, 0, LOGO_SIZE, LOGO_SIZE]);
+        assert!(
+            logo[1] + logo[3] <= 129 && logo[0] >= 128,
+            "hors de la police et du rangement"
+        );
+        let i = (((64 * ATLAS_SIZE) + 136 + 64) * 4 + 3) as usize;
+        assert!(a.image.data[i] > 200, "le milieu du logo est plein");
         assert!(a.sprites.contains_key("icon/torch/0"));
         assert!(a
             .sprites

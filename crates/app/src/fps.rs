@@ -3176,6 +3176,13 @@ impl Fps {
         }
     }
 
+    /// (v490) Peut-on acheter maintenant ? (Hors ligne : toujours ; en ligne : pendant le temps
+    /// d'achat, dans son départ, ou à l'échauffement.) Le bouton d'achat des commandes
+    /// tactiles n'est montré qu'alors.
+    pub fn can_buy_now(&self) -> bool {
+        self.online.is_none_or(|o| o.can_buy || o.warmup)
+    }
+
     /// (v177) Achat de cette manche revendable (clic droit dans le menu) ?
     pub fn can_sell(&self, item: BuyItem) -> bool {
         let code = Self::item_code(item);

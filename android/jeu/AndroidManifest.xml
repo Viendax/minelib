@@ -30,8 +30,10 @@
         android:allowBackup="false"
         android:appCategory="game"
         android:networkSecurityConfig="@xml/network_security_config">
+        <!-- (v490) L'activité du jeu (android/jeu/src, Jeu : la NativeActivity en plein écran,
+             avec les bords de l'encoche et le clavier à l'écran). -->
         <activity
-            android:name="android.app.NativeActivity"
+            android:name=".Jeu"
             android:label="Minelib"
             android:exported="true"
             android:launchMode="singleTask"
@@ -41,5 +43,14 @@
             android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen">
             <meta-data android:name="android.app.lib_name" android:value="minelib" />
         </activity>
+        <!-- Son nom d'avant la v490 : le lanceur (et tout ce qui l'ouvrait ainsi) la trouve
+             toujours. Le nom de la bibliothèque y est redit : ouverte par ce nom-là, c'est ici
+             que la NativeActivity le lit (sinon « Unable to find native library main »). -->
+        <activity-alias
+            android:name="android.app.NativeActivity"
+            android:targetActivity=".Jeu"
+            android:exported="true">
+            <meta-data android:name="android.app.lib_name" android:value="minelib" />
+        </activity-alias>
     </application>
 </manifest>

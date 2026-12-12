@@ -640,6 +640,21 @@ pub struct Rgba {
     pub data: Vec<u8>,
 }
 
+/// (v490) Le logo du jeu en petit (128 × 128, fond transparent ; `assets/logo/minelib_jeu.png`,
+/// réduit de celui du lanceur) : pour l'écran de chargement du jeu.
+const LOGO_PNG: &[u8] = include_bytes!("../../../assets/logo/minelib_jeu.png");
+
+/// (v490) Voir `LOGO_PNG`.
+pub fn logo() -> Option<Rgba> {
+    let img = image::load_from_memory_with_format(LOGO_PNG, image::ImageFormat::Png).ok()?;
+    let img = img.to_rgba8();
+    Some(Rgba {
+        width: img.width(),
+        height: img.height(),
+        data: img.into_raw(),
+    })
+}
+
 impl Rgba {
     pub fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
         let i = ((y * self.width + x) * 4) as usize;

@@ -832,17 +832,33 @@ impl Chat {
 
     /// (v236) Lignes du tchat ouvert : tous les messages coupés en lignes (les plus anciens
     /// d'abord), et la place à l'écran de celles qu'on voit (molette : `scroll`).
+    /// (v490) « Le tchat n'est pas collé à gauche pour ça » (Viendax, sur iPhone : l'encoche et
+    /// les coins arrondis) : la marge de gauche et celle de droite que prennent les bords sûrs
+    /// de l'écran, et celle du bas — le bord sûr, ou le clavier à l'écran quand le tchat est
+    /// ouvert (on voit ce qu'on tape au-dessus du clavier). Zéro sur PC.
+    fn bords(&self, size: (f32, f32)) -> (f32, f32, f32) {
+        let b = minelib_platform::safe_insets();
+        let clavier = if self.open {
+            // (Au plus la moitié de l'écran : le tchat garde de la place.)
+            minelib_platform::keyboard_inset().min(size.1 * 0.6)
+        } else {
+            0.0
+        };
+        (b[0], b[2], b[3].max(clavier))
+    }
+
     fn build_layout(&self, size: (f32, f32)) -> Layout {
         let s = (size.1 / 360.0).floor().max(1.0);
         let line_h = 10.0 * s;
         let width = (320.0 * s).min(size.0 - 8.0 * s);
         // (v262) « L'aide des commandes à gauche et le tchat à droite quand elle apparaît. »
+        let (gauche, droite, bas) = self.bords(size);
         let x = if self.hint.is_empty() {
-            4.0 * s
+            4.0 * s + gauche
         } else {
-            (size.0 - width - 6.0 * s).max(4.0 * s)
+            (size.0 - width - 6.0 * s - droite).max(4.0 * s + gauche)
         };
-        let bottom = size.1 - 38.0 * s;
+        let bottom = size.1 - 38.0 * s - bas;
         let mut rows = Vec::new();
         for (msg, (text, ..)) in self.lines.iter().enumerate() {
             for piece in wrap(text, s, width - 4.0 * s) {
@@ -873,7 +889,7 @@ impl Chat {
         while start < cur && w(start, cur) > room {
             start += 1;
         }
-        let iy = size.1 - 13.0 * s;
+        let iy = size.1 - 13.0 * s - self.bords(size).2;
         Layout {
             rows,
             shown,
@@ -889,10 +905,11 @@ impl Chat {
     pub fn draw(&self, ui: &mut Ui, size: (f32, f32)) {
         let s = (size.1 / 360.0).floor().max(1.0);
         let line_h = 10.0 * s;
-        let x = 4.0 * s;
+        let (gauche, _, bas) = self.bords(size);
+        let x = 4.0 * s + gauche;
         let width = (320.0 * s).min(size.0 - 8.0 * s);
         // Au-dessus de la barre d'objets (et des cœurs).
-        let bottom = size.1 - 38.0 * s;
+        let bottom = size.1 - 38.0 * s - bas;
         let mut hits = self.hits.borrow_mut();
         hits.clear();
         if self.open {
@@ -959,8 +976,8 @@ impl Chat {
                 ui.rect(x + width, top, 2.0 * s, h, [1.0, 1.0, 1.0, 0.12]);
                 ui.rect(x + width, y, 2.0 * s, bar, [1.0, 1.0, 1.0, 0.6]);
             }
-            let y = size.1 - 13.0 * s;
-            let x = 4.0 * s;
+            let y = size.1 - 13.0 * s - bas;
+            let x = 4.0 * s + gauche;
             // (v251) Aide de la commande qu'on tape, juste au-dessus de la saisie, sur un fond
             // plus sombre que les messages. (v262) À gauche de l'écran (les messages sont
             // passés à droite), toutes ses lignes : celles qui ne tiennent pas défilent à la

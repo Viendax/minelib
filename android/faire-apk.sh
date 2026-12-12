@@ -124,8 +124,14 @@ mkdir -p "$t/xml"
 sed "s/@VERSION@/$n/g" "$ici/jeu/AndroidManifest.xml" > "$t/jeu-manifeste.xml"
 "$bt/aapt2" link -o "$t/jeu.apk" -I "$jar" --manifest "$t/jeu-manifeste.xml" \
   "$t/icones.zip" "$t"/xml/*.flat
-mkdir -p "$t/dex-jeu"
-"$bt/d8" --release --min-api 26 --lib "$jar" --output "$t/dex-jeu" "$t/aar/classes.jar"
+# (v490) L'activité du jeu (android/jeu/src : plein écran, bords de l'encoche, clavier à
+# l'écran), avec la partie Java du vérificateur HTTPS.
+mkdir -p "$t/dex-jeu" "$t/classes-jeu"
+javac -encoding UTF-8 -source 8 -target 8 -Xlint:-options \
+  -bootclasspath "$jar:$bt/core-lambda-stubs.jar" -d "$t/classes-jeu" \
+  $(find "$ici/jeu/src" -name '*.java')
+"$bt/d8" --release --min-api 26 --lib "$jar" --output "$t/dex-jeu" "$t/aar/classes.jar" \
+  $(find "$t/classes-jeu" -name '*.class')
 (cd "$t/dex-jeu" && zip -q -X "$t/jeu.apk" classes.dex)
 # Bibliothèques rangées sans compression (extractNativeLibs="false") : Android les charge
 # directement depuis l'APK, alignées par zipalign.

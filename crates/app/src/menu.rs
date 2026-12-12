@@ -60,17 +60,32 @@ impl<'a> Ctx<'a> {
             .is_some_and(|(cx, cy)| cx >= x && cx < x + w && cy >= y && cy < y + h)
     }
 
-    /// Fond de menu du pack, en mosaïque.
+    /// Fond de menu du pack, en mosaïque. (v490) Sur tout l'écran, bords compris (sous
+    /// l'encoche et le trait d'accueil d'un téléphone : seul le fond y va).
     pub fn background(&mut self) {
         let s = self.s * 2.0;
-        self.ui
-            .tiled("gui/menu_background", 0.0, 0.0, self.w, self.h, s, WHITE);
+        let [l, t, r, b] = self.ui.safe();
+        self.ui.tiled(
+            "gui/menu_background",
+            -l,
+            -t,
+            self.w + l + r,
+            self.h + t + b,
+            s,
+            WHITE,
+        );
     }
 
-    /// Voile sombre (menu par-dessus le jeu).
+    /// Voile sombre (menu par-dessus le jeu). (v490) Sur tout l'écran, bords compris.
     pub fn dim(&mut self, alpha: f32) {
-        self.ui
-            .rect(0.0, 0.0, self.w, self.h, [0.0, 0.0, 0.0, alpha]);
+        let [l, t, r, b] = self.ui.safe();
+        self.ui.rect(
+            -l,
+            -t,
+            self.w + l + r,
+            self.h + t + b,
+            [0.0, 0.0, 0.0, alpha],
+        );
     }
 
     pub fn text_center(&mut self, text: &str, y: f32, scale: f32, color: [f32; 4]) {
@@ -280,6 +295,11 @@ impl<'a> Ctx<'a> {
         // tape hors des champs, ou « Retour », le referme, même si ce champ garde la main ; une
         // tape sur un champ le rouvre.
         minelib_platform::text_field(focused, tapped);
+        // (v490) Et le jeu remonte l'interface pour qu'il reste visible au-dessus du clavier
+        // (où il est sans ce décalage : le bord du haut de l'écran, sans celui du clavier).
+        if focused {
+            minelib_platform::focused_field(y + h + minelib_platform::safe_insets()[1]);
+        }
         let ty = y + (h - 8.0 * s) / 2.0;
         if value.is_empty() && !focused {
             self.ui.text(x + 5.0 * s, ty, s, GREY, placeholder);
@@ -329,6 +349,43 @@ impl<'a> Ctx<'a> {
     }
 }
 
+/// (v490) Le texte coupé en lignes d'au plus `max_w` pixels à l'échelle `scale`, aux espaces
+/// (un mot plus long qu'une ligne est coupé où il faut). « Un message trop grand en haut de
+/// l'écran, mets-le à la ligne, PC et mobile » (Viendax, 12 décembre) : avant, il sortait de
+/// l'écran des deux côtés.
+pub fn wrap(text: &str, max_w: f32, scale: f32) -> Vec<String> {
+    let max = ((max_w / (8.0 * scale)).floor() as usize).max(1);
+    let mut lines: Vec<String> = Vec::new();
+    for para in text.split('\n') {
+        let mut line = String::new();
+        let mut n = 0;
+        for word in para.split_whitespace() {
+            let mut w: Vec<char> = word.chars().collect();
+            // Un mot plus long qu'une ligne : coupé.
+            while w.len() > max {
+                if n > 0 {
+                    lines.push(std::mem::take(&mut line));
+                    n = 0;
+                }
+                lines.push(w.drain(..max).collect());
+            }
+            let need = w.len() + usize::from(n > 0);
+            if n + need > max && n > 0 {
+                lines.push(std::mem::take(&mut line));
+                n = 0;
+            }
+            if n > 0 {
+                line.push(' ');
+                n += 1;
+            }
+            n += w.len();
+            line.extend(w);
+        }
+        lines.push(line);
+    }
+    lines
+}
+
 /// Coupe un texte pour qu'il tienne dans `max_w` pixels (avec « … »).
 pub fn fit(text: &str, max_w: f32, scale: f32) -> String {
     // Coupé dans la langue affichée.
@@ -358,6 +415,36 @@ pub fn edit_text(value: &mut String, input: &Input, max_len: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (v490) « Un message trop grand en haut de l'écran, mets-le à la ligne » : aucune ligne ne
+    /// dépasse la largeur donnée, aucun mot n'est perdu, et un message court reste sur une ligne.
+    #[test]
+    fn un_message_trop_long_passe_a_la_ligne() {
+        let texte = "Serveurs de construction : le relais ne répond pas, nouvel essai dans \
+                     quelques secondes (vérifie ta connexion à Internet)";
+        // Un téléphone tenu en paysage, à l'échelle 3 : 26 lettres par ligne.
+        let lignes = wrap(texte, 26.0 * 8.0 * 3.0, 3.0);
+        assert!(lignes.len() > 1, "{lignes:?}");
+        for l in &lignes {
+            assert!(
+                Ui::text_width(l, 3.0) <= 26.0 * 8.0 * 3.0,
+                "trop longue : {l:?}"
+            );
+            assert!(!l.starts_with(' ') && !l.ends_with(' '), "{l:?}");
+        }
+        let mots = |s: &str| s.split_whitespace().map(str::to_string).collect::<Vec<_>>();
+        assert_eq!(mots(&lignes.join(" ")), mots(texte), "aucun mot perdu");
+        // Court : une seule ligne, inchangée.
+        assert_eq!(
+            wrap("Compte créé", 600.0, 2.0),
+            vec!["Compte créé".to_string()]
+        );
+        // Un mot plus long que la ligne (une adresse) : coupé, rien de perdu.
+        let long = wrap("abcdefghijklmnopqrstuvwxyz", 10.0 * 8.0, 1.0);
+        assert_eq!(long, vec!["abcdefghij", "klmnopqrst", "uvwxyz"]);
+        // Les retours à la ligne du message sont gardés.
+        assert_eq!(wrap("un\ndeux", 800.0, 1.0), vec!["un", "deux"]);
+    }
 
     #[test]
     fn the_title_has_the_colours_of_the_logo() {

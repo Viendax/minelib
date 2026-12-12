@@ -850,12 +850,23 @@ struct Layout {
     panel_hotbar: (f32, f32),
 }
 
+/// (v490) Le bord sûr du bas de l'écran (pixels ; 0 sur PC) : la barre d'objets, les cœurs et ce
+/// qui est posé au-dessus remontent d'autant.
+pub fn bas_sur() -> f32 {
+    minelib_platform::safe_insets()[3]
+}
+
 impl Layout {
     fn new(w: f32, h: f32) -> Self {
         let s = (h / 360.0).floor().max(1.0);
         let slot = 20.0 * s;
         let pad = 6.0 * s;
-        let hotbar = ((w - slot * HOTBAR as f32) / 2.0, h - slot - 4.0 * s);
+        // (v490) Au-dessus du bord sûr du bas de l'écran (le trait d'accueil d'un iPhone, qui
+        // tombait sur la barre d'objets).
+        let hotbar = (
+            (w - slot * HOTBAR as f32) / 2.0,
+            h - slot - 4.0 * s - bas_sur(),
+        );
         let pw = slot * COLS as f32 + 2.0 * pad;
         let title = 12.0 * s;
         let gap = 6.0 * s;
@@ -1283,6 +1294,13 @@ impl Inventory {
             }
         }
         count
+    }
+
+    /// (v490) La barre d'objets à l'écran (fermée) : son coin, la taille d'une case, le nombre
+    /// de cases. Pour la choisir au doigt (`tactile`).
+    pub fn hotbar_rect(size: (f32, f32)) -> (f32, f32, f32, usize) {
+        let l = Layout::new(size.0, size.1);
+        (l.hotbar.0, l.hotbar.1, l.slot, HOTBAR)
     }
 
     pub fn select(&mut self, i: usize) {

@@ -143,6 +143,11 @@ mod wrap_tests {
 #[derive(Clone, Debug, Default)]
 pub struct Ui {
     cmds: Vec<UiCmd>,
+    /// (v490) Les bords de l'écran que l'interface en cours laisse libres (gauche, haut,
+    /// droite, bas, en pixels : l'encoche, le trait d'accueil d'un téléphone) : tout ce qui se
+    /// dessine est décalé de (gauche, haut), et se place comme si l'écran commençait là (voir
+    /// `set_safe`). Zéro : l'écran entier (PC, et le jeu lui-même).
+    safe: [f32; 4],
 }
 
 #[derive(Clone, Debug)]
@@ -206,6 +211,20 @@ enum UiCmd {
 impl Ui {
     pub fn clear(&mut self) {
         self.cmds.clear();
+        self.safe = [0.0; 4];
+    }
+
+    /// (v490) À partir d'ici, l'interface se dessine dans les bords sûrs de l'écran : ses
+    /// coordonnées comptent depuis le coin (gauche, haut) de `bords`, et celui qui la dessine
+    /// lui donne pour taille l'écran moins ces bords. `[0.0; 4]` : de nouveau l'écran entier.
+    pub fn set_safe(&mut self, bords: [f32; 4]) {
+        self.safe = bords;
+    }
+
+    /// (v490) Les bords laissés libres (voir `set_safe`) : un fond qui doit couvrir tout
+    /// l'écran déborde d'autant.
+    pub fn safe(&self) -> [f32; 4] {
+        self.safe
     }
 
     pub fn is_empty(&self) -> bool {
@@ -213,12 +232,15 @@ impl Ui {
     }
 
     pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) {
+        let (x, y) = (x + self.safe[0], y + self.safe[1]);
         self.cmds.push(UiCmd::Rect { x, y, w, h, color });
     }
 
     /// Trait (guides de l'éditeur de lumières), en pixels.
     pub fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, color: [f32; 4]) {
         if [x0, y0, x1, y1].iter().all(|v| v.is_finite()) {
+            let (x0, x1) = (x0 + self.safe[0], x1 + self.safe[0]);
+            let (y0, y1) = (y0 + self.safe[1], y1 + self.safe[1]);
             self.cmds.push(UiCmd::Line {
                 x0,
                 y0,
@@ -233,6 +255,7 @@ impl Ui {
     /// Texte en police 8×8 agrandie `scale` fois, avec ombre portée (traduit dans la langue
     /// de l'interface s'il est connu, voir `set_translator`).
     pub fn text(&mut self, x: f32, y: f32, scale: f32, color: [f32; 4], text: impl Into<String>) {
+        let (x, y) = (x + self.safe[0], y + self.safe[1]);
         self.cmds.push(UiCmd::Text {
             x,
             y,
@@ -252,6 +275,7 @@ impl Ui {
         color: [f32; 4],
         text: impl Into<String>,
     ) {
+        let (x, y) = (x + self.safe[0], y + self.safe[1]);
         self.cmds.push(UiCmd::Text {
             x,
             y,
@@ -264,6 +288,7 @@ impl Ui {
 
     /// Image de l'atlas étirée sur le rectangle.
     pub fn image(&mut self, name: &str, x: f32, y: f32, w: f32, h: f32, tint: [f32; 4]) {
+        let (x, y) = (x + self.safe[0], y + self.safe[1]);
         self.cmds.push(UiCmd::Image {
             name: name.into(),
             x,
@@ -286,6 +311,7 @@ impl Ui {
         border: f32,
         scale: f32,
     ) {
+        let (x, y) = (x + self.safe[0], y + self.safe[1]);
         self.cmds.push(UiCmd::NineSlice {
             name: name.into(),
             x,
@@ -310,6 +336,7 @@ impl Ui {
         scale: f32,
         tint: [f32; 4],
     ) {
+        let (x, y) = (x + self.safe[0], y + self.safe[1]);
         self.cmds.push(UiCmd::Tiled {
             name: name.into(),
             x,
@@ -323,14 +350,28 @@ impl Ui {
 
     /// Objet en 3D (torche animée…) : triangles dont `clip` = (x, y en pixels, profondeur
     /// 0..1 — plus grand = plus proche, 1). Dessiné à sa place dans l'ordre de l'interface.
-    pub fn model(&mut self, vertices: Vec<VmVertex>) {
+    pub fn model(&mut self, mut vertices: Vec<VmVertex>) {
+        if self.safe[0] != 0.0 || self.safe[1] != 0.0 {
+            for v in &mut vertices {
+                v.clip[0] += self.safe[0];
+                v.clip[1] += self.safe[1];
+            }
+        }
         self.cmds.push(UiCmd::Model(vertices));
     }
 
     /// (v217) Éclairs (l'icône de la Foudre de Zeus est le vrai éclair) : segments dont les
     /// extrémités `a` et `b` (x, y) et les demi-largeurs sont en pixels. Dessinés à leur
     /// place dans l'ordre de l'interface ; leur lumière s'ajoute à ce qui est dessous.
-    pub fn bolts(&mut self, segs: Vec<crate::BoltSeg>) {
+    pub fn bolts(&mut self, mut segs: Vec<crate::BoltSeg>) {
+        if self.safe[0] != 0.0 || self.safe[1] != 0.0 {
+            for s in &mut segs {
+                s.a[0] += self.safe[0];
+                s.a[1] += self.safe[1];
+                s.b[0] += self.safe[0];
+                s.b[1] += self.safe[1];
+            }
+        }
         if !segs.is_empty() {
             self.cmds.push(UiCmd::Bolts(segs));
         }

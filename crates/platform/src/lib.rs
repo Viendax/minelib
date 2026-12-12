@@ -23,8 +23,9 @@ pub use winit::window::Window as PlatformWindow;
 
 /// (v477) Téléphone ou tablette (iOS, Android) : commandes tactiles, clavier à l'écran, pas de
 /// curseur à capturer. Sur PC rien de tout ça ne joue (les touchers d'un écran tactile de PC
-/// restent traités par Windows comme avant).
-const MOBILE: bool = cfg!(any(target_os = "android", target_os = "ios"));
+/// restent traités par Windows comme avant). (v490) Sauf en jeu : les doigts d'un écran tactile
+/// de PC vont eux aussi aux commandes tactiles du jeu (`Input::fingers`).
+pub const MOBILE: bool = cfg!(any(target_os = "android", target_os = "ios"));
 
 /// (v477) Un champ de texte a la main pendant cette image (le jeu l'appelle en le dessinant,
 /// voir `want_text_input`) : sur téléphone, le clavier à l'écran s'ouvre, et se ferme dès
@@ -84,6 +85,189 @@ fn keyboard_closed_after(
     }
 }
 
+/// (v490) Les bords de l'écran où rien d'important ne doit se trouver (pixels : gauche, haut,
+/// droite, bas) : l'encoche de la caméra, les coins arrondis, le trait d'accueil de l'iPhone.
+/// Zéro sur PC. Demande de Viendax (12 décembre) : « aucun affichage important sur les
+/// interfaces du jeu au niveau d'où se trouvent les encoches caméra […] qu'on ne se retrouve
+/// jamais avec un bouton inatteignable ou du texte impossible à lire ».
+static BORDS: std::sync::Mutex<[f32; 4]> = std::sync::Mutex::new([0.0; 4]);
+/// (v490) La zone des gestes du système au bas de l'écran (pixels : gauche, droite, hauteur
+/// depuis le bas ; hauteur 0 : aucune) : un doigt qui s'y pose ne commande rien dans le jeu.
+static GESTES: std::sync::Mutex<[f32; 3]> = std::sync::Mutex::new([0.0; 3]);
+
+/// (v490) Les bords sûrs de l'écran (voir `BORDS`) : gauche, haut, droite, bas, en pixels.
+pub fn safe_insets() -> [f32; 4] {
+    BORDS.lock().map(|b| *b).unwrap_or([0.0; 4])
+}
+
+/// (v490) Pose les bords sûrs (iPhone : la plateforme le fait ; Android : le jeu, qui les lit
+/// de son activité Java ; essais sur PC : `MINELIB_BORDS=gauche,haut,droite,bas`).
+pub fn set_safe_insets(b: [f32; 4]) {
+    let b = b.map(|v| if v.is_finite() { v.clamp(0.0, 4096.0) } else { 0.0 });
+    if let Ok(mut g) = BORDS.lock() {
+        if *g != b {
+            log::info!("écran : bords sûrs gauche {}, haut {}, droite {}, bas {} (pixels)", b[0], b[1], b[2], b[3]);
+            *g = b;
+        }
+    }
+}
+
+/// (v490) Pose la zone des gestes du système au bas de l'écran : de `gauche` à `droite`, sur
+/// `hauteur` pixels depuis le bas (voir `GESTES`).
+pub fn set_gesture_zone(gauche: f32, droite: f32, hauteur: f32) {
+    if let Ok(mut g) = GESTES.lock() {
+        *g = [gauche, droite, hauteur.clamp(0.0, 4096.0)];
+    }
+}
+
+/// (v490) Le point `pos` (pixels) est-il dans la zone des gestes du système, pour un écran de
+/// `size` pixels ? « Quand je touche l'écran de tout en bas, vraiment tout en bas, vers le
+/// milieu […] tu ne fais pas bouger la tête du joueur, car il attrape sa barre pour partir de
+/// l'application » (Viendax, sur iPhone 13).
+fn in_gesture_zone(pos: (f64, f64), size: (f64, f64)) -> bool {
+    let [g, d, h] = GESTES.lock().map(|z| *z).unwrap_or([0.0; 3]);
+    h > 0.0 && pos.1 >= size.1 - f64::from(h) && pos.0 >= f64::from(g) && pos.0 <= f64::from(d)
+}
+
+/// (v490) iPhone : le trait d'accueil. En paysage sur un iPhone 13 (844 × 390 points), il fait
+/// 217 points de large au milieu du bas (mesuré sur la capture de Viendax : 652 pixels sur
+/// 2 532), à 8 points du bord, dans une bande de 21 points (le bord sûr du bas). La zone des
+/// gestes : cette bande, sur le trait et un tiers de sa largeur de chaque côté (la place d'un
+/// pouce qui le vise). Sans bord sûr en bas (iPhone à bouton) : rien.
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+fn home_indicator_zone(width: f32, bas: f32) -> [f32; 3] {
+    let trait_ = width * 217.0 / 844.0;
+    let demi = trait_ / 2.0 + trait_ / 3.0;
+    [width / 2.0 - demi, width / 2.0 + demi, bas]
+}
+
+/// (v490) iPhone : les bords sûrs et la zone du trait d'accueil, d'après la fenêtre (winit y
+/// donne l'écran entier par `outer_*` et la zone sûre par `inner_*`).
+#[cfg(target_os = "ios")]
+fn ios_edges(w: &Window) {
+    let (o, i) = (w.outer_size(), w.inner_size());
+    let (l, t) = match (w.outer_position(), w.inner_position()) {
+        (Ok(op), Ok(ip)) => ((ip.x - op.x).max(0) as f32, (ip.y - op.y).max(0) as f32),
+        _ => ((o.width.saturating_sub(i.width) / 2) as f32, 0.0),
+    };
+    let r = (o.width as f32 - i.width as f32 - l).max(0.0);
+    let b = (o.height as f32 - i.height as f32 - t).max(0.0);
+    set_safe_insets([l, t, r, b]);
+    let z = home_indicator_zone(o.width as f32, b);
+    set_gesture_zone(z[0], z[1], z[2]);
+}
+
+/// (v490) Le jeu fait lui-même ses commandes tactiles en jeu (joysticks, boutons, poser et
+/// casser au doigt : `Input::fingers`) : la plateforme ne traduit alors plus les doigts en
+/// touches et en souris que dans les interfaces.
+static GAME_TOUCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// (v490) Voir `GAME_TOUCH`.
+pub fn set_game_touch(oui: bool) {
+    GAME_TOUCH.store(oui, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// (v490) Pixels par « dp » de l'écran (1/160 de pouce : la mesure des écrans d'Android ; le
+/// point d'un iPhone vaut presque autant). 1 tant que la fenêtre n'est pas là. Les boutons
+/// tactiles se mesurent avec : la même taille sous le pouce sur tous les écrans.
+static DENSITY: std::sync::Mutex<f32> = std::sync::Mutex::new(1.0);
+
+/// (v490) Voir `DENSITY`.
+pub fn density() -> f32 {
+    DENSITY.lock().map(|d| *d).unwrap_or(1.0)
+}
+
+/// (v490) Essais : la finesse est donnée par `MINELIB_DENSITE`, la fenêtre ne la change plus.
+static DENSITY_FIXED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn set_density(d: f64) {
+    if DENSITY_FIXED.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    if let Ok(mut g) = DENSITY.lock() {
+        *g = if d.is_finite() { (d as f32).clamp(0.5, 8.0) } else { 1.0 };
+    }
+}
+
+/// (v490) Le clavier à l'écran : ouvert ou non (posé par la boucle), la hauteur qu'il couvre au
+/// bas de l'écran quand le système la dit (Android 11 et plus ; 0 sinon), et la hauteur de
+/// l'écran (pour l'estimer sinon).
+static KEYBOARD_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static KEYBOARD_INSET: std::sync::Mutex<(f32, f32)> = std::sync::Mutex::new((0.0, 0.0));
+/// (v490) Le bas (pixels, sans le décalage du clavier) du champ de texte qui a la main pendant
+/// cette image, s'il y en a un (voir `focused_field`).
+static FIELD_BOTTOM: std::sync::Mutex<Option<f32>> = std::sync::Mutex::new(None);
+
+/// (v490) La hauteur que le clavier à l'écran couvre au bas de l'écran (pixels) ; 0 s'il est
+/// fermé (toujours 0 sur PC). Quand le système ne la dit pas (iPhone, Android 10 et moins) : un
+/// peu plus de la moitié de l'écran, ce que prend un clavier en paysage.
+pub fn keyboard_inset() -> f32 {
+    if !KEYBOARD_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
+        return 0.0;
+    }
+    let (connue, ecran) = KEYBOARD_INSET.lock().map(|k| *k).unwrap_or((0.0, 0.0));
+    if connue > 0.0 {
+        connue
+    } else {
+        ecran * 0.56
+    }
+}
+
+/// (v490) La hauteur du clavier à l'écran dite par le système (0 : pas connue).
+pub fn set_keyboard_inset(px: f32) {
+    if let Ok(mut k) = KEYBOARD_INSET.lock() {
+        k.0 = if px.is_finite() { px.clamp(0.0, 4096.0) } else { 0.0 };
+    }
+}
+
+/// (v490) À appeler en dessinant le champ de texte qui a la main, avec le bas de sa case
+/// (pixels de l'écran, comme s'il n'y avait pas de clavier) : sur téléphone, le jeu remonte
+/// l'interface pour qu'il reste visible au-dessus du clavier (`take_focused_field`).
+pub fn focused_field(bas: f32) {
+    if let Ok(mut f) = FIELD_BOTTOM.lock() {
+        *f = Some(f.map_or(bas, |b| b.max(bas)));
+    }
+}
+
+/// (v490) Le bas du champ de texte qui avait la main à l'image d'avant, s'il y en avait un.
+pub fn take_focused_field() -> Option<f32> {
+    FIELD_BOTTOM.lock().ok().and_then(|mut f| f.take())
+}
+
+/// (v490) De combien remonter une interface de `hauteur` pixels pour que le champ dont le bas
+/// est à `champ` reste visible au-dessus d'un clavier qui couvre `clavier` pixels (avec `marge`
+/// pixels d'air), sans jamais remonter plus haut que le clavier lui-même.
+pub fn keyboard_shift(champ: Option<f32>, clavier: f32, hauteur: f32, marge: f32) -> f32 {
+    match champ {
+        Some(c) if clavier > 0.0 => (c + marge - (hauteur - clavier)).clamp(0.0, clavier),
+        _ => 0.0,
+    }
+}
+
+/// (v490) Android : ouvre ou ferme le clavier à l'écran (donné par le jeu : il passe par son
+/// activité Java, qui reçoit ce que tape n'importe quel clavier). Sans lui : winit.
+static KEYBOARD_HOOK: std::sync::OnceLock<fn(bool)> = std::sync::OnceLock::new();
+
+/// (v490) Donne la fonction qui ouvre (`true`) ou ferme le clavier à l'écran (voir
+/// `KEYBOARD_HOOK`).
+pub fn set_keyboard_hook(f: fn(bool)) {
+    let _ = KEYBOARD_HOOK.set(f);
+}
+
+/// (v490) Texte tapé au clavier à l'écran, arrivé hors de la fenêtre (Android : l'activité Java
+/// du jeu) : écrit dans les champs à l'image suivante, comme celui d'un clavier (voir
+/// `Input::soft_text` : « \n » vaut Entrée, « \u{8} » efface).
+static SOFT_TEXT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// (v490) Ajoute du texte tapé au clavier à l'écran (voir `SOFT_TEXT`).
+pub fn push_text(text: &str) {
+    if let Ok(mut t) = SOFT_TEXT.lock() {
+        if t.len() < 8192 {
+            t.push_str(text);
+        }
+    }
+}
+
 /// (v484) Taille en pixels de ce que la fenêtre affiche. Sur iPhone, `inner_size` de winit
 /// n'est que la zone sûre (sans l'encoche ni le trait d'accueil), alors que l'image et les
 /// touchers couvrent tout l'écran (comme `Resized`) : `outer_size`.
@@ -116,7 +300,7 @@ fn raccourci(held: &HashSet<KeyCode>) -> bool {
 }
 
 /// État des entrées pour l'image en cours.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Input {
     held: HashSet<KeyCode>,
     /// Moment de l'appui de chaque touche tenue (journal des touches rattrapées).
@@ -179,11 +363,34 @@ pub struct Input {
     /// Caractère réellement produit par chaque touche physique déjà pressée (disposition du
     /// clavier : « Z » pour la touche W d'un clavier AZERTY).
     pub key_labels: std::collections::HashMap<KeyCode, String>,
+    /// (v490) Les doigts de l'écran tactile pendant cette image, tels quels et dans l'ordre :
+    /// posés, déplacés, levés. Pour les commandes tactiles du jeu (ses joysticks, ses boutons,
+    /// poser et casser au doigt) ; les interfaces, elles, reçoivent le premier doigt comme une
+    /// souris.
+    pub fingers: Vec<Finger>,
+}
+
+/// (v490) Un doigt sur l'écran tactile : lequel, ce qu'il fait, où (pixels).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Finger {
+    pub id: u64,
+    pub phase: FingerPhase,
+    pub pos: (f32, f32),
+}
+
+/// (v490) Ce que fait un doigt : il se pose, glisse, se lève, ou le système le reprend (un
+/// geste du système, une autre appli).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FingerPhase {
+    Down,
+    Move,
+    Up,
+    Cancel,
 }
 
 /// Bilan des appuis de touches : qui les a vus en premier, et le retard du message de
 /// Windows sur le clavier lui-même.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct PressStats {
     total: u32,
     /// Vus d'abord par la saisie brute, ou par l'état du système.
@@ -220,13 +427,25 @@ impl Input {
         }
     }
 
+    /// (v490) Les mêmes entrées, vues d'une interface dessinée décalée de (`dx`, `dy`) pixels
+    /// (dans les bords sûrs de l'écran, voir `safe_insets`) : son curseur compte depuis là.
+    pub fn shifted(&self, dx: f32, dy: f32) -> Input {
+        Input {
+            cursor: self.cursor.map(|(x, y)| (x - dx, y - dy)),
+            ..self.clone()
+        }
+    }
+
     /// (v482) Texte du clavier à l'écran de l'iPhone (chaque caractère arrive sans touche
     /// physique) : écrit dans les champs comme celui d'un clavier, et « Retour » (le
-    /// caractère "\n") vaut Entrée pour cette image.
+    /// caractère "\n") vaut Entrée pour cette image. (v490) Et « effacer » ("\u{8}", du
+    /// clavier d'Android) vaut la touche Retour arrière.
     fn soft_text(&mut self, text: &str) {
         for c in text.chars() {
             if c == '\n' || c == '\r' {
                 self.tap(KeyCode::Enter);
+            } else if c == '\u{8}' {
+                self.tap(KeyCode::Backspace);
             } else if !c.is_control() {
                 self.text.push(c);
             }
@@ -236,9 +455,44 @@ impl Input {
     /// Essais : début d'une nouvelle image (touches toujours tenues, plus « pressées »).
     pub fn next_frame(&mut self) {
         self.pressed.clear();
+        self.fingers.clear();
         self.text.clear();
         self.mouse_pressed = [false; 3];
         self.scroll = 0.0;
+    }
+
+    /// (v490) Tient la touche `k` dans ces entrées (et, si `presse`, la presse pour cette
+    /// image) : les commandes tactiles du jeu passent par les touches réglées, sur une copie
+    /// des entrées de l'image (rien à relâcher ensuite).
+    pub fn hold(&mut self, k: KeyCode, presse: bool) {
+        self.held.insert(k);
+        if presse {
+            self.pressed.insert(k);
+        }
+    }
+
+    /// (v490) Plus aucun bouton de souris dans ces entrées : sur un PC à écran tactile, Windows
+    /// fait aussi un clic de chaque toucher ; en jeu, c'est le doigt qui compte (les commandes
+    /// tactiles), pas ce clic au centre de l'écran.
+    pub fn drop_mouse_buttons(&mut self) {
+        self.mouse_held = [false; 3];
+        self.mouse_pressed = [false; 3];
+    }
+
+    /// (v490) Une touche, un bouton ou un mouvement de la souris à cette image ? (Le joueur
+    /// joue au clavier et à la souris : les commandes tactiles se cachent.)
+    pub fn keyboard_or_mouse_used(&self) -> bool {
+        !self.pressed.is_empty()
+            || self.mouse_pressed.iter().any(|b| *b)
+            || self.mouse_delta != (0.0, 0.0)
+    }
+
+    /// (v490) Pareil pour un bouton de la souris.
+    pub fn hold_mouse(&mut self, b: Mouse, presse: bool) {
+        self.mouse_held[b as usize] = true;
+        if presse {
+            self.mouse_pressed[b as usize] = true;
+        }
     }
 
     /// (v236) Essais : enfonce un bouton de la souris pour cette image (et le tient).
@@ -518,6 +772,7 @@ impl Input {
         self.mouse_delta = (0.0, 0.0);
         self.scroll = 0.0;
         self.text.clear();
+        self.fingers.clear();
     }
 }
 
@@ -580,6 +835,22 @@ fn keep_screen_on() {
 const SHOW_AFTER: std::time::Duration = std::time::Duration::from_secs(25);
 
 pub fn run<G: GameLoop>(title: &str, game: G) -> anyhow::Result<()> {
+    // (v490) Essais : `MINELIB_BORDS=gauche,haut,droite,bas` (pixels) donne à un PC les bords
+    // sûrs d'un téléphone (un iPhone 13 en paysage : 141,0,141,63), pour voir où se rangent les
+    // interfaces sans appareil.
+    if let Ok(v) = std::env::var("MINELIB_BORDS") {
+        let n: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        if let [l, t, r, b] = n[..] {
+            set_safe_insets([l, t, r, b]);
+        }
+    }
+    // (v490) Essais : `MINELIB_DENSITE=<pixels par dp>` donne à un PC la finesse d'un écran de
+    // téléphone (2.625 pour un téléphone de 1 080 pixels de haut ; la moitié dans une fenêtre
+    // moitié moins grande), pour voir les boutons tactiles à leur taille.
+    if let Some(d) = std::env::var("MINELIB_DENSITE").ok().and_then(|v| v.trim().parse::<f64>().ok()) {
+        set_density(d);
+        DENSITY_FIXED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     // (v477) Android : winit pilote l'appli reçue par `android_main` (`set_android_app`).
     #[cfg(target_os = "android")]
     let event_loop = {
@@ -634,6 +905,9 @@ pub struct TouchControls {
     pointer: Option<u64>,
     /// Dans une interface : le second doigt, qui fait défiler (identifiant, dernière hauteur).
     scroller: Option<(u64, f64)>,
+    /// (v490) Doigts posés dans la zone des gestes du système (le trait d'accueil) : rien de
+    /// ce qu'ils font ne commande le jeu, jusqu'à ce qu'ils se lèvent.
+    ignored: Vec<u64>,
 }
 
 /// (v477) Ce qu'un toucher fait dans une interface (menus, inventaire, tchat…) : un doigt est
@@ -660,6 +934,26 @@ pub struct TouchOut {
 }
 
 impl TouchControls {
+    /// (v490) Ce toucher est-il celui d'un doigt posé dans la zone des gestes du système
+    /// (`in_gesture_zone`) ? Alors il ne commande rien, du poser au lever.
+    pub fn system_gesture(&mut self, phase: TouchPhase, id: u64, in_zone: bool) -> bool {
+        match phase {
+            TouchPhase::Started => {
+                self.ignored.retain(|i| *i != id);
+                if in_zone {
+                    self.ignored.push(id);
+                }
+                in_zone
+            }
+            TouchPhase::Moved => self.ignored.contains(&id),
+            TouchPhase::Ended | TouchPhase::Cancelled => {
+                let n = self.ignored.len();
+                self.ignored.retain(|i| *i != id);
+                n != self.ignored.len()
+            }
+        }
+    }
+
     /// Zone morte du joystick : en deçà de ce rayon (pixels physiques) depuis l'origine, pas
     /// de déplacement ; au-delà, on pousse dans la direction.
     const DEADZONE: f64 = 24.0;
@@ -717,6 +1011,13 @@ impl TouchControls {
             }
         }
         out
+    }
+
+    /// (v490) Plus de joystick ni de doigt de vue : le jeu fait ses commandes lui-même.
+    pub fn release_game(&mut self) {
+        self.move_finger = None;
+        self.look_finger = None;
+        self.move_keys = [false; 4];
     }
 
     /// Pixels de glissé à deux doigts pour un cran de molette.
@@ -993,6 +1294,7 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
                 safe.width,
                 safe.height
             );
+            ios_edges(&window);
         }
         if let Some(f) = filter_keys() {
             log::warn!("clavier : {f}");
@@ -1014,7 +1316,20 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
                     self.end(event_loop);
                 }
             }
-            WindowEvent::Resized(size) => self.game.on_resize(size.width, size.height),
+            WindowEvent::Resized(size) => {
+                // (v490) iPhone : les bords sûrs suivent l'écran (tourné d'un côté ou de l'autre).
+                #[cfg(target_os = "ios")]
+                if let Some(w) = &self.window {
+                    ios_edges(w);
+                }
+                // (v490) La finesse de l'écran, pour la taille des boutons tactiles.
+                // (Sur PC, l'échelle de Windows compte en 1/96 de pouce : 0,8 fois l'échelle
+                // donne des boutons de la taille de ceux d'un téléphone, à peu près.)
+                if let Some(w) = &self.window {
+                    set_density(w.scale_factor() * if MOBILE { 1.0 } else { 0.8 });
+                }
+                self.game.on_resize(size.width, size.height)
+            }
             WindowEvent::Focused(true) => {
                 // (v215) Au journal : à rapprocher de ce que le joueur entend ou voit quand
                 // il quitte le jeu et y revient.
@@ -1046,6 +1361,18 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
                     // rien ne s'écrivait.
                     if let (ElementState::Pressed, Some(t)) = (event.state, &event.text) {
                         self.input.soft_text(t);
+                        return;
+                    }
+                    // (v490) Android : le bouton (ou le geste) « Retour » du téléphone vaut
+                    // Échap, comme dans toutes les applis : il ferme le tchat, l'inventaire ou
+                    // un menu, sinon il ouvre la pause. Avant, il ne faisait rien dans le jeu.
+                    if MOBILE
+                        && event.logical_key
+                            == winit::keyboard::Key::Named(winit::keyboard::NamedKey::BrowserBack)
+                    {
+                        if event.state == ElementState::Pressed && !event.repeat {
+                            self.input.tap(KeyCode::Escape);
+                        }
                         return;
                     }
                     // Le relâchement de ces caractères : rien à en faire (pas au journal, il
@@ -1176,6 +1503,31 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
             }) if MOBILE => {
                 let pos = (location.x, location.y);
                 let left = Mouse::Left as usize;
+                // (v490) Un doigt posé sur le trait d'accueil (tout en bas, au milieu) attrape
+                // la barre du système pour quitter l'appli : il ne tourne pas la vue, ne clique
+                // rien.
+                let ecran = self
+                    .window
+                    .as_ref()
+                    .map(|w| {
+                        let s = surface_size(w);
+                        (s.width.max(1) as f64, s.height.max(1) as f64)
+                    })
+                    .unwrap_or((1.0, 1.0));
+                if self.touch.system_gesture(phase, id, in_gesture_zone(pos, ecran)) {
+                    return;
+                }
+                // (v490) Les doigts tels quels, pour les commandes tactiles du jeu.
+                self.input.fingers.push(Finger {
+                    id,
+                    phase: match phase {
+                        TouchPhase::Started => FingerPhase::Down,
+                        TouchPhase::Moved => FingerPhase::Move,
+                        TouchPhase::Ended => FingerPhase::Up,
+                        TouchPhase::Cancelled => FingerPhase::Cancel,
+                    },
+                    pos: (pos.0 as f32, pos.1 as f32),
+                });
                 if self.game.ui_open() {
                     // Interface : un doigt est la souris, un second fait défiler.
                     let out = self.touch.handle_ui(phase, pos, id);
@@ -1208,6 +1560,13 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
                             (s.width.max(1) as f64, s.height.max(1) as f64)
                         })
                         .unwrap_or((1.0, 1.0));
+                    // (v490) Le jeu fait ses commandes tactiles lui-même (`set_game_touch`) : rien
+                    // n'est traduit ici, et ce que l'ancienne traduction tenait est relâché.
+                    if GAME_TOUCH.load(std::sync::atomic::Ordering::Relaxed) {
+                        self.touch.release_game();
+                        self.touch.sync_keys(&mut self.input.held);
+                        return;
+                    }
                     let out = self.touch.handle(phase, pos, id, size);
                     self.touch.sync_keys(&mut self.input.held);
                     self.input.mouse_delta.0 += out.look.0;
@@ -1216,6 +1575,24 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
                         self.input.mouse_pressed[left] = true;
                     }
                 }
+            }
+            // (v490) « La compatibilité manette et tactile doit être la même et être dispo aussi
+            // sur PC » (Viendax, 12 décembre) : sur un écran tactile de PC, les doigts vont aux
+            // commandes tactiles du jeu, comme sur téléphone. Dans les interfaces, rien ne
+            // change : Windows y fait déjà d'un toucher un clic.
+            WindowEvent::Touch(Touch {
+                phase, location, id, ..
+            }) => {
+                self.input.fingers.push(Finger {
+                    id,
+                    phase: match phase {
+                        TouchPhase::Started => FingerPhase::Down,
+                        TouchPhase::Moved => FingerPhase::Move,
+                        TouchPhase::Ended => FingerPhase::Up,
+                        TouchPhase::Cancelled => FingerPhase::Cancel,
+                    },
+                    pos: (location.x as f32, location.y as f32),
+                });
             }
             // Les images ne passent plus par le message de dessin de Windows (WM_PAINT, traité
             // en dernier et regroupé) : voir `about_to_wait`.
@@ -1249,6 +1626,13 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
         }
         catch_missed_presses(&mut self.input);
         self.input.report_presses(false);
+        // (v490) Ce que le clavier à l'écran a tapé hors de la fenêtre (Android).
+        if MOBILE {
+            let tape = SOFT_TEXT.lock().map(|mut t| std::mem::take(&mut *t)).unwrap_or_default();
+            if !tape.is_empty() {
+                self.input.soft_text(&tape);
+            }
+        }
         let now = Instant::now();
         let dt = (now - self.last).as_secs_f32().min(0.1);
         self.last = now;
@@ -1273,8 +1657,15 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
         if MOBILE {
             let want = TEXT_WANTED.swap(false, std::sync::atomic::Ordering::Relaxed);
             if want != self.keyboard_shown {
-                w.set_ime_allowed(want);
+                match KEYBOARD_HOOK.get() {
+                    Some(f) => f(want),
+                    None => w.set_ime_allowed(want),
+                }
                 self.keyboard_shown = want;
+                KEYBOARD_OPEN.store(want, std::sync::atomic::Ordering::Relaxed);
+            }
+            if let Ok(mut k) = KEYBOARD_INSET.lock() {
+                k.1 = surface_size(&w).height as f32;
             }
         }
         // Chargé (ou trop long) : la fenêtre apparaît, déjà dessinée.
@@ -2104,6 +2495,100 @@ mod tests {
 
     /// (v477) Le joystick de gauche : pousser vers le haut fait avancer (W), vers le bas et la
     /// droite fait reculer en allant à droite (S + D) ; lever le doigt arrête tout.
+    /// (v490) « Quand je touche l'écran de tout en bas, vraiment tout en bas, vers le milieu
+    /// […] tu ne fais pas bouger la tête du joueur » : un doigt posé dans la zone du trait
+    /// d'accueil ne commande rien, même s'il glisse ensuite hors de la zone, jusqu'à ce qu'il se
+    /// lève ; un doigt posé ailleurs commande, même s'il passe par la zone.
+    #[test]
+    fn un_doigt_pose_sur_le_trait_d_accueil_ne_commande_rien() {
+        // iPhone 13 en paysage : 2 532 × 1 170 pixels, bord sûr du bas 63 pixels.
+        let z = home_indicator_zone(2532.0, 63.0);
+        let (milieu, large) = ((z[0] + z[1]) / 2.0, z[1] - z[0]);
+        assert!((milieu - 1266.0).abs() < 1.0 && (1050.0..1100.0).contains(&large), "{z:?}");
+        set_gesture_zone(z[0], z[1], z[2]);
+        let ecran = (2532.0, 1170.0);
+        assert!(in_gesture_zone((1266.0, 1160.0), ecran) && in_gesture_zone((800.0, 1110.0), ecran));
+        assert!(!in_gesture_zone((1266.0, 1100.0), ecran), "au-dessus de la bande");
+        assert!(!in_gesture_zone((300.0, 1160.0), ecran) && !in_gesture_zone((2300.0, 1160.0), ecran), "les coins restent au jeu");
+        let mut t = TouchControls::default();
+        assert!(t.system_gesture(TouchPhase::Started, 7, true));
+        assert!(t.system_gesture(TouchPhase::Moved, 7, false), "il glisse vers le haut : toujours rien");
+        assert!(!t.system_gesture(TouchPhase::Started, 8, false));
+        assert!(!t.system_gesture(TouchPhase::Moved, 8, true), "posé ailleurs : il commande, même en passant par la zone");
+        assert!(t.system_gesture(TouchPhase::Ended, 7, false));
+        assert!(!t.system_gesture(TouchPhase::Moved, 7, false) && !t.system_gesture(TouchPhase::Ended, 8, true));
+        // Sans bord sûr en bas (PC, iPhone à bouton) : aucune zone.
+        set_gesture_zone(0.0, 0.0, 0.0);
+        assert!(!in_gesture_zone((1266.0, 1169.0), ecran));
+    }
+
+    /// (v490) Les bords sûrs se lisent comme ils sont posés (bornés), une interface décalée voit
+    /// son curseur depuis son coin, et le clavier d'Android efface par « \u{8} ».
+    #[test]
+    fn bords_surs_curseur_decale_et_effacement() {
+        set_safe_insets([141.0, 0.0, 141.0, 63.0]);
+        assert_eq!(safe_insets(), [141.0, 0.0, 141.0, 63.0]);
+        set_safe_insets([f32::NAN, -5.0, 1.0e9, 10.0]);
+        assert_eq!(safe_insets(), [0.0, 0.0, 4096.0, 10.0]);
+        set_safe_insets([0.0; 4]);
+        let mut i = Input::default();
+        i.cursor = Some((200.0, 80.0));
+        i.press(KeyCode::KeyA);
+        let d = i.shifted(141.0, 30.0);
+        assert_eq!(d.cursor, Some((59.0, 50.0)));
+        assert!(d.pressed(KeyCode::KeyA) || d.held(KeyCode::KeyA), "le reste est le même");
+        i.next_frame();
+        i.soft_text("ab\u{8}");
+        assert_eq!(i.text, "ab");
+        assert!(i.held(KeyCode::Backspace), "effacer : la touche, pour cette image");
+    }
+
+    /// (v490) Un champ sous le clavier fait remonter l'interface juste assez pour le montrer ;
+    /// un champ déjà au-dessus ne bouge rien ; sans clavier, rien.
+    #[test]
+    fn un_champ_sous_le_clavier_fait_remonter_l_interface() {
+        // Écran de 1 080 de haut, clavier de 600 : on voit jusqu'à 480.
+        assert_eq!(keyboard_shift(Some(500.0), 600.0, 1080.0, 20.0), 40.0);
+        assert_eq!(keyboard_shift(Some(300.0), 600.0, 1080.0, 20.0), 0.0);
+        assert_eq!(keyboard_shift(Some(1070.0), 600.0, 1080.0, 20.0), 600.0, "jamais plus que le clavier");
+        assert_eq!(keyboard_shift(Some(900.0), 0.0, 1080.0, 20.0), 0.0);
+        assert_eq!(keyboard_shift(None, 600.0, 1080.0, 20.0), 0.0);
+        focused_field(120.0);
+        focused_field(300.0);
+        assert_eq!(take_focused_field(), Some(300.0));
+        assert_eq!(take_focused_field(), None);
+    }
+
+    /// (v490) Les commandes tactiles du jeu passent par des touches tenues sur une copie des
+    /// entrées : tenue, pressée seulement si on le demande ; la souris de même ; les doigts de
+    /// l'image s'effacent à l'image suivante.
+    #[test]
+    fn des_entrees_tenues_pour_les_commandes_tactiles() {
+        let mut i = Input::default();
+        assert!(!i.keyboard_or_mouse_used());
+        i.hold(KeyCode::KeyW, false);
+        assert!(i.held(KeyCode::KeyW) && !i.pressed(KeyCode::KeyW));
+        assert!(!i.keyboard_or_mouse_used(), "tenue sans être pressée : rien de neuf");
+        i.hold(KeyCode::Space, true);
+        assert!(i.held(KeyCode::Space) && i.pressed(KeyCode::Space));
+        assert!(i.keyboard_or_mouse_used());
+        i.hold_mouse(Mouse::Right, true);
+        assert!(i.mouse_held(Mouse::Right) && i.mouse_pressed(Mouse::Right));
+        i.hold_mouse(Mouse::Left, false);
+        assert!(i.mouse_held(Mouse::Left) && !i.mouse_pressed(Mouse::Left));
+        i.drop_mouse_buttons();
+        assert!(!i.mouse_held(Mouse::Left) && !i.mouse_held(Mouse::Right));
+        assert!(!i.mouse_pressed(Mouse::Right));
+        i.fingers.push(Finger {
+            id: 3,
+            phase: FingerPhase::Down,
+            pos: (10.0, 20.0),
+        });
+        i.next_frame();
+        assert!(i.fingers.is_empty(), "les doigts d'une image ne restent pas à la suivante");
+        assert!(i.held(KeyCode::Space) && !i.pressed(KeyCode::Space));
+    }
+
     #[test]
     fn le_joystick_gauche_tient_les_touches_de_deplacement() {
         let mut t = TouchControls::default();
