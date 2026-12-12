@@ -1337,11 +1337,13 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
             })
             .filter(|&(w, h)| w >= 320.0 && h >= 200.0)
             .unwrap_or((1280.0, 720.0));
+        // (v501) Plus de `with_active(false)` pour un jeu relancé en arrière-plan (v498) : winit
+        // montrait alors la fenêtre, à chaque changement de ses réglages, par `SW_SHOWNOACTIVATE`,
+        // qui remet en grand une fenêtre réduite. Elle apparaît réduite sans prendre la main par
+        // `show_minimized_without_focus`.
         let attrs = Window::default_attributes()
             .with_title(self.title.clone())
-            .with_visible(false)
-            // (v498) Relancé en arrière-plan : la fenêtre ne prend pas la main en apparaissant.
-            .with_active(!self.background);
+            .with_visible(false);
         // (v484) Téléphone : la fenêtre est l'écran entier. Sur iPhone, winit prenait la taille
         // demandée telle quelle, en points : une fenêtre de 1280 × 720 points sur un écran de
         // 844 × 390 (iPhone 13), l'interface centrée dans la fenêtre, donc coupée à droite et en
@@ -1781,12 +1783,13 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
             if !MOBILE && w.fullscreen().is_none() {
                 center(&w);
             }
-            w.set_visible(true);
             if self.background {
-                // (v498) Le jeu d'avant n'avait pas la main : réduit, sans passer devant.
+                // (v498) Le jeu d'avant n'avait pas la main : réduit, sans passer devant ; (v501)
+                // tout de suite réduit, jamais montré d'abord en grand.
                 log::info!("fenêtre : relancé en arrière-plan, ouverte réduite");
-                minimize_without_focus(&w);
+                show_minimized_without_focus(&w);
             } else {
+                w.set_visible(true);
                 w.focus_window();
             }
             self.game.on_shown();
@@ -1891,26 +1894,44 @@ fn take_background_start() -> bool {
     on
 }
 
-/// (v498) La fenêtre réduite, sans prendre la main ni passer devant (Windows :
-/// `SW_SHOWMINNOACTIVE`, puis l'état de winit mis d'accord ; ailleurs : réduite).
-fn minimize_without_focus(w: &Window) {
+/// (v498) La fenêtre réduite, sans prendre la main ni passer devant ; (v501) « elle démarre puis
+/// elle se minimise : tu peux pas la démarrer directement minimisée ? » (Viendax, 12 décembre,
+/// 19 h 04, la fenêtre après une relance automatique) : la fenêtre encore cachée apparaît
+/// directement réduite. Windows : `SW_SHOWMINNOACTIVE` sur la fenêtre cachée (comme un raccourci
+/// « Exécuter : réduite »), puis winit mis d'accord sans rien bouger : réduite par la commande
+/// « Réduire » du menu système (`WM_SYSCOMMAND`, `SC_MINIMIZE`, que winit suit ; sur une fenêtre
+/// déjà réduite, elle ne fait rien), visible par `set_visible` (`SW_SHOW`, sans effet sur une
+/// fenêtre déjà visible). Ailleurs : visible puis réduite.
+fn show_minimized_without_focus(w: &Window) {
     #[cfg(windows)]
     {
         use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
         if let Ok(h) = w.window_handle() {
             if let RawWindowHandle::Win32(h) = h.as_raw() {
-                use windows::Win32::Foundation::HWND;
-                use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWMINNOACTIVE};
-                // SAFETY: la fenêtre du jeu, vivante (on la tient).
-                unsafe {
-                    let _ = ShowWindow(
-                        HWND(h.hwnd.get() as *mut core::ffi::c_void),
-                        SW_SHOWMINNOACTIVE,
-                    );
+                use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    IsIconic, SendMessageW, ShowWindow, SC_MINIMIZE, SW_SHOWMINNOACTIVE,
+                    WM_SYSCOMMAND,
+                };
+                let hwnd = HWND(h.hwnd.get() as *mut core::ffi::c_void);
+                // SAFETY: la fenêtre du jeu, vivante (on la tient), sur le fil de sa boucle.
+                let iconic = unsafe {
+                    let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+                    IsIconic(hwnd).as_bool()
+                };
+                if iconic {
+                    // SAFETY: comme au-dessus ; le message que Windows envoie lui-même quand on
+                    // réduit une fenêtre par sa barre de titre.
+                    unsafe {
+                        SendMessageW(hwnd, WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0));
+                    }
+                    w.set_visible(true);
+                    return;
                 }
             }
         }
     }
+    w.set_visible(true);
     w.set_minimized(true);
 }
 
@@ -2518,6 +2539,29 @@ mod tests {
         assert!(std::env::var_os(super::BACKGROUND_ENV).is_none());
         assert!(!super::take_background_start());
         assert!(!super::window_focused());
+    }
+
+    /// (v501) « Elle démarre puis elle se minimise : tu peux pas la démarrer directement
+    /// minimisée ? » : un jeu relancé en arrière-plan n'est jamais montré en grand avant d'être
+    /// réduit (la fenêtre cachée apparaît réduite, puis winit le sait : réduite, puis visible) ;
+    /// et elle n'est plus créée « inactive » (winit remettrait en grand une fenêtre réduite).
+    #[test]
+    fn a_relaunched_window_appears_minimized_at_once() {
+        let src = include_str!("lib.rs");
+        let show = &src[src.find("            if self.background {\n").unwrap()..];
+        let background = &show[..show.find("} else {").unwrap()];
+        assert!(background.contains("show_minimized_without_focus(&w);"));
+        assert!(!background.contains("set_visible"));
+        assert!(!src.contains(concat!(".with_", "active(")));
+        let f = &src[src
+            .find("fn show_minimized_without_focus(w: &Window) {")
+            .unwrap()..];
+        let f = &f[..f.find("\n}\n").unwrap()];
+        let hidden_shown_minimized = f.find("ShowWindow(hwnd, SW_SHOWMINNOACTIVE)").unwrap();
+        let winit_knows_minimized = f.find("SendMessageW(hwnd, WM_SYSCOMMAND").unwrap();
+        let winit_knows_visible = f.find("w.set_visible(true);").unwrap();
+        assert!(hidden_shown_minimized < winit_knows_minimized);
+        assert!(winit_knows_minimized < winit_knows_visible);
     }
 
     /// (v250) Ctrl+V colle sans écrire « v » ; Alt Gr tape toujours « @ ».

@@ -747,6 +747,11 @@ struct Game {
     /// Pack actif, et pack demandé (appliqué en fin d'image, quand le rendu est libre).
     current_pack: String,
     pack_request: Option<PackInfo>,
+    /// (v501) D'où vient le pack du rendu : `None` pour celui du jeu, lu dans l'exécutable,
+    /// sinon le nom d'un pack du dossier (`pack_upkeep`).
+    pack_loaded: Option<String>,
+    /// (v501) Le pack voulu (`wanted_pack`) qui n'a pas pu se lire : pas réessayé à chaque image.
+    pack_refused: Option<Option<String>>,
     message: Option<(String, f32)>,
     /// Écran branché sur une autre carte que celle qui dessine (Optimus) : son nom.
     optimus: Option<String>,
@@ -790,6 +795,14 @@ struct Game {
     /// (v459) Le jeu se ferme, ou redémarre pour une mise à jour : les mondes du relais de ce
     /// PC partent d'abord au dépôt (`request_quit`).
     closing: Option<Closing>,
+}
+
+/// (v501) Le pack de textures à prendre : `None` pour celui du jeu, lu dans l'exécutable — en
+/// mode FPS (`fps`), quoi qu'il y ait dans le dossier des packs, même un pack du même nom ; sinon
+/// celui que le joueur a choisi (`chosen`), s'il est encore parmi les packs du dossier (`packs`),
+/// sinon celui du jeu (comme au lancement).
+fn pack_wanted(fps: bool, chosen: &str, packs: &[PackInfo]) -> Option<String> {
+    (!fps && packs.iter().any(|p| p.name == chosen)).then(|| chosen.to_string())
 }
 
 /// (v459) « Ça ne doit pas arriver » (Viendax, 6 décembre, devant un monde que son portable ne
@@ -965,8 +978,10 @@ impl Game {
                 ResourcePack::open(p)
                     .map_err(|e| log::error!("pack « {} » : {e:#}", p.name))
                     .ok()
-            })
-            .map_or_else(ResourcePack::builtin, Ok)?;
+            });
+        // (v501) Un pack du dossier, ou celui du jeu (`pack_loaded`).
+        let pack_loaded = pack.as_ref().map(|p| p.name.clone());
+        let pack = pack.map_or_else(ResourcePack::builtin, Ok)?;
         let view_distance = env_parse("MINELIB_VIEW")
             .unwrap_or(options.render_distance)
             .clamp(2, session::MAX_VIEW_DISTANCE);
@@ -1122,6 +1137,8 @@ impl Game {
             packs,
             current_pack: String::new(),
             pack_request: None,
+            pack_loaded,
+            pack_refused: None,
             message: None,
             auto_world: std::env::var("MINELIB_WORLD")
                 .ok()
@@ -1744,16 +1761,92 @@ impl Game {
     }
 
     fn select_pack(&mut self, renderer: &mut Renderer, info: &PackInfo) {
+        // (v501) Un pack choisi est réessayé même s'il n'avait pas pu se lire (`pack_upkeep`).
+        self.pack_refused = None;
+        // (v501) En mode FPS, les textures du jeu sont obligatoires : le choix est gardé, et pris
+        // en quittant le mode FPS (`pack_upkeep`).
+        if self.fps_textures() {
+            self.options.resource_pack = info.name.clone();
+            if let Err(e) = self.options.save(&self.paths.options) {
+                log::error!("options : {e:#}");
+            }
+            self.notify(format!(
+                "Mode FPS : les textures du jeu sont obligatoires ; « {} » reviendra en quittant le mode FPS.",
+                info.name
+            ));
+            return;
+        }
         match ResourcePack::open(info) {
             Ok(p) => {
                 renderer.load_pack(&p);
                 self.current_pack = p.name.clone();
+                self.pack_loaded = Some(info.name.clone());
                 self.options.resource_pack = info.name.clone();
                 if let Err(e) = self.options.save(&self.paths.options) {
                     log::error!("options : {e:#}");
                 }
             }
             Err(e) => self.notify(format!("Pack illisible : {e:#}")),
+        }
+    }
+
+    /// (v501) « En gm fps, le pack de textures du jeu se charge obligatoirement, quoi qu'il
+    /// arrive, et si on change de gm, il revient si on en avait mis un autre » ; « gm fps tout
+    /// court, obligatoire aussi » (Viendax, 12 décembre) : en mode FPS (une partie en ligne,
+    /// une carte contre des bots, `/gm fps` sur un serveur de construction), personne n'a
+    /// d'autres textures que celles du jeu (des textures à soi pourraient faire voir à travers
+    /// les murs ou mieux voir les autres).
+    fn fps_textures(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| s.game.mode == save::GameMode::Fps)
+    }
+
+    /// (v501) Le pack que le rendu doit avoir (`pack_wanted`) : `None` pour celui du jeu, lu dans
+    /// l'exécutable (toujours en mode FPS, `fps_textures`) ; sinon celui du joueur, s'il est
+    /// encore là.
+    fn wanted_pack(&self) -> Option<String> {
+        pack_wanted(
+            self.fps_textures(),
+            &self.options.resource_pack,
+            &self.packs,
+        )
+    }
+
+    /// (v501) À chaque image : le rendu prend le pack voulu (`wanted_pack`) s'il ne l'a pas
+    /// (en entrant dans le mode FPS, en le quittant). Un pack illisible n'est essayé qu'une fois
+    /// (le rendu garde alors celui qu'il a).
+    fn pack_upkeep(&mut self, renderer: &mut Renderer) {
+        let want = self.wanted_pack();
+        if self.pack_loaded == want || self.pack_refused.as_ref() == Some(&want) {
+            return;
+        }
+        let pack = match want
+            .as_ref()
+            .and_then(|name| self.packs.iter().find(|p| &p.name == name))
+        {
+            Some(info) => ResourcePack::open(info),
+            None => ResourcePack::builtin(),
+        };
+        match pack {
+            Ok(p) => {
+                log::info!(
+                    "textures : « {} »{}",
+                    p.name,
+                    if want.is_none() {
+                        " (celles du jeu)"
+                    } else {
+                        ""
+                    }
+                );
+                renderer.load_pack(&p);
+                self.current_pack = p.name.clone();
+                self.pack_loaded = want;
+            }
+            Err(e) => {
+                log::error!("pack « {} » : {e:#}", want.as_deref().unwrap_or("du jeu"));
+                self.pack_refused = Some(want);
+            }
         }
     }
 
@@ -5171,7 +5264,13 @@ impl Game {
     }
 
     fn packs_screen(&mut self, input: &Input, size: (u32, u32), over_game: bool) {
-        let current = self.current_pack.clone();
+        // (v501) En mode FPS, la ligne « active » est le choix du joueur, pris en quittant le mode.
+        let fps_textures = self.fps_textures();
+        let current = if fps_textures {
+            self.options.resource_pack.clone()
+        } else {
+            self.current_pack.clone()
+        };
         let mut c = Ctx::new(&mut self.ui, input, size);
         if over_game {
             c.dim(0.7);
@@ -5180,6 +5279,16 @@ impl Game {
         }
         let s = c.s;
         c.text_center("Textures", 12.0 * s, s * 2.0, WHITE);
+        // (v501) En mode FPS : celles du jeu, obligatoires ; le choix vaut pour après.
+        if fps_textures {
+            let ds = (s / 2.0).floor().max(1.0);
+            c.text_center(
+                "Mode FPS : les textures du jeu sont obligatoires. Ton choix reviendra en quittant le mode FPS.",
+                28.0 * s,
+                ds,
+                GOLD,
+            );
+        }
         let list_w = 260.0 * s;
         let list_x = (c.w - list_w) / 2.0;
         let list_y = 36.0 * s;
@@ -5196,7 +5305,9 @@ impl Game {
             } else {
                 "archive .zip"
             };
-            let detail = if active {
+            let detail = if active && fps_textures {
+                format!("{kind}   -   choisi (après le mode FPS)")
+            } else if active {
                 format!("{kind}   -   actif")
             } else {
                 format!("{kind}   -   cliquer pour l'utiliser")
@@ -7743,6 +7854,10 @@ impl Game {
 
 impl GameLoop for Game {
     fn on_ready(&mut self, window: Arc<PlatformWindow>) {
+        // (v501) Sans le pack du lancement (déjà pris), celui du jeu (`pack_loaded`).
+        if self.startup_pack.is_none() {
+            self.pack_loaded = None;
+        }
         let pack = self
             .startup_pack
             .take()
@@ -8644,6 +8759,8 @@ impl GameLoop for Game {
         if let Some(info) = self.pack_request.take() {
             self.select_pack(&mut renderer, &info);
         }
+        // (v501) Le pack du jeu en mode FPS, celui du joueur en dehors.
+        self.pack_upkeep(&mut renderer);
         self.renderer = Some(renderer);
         self.frames_drawn = self.frames_drawn.saturating_add(1);
         self.limit_fps();
@@ -9669,5 +9786,59 @@ mod mouse_tests {
              else if !open && self.ui_was_open {\n            self.set_grab(true);"
         ));
         assert!(platform.contains("if down && !self.input.grabbed && !self.game.ui_open() {"));
+    }
+}
+
+/// (v501) Les textures du mode FPS.
+#[cfg(test)]
+mod pack_tests {
+    use super::*;
+
+    /// (v501) « En gm fps, le pack de textures du jeu se charge obligatoirement, quoi qu'il
+    /// arrive, et si on change de gm, il revient si on en avait mis un autre » : en mode FPS,
+    /// celui du jeu lu dans l'exécutable, quel que soit le choix (même un pack du dossier qui
+    /// porte son nom) ; en dehors, le choix du joueur s'il est encore là, sinon celui du jeu.
+    #[test]
+    fn the_fps_mode_always_has_the_games_textures() {
+        let jeu = minelib_assets::DEFAULT_PACK;
+        let packs = vec![
+            PackInfo {
+                name: "Faithful".into(),
+                path: std::path::PathBuf::from("Faithful.zip"),
+            },
+            PackInfo {
+                name: jeu.into(),
+                path: std::path::PathBuf::from(format!("{jeu}.zip")),
+            },
+        ];
+        assert_eq!(pack_wanted(true, "Faithful", &packs), None);
+        assert_eq!(
+            pack_wanted(true, jeu, &packs),
+            None,
+            "même un pack du dossier à son nom"
+        );
+        assert_eq!(
+            pack_wanted(false, "Faithful", &packs).as_deref(),
+            Some("Faithful")
+        );
+        assert_eq!(pack_wanted(false, jeu, &packs).as_deref(), Some(jeu));
+        assert_eq!(pack_wanted(false, "Disparu", &packs), None);
+        assert_eq!(pack_wanted(false, "", &packs), None);
+        // Chaque image : le pack voulu, comparé à d'où vient celui du rendu (pas à son nom) ;
+        // le pack choisi pendant le mode FPS gardé pour après.
+        let src = include_str!("main.rs");
+        let select = &src[src.find("    fn select_pack(&mut self").unwrap()..];
+        let select = &select[..select.find("\n    }\n").unwrap()];
+        assert!(
+            select.find("if self.fps_textures() {").unwrap()
+                < select.find("renderer.load_pack(&p);").unwrap()
+        );
+        assert!(select.contains("self.pack_loaded = Some(info.name.clone());"));
+        let upkeep = &src[src.find("    fn pack_upkeep(&mut self").unwrap()..];
+        let upkeep = &upkeep[..upkeep.find("\n    }\n").unwrap()];
+        assert!(upkeep.contains("if self.pack_loaded == want ||"));
+        assert!(upkeep.contains("None => ResourcePack::builtin(),"));
+        assert!(!upkeep.contains("pack_name"));
+        assert!(src.contains("        self.pack_upkeep(&mut renderer);"));
     }
 }
