@@ -8541,6 +8541,27 @@ fn open_room(
 }
 
 /// (v350) De quoi rouvrir ce monde (`gardes`).
+/// (v487) Le monde de construction de la partie `rid` vient d'être renommé : son nom au
+/// registre des mondes, et sa copie gardée refaite d'un coup sous ce nom (comme à son réveil :
+/// rien n'est perdu entre les deux).
+fn rename_world(st: &mut State, rid: u64, server: &str, name: &str) {
+    st.worlds.rename(server, name);
+    let Some(room) = st
+        .rooms
+        .get_mut(&rid)
+        .filter(|r| r.kind == 1 && r.province.is_none())
+    else {
+        return;
+    };
+    if st.kept.meta(server).is_none() {
+        return;
+    }
+    room.build.take_journal();
+    let compact = room.build.export_entries();
+    let info = kept_info(room);
+    st.kept.begin(&info, &compact, mondes::now());
+}
+
 fn kept_info(room: &Room) -> gardes::Info {
     gardes::Info {
         name: room.name.clone(),
@@ -8694,9 +8715,15 @@ fn join_room(st: &mut State, id: u64, pseudo: &str, room: u64) -> Response {
     r.reserved
         .retain(|(p, t)| *p != low && t.elapsed() < Duration::from_secs(60));
     r.members.push(id);
+    let entered_world = (r.kind == 1).then(|| r.server.clone());
     if r.kind == 1 {
         r.unserved.insert(id);
         r.name_player(id, pseudo);
+    }
+    // (v487) Entré dans ce monde : ses invitations pour lui sont faites (elles restaient dans
+    // sa liste d'amis, sans limite de temps, même une fois dedans).
+    if let Some(server) = entered_world {
+        st.invites.fulfil(pseudo, &server);
     }
     // FPS : pas de nom tant que la partie n'a pas commencé (on ne choisit pas ses
     // adversaires en quittant la recherche).
@@ -11943,6 +11970,12 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
                         if let Some(r) = st.rooms.get_mut(&rid) {
                             r.name = new_name.clone();
                         }
+                        // (v487) « J'ai renommé mon monde, il n'a pas été renommé dans la
+                        // liste des serveurs » : le nom n'était changé que pour la partie
+                        // ouverte. Le registre des mondes (la liste, une fois endormi) et la
+                        // copie gardée (d'où il se rouvre, et d'où part sa version au dépôt)
+                        // gardaient celui de l'ouverture.
+                        rename_world(st, rid, &server, &new_name);
                     }
                     // Mode de jeu : envoyé au joueur visé (soi-même sans pseudo).
                     if act == servers::Action::Gamemode {
@@ -12301,6 +12334,20 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
                 return Some(err(
                     ErrorCode::Refused,
                     format!("« {who} » ne t'a pas encore ajouté en ami."),
+                ));
+            }
+            // (v487) Déjà dans ce monde : rien à inviter (elle restait dans sa liste).
+            let already = st.conns.values().any(|c| {
+                c.room == Some(rid)
+                    && !c.garant_only
+                    && c.pseudo
+                        .as_deref()
+                        .is_some_and(|p| p.eq_ignore_ascii_case(&who))
+            });
+            if already {
+                return Some(err(
+                    ErrorCode::Refused,
+                    format!("« {who} » est déjà dans ce monde."),
                 ));
             }
             if !invite_calm(st, id) {
@@ -20592,6 +20639,168 @@ mod tests {
             Event::InviteDeclined { by, .. } => assert_eq!(by, "Dave"),
             _ => unreachable!(),
         }
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (v487) « J'ai reçu une invitation de Fox alors que je ne l'ai jamais envoyée » : une
+    /// invitation restait dans la liste de l'ami même une fois entré dans ce monde, et on
+    /// pouvait inviter quelqu'un qui y était déjà. Entré, elle est faite ; déjà là, refusée.
+    #[test]
+    fn an_invitation_is_done_once_the_friend_is_in_the_world() {
+        let dir = std::env::temp_dir().join(format!("minelib-invit-{}", rand::random::<u32>()));
+        let h = start(Config {
+            dir: dir.clone(),
+            bind: "127.0.0.1:0".into(),
+            pow_bits: 4,
+            name: "essai".into(),
+        })
+        .unwrap();
+        let addr = h.addr.to_string();
+        let login = |pseudo: &str| {
+            let c = Client::spawn(addr.clone(), Some(h.public));
+            c.send(Cmd::Register {
+                pseudo: pseudo.into(),
+                password: "motdepasse".into(),
+            });
+            wait(&c, |e| matches!(e, Event::LoggedIn { .. }));
+            c
+        };
+        let invites = |c: &Client| {
+            c.send(Cmd::Friend {
+                pseudo: String::new(),
+                add: false,
+            });
+            match wait(c, |e| matches!(e, Event::FriendInfo { .. })) {
+                Event::FriendInfo { invites, .. } => invites,
+                _ => unreachable!(),
+            }
+        };
+        let error = |c: &Client| loop {
+            if let Some(Event::Error(m)) = c.poll() {
+                return m;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let alice = login("Alice");
+        let bob = login("Bob");
+        for (c, who) in [(&alice, "Bob"), (&bob, "Alice")] {
+            c.send(Cmd::Friend {
+                pseudo: who.into(),
+                add: true,
+            });
+            wait(c, |e| matches!(e, Event::FriendInfo { .. }));
+        }
+        alice.send(Cmd::Host {
+            kind: 1,
+            name: "Château".into(),
+            map: "monde".into(),
+            map_sig: [6; 32],
+            max_players: 0,
+            seed: 0,
+            terrain: 0,
+        });
+        let room = match wait(&alice, |e| matches!(e, Event::Hosted(_))) {
+            Event::Hosted(r) => r,
+            _ => unreachable!(),
+        };
+        alice.send(Cmd::Invite("Bob".into()));
+        wait(&alice, |e| matches!(e, Event::InviteSent(_)));
+        assert_eq!(invites(&bob).len(), 1);
+        // Bob entre dans le monde (par la liste, sans répondre) : l'invitation est faite.
+        bob.send(Cmd::Join(room));
+        wait(&bob, |e| matches!(e, Event::Joined { .. }));
+        assert!(
+            invites(&bob).is_empty(),
+            "plus dans sa liste une fois dans le monde"
+        );
+        // Déjà là : pas d'invitation.
+        alice.send(Cmd::Invite("Bob".into()));
+        assert_eq!(error(&alice), "« Bob » est déjà dans ce monde.");
+        assert!(invites(&bob).is_empty());
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (v487) « J'ai renommé mon monde, il n'a pas été renommé dans la liste des serveurs
+    /// avec /worldname » : le nouveau nom est dans la liste pendant qu'il est ouvert et une
+    /// fois endormi, au registre des mondes et dans la copie gardée par le relais.
+    #[test]
+    fn a_renamed_world_keeps_its_new_name_in_the_list_once_asleep() {
+        let dir = std::env::temp_dir().join(format!("minelib-nom-{}", rand::random::<u32>()));
+        let h = start(Config {
+            dir: dir.clone(),
+            bind: "127.0.0.1:0".into(),
+            pow_bits: 4,
+            name: "essai".into(),
+        })
+        .unwrap();
+        let addr = h.addr.to_string();
+        let alice = Client::spawn(addr.clone(), Some(h.public));
+        alice.send(Cmd::Register {
+            pseudo: "Alice".into(),
+            password: "motdepasse".into(),
+        });
+        wait(&alice, |e| matches!(e, Event::LoggedIn { .. }));
+        let listed = |c: &Client| {
+            c.send(Cmd::Servers(1));
+            match wait(c, |e| matches!(e, Event::Servers(_))) {
+                Event::Servers(l) => l,
+                _ => unreachable!(),
+            }
+        };
+        alice.send(Cmd::Host {
+            kind: 1,
+            name: "Château".into(),
+            map: "monde".into(),
+            map_sig: [6; 32],
+            max_players: 0,
+            seed: 0,
+            terrain: 0,
+        });
+        wait(&alice, |e| matches!(e, Event::Hosted(_)));
+        alice.send(Cmd::ServerAdmin {
+            action: proto::SERVER_RENAME,
+            pseudo: String::new(),
+            reason: "Forteresse".into(),
+        });
+        match wait(&alice, |e| matches!(e, Event::ServerAdmin(_))) {
+            Event::ServerAdmin(t) => assert_eq!(t, "Serveur renommé : Forteresse."),
+            _ => unreachable!(),
+        }
+        let l = listed(&alice);
+        assert_eq!(l.len(), 1);
+        assert_eq!((l[0].name.as_str(), l[0].asleep), ("Forteresse", false));
+        let world = l[0].world.clone();
+        // Sa copie gardée par le relais porte aussi ce nom (c'est d'elle qu'il se rouvre, et
+        // que part sa version au dépôt), comme le registre des mondes.
+        {
+            let state = h.state.lock().unwrap();
+            let (info, _) = state
+                .kept
+                .read(&world)
+                .expect("copie gardée du monde ouvert");
+            assert_eq!(info.name, "Forteresse");
+            assert_eq!(
+                state.worlds.get(&world).map(|w| w.name.as_str()),
+                Some("Forteresse")
+            );
+        }
+        // Endormi : toujours sous son nouveau nom.
+        alice.send(Cmd::Leave);
+        let t = Instant::now();
+        let l = loop {
+            let l = listed(&alice);
+            if l.len() == 1 && l[0].asleep {
+                break l;
+            }
+            assert!(
+                t.elapsed() < Duration::from_secs(10),
+                "le monde ne s'endort pas : {l:?}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(l[0].name, "Forteresse");
         drop(h);
         let _ = std::fs::remove_dir_all(&dir);
     }

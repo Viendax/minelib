@@ -264,6 +264,15 @@ impl Store {
         self.worlds.get(key)
     }
 
+    /// (v487) Le monde `key` change de nom (`/worldname`) : gardé ici aussi, pour que la liste
+    /// des serveurs le montre sous ce nom une fois endormi (elle gardait celui de l'ouverture).
+    pub fn rename(&mut self, key: &str, name: &str) {
+        if let Some(w) = self.worlds.get_mut(key).filter(|w| w.name != name) {
+            w.name = name.to_string();
+            self.save();
+        }
+    }
+
     /// Mondes endormis, ceux qui ont eu le plus de joueurs d'abord.
     /// (v427) Mondes gardés (ouverts ou endormis).
     pub fn count(&self) -> usize {

@@ -70,7 +70,7 @@ pub fn clear_match_lock(root: &std::path::Path) {
 }
 
 /// Numéro de cette version (l'étiquette GitHub est `v` suivi de ce nombre).
-pub const VERSION: u32 = 486;
+pub const VERSION: u32 = 487;
 const REPO: &str = "https://api.github.com/repos/Viendax/minelib/releases";
 const EVERY: Duration = Duration::from_secs(120);
 
@@ -575,6 +575,8 @@ pub struct Updater {
     installing: Option<(Vec<u8>, u32, Instant)>,
     /// (v386) L'exécutable du jeu au lancement (voir `replaced_by_newer`).
     started: Option<ExeStamp>,
+    /// (v487) La version déjà lancée sans clic sur l'accueil (`auto_due`) ; 0 : aucune.
+    auto_tried: u32,
 }
 
 /// (v344) Le message du redémarrage reste affiché ce temps avant que la fenêtre se ferme.
@@ -652,6 +654,7 @@ impl Updater {
             hold: None,
             installing: None,
             started,
+            auto_tried: 0,
         }
     }
 
@@ -800,6 +803,24 @@ impl Updater {
 
     pub fn busy(&self) -> bool {
         self.downloading
+    }
+
+    /// (v487) Une version attend (publiée, ou posée sur le disque), le joueur est sur
+    /// l'accueil (`idle`) et rien n'est en route : la version à installer sans clic. Une seule
+    /// fois par version (si elle échoue, le bouton « Mettre à jour » reste).
+    pub fn auto_due(&mut self, idle: bool) -> Option<u32> {
+        if !self.enabled || !idle || self.downloading || self.installing.is_some() {
+            return None;
+        }
+        if self.hold.is_some() {
+            return None;
+        }
+        let v = self.available.as_ref()?.version;
+        if self.auto_tried == v {
+            return None;
+        }
+        self.auto_tried = v;
+        Some(v)
     }
 
     /// Ligne « version » à afficher (accueil, pause) et sa couleur.
@@ -1019,6 +1040,48 @@ mod tests {
         );
         assert!(parse_sha256("pas une empreinte").is_none());
         assert!(parse_sha256(&"zz".repeat(32)).is_none());
+    }
+
+    /// (v487) Sur l'accueil, une version qui attend s'installe sans clic, une seule fois par
+    /// version ; jamais pendant une partie, ni quand une partie FPS en cours la retient.
+    #[test]
+    fn on_the_title_screen_an_update_starts_by_itself_once() {
+        let mut u = Updater {
+            enabled: true,
+            rx: None,
+            integrity_rx: None,
+            next_check: Instant::now() + Duration::from_secs(3600),
+            available: None,
+            status: None,
+            downloading: false,
+            done: Arc::new(AtomicU64::new(0)),
+            check: Check::UpToDate,
+            integrity: Integrity::Unknown,
+            hold: None,
+            installing: None,
+            started: None,
+            auto_tried: 0,
+        };
+        assert_eq!(u.auto_due(true), None, "rien n'attend");
+        u.available = Some(Release::installed(VERSION + 1));
+        assert_eq!(u.auto_due(false), None, "en partie : pas sans clic");
+        u.hold = Some(VERSION);
+        assert_eq!(
+            u.auto_due(true),
+            None,
+            "partie FPS en cours dans cette version"
+        );
+        u.hold = None;
+        assert_eq!(u.auto_due(true), Some(VERSION + 1));
+        assert_eq!(u.auto_due(true), None, "une seule fois par version");
+        u.available = Some(Release::installed(VERSION + 2));
+        u.downloading = true;
+        assert_eq!(u.auto_due(true), None, "déjà en route");
+        u.downloading = false;
+        assert_eq!(u.auto_due(true), Some(VERSION + 2));
+        u.enabled = false;
+        u.available = Some(Release::installed(VERSION + 3));
+        assert_eq!(u.auto_due(true), None, "mises à jour coupées");
     }
 
     /// (v463) Une Release qui porte aussi le jeu pour Mac : chaque Mac prend celui de son

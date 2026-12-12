@@ -26,6 +26,7 @@ use minelib_render::shadercache;
 /// Version de DXC dans le jeu.
 pub const VERSION: &str = "1.9.2609.5";
 /// Taille de dxcompiler.dll.
+#[cfg(any(windows, test))]
 const SIZE: usize = 22_274_872;
 /// Empreinte BLAKE3 de dxcompiler.dll.
 const SUM: &str = "ec15e00ce19a1aa81026cb7b3c1946eeedce61910a2a37941383267e8f74882a";
@@ -33,6 +34,7 @@ const SUM: &str = "ec15e00ce19a1aa81026cb7b3c1946eeedce61910a2a37941383267e8f748
 #[cfg(any(windows, test))]
 const PACKED: &[u8] = include_bytes!("../../../assets/dxc/dxcompiler-1.9.2609.5.dll.zst");
 /// Sa licence, écrite à côté de lui.
+#[cfg(windows)]
 const LICENSE: &str = include_str!("../../../assets/dxc/LICENSE-LLVM.txt");
 /// Jours sans servir après lesquels un shader du cache est retiré (`shadercache::sweep`).
 const CACHE_DAYS: u64 = 30;
@@ -212,6 +214,7 @@ fn install(_data: &Path) -> Option<PathBuf> {
 }
 
 /// Le fichier est-il dxcompiler.dll de cette version, intact ?
+#[cfg(any(windows, test))]
 fn intact(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.len() == SIZE as u64)
         && std::fs::read(path).is_ok_and(|d| shadercache::fingerprint(&d) == SUM)

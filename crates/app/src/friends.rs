@@ -171,6 +171,43 @@ fn actions(v: &FriendsView, i: usize) -> (Option<u64>, bool) {
     (join, invite)
 }
 
+/// (v487) Ce que fait un clic gauche sur un ami.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Click {
+    /// Au menu : rejoindre son monde.
+    Join(u64),
+    /// Dans un monde : ouvrir les options (Rejoindre, Inviter…), comme le clic droit.
+    Options,
+    Nothing,
+}
+
+/// (v487) Au menu, un clic rejoint le monde d'un ami. Dans un monde, il ouvre ses options :
+/// un clic sur un ami envoyait une invitation tout de suite (v233), sans que le joueur l'ait
+/// voulu (« j'ai reçu une invitation de Fox alors que je ne l'ai jamais envoyée », Viendax) ;
+/// elle ne part plus que du bouton « Inviter ».
+fn click_of(v: &FriendsView, i: usize) -> Click {
+    let (join, invite) = actions(v, i);
+    if v.in_world.is_some() {
+        if join.is_some() || invite {
+            Click::Options
+        } else {
+            Click::Nothing
+        }
+    } else {
+        join.map_or(Click::Nothing, Click::Join)
+    }
+}
+
+/// (v487) Les invitations montrées (avec leur place dans la liste, pour la réponse) : pas
+/// celle du monde où l'on est déjà.
+fn shown_invites<'a>(v: &FriendsView<'a>) -> Vec<(usize, &'a WorldInvite)> {
+    v.invites
+        .iter()
+        .enumerate()
+        .filter(|(_, inv)| !(inv.room != 0 && v.in_world == Some(inv.room)))
+        .collect()
+}
+
 /// Le panneau des amis, dans ce rectangle.
 #[allow(clippy::too_many_arguments)]
 pub fn panel(
@@ -280,8 +317,10 @@ pub fn panel(
         y += 36.0 * s;
     }
     // Invitations reçues dans le monde d'un ami (v242) : Accepter (son monde fermé : on ne peut
-    // pas encore), Refuser, Ignorer.
-    for (i, inv) in v.invites.iter().enumerate().take(2) {
+    // pas encore), Refuser, Ignorer. (v487) Pas celle du monde où l'on est déjà : elle est faite
+    // (le relais l'oublie à l'entrée dans ce monde).
+    let shown = shown_invites(v);
+    for &(i, inv) in shown.iter().take(2) {
         c.ui.rect(lx, y, inner, 34.0 * s, [0.9, 0.75, 0.2, 0.15]);
         c.ui.text(lx + 3.0 * s, y + 4.0 * s, ds, GOLD, fit(&invite_text(inv), inner - 4.0 * s, ds));
         let third = (inner / s - 4.0) / 3.0;
@@ -298,8 +337,8 @@ pub fn panel(
         }
         y += 36.0 * s;
     }
-    if v.invites.len() > 2 {
-        let more = v.invites.len() - 2;
+    if shown.len() > 2 {
+        let more = shown.len() - 2;
         let t = if more == 1 {
             "et 1 autre invitation".to_string()
         } else {
@@ -309,7 +348,7 @@ pub fn panel(
         y += 6.0 * ds + 3.0 * s;
     }
     // Les amis (en ligne d'abord), filtrés par la recherche : deux lignes, le pseudo et où il
-    // est. Clic : le rejoindre, ou l'inviter (dans un monde) ; clic droit : options.
+    // est. Clic : le rejoindre (au menu), ou les options (dans un monde) ; clic droit : options.
     let q = st.search.trim().to_lowercase();
     let mut order: Vec<usize> = (0..v.friends.len())
         .filter(|&i| q.is_empty() || v.friends[i].0.to_lowercase().contains(&q))
@@ -350,14 +389,13 @@ pub fn panel(
         let (name, online) = &v.friends[i];
         let place = v.places.get(i);
         let ry = list_y + k as f32 * row;
-        let (join, invite) = actions(v, i);
-        // L'action du clic : inviter dans son monde, sinon le rejoindre.
-        let hint = if invite {
-            "inviter"
-        } else if join.is_some() {
-            "rejoindre"
-        } else {
-            ""
+        let click = click_of(v, i);
+        // (v487) Le clic : au menu, rejoindre son monde ; dans un monde, les options (dont
+        // « Inviter » et « Rejoindre ») : une invitation ne part jamais d'un simple clic.
+        let hint = match click {
+            Click::Join(_) => "rejoindre",
+            Click::Options => "options",
+            Click::Nothing => "",
         };
         let hover = c.hovered(lx, ry, inner_f, row) && st.menu.is_none();
         if hover && !hint.is_empty() {
@@ -393,10 +431,14 @@ pub fn panel(
             c.ui.text(lx + inner_f - hw - 2.0 * s, ry + 4.0 * s, ds, GOLD, shown_hint);
         }
         if hover && c.click {
-            if invite {
-                out = FriendsAction::Invite(name.clone());
-            } else if let Some(room) = join {
-                out = FriendsAction::Join(room);
+            match click {
+                Click::Join(room) => out = FriendsAction::Join(room),
+                Click::Options => {
+                    if let Some((mx, my)) = c.cursor {
+                        st.menu = Some((name.clone(), mx, my));
+                    }
+                }
+                Click::Nothing => {}
             }
         }
         if right && c.hovered(lx, ry, inner_f, row) {
@@ -581,6 +623,61 @@ mod tests {
         assert_eq!(actions(&view(Some(3)), 2), (None, false));
         // Déjà dans le monde de Bob : rien.
         assert_eq!(actions(&view(Some(7)), 0), (None, false));
+    }
+
+    /// (v487) Un clic gauche n'invite jamais : au menu il rejoint ; dans un monde il ouvre
+    /// les options (le bouton « Inviter » y est). L'invitation du monde où l'on est déjà
+    /// n'est pas montrée.
+    #[test]
+    fn a_click_never_sends_an_invitation_by_itself() {
+        let friends = vec![("Bob".to_string(), true), ("Cid".to_string(), false)];
+        let places = vec![
+            FriendPlace {
+                kind: proto::FRIEND_BUILD,
+                room: 7,
+                name: "Château".into(),
+                joinable: true,
+            },
+            FriendPlace::default(),
+        ];
+        let invites = vec![
+            WorldInvite {
+                from: "Bob".into(),
+                room: 7,
+                name: "Château".into(),
+                open: true,
+            },
+            WorldInvite {
+                from: "Cid".into(),
+                room: 0,
+                name: "Grotte".into(),
+                open: false,
+            },
+        ];
+        let view = |in_world| FriendsView {
+            logged_in: true,
+            friends: &friends,
+            places: &places,
+            elsewhere: &[],
+            invites: &invites,
+            requests: &[],
+            invisible: false,
+            in_world,
+            note: None,
+            suggest: None,
+            direct: &[],
+        };
+        assert_eq!(click_of(&view(None), 0), Click::Join(7));
+        assert_eq!(click_of(&view(None), 1), Click::Nothing);
+        assert_eq!(click_of(&view(Some(3)), 0), Click::Options);
+        assert_eq!(click_of(&view(Some(3)), 1), Click::Options);
+        assert_eq!(click_of(&view(Some(7)), 0), Click::Nothing);
+        // Dans le monde de Bob : son invitation pour ce monde est faite, pas montrée ; celle
+        // de Cid reste, à sa place dans la liste (pour la réponse).
+        let all: Vec<usize> = shown_invites(&view(Some(3))).iter().map(|s| s.0).collect();
+        assert_eq!(all, vec![0, 1]);
+        let here: Vec<usize> = shown_invites(&view(Some(7))).iter().map(|s| s.0).collect();
+        assert_eq!(here, vec![1]);
     }
 
     /// (v242) Une invitation dit si son monde est fermé (on ne peut pas encore l'accepter).

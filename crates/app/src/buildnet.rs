@@ -5184,6 +5184,10 @@ mod tests {
         /// Le témoin s'en va sans prévenir (il a peut-être voté) : pause sans issue, le
         /// relais du monde confie le monde au relais de secours.
         WitnessGone,
+        /// (v487) Le témoin s'en va proprement, comme le jeu d'un joueur qui quitte le monde
+        /// (il promet de ne jamais voter) : plus personne ne peut voter une reprise, le relais
+        /// du monde continue sans pause, personne ne passe au relais de secours.
+        WitnessResigns,
         /// Il tombe ; le monde repris se choisit son propre relais de secours et un témoin
         /// (les connexions de garant des joueurs le suivent), puis le relais repris tombe à
         /// son tour : le nouveau relais de secours reprend le monde.
@@ -5306,6 +5310,24 @@ mod tests {
                     Fault::WitnessGone => {
                         garants.truncate(1);
                     }
+                    Fault::WitnessResigns => {
+                        // (Comme `garant_worker` quand son joueur quitte le monde.)
+                        let g = &garants[1];
+                        let l = g.link.as_ref().expect("lien du témoin");
+                        let rooms: Vec<u64> = g
+                            .witnesses
+                            .values()
+                            .filter(|w| !w.voted())
+                            .map(|w| w.room)
+                            .collect();
+                        assert!(!rooms.is_empty(), "le second garant est témoin");
+                        for room in rooms {
+                            transport::push(l, &minelib_net::proto::Request::Resign { room });
+                        }
+                        // Le temps que le message parte, puis il s'en va.
+                        std::thread::sleep(Duration::from_millis(100));
+                        garants.truncate(1);
+                    }
                     Fault::Release => assert_eq!(h.release(), 1, "monde confié"),
                 }
                 fault_at = Some(Instant::now());
@@ -5369,9 +5391,10 @@ mod tests {
         );
         assert!(after > 20, "on a construit après la panne : {after}");
         let took = garants[0].standby.as_ref().is_some_and(|s| s.taken);
-        if fault == Fault::StandbyCut {
-            // Le témoin entend toujours le relais du monde : il continue, sans pause ;
-            // personne ne passe au relais de secours.
+        if matches!(fault, Fault::StandbyCut | Fault::WitnessResigns) {
+            // Le témoin entend toujours le relais du monde (ou il est parti proprement, et
+            // plus personne ne peut voter une reprise) : il continue, sans pause ; personne
+            // ne passe au relais de secours.
             assert!(!took, "le relais de secours n'a pas repris le monde");
             assert!(
                 !frozen_seen,
@@ -5576,6 +5599,15 @@ mod tests {
     #[test]
     fn a_world_relay_stuck_in_pause_hands_over_to_its_standby() {
         guarded_world(Fault::WitnessGone);
+    }
+
+    /// (v487) « Quand j'étais le serveur, si je quittais, Haumax pouvait continuer de jouer
+    /// très bien, par contre je ne pouvais plus le rejoindre » (Viendax) : le seul témoin
+    /// d'un monde qui s'en va proprement (son joueur quitte le monde pour le menu) ne met
+    /// plus le monde en pause, et le monde ne part plus chez le relais de secours.
+    #[test]
+    fn a_witness_who_leaves_properly_neither_pauses_nor_moves_the_world() {
+        guarded_world(Fault::WitnessResigns);
     }
 
     #[test]

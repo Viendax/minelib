@@ -118,6 +118,25 @@ impl Store {
         Some(inv)
     }
 
+    /// (v487) `to` est entré dans le monde `server` : ses invitations pour ce monde sont
+    /// faites (retirées, sans rien dire à qui l'avait invité). Vrai s'il y en avait.
+    pub fn fulfil(&mut self, to: &str, server: &str) -> bool {
+        let key = to.to_ascii_lowercase();
+        let Some(list) = self.data.invites.get_mut(&key) else {
+            return false;
+        };
+        let before = list.len();
+        list.retain(|i| i.server != server);
+        if list.len() == before {
+            return false;
+        }
+        if list.is_empty() {
+            self.data.invites.remove(&key);
+        }
+        self.save();
+        true
+    }
+
     /// Ne garde, pour `to`, que les invitations qui passent `keep` (par exemple : de joueurs
     /// encore amis dans les deux sens).
     pub fn retain(&mut self, to: &str, keep: impl Fn(&Invite) -> bool) {
@@ -220,6 +239,31 @@ mod tests {
         assert_eq!(d.len(), DECLINED_MAX);
         assert_eq!(d[0].by, "J3", "les plus anciens partent");
         assert!(s.take_declined("ana").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (v487) Entré dans le monde où on l'invitait : ses invitations pour ce monde sont
+    /// faites, les autres restent.
+    #[test]
+    fn an_invitation_is_done_once_the_friend_is_in_its_world() {
+        let dir = std::env::temp_dir().join(format!("minelib_invites_f_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("invitations.bin");
+        let mut s = Store::open(path.clone());
+        s.add("Bob", inv("Ana", 1));
+        let mut other = inv("Cid", 2);
+        other.server = "cid/grotte".into();
+        s.add("Bob", other);
+        assert!(s.fulfil("BOB", "ana/monde"));
+        assert!(!s.fulfil("bob", "ana/monde"));
+        let left: Vec<&str> = s.of("bob").iter().map(|i| i.from.as_str()).collect();
+        assert_eq!(left, vec!["Cid"]);
+        // Gardé dans le fichier.
+        let mut s = Store::open(path);
+        assert_eq!(s.of("bob").len(), 1);
+        assert!(s.fulfil("bob", "cid/grotte"));
+        assert!(s.of("bob").is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

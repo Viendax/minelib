@@ -282,7 +282,24 @@ fn machine_ready() -> bool {
     MACHINE.get().is_some()
 }
 
+/// (v487) « iOS/Android : pas de connexion IP directe pour les mineurs, ni bouton ni
+/// proposition à ce sujet » (Viendax). La liaison directe entre deux amis montre l'adresse IP
+/// de chacun à l'autre : sur un téléphone ou une tablette dont le contenu est réglé en dessous
+/// de 18 ans, elle n'existe pas (ni ligne dans le menu d'un ami, ni question, ni lien, même
+/// accepté avant de baisser le réglage).
+pub(crate) fn direct_allowed() -> bool {
+    direct_allowed_on(
+        cfg!(any(target_os = "android", target_os = "ios")),
+        crate::parental::effectif(),
+    )
+}
+
+fn direct_allowed_on(mobile: bool, palier: crate::parental::Palier) -> bool {
+    !mobile || palier >= crate::parental::Palier::DixHuit
+}
+
 /// Lit le matériel d'avance (au lancement, pendant que le jeu cherche son relais).
+#[cfg(not(test))]
 fn warm_machine() {
     let _ = std::thread::Builder::new()
         .name("empreinte du PC".into())
@@ -4468,9 +4485,10 @@ impl Accounts {
         self.relay_at.as_ref().map(|r| r.1).or(self.relay_key)
     }
 
-    /// (v449) A-t-on dit oui pour cet ami sur le relais où l'on est ?
+    /// (v449) A-t-on dit oui pour cet ami sur le relais où l'on est ? (v487) Jamais sur un
+    /// téléphone réglé pour un mineur (`direct_allowed`).
     fn direct_mine_for(&self, friend: &str) -> bool {
-        self.here_key().is_some_and(|k| {
+        direct_allowed() && self.here_key().is_some_and(|k| {
             self.direct_yes
                 .iter()
                 .any(|(p, key)| *key == k && p.eq_ignore_ascii_case(friend))
@@ -4479,8 +4497,10 @@ impl Accounts {
 
     /// (v449) A-t-on dit oui pour quelqu'un sur le relais où l'on est ?
     fn direct_yes_here(&self) -> bool {
-        self.here_key()
-            .is_some_and(|k| self.direct_yes.iter().any(|(_, key)| *key == k))
+        direct_allowed()
+            && self
+                .here_key()
+                .is_some_and(|k| self.direct_yes.iter().any(|(_, key)| *key == k))
     }
 
     fn liens_path(&self, pseudo: &str) -> PathBuf {
@@ -4514,6 +4534,10 @@ impl Accounts {
     /// Sur le relais d'un autre : seulement avec son propriétaire, s'il sait le faire.
     pub fn direct_choice(&self, friend: &str) -> Option<bool> {
         if !self.logged_in() || self.visiting.is_some() || friend.is_empty() {
+            return None;
+        }
+        // (v487) Téléphone réglé pour un mineur : ni bouton, ni question.
+        if !direct_allowed() {
             return None;
         }
         let ici = self.own_relay().is_some()
@@ -4560,6 +4584,9 @@ impl Accounts {
         let (Some(k), false) = (self.here_key(), friend.is_empty()) else {
             return;
         };
+        if on && !direct_allowed() {
+            return;
+        }
         let low = friend.to_ascii_lowercase();
         let had = self.direct_mine_for(&low);
         self.direct_yes.retain(|(p, key)| !(*key == k && *p == low));
@@ -4651,7 +4678,7 @@ impl Accounts {
         }
         self.direct_owner = (!owner.is_empty()).then(|| (owner.clone(), wanted));
         // L'ami vient de l'accepter avec nous, et nous pas encore : la question se pose.
-        if !answer && wanted && !mine && !owner.is_empty() {
+        if !answer && wanted && !mine && !owner.is_empty() && direct_allowed() {
             self.direct_ask = Some(owner.clone());
         }
         match (node, self.direct_try.take()) {
@@ -7126,6 +7153,24 @@ mod move_tests {
             f.find("cmds.send(cmd)").unwrap(),
         );
         assert!(home < login, "{f}");
+    }
+}
+
+#[cfg(test)]
+mod direct_minor_tests {
+    use super::direct_allowed_on;
+    use crate::parental::Palier;
+
+    /// (v487) Sur un téléphone, la liaison directe n'existe qu'à 18 ans et plus ; sur un PC,
+    /// rien ne change.
+    #[test]
+    fn no_direct_link_on_a_phone_set_for_a_minor() {
+        assert!(!direct_allowed_on(true, Palier::ToutPublic));
+        assert!(!direct_allowed_on(true, Palier::Douze));
+        assert!(direct_allowed_on(true, Palier::DixHuit));
+        for p in [Palier::ToutPublic, Palier::Douze, Palier::DixHuit] {
+            assert!(direct_allowed_on(false, p));
+        }
     }
 }
 

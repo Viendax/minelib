@@ -63,7 +63,7 @@ jobs:
       # repart de la mémoire la plus proche.
       - name: Mémoire de compilation
         if: steps.v.outputs.exists == '0'
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry/index
@@ -153,7 +153,7 @@ jobs:
 
       - name: Mémoire de compilation
         if: steps.v.outputs.todo == '1'
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry/index
@@ -229,7 +229,7 @@ jobs:
 
       - name: Mémoire de compilation
         if: steps.v.outputs.todo == '1'
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry/index
@@ -370,7 +370,7 @@ jobs:
 
       - name: Mémoire de compilation
         if: steps.v.outputs.todo == '1'
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry/index
@@ -467,7 +467,7 @@ jobs:
 
       - name: Mémoire de compilation
         if: steps.v.outputs.todo == '1'
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry/index

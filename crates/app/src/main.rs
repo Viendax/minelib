@@ -779,6 +779,8 @@ struct Closing {
     hide_asked: bool,
     /// (v460) Fenêtre cachée : le joueur ne voit plus rien ; le jeu finit sans elle.
     hidden: bool,
+    /// (v487) Fenêtre réduite dans la barre des tâches dès qu'il faut attendre.
+    minimized: bool,
 }
 
 /// (v460) L'écran « Fermeture du jeu… » reste au plus ce temps ; ensuite, la fenêtre se cache
@@ -1868,29 +1870,10 @@ impl Game {
                 share_answer = Some(false);
             }
         }
-        // (v308) Puis, une seule fois aussi : servir de passeur ? C'est un échange : ton
-        // jeu porte les paquets chiffrés d'autres joueurs, les leurs portent les tiens, et
-        // personne ne voit l'adresse de celui à qui il parle. Mais celui à qui un passeur
-        // remet un paquet voit l'adresse du passeur : on ne le devient pas sans l'accepter.
-        let mut passeur_answer = None;
-        if ask && self.options.share_netlog.is_some() && self.options.passeur.is_none() {
-            let (yes, no) = question(
-                &mut c,
-                "Relayer pour les autres joueurs ?",
-                &[
-                    "Ton jeu fait passer des paquets scellés d'autres parties, sans les lire.",
-                    "C'est ce qui donne le 256 tick en FPS (sans assez de relais : 128).",
-                    "Ceux à qui ton jeu remet un paquet voient ton adresse IP, pas ton pseudo.",
-                    "Qui relaie est servi en premier. Se change dans Paramètres avancés.",
-                ],
-            );
-            if yes {
-                passeur_answer = Some(true);
-            }
-            if no {
-                passeur_answer = Some(false);
-            }
-        }
+        // (v487) « Enlève la proposition d'être relais au démarrage du jeu » (Viendax) : la
+        // question « Relayer pour les autres joueurs ? » (v308) n'est plus posée. Sans
+        // réponse, le jeu ne relaie pas (comme « non ») ; le réglage reste dans Paramètres →
+        // Paramètres avancés, pour qui le veut.
         let credit = "Textures : VoxelArt Libre (CC BY 4.0 / CC0) - voir CREDITS.txt";
         let tw = Ui::text_width(credit, ds);
         c.ui.text(
@@ -1903,13 +1886,6 @@ impl Game {
         if let Some(yes) = share_answer {
             self.options.share_netlog = Some(yes);
             minelib_net::netlog::set_share(yes);
-            if let Err(e) = self.options.save(&self.paths.options) {
-                log::error!("options : {e:#}");
-            }
-        }
-        if let Some(yes) = passeur_answer {
-            self.options.passeur = Some(yes);
-            minelib_net::fast::set_passeur_allowed(yes);
             if let Err(e) = self.options.save(&self.paths.options) {
                 log::error!("options : {e:#}");
             }
@@ -1988,6 +1964,7 @@ impl Game {
             done: false,
             hide_asked: false,
             hidden: false,
+            minimized: false,
         });
         self.closing_tick();
     }
@@ -7377,6 +7354,21 @@ impl GameLoop for Game {
         // puis s'arrête (`closing_tick`). (Pas pour une mise à jour qui attend de redémarrer :
         // son écran reste, jusqu'au redémarrage.)
         if let Some(c) = &mut self.closing {
+            // (v487) « Dès qu'on essaie de quitter le jeu, seulement si tu n'as pas le choix
+            // d'attendre sa fermeture […] fais la même action que ce bouton-là [réduire], pour
+            // que le joueur n'ait pas envie de fermer de force le jeu car la fenêtre reste
+            // grande ouverte » (Viendax) : s'il reste des mondes à ranger, la fenêtre se réduit
+            // tout de suite dans la barre des tâches, son coupé ; le jeu finit sans elle.
+            if !c.minimized && !c.hidden && !c.update && !c.done && c.left > 0 {
+                c.minimized = true;
+                window.set_minimized(true);
+                crate::audio::set_master(0.0);
+                log::info!(
+                    "fermeture du jeu : fenêtre réduite tout de suite ; {} monde(s) finissent de \
+                     partir au dépôt",
+                    c.left
+                );
+            }
             if !c.hidden && (c.hide_asked || (!c.update && c.since.elapsed() >= CLOSING_SHOWN)) {
                 c.hidden = true;
                 c.update = false;
@@ -7653,6 +7645,19 @@ impl GameLoop for Game {
         }
         let may_restart = self.closing.as_ref().is_none_or(|c| c.update && c.done);
         self.updater.poll(!self.played, may_restart);
+        // (v487) « Si je lance le jeu directement sans passer par le lanceur, ça doit […]
+        // mettre à jour directement sans clic s'il y a une mise à jour » (Viendax) : sans le
+        // lanceur, la mise à jour ne partait d'elle-même qu'avant la première partie. Sur
+        // l'accueil, hors de toute partie, elle part aussi sans le bouton (une fois par
+        // version : un téléchargement raté ne recommence pas en boucle, le bouton reste).
+        let idle = self.session.is_none()
+            && self.screen == Screen::Title
+            && self.closing.is_none()
+            && self.pending_build.is_none();
+        if let Some(v) = self.updater.auto_due(idle) {
+            log::info!("mise à jour vers la version {v} : lancée sans clic, sur l'accueil");
+            self.updater.start();
+        }
         // (Le redémarrage n'a pas eu lieu, l'installation impossible : le jeu reste ouvert, son
         // relais repart comme avant.)
         if self.closing.as_ref().is_some_and(|c| c.update && c.done) && !self.updater.restart_due() {

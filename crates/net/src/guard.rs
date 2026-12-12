@@ -562,7 +562,29 @@ impl Warden {
     /// ne compte pas).
     fn quorum(&self, c: &Committee, now: u64) -> bool {
         !c.can_take_over()
+            || !self.takeover_possible(c)
             || c.witnesses.iter().filter(|w| self.fresh(w, now)).count() >= c.quorum()
+    }
+
+    /// (v487) Une reprise est-elle encore possible dans cette liste ? Non quand assez de ses
+    /// témoins sont partis proprement (ils ont promis de ne jamais voter) pour que ceux qui
+    /// restent, plus les menteurs, ne fassent pas un quorum de votes : la même règle que pour
+    /// une liste précédente (`retire`). Le relais du monde n'a alors pas besoin de leurs
+    /// baux : personne ne peut reprendre le monde derrière lui. Avant, le départ propre du
+    /// seul témoin (le propriétaire du PC qui quitte son monde pour le menu, un ami y
+    /// restant) mettait le monde en pause, puis le confiait au relais de secours de l'ami,
+    /// alors que le relais du monde allait très bien (Viendax et Haumax, 10 décembre 2026).
+    fn takeover_possible(&self, c: &Committee) -> bool {
+        let gone = c
+            .witnesses
+            .iter()
+            .filter(|m| {
+                self.seen
+                    .get(&m.to_ascii_lowercase())
+                    .is_some_and(|s| s.resigned)
+            })
+            .count();
+        gone + c.quorum() <= c.witnesses.len() + c.liars()
     }
 
     /// Le relais du monde peut-il changer le monde maintenant ? Il lui faut un quorum de
@@ -627,6 +649,18 @@ impl Warden {
             witnesses,
         );
         let prev = std::mem::replace(&mut self.current, next);
+        // (v487) Un gardien qui entre dans la liste (même s'il y a déjà été) repart de zéro :
+        // nommé à l'instant, sans bail, pas parti. Avant, ce qu'on savait de lui restait de
+        // sa fois d'avant : un relais de secours retiré une fois (deux secondes sans bail)
+        // était repris une minute plus tard et retiré dans la même seconde, sans fin, et le
+        // monde restait sans relais de secours (Viendax et Haumax, 10 décembre 2026, onze
+        // fois de suite) ; un témoin parti proprement puis revenu restait « parti » pour
+        // toujours. (Aucune liste encore comptée ne le nomme : un seul gardien change à la
+        // fois, et pas pendant qu'une liste précédente compte encore.)
+        let back: Vec<String> = self.current.members().filter(|m| !prev.has(m)).collect();
+        for m in back {
+            self.seen.remove(&m);
+        }
         if prev.can_take_over() {
             self.old.push(prev);
         }
@@ -764,6 +798,90 @@ mod tests {
         assert_eq!(r.release(), Some("S".into()));
         r.lease("W", 1, 3000, 3000);
         assert!(!r.serving(3000), "arrêté pour toujours");
+    }
+
+    /// (v487) Des témoins partis proprement ont promis de ne jamais voter : quand ceux qui
+    /// restent, plus les menteurs, ne font plus un quorum de votes, personne ne peut reprendre
+    /// le monde, et son relais continue de le servir sans leurs baux (le propriétaire qui
+    /// quitte son monde pour le menu ne le met plus en pause pour l'ami qui y reste). Tant
+    /// qu'une reprise reste possible, il lui faut toujours un quorum de baux.
+    #[test]
+    fn witnesses_gone_properly_do_not_pause_a_world_nobody_can_take_over() {
+        let root = key(1);
+        let mut r = Warden::new(&root, 7, Some("S".into()), vec!["W".into()], 0);
+        r.resign("W");
+        assert!(
+            r.serving(LEASE_MS * 10),
+            "le seul témoin est parti proprement : pas de pause"
+        );
+        assert_eq!(r.release(), Some("S".into()));
+        assert!(!r.serving(LEASE_MS * 10), "arrêté : plus jamais servi ici");
+        // Quatre témoins (un menteur toléré, quorum de 3).
+        let w = names(4);
+        let mut r = Warden::new(&root, 7, Some("S".into()), w.clone(), 0);
+        let t = LEASE_MS * 10;
+        let lease = |r: &mut Warden, who: &[String]| {
+            for p in who {
+                r.lease(p, 1, t, t);
+            }
+        };
+        // Un parti : les trois autres suffisent, avec leurs baux.
+        r.resign(&w[0]);
+        lease(&mut r, &w[1..]);
+        assert!(r.serving(t));
+        assert!(!r.serving(t + LEASE_MS), "sans leurs baux : en pause");
+        // Deux partis : les deux qui restent et un menteur feraient un quorum de votes, et
+        // deux baux n'en font pas un : en pause.
+        r.resign(&w[1]);
+        lease(&mut r, &w[2..]);
+        assert!(!r.serving(t));
+        // Trois partis : plus de reprise possible, servi sans bail.
+        r.resign(&w[2]);
+        assert!(r.serving(t + LEASE_MS * 5));
+    }
+
+    /// (v487) Un gardien qui revient dans la liste repart de zéro : le relais de secours
+    /// retiré faute de bail, repris ensuite, a de nouveau le temps de répondre (il n'est pas
+    /// retiré dans la même seconde) ; un témoin parti proprement puis revenu peut de nouveau
+    /// voter, donc ses baux comptent de nouveau.
+    #[test]
+    fn a_guardian_who_comes_back_starts_afresh() {
+        let root = key(1);
+        let mut r = Warden::new(&root, 7, Some("S".into()), vec!["W".into()], 0);
+        // Le témoin part proprement : le monde reste servi, puis il est retiré de la liste.
+        r.resign("W");
+        let t = 10_000;
+        assert!(r.serving(t));
+        assert!(r.reconfigure(&root, Some("S".into()), Vec::new(), t));
+        assert!(
+            !r.changing(),
+            "sa liste ne compte plus : il a promis de ne pas voter"
+        );
+        // Le relais de secours se tait : retiré.
+        assert!(r.idle("S", t + REPLACE_MS + 1));
+        let t = t + REPLACE_MS + 1;
+        assert!(r.reconfigure(&root, None, Vec::new(), t));
+        // Une minute plus tard, il est repris : il a de nouveau le temps de répondre.
+        let t = t + 60_000;
+        assert!(r.reconfigure(&root, Some("S".into()), Vec::new(), t));
+        assert!(
+            !r.idle("S", t),
+            "repris à l'instant : pas retiré dans la même seconde"
+        );
+        assert!(!r.idle("S", t + REPLACE_MS));
+        assert!(r.idle("S", t + REPLACE_MS + 1));
+        r.lease("S", r.current.version, t + 500, t + 500);
+        assert!(!r.idle("S", t + 500 + REPLACE_MS));
+        // Le témoin revient : il peut de nouveau voter, il faut de nouveau ses baux.
+        let t = t + 1_000;
+        assert!(r.reconfigure(&root, Some("S".into()), vec!["W".into()], t));
+        assert!(
+            r.serving(t + LEASE_MS - 1),
+            "nommé à l'instant : il n'a pas pu voter"
+        );
+        assert!(!r.serving(t + LEASE_MS), "sans bail de lui : en pause");
+        r.lease("W", r.current.version, t + LEASE_MS, t + LEASE_MS);
+        assert!(r.serving(t + LEASE_MS));
     }
 
     #[test]
