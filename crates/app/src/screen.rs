@@ -3597,8 +3597,8 @@ impl Browser {
     fn start(cache: u32, filtre: &str, volume: f32) -> Result<Self, Launch> {
         use std::io::Write;
         use std::process::{Command, Stdio};
-        if cfg!(target_os = "android") {
-            return Self::start_android(filtre, volume);
+        if cfg!(any(target_os = "android", target_os = "ios")) {
+            return Self::start_mobile(filtre, volume);
         }
         let exe = Self::find().ok_or(Launch::Absent)?;
         let data = minelib_assets::data_dir();
@@ -3755,12 +3755,19 @@ impl Browser {
     /// tourne dans le jeu (`edge::android`, un WebView d'Android par écran), avec le même
     /// protocole, par deux tuyaux. Le contenu tout public et 12 ans garde la mire : le mode
     /// restreint de YouTube ne se règle pas dans le WebView d'Android (voir `edge::android`).
-    fn start_android(filtre: &str, volume: f32) -> Result<Self, Launch> {
-        #[cfg(target_os = "android")]
+    /// (v515) Et sur iPhone et iPad (`edge::ios`, un WKWebView par écran) : « l'écran
+    /// fonctionne pas » (Viendax, 12 décembre, 23 h 03).
+    fn start_mobile(filtre: &str, volume: f32) -> Result<Self, Launch> {
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         {
+            let systeme = if cfg!(target_os = "ios") {
+                "iPhone"
+            } else {
+                "Android"
+            };
             if filtre.starts_with("famille") || filtre.starts_with("douze") {
                 log::info!(
-                    "écrans vidéo : sur Android, pas encore de pages pour le contenu tout public \
+                    "écrans vidéo : sur {systeme}, pas encore de pages pour le contenu tout public \
                      et 12 ans (le mode restreint de YouTube ne s'y règle pas) : mires affichées"
                 );
                 return Err(Launch::Absent);
@@ -3789,8 +3796,12 @@ impl Browser {
             }
             let (ordres_lus, ordres) = std::io::pipe().map_err(|_| Launch::Failed)?;
             let (sortie, sortie_ecrite) = std::io::pipe().map_err(|_| Launch::Failed)?;
-            if let Err(e) = crate::edge::android::lancer(args, ordres_lus, sortie_ecrite) {
-                log::warn!("écrans vidéo : navigateur d'Android non lancé : {e}");
+            #[cfg(target_os = "android")]
+            let lance = crate::edge::android::lancer(args, ordres_lus, sortie_ecrite);
+            #[cfg(target_os = "ios")]
+            let lance = crate::edge::ios::lancer(args, ordres_lus, sortie_ecrite);
+            if let Err(e) = lance {
+                log::warn!("écrans vidéo : navigateur de {systeme} non lancé : {e}");
                 return Err(Launch::Failed);
             }
             let inbox = std::sync::Arc::new(std::sync::Mutex::new(Inbox::default()));
@@ -3804,7 +3815,14 @@ impl Browser {
                     }
                 })
                 .map_err(|_| Launch::Failed)?;
-            log::info!("écrans vidéo : navigateur d'Android lancé (un WebView par écran)");
+            log::info!(
+                "écrans vidéo : navigateur de {systeme} lancé (un {} par écran)",
+                if cfg!(target_os = "ios") {
+                    "WKWebView"
+                } else {
+                    "WebView"
+                }
+            );
             Ok(Self {
                 child: None,
                 stdin: Some(Box::new(ordres)),
@@ -3812,7 +3830,7 @@ impl Browser {
                 started: std::time::Instant::now(),
             })
         }
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
             let _ = (filtre, volume);
             Err(Launch::Absent)

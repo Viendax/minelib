@@ -421,6 +421,9 @@ struct Startup {
     fixed: Option<f32>,
 }
 
+/// (v515) Les états thermiques de l'appareil, pour le journal (`Game::thermal_tick`).
+const THERMAL_NAMES: [&str; 4] = ["normal", "tiède", "chaud", "critique"];
+
 /// (v513) Le fond du démarrage (sRGB) : celui des écrans de lancement de l'appli
 /// (`ios/Lancement.storyboard`, `android/res/values/demarrage.xml`), la teinte moyenne du fond
 /// des menus.
@@ -919,6 +922,10 @@ struct Game {
     last_shot: Option<LastShot>,
     show_debug: bool,
     fps_max: Option<f32>,
+    /// (v515) L'état thermique de l'appareil et la minuterie de sa lecture (`thermal_tick`).
+    thermal: (u8, f32),
+    /// (v515) La limite d'images par seconde d'un téléphone qui chauffe.
+    thermal_cap: Option<f32>,
     frame_start: Instant,
     // Écran Solo
     worlds: Vec<WorldSummary>,
@@ -1336,6 +1343,8 @@ impl Game {
             boot: BootTimes::default(),
             show_debug: env_parse::<u8>("MINELIB_DEBUG").is_some_and(|v| v != 0),
             fps_max: env_parse::<f32>("MINELIB_FPS_MAX").filter(|&f| f > 0.0),
+            thermal: (0, 0.0),
+            thermal_cap: None,
             frame_start: Instant::now(),
             selected_world: None,
             solo_delete: None,
@@ -2074,8 +2083,43 @@ impl Game {
 
     /// Limite d'images par seconde : variable MINELIB_FPS_MAX, sinon le réglage.
     fn fps_limit(&self) -> Option<f32> {
-        self.fps_max
-            .or((self.options.fps_max > 0).then_some(self.options.fps_max as f32))
+        let reglee = self
+            .fps_max
+            .or((self.options.fps_max > 0).then_some(self.options.fps_max as f32));
+        // (v515) Un téléphone qui chauffe : 30 images par seconde au plus, le temps qu'il
+        // refroidisse (`thermal_tick`).
+        match (reglee, self.thermal_cap) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// (v515) « Les perfs sur iPhone pareil que sur PC » (Viendax, 12 décembre, 23 h 11) :
+    /// toutes les 2 secondes, l'état thermique du téléphone (`minelib_platform::thermal_state`).
+    /// Chaud (iOS ralentit déjà le processeur et la carte graphique, les images deviennent
+    /// irrégulières) : 30 images par seconde au plus, dit une fois au joueur ; revenu normal ou
+    /// tiède : plus de limite. Sur PC, l'état est toujours normal.
+    fn thermal_tick(&mut self, dt: f32) {
+        self.thermal.1 += dt;
+        if self.thermal.1 < 2.0 {
+            return;
+        }
+        self.thermal.1 = 0.0;
+        let etat = minelib_platform::thermal_state();
+        if etat == self.thermal.0 {
+            return;
+        }
+        log::info!(
+            "état thermique de l'appareil : {} (avant : {})",
+            THERMAL_NAMES[etat.min(3) as usize],
+            THERMAL_NAMES[self.thermal.0.min(3) as usize]
+        );
+        self.thermal.0 = etat;
+        let cap = (etat >= 2).then_some(30.0);
+        if cap.is_some() && self.thermal_cap.is_none() {
+            self.notify("Le téléphone chauffe : 30 images par seconde le temps qu'il refroidisse");
+        }
+        self.thermal_cap = cap;
     }
 
     fn limit_fps(&mut self) {
@@ -2098,6 +2142,12 @@ impl Game {
                     break;
                 }
                 let left = target - elapsed;
+                // (v515) Sur téléphone, pas d'attente active (elle tient un cœur occupé et fait
+                // chauffer) : le reste en sommeil, à une milliseconde près.
+                if minelib_platform::MOBILE {
+                    std::thread::sleep(left);
+                    break;
+                }
                 if left > Duration::from_millis(2) {
                     std::thread::sleep(left - Duration::from_millis(1));
                 } else {
@@ -9200,6 +9250,7 @@ impl GameLoop for Game {
         self.frame_no += 1;
         self.frame_dt = dt;
         self.closing_tick();
+        self.thermal_tick(dt);
         // (v460) La croix, de nouveau, ou l'écran de fermeture resté trop longtemps : la
         // fenêtre se cache et le son se coupe ; le jeu finit de ranger ses mondes sans elle,
         // puis s'arrête (`closing_tick`). (Pas pour une mise à jour qui attend de redémarrer :

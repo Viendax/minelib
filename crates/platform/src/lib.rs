@@ -2722,6 +2722,79 @@ pub fn lower_thread_priority() {
         };
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     }
+    // (v515) Le même principe sur iPhone, Mac, Android et Linux (avant : rien).
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    qos::pose(qos::UTILITAIRE);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    gentillesse(5);
+}
+
+/// (v515) Les classes de service d'Apple (iPhone, Mac) : « les perfs sur iPhone pareil que sur
+/// PC, optimisé dans le même principe » (Viendax, 12 décembre, 23 h 11). Sous Windows, les fils
+/// de fond ont la priorité la plus basse et celui du jeu une haute ; sur iPhone, le noyau place
+/// un fil « utilitaire » d'abord sur les cœurs économes et ne lui donne un cœur rapide que
+/// libre, et le fil du jeu, « interactif », passe avant tout : le monde se charge avec ce que le
+/// jeu laisse, et le téléphone chauffe moins.
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+mod qos {
+    extern "C" {
+        fn pthread_set_qos_class_self_np(classe: u32, relative: i32) -> i32;
+    }
+    /// `QOS_CLASS_USER_INTERACTIVE`.
+    pub const INTERACTIF: u32 = 0x21;
+    /// `QOS_CLASS_UTILITY`.
+    pub const UTILITAIRE: u32 = 0x11;
+
+    /// La classe du fil qui appelle.
+    pub fn pose(classe: u32) {
+        // SAFETY : fonction de libSystem, sans pointeur ; elle ne touche qu'au fil qui appelle.
+        let r = unsafe { pthread_set_qos_class_self_np(classe, 0) };
+        if r != 0 {
+            log::debug!("classe de service {classe:#x} refusée ({r})");
+        }
+    }
+}
+
+/// (v515) Android et Linux : la « gentillesse » du fil qui appelle (plus haute : il passe
+/// après les autres). Monter au-dessus des autres demande des droits : seulement vers le bas.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn gentillesse(n: i32) {
+    extern "C" {
+        fn setpriority(qui: i32, id: u32, priorite: i32) -> i32;
+        fn gettid() -> i32;
+    }
+    // SAFETY : fonctions de la libc, sans pointeur ; sous Linux, `setpriority` sur un numéro de
+    // fil ne règle que ce fil (PRIO_PROCESS vaut 0).
+    unsafe {
+        let fil = gettid();
+        if fil > 0 {
+            let _ = setpriority(0, fil as u32, n);
+        }
+    }
+}
+
+/// (v515) L'état thermique de l'appareil : 0 normal, 1 tiède, 2 chaud (iOS ralentit déjà le
+/// processeur et la carte graphique), 3 critique. iPhone : `NSProcessInfo.thermalState` ;
+/// ailleurs, toujours 0.
+pub fn thermal_state() -> u8 {
+    #[cfg(target_os = "ios")]
+    {
+        use objc2::runtime::AnyObject;
+        use objc2::{class, msg_send};
+        // SAFETY : `processInfo` existe toujours ; `thermalState` rend un NSInteger.
+        unsafe {
+            let p: *mut AnyObject = msg_send![class!(NSProcessInfo), processInfo];
+            if p.is_null() {
+                return 0;
+            }
+            let s: isize = msg_send![p, thermalState];
+            s.clamp(0, 3) as u8
+        }
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        0
+    }
 }
 
 /// Thread de fond en répartition uniforme : priorité la plus basse, il ne prend que le temps
@@ -2734,6 +2807,11 @@ pub fn lowest_thread_priority() {
         };
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
     }
+    // (v515) Voir `qos` et `gentillesse`.
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    qos::pose(qos::UTILITAIRE);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    gentillesse(10);
 }
 
 /// Thread du jeu et du rendu : passe avant les tâches de fond sur n'importe quel cœur.
@@ -2745,6 +2823,9 @@ pub fn raise_thread_priority() {
         };
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     }
+    // (v515) Voir `qos`.
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    qos::pose(qos::INTERACTIF);
 }
 
 /// Carte graphique vue par Windows (DXGI).

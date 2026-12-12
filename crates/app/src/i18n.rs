@@ -2227,6 +2227,16 @@ const TABLE: &[[&str; 7]] = &[
         "Ocultar a interface",
         "Interface verbergen",
     ],
+    // (v515) Un téléphone qui chauffe (`Game::thermal_tick`).
+    [
+        "Le téléphone chauffe : 30 images par seconde le temps qu'il refroidisse",
+        "The phone is hot: 30 frames per second until it cools down",
+        "El teléfono se calienta: 30 imágenes por segundo hasta que se enfríe",
+        "Das Telefon wird heiß: 30 Bilder pro Sekunde, bis es abkühlt",
+        "Il telefono si scalda: 30 fotogrammi al secondo finché non si raffredda",
+        "O telemóvel está a aquecer: 30 imagens por segundo até arrefecer",
+        "De telefoon wordt warm: 30 beelden per seconde tot hij afkoelt",
+    ],
     // (v513) Le démarrage du jeu sur téléphone (comme le lanceur sur PC).
     [
         "Chargement du jeu et connexion au compte…",

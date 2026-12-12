@@ -19,8 +19,8 @@ pub mod filtre;
 pub mod proto;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub mod scripts;
-// (v502) Le DNS familial de Cloudflare, pour les deux navigateurs.
-#[cfg(any(windows, target_os = "android"))]
+// (v502) Le DNS familial de Cloudflare, pour les deux navigateurs ; (v515) et l'iPhone.
+#[cfg(any(windows, target_os = "android", target_os = "ios"))]
 mod famille;
 // (v502) Le navigateur des écrans sur Android : un WebView par écran
 // (android/jeu/src/…/Ecrans.java), dans le jeu même.
@@ -29,6 +29,12 @@ pub mod android;
 // (v502) Ses calculs sans Android, essayés sur PC.
 #[cfg(any(target_os = "android", test))]
 mod android_outils;
+// (v515) Le navigateur des écrans sur iPhone et iPad : un WKWebView par écran, dans le jeu même.
+#[cfg(target_os = "ios")]
+pub mod ios;
+// (v515) Ce que ses pages reçoivent en JavaScript (souris, clavier, plein écran), essayé sur PC.
+#[cfg(any(target_os = "ios", test))]
+mod ios_js;
 #[path = "../../../browser/src/volume.rs"]
 #[allow(dead_code)]
 mod volume;

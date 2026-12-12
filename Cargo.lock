@@ -3157,6 +3157,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arboard",
+ "block2 0.5.1",
  "cpal",
  "embed-resource",
  "env_logger",
