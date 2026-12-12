@@ -751,6 +751,8 @@ impl Navigateur {
             js.push("window.__mlb_cote=1;".into());
         }
         js.push(scripts::PAGE_JS.into());
+        // (v489) L'agent de suivi : la page se cale elle-même sur la vidéo partagée.
+        js.push(scripts::SUIVI_JS.into());
         // (v444) Un Short se met en pause à sa fin (plus de boucle).
         js.push(scripts::FIN_SHORT_JS.into());
         if self.opts.scroll {

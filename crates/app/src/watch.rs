@@ -107,6 +107,25 @@ const FINE_S: f32 = 1.0;
 /// qu'elle rapporte alors n'est pas un geste du joueur.
 const SETTLE_OPEN_S: f32 = 5.0;
 const SETTLE_EVAL_S: f32 = 1.5;
+/// (v489) Une page qui suit la vidéo partagée par son agent (`edge::scripts::SUIVI_JS`) se cale
+/// elle-même quand le jeu le lui dit : en pause le temps que la vidéo partagée arrive où elle
+/// l'attend, elle ne rapporte pas des gestes (au plus `3 s` d'avance, et `1,5 s` de marge).
+const SETTLE_SUIVI_S: f32 = 5.0;
+/// (v489) Une page qu'on vient d'ouvrir reçoit sa consigne toutes les tant de secondes, tant
+/// qu'elle n'est pas là (au plus `OUVRE_S`) : elle l'a ainsi avant que sa vidéo démarre.
+const OUVRE_S: f32 = 25.0;
+const OUVRE_REDIT_S: f32 = 0.3;
+/// (v489) La consigne d'une page est redite toutes les tant de secondes même inchangée (une
+/// page que le site a rechargée l'a perdue), et tout de suite quand elle bouge de plus que ça.
+const REDIT_S: f32 = 3.0;
+const ANCRE_TOL_S: f64 = 0.010;
+const TEMPS_TOL_S: f32 = 0.02;
+/// (v489) « Sans jamais déplacer les gens dans la vidéo en cours de lecture » (Viendax, 12
+/// décembre) : une page qui lit n'est plus jamais amenée ailleurs d'un saut, elle rattrape ou
+/// attend en changeant un peu de vitesse. Sauf à plus de tant de secondes de la vidéo partagée
+/// (un lecteur reparti de zéro, une page qu'un joueur sans droit a déplacée) : à la vitesse,
+/// elle n'y reviendrait qu'après une minute ou plus.
+const LOIN_S: f32 = 15.0;
 /// Au plus une réponse par écran tant de secondes à qui a plus ancien.
 const CORRECT_S: f32 = 2.0;
 /// Rangs : jamais au-delà, et pas plus de tant d'un coup (un tricheur ne bloque pas
@@ -271,6 +290,9 @@ pub struct Page {
     /// (v353) L'heure de la page quand elle a pris ce temps (`Date.now()`, millisecondes) :
     /// le jeu sait à la milliseconde depuis quand il date (même horloge, même PC).
     pub n: Option<f64>,
+    /// (v489) L'agent de suivi de la page tient la vidéo (il la cale, il la débloque) : ce
+    /// qu'elle fait à cet instant n'est pas un geste du joueur.
+    pub tenu: bool,
 }
 
 /// (v353) Une page amenée au temps partagé plus de `RECALE_MAX` fois en
@@ -372,6 +394,22 @@ struct Track {
     /// l'accueil. Le temps qu'elle la quitte, ce qu'elle en dit n'en refait pas la vidéo de
     /// l'écran (oublié dès qu'elle montre autre chose).
     retiree: Option<String>,
+    /// (v489) La dernière consigne dite à l'agent de suivi de la page (voir [`Consigne`]), et
+    /// depuis quand ; l'époque du dernier calage demandé (l'heure où il l'a été : l'agent ne
+    /// se cale qu'une fois par époque).
+    dit: Option<Consigne>,
+    dit_age: f32,
+    epoque: f64,
+    /// (v489) La page vient d'être ouverte sur la vidéo : sa consigne lui est redite jusqu'à
+    /// ce qu'elle soit là (ce qu'il en reste, et dans combien de temps la redire).
+    ouvre: f32,
+    ouvre_dans: f32,
+    /// (v489) La part de la prochaine image qui s'est écoulée avant que `video.t` soit pris,
+    /// et qui ne lui est donc pas ajoutée : toute (1) quand il vient d'une page d'ici (son
+    /// rapport est daté, ramené à l'heure de l'image), la moitié quand il vient d'un message
+    /// reçu pendant l'image (on ne sait pas quand). Avant, l'image entière était comptée : la
+    /// vidéo partagée partait en avance d'une image sur la page qui la donnait.
+    saute: f32,
 }
 
 /// (v354) Un nouveau venu redevient un joueur comme les autres après tant de secondes de
@@ -407,6 +445,12 @@ impl Track {
             auto_ignoree: None,
             auto_pause: false,
             retiree: None,
+            dit: None,
+            dit_age: 0.0,
+            epoque: 0.0,
+            ouvre: 0.0,
+            ouvre_dans: 0.0,
+            saute: 1.0,
         }
     }
 
@@ -702,6 +746,14 @@ impl Party {
                 age,
             },
         );
+        // (v489) L'agent de suivi de la page tient la vidéo (il la cale sur la vidéo partagée,
+        // ou la débloque : en pause un instant, puis relancée) : rien de ce qu'elle rapporte
+        // alors, ni juste après, n'est un geste du joueur.
+        if page.tenu {
+            if let Some(t) = self.tracks.get_mut(&id) {
+                t.settle = t.settle.max(SETTLE_EVAL_S);
+            }
+        }
         // (v353) La durée de la vidéo partagée, quand la page la montre (pas pendant une pub :
         // c'est alors celle de la pub).
         if let Some(t) = self.tracks.get_mut(&id) {
@@ -964,6 +1016,7 @@ impl Party {
         if let Some(t) = self.tracks.get_mut(&id) {
             t.video = video;
             t.age = 0.0;
+            t.saute = 1.0;
             t.applied = None;
             self.changed.push(id);
         }
@@ -1528,6 +1581,7 @@ impl Party {
                     Track {
                         age: latence,
                         arrivant,
+                        saute: 0.5,
                         ..Track::new(v)
                     },
                 );
@@ -1544,6 +1598,7 @@ impl Party {
                 }
                 t.video = v;
                 t.age = latence;
+                t.saute = 0.5;
                 t.guess = false;
                 // (v353) Un geste reçu : on recale de nouveau la page s'il le faut.
                 t.abandon = 0.0;
@@ -1589,7 +1644,28 @@ impl Party {
                 && self.pages.get(id).is_some_and(|s| {
                     s.page.vraie_pub && s.page.video.as_deref() == Some(t.video.id.as_str())
                 });
+            let retenait = t.pub_retient;
             t.pub_retient = ma_pub && t.ma_pub_s < PUB_MAX_S;
+            // (v489) Notre pub ne retient plus les autres (finie, ou `PUB_MAX_S` passées) : le
+            // temps partagé repart, et on le redit à tous (rang suivant, même vidéo). Chacun
+            // l'avait arrêté quand il a su la pub, pas au même instant : sans ça, les uns
+            // restaient en avance sur les autres de ce délai (un écho entre deux PC voisins).
+            if retenait && !t.pub_retient && !t.arrivant && !t.video.paused && !t.seul {
+                t.video.t = t.now().clamp(0.0, MAX_T);
+                t.age = 0.0;
+                t.video.seq = t.video.seq.saturating_add(1).min(SEQ_MAX - 1);
+                // (Notre page n'a rien à en faire : son agent se cale de lui-même à la fin de
+                // sa pub, et sa consigne lui est redite quand le temps repart.)
+                if t.applied.is_some() {
+                    t.applied = Some((t.video.seq, t.video.by.clone()));
+                }
+                self.changed.push(*id);
+                log::info!(
+                    "regarder ensemble : écran {id}, notre pub ne retient plus : la vidéo repart \
+                     pour tous de {:.1} s",
+                    t.video.t
+                );
+            }
             if t.pub_retient && t.ma_pub_s + dt >= PUB_MAX_S {
                 log::info!(
                     "regarder ensemble : écran {id}, notre pub dure depuis {PUB_MAX_S:.0} s : les \
@@ -1597,8 +1673,9 @@ impl Party {
                 );
             }
             t.ma_pub_s = if ma_pub { t.ma_pub_s + dt } else { 0.0 };
+            let saute = std::mem::take(&mut t.saute);
             if !attendus.contains(id) && !t.pub_retient {
-                t.age += dt;
+                t.age += dt * (1.0 - saute);
             }
             t.settle -= dt;
             t.corrected += dt;
@@ -1775,7 +1852,19 @@ impl Party {
                     );
                     acts.push(Act::Open(id, open_url(&t.video, t.now())));
                     t.settle = SETTLE_OPEN_S;
-                    t.fine = true;
+                    // (v489) Une page qui suit par son agent se cale elle-même, dès que sa vidéo
+                    // démarre (ou reste en pause si la vidéo partagée l'est) : la consigne lui
+                    // est redite jusqu'à ce qu'elle soit là.
+                    match horloge.filter(|_| suivable(&t.video)) {
+                        Some(h) => {
+                            t.fine = false;
+                            t.epoque = h;
+                            t.dit = None;
+                            t.ouvre = OUVRE_S;
+                            t.ouvre_dans = 0.0;
+                        }
+                        None => t.fine = true,
+                    }
                 } else if let Some(p) = on_it {
                     // Même vidéo : temps et pause (une page partie ailleurs y reste). (v353)
                     // Finie ici et au bout pour tous : rien (relancée, elle repartirait de zéro).
@@ -1790,8 +1879,8 @@ impl Party {
                         if t.video.paused { "pause" } else { "lecture" },
                         seek.map_or(String::new(), |s| format!(", page à {p_now:.1} s amenée à {s:.1} s"))
                     );
-                    acts.push(Act::Eval(id, control_js_at(seek, t.video.paused, horloge)));
-                    t.settle = SETTLE_EVAL_S;
+                    let paused = t.video.paused;
+                    acts.push(commande(t, id, seek, paused, horloge));
                 }
                 continue;
             }
@@ -1810,19 +1899,59 @@ impl Party {
                         "pub finie, la vidéo reprend".to_string()
                     };
                     log::info!("regarder ensemble : écran {id}, {quoi} à {:.1} s", t.now());
-                    if let Some(p) = on_it.filter(|p| !p.ad || !attente) {
+                    // (v489) Une page qui suit par son agent prend la consigne même pendant sa
+                    // propre pub (il n'y touche pas, et l'a pour la fin).
+                    let suit = horloge.is_some() && suivable(&t.video);
+                    if let Some(p) = on_it.filter(|p| suit || !p.ad || !attente) {
                         let p_now = page_now(p, page_age);
                         let seek = (p.t < 0.0 || (p_now - t.now()).abs() > FINE_S).then(|| t.now());
-                        acts.push(Act::Eval(id, control_js_at(seek, attente || t.video.paused, horloge)));
-                        t.settle = SETTLE_EVAL_S;
+                        let paused = attente || t.video.paused;
+                        acts.push(commande(t, id, seek, paused, horloge));
                     }
                 } else if let Some(p) = on_it.filter(|p| attente && !p.paused && !p.ad && t.settle <= 0.0) {
                     let p_now = page_now(p, page_age);
                     let seek = (p.t < 0.0 || (p_now - t.now()).abs() > FINE_S).then(|| t.now());
-                    acts.push(Act::Eval(id, control_js_at(seek, true, horloge)));
-                    t.settle = SETTLE_EVAL_S;
+                    acts.push(commande(t, id, seek, true, horloge));
                 }
                 continue;
+            }
+            // (v489) La consigne de l'agent de suivi de la page (voir [`Consigne`]).
+            let suit = horloge.filter(|_| suivable(&t.video));
+            if let Some(h) = suit {
+                t.dit_age += dt;
+                // Une page qu'on vient d'ouvrir : redite jusqu'à ce qu'elle soit là (elle l'a
+                // avant que sa vidéo démarre : en pause dès le départ si la vidéo partagée l'est,
+                // sinon calée dès qu'elle joue).
+                if t.ouvre > 0.0 {
+                    t.ouvre -= dt;
+                    t.ouvre_dans -= dt;
+                    if t.ouvre_dans <= 0.0 || on_it.is_some() {
+                        t.ouvre_dans = OUVRE_REDIT_S;
+                        let c = Consigne::de(t, seul, h);
+                        acts.push(Act::Eval(id, suivi_js(&t.video.id, c, h, true, true, t.epoque, None)));
+                        t.dit = Some(c);
+                        t.dit_age = 0.0;
+                    }
+                    if on_it.is_some() {
+                        t.ouvre = 0.0;
+                    }
+                } else if on_it.is_some() && t.settle <= 0.0 && !t.guess {
+                    // Au fil de l'eau : dite quand elle change (quelqu'un arrive près de l'écran,
+                    // notre pub retient ou ne retient plus, l'horloge du PC a été remise à
+                    // l'heure), et redite de loin en loin. Jamais de saut ici, sauf quand le
+                    // temps partagé repart après notre pub.
+                    let c = Consigne::de(t, seul, h);
+                    if t.dit.is_none_or(|d| !d.comme(&c)) || t.dit_age >= REDIT_S {
+                        let repart = matches!((t.dit, c), (Some(Consigne::Gel(_)), Consigne::Lecture(_)));
+                        if repart {
+                            t.epoque = h;
+                            t.settle = SETTLE_SUIVI_S;
+                        }
+                        acts.push(Act::Eval(id, suivi_js(&t.video.id, c, h, repart, false, t.epoque, None)));
+                        t.dit = Some(c);
+                        t.dit_age = 0.0;
+                    }
+                }
             }
             // Page qui s'écarte (chargement, pub, pause oubliée) : recalée.
             let Some(p) = on_it else {
@@ -1866,7 +1995,17 @@ impl Party {
             // (v353) Le temps de la page maintenant (elle a avancé depuis qu'elle l'a dit).
             let p_now = page_now(p, page_age);
             let off = (p_now - t.now()).abs();
-            let limit = if t.fine { FINE_S } else { DRIFT_S };
+            // (v489) Une page qui suit par son agent n'est plus amenée ailleurs d'un saut pendant
+            // qu'elle lit : son agent la garde avec les autres à la vitesse (au plus un quart
+            // plus vite ou plus lentement). Le jeu ne s'en mêle que pour une pause qui n'est pas
+            // celle de la vidéo partagée, ou une page très loin (`LOIN_S`).
+            let limit = if suit.is_some() {
+                LOIN_S
+            } else if t.fine {
+                FINE_S
+            } else {
+                DRIFT_S
+            };
             t.fine = false;
             if p.paused != t.video.paused || off > limit {
                 if t.recale_fenetre <= 0.0 {
@@ -1894,8 +2033,8 @@ impl Party {
                     if t.video.paused { " en pause" } else { "" },
                     if seek.is_some() { ", saut" } else { ", sans saut" }
                 );
-                acts.push(Act::Eval(id, control_js_at(seek, t.video.paused, horloge)));
-                t.settle = SETTLE_EVAL_S;
+                let paused = t.video.paused;
+                acts.push(commande(t, id, seek, paused, horloge));
             }
         }
         for (to, msg) in pubs {
@@ -2158,6 +2297,119 @@ fn page_now(p: &Page, age: f32) -> f32 {
     }
 }
 
+/// (v489) Ce que l'agent de suivi d'une page (`edge::scripts::SUIVI_JS`, sur le site de
+/// YouTube, hors Shorts) doit tenir. Demandes de Viendax (12 décembre, 10 h 03) : « quand
+/// j'appuie sur play, mon double compte reçoit la vidéo avec un décalage par rapport au réel :
+/// […] démarrer un peu plus loin la vidéo pour ceux qui n'appuient pas sur play […] sans jamais
+/// déplacer les gens dans la vidéo en cours de lecture » ; « la vidéo était en pause quand j'ai
+/// rejoint avec Fox, elle s'est lancée » ; « elle chargeait à l'infini de mon côté, tu peux
+/// cliquer une fois pour faire pause et une fois pour reprendre ».
+///
+/// Le jeu dit à la page où en est la vidéo partagée, daté à la milliseconde (la page et le
+/// jeu ont la même horloge : même PC), et l'agent fait le reste sur place, sans attendre un
+/// aller et retour avec le jeu :
+/// - **un départ calé** (`saut` : un geste reçu, la fin d'une pub, une page qu'on vient
+///   d'ouvrir) : la page saute un peu plus loin que la vidéo partagée, reste en pause, et part
+///   à l'instant exact où la vidéo partagée y arrive ;
+/// - **en lecture, la vitesse seulement** : un écart se rattrape un peu plus vite ou un peu
+///   plus lentement (10 % au plus sous une seconde, 25 % au-delà), jamais d'un saut ;
+/// - **en pause dès l'ouverture** quand la vidéo partagée l'est (`ouvre`) : la lecture que le
+///   site lance tout seul est arrêtée avant la première image ;
+/// - **une vidéo qui devrait jouer et n'avance plus depuis 4 s** : pause puis lecture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Consigne {
+    /// Personne d'autre près de l'écran : la page fait ce qu'elle veut (rien à tenir ; l'agent
+    /// relance quand même une vidéo bloquée).
+    Libre,
+    /// Le temps partagé est arrêté là sans que la page doive être en pause (notre pub retient
+    /// les autres) : rien à faire, jusqu'à ce qu'il reparte.
+    Gel(f32),
+    /// En pause à ce temps de la vidéo.
+    Pause(f32),
+    /// En lecture : à l'heure `h` (millisecondes, l'horloge des pages), la vidéo partagée est
+    /// à `ancre + h / 1000` secondes. Tant que rien ne change, l'ancre ne bouge pas.
+    Lecture(f64),
+}
+
+impl Consigne {
+    /// Celle de la vidéo partagée `t` à l'heure `h`.
+    fn de(t: &Track, seul: bool, h: f64) -> Self {
+        if seul {
+            Consigne::Libre
+        } else if t.pub_retient {
+            Consigne::Gel(t.now())
+        } else if t.video.paused {
+            Consigne::Pause(t.now())
+        } else {
+            Consigne::Lecture(f64::from(t.now()) - h / 1000.0)
+        }
+    }
+
+    /// La même, à ce que l'agent peut rattraper sans qu'on le lui redise.
+    fn comme(&self, o: &Consigne) -> bool {
+        match (self, o) {
+            (Consigne::Libre, Consigne::Libre) => true,
+            (Consigne::Gel(a), Consigne::Gel(b)) | (Consigne::Pause(a), Consigne::Pause(b)) => {
+                (a - b).abs() <= TEMPS_TOL_S
+            }
+            (Consigne::Lecture(a), Consigne::Lecture(b)) => (a - b).abs() <= ANCRE_TOL_S,
+            _ => false,
+        }
+    }
+}
+
+/// (v489) La vidéo `v` se suit-elle par l'agent de sa page ? Une vidéo de YouTube sur son
+/// site : pas un Short (il tourne en boucle), ni Vimeo ni Dailymotion (leur vidéo est dans le
+/// cadre de leur lecteur, où la page ne va pas).
+fn suivable(v: &Video) -> bool {
+    !v.short && !v.arretee() && !v.id.contains(':')
+}
+
+/// (v489) Script qui dit sa consigne à l'agent de suivi de la page. `saut` : il peut se caler
+/// d'un saut (une fois par `epoque`) ; `ouvre` : la page vient d'être ouverte, il attend que
+/// sa vidéo démarre. `secours` : le script d'avant ([`control_js_at`]), pour une page sans
+/// agent (un autre navigateur que celui du jeu sous Windows).
+fn suivi_js(id: &str, c: Consigne, h: f64, saut: bool, ouvre: bool, epoque: f64, secours: Option<&str>) -> String {
+    let v = serde_json::to_string(id).unwrap_or_else(|_| "\"\"".into());
+    let fin = format!("m:{h:.0},s:{},o:{},e:{epoque:.0}}}", u8::from(saut), u8::from(ouvre));
+    let cfg = match c {
+        Consigne::Libre => format!("{{v:{v},l:1,T:0,{fin}"),
+        Consigne::Gel(t) => format!("{{v:{v},g:1,T:{t:.3},{fin}"),
+        Consigne::Pause(t) => format!("{{v:{v},p:true,T:{t:.3},{fin}"),
+        Consigne::Lecture(a) => format!("{{v:{v},p:false,T:{:.3},{fin}", a + h / 1000.0),
+    };
+    match secours {
+        Some(js) => format!("(()=>{{if(window.__mlb_suit&&window.__mlb_suit({cfg}))return;{js};}})()"),
+        None => format!("(()=>{{if(window.__mlb_suit)window.__mlb_suit({cfg});}})()"),
+    }
+}
+
+/// (v489) Amène la page de l'écran `id` à la vidéo partagée `t` (un geste reçu, l'attente
+/// d'une pub, une page écartée) : par son agent de suivi si elle en a un (il se cale lui-même,
+/// d'un départ calé ou d'une pause au temps exact), sinon par le script d'avant (`seek` : le
+/// saut qu'il ferait).
+fn commande(t: &mut Track, id: u32, seek: Option<f32>, paused: bool, horloge: Option<f64>) -> Act {
+    let ancien = control_js_at(seek, paused, horloge);
+    match horloge.filter(|_| suivable(&t.video)) {
+        Some(h) => {
+            let c = if paused {
+                Consigne::Pause(t.now())
+            } else {
+                Consigne::Lecture(f64::from(t.now()) - h / 1000.0)
+            };
+            t.epoque = h;
+            t.dit = Some(c);
+            t.dit_age = 0.0;
+            t.settle = SETTLE_SUIVI_S;
+            Act::Eval(id, suivi_js(&t.video.id, c, h, true, false, h, Some(&ancien)))
+        }
+        None => {
+            t.settle = SETTLE_EVAL_S;
+            Act::Eval(id, ancien)
+        }
+    }
+}
+
 /// Script qui met la vidéo de la page au temps `seek` (s'il y en a un) et en pause ou en
 /// lecture (v210 : la page du lecteur, qui ne lance la lecture que si elle en a le droit ;
 /// sinon le lecteur du site de YouTube, ou la balise vidéo). (v353) Sans date : les essais.
@@ -2227,6 +2479,9 @@ pub fn parse_page(json: &str) -> Option<Page> {
         d: Option<f64>,
         #[serde(default)]
         n: Option<f64>,
+        /// (v489) L'agent de suivi tient la vidéo.
+        #[serde(default)]
+        h: bool,
     }
     let r: Raw = serde_json::from_str(json).ok()?;
     let video = video_of(&r.u);
@@ -2252,6 +2507,7 @@ pub fn parse_page(json: &str) -> Option<Page> {
             .filter(|d| d.is_finite() && *d > 0.0 && *d <= MAX_T as f64)
             .map_or(0.0, |d| d as f32),
         n: r.n.filter(|n| n.is_finite() && *n > 0.0),
+        tenu: r.h,
     })
 }
 
@@ -2329,6 +2585,7 @@ mod tests {
                 file: None,
                 d: 0.0,
                 n: None,
+                tenu: false,
             }
         );
         // (v353) La durée et l'heure de la page.
@@ -2402,6 +2659,54 @@ mod tests {
         duree: f32,
         /// (v353) Scripts reçus (pour compter les recalages).
         evals: usize,
+        /// (v489) L'agent de suivi (`edge::scripts::SUIVI_JS`), en plus simple : l'heure de la
+        /// page (millisecondes, 0 : pas d'horloge, donc pas d'agent), sa consigne, l'époque de
+        /// son dernier calage, s'il lui en reste un à faire ; puis ses sauts, le plus grand
+        /// écart de vitesse qu'il a pris, et les consignes reçues.
+        ms: f64,
+        agent: Option<Cfg>,
+        ep: f64,
+        a_caler: bool,
+        sauts: usize,
+        vitesse: f32,
+        consignes: usize,
+        ajuste: bool,
+    }
+
+    /// (v489) La consigne lue dans un script de suivi ([`suivi_js`]).
+    #[derive(Clone, Debug)]
+    struct Cfg {
+        v: String,
+        p: bool,
+        g: bool,
+        t: f64,
+        m: f64,
+        s: bool,
+        e: f64,
+    }
+
+    /// (v489) `None` : pas un script de suivi ; `Some(None)` : plus rien à tenir.
+    fn lire_cfg(js: &str) -> Option<Option<Cfg>> {
+        let c = js.split("window.__mlb_suit(").nth(1)?.split(')').next()?;
+        if c == "null" || c.contains(",l:1,") {
+            return Some(None);
+        }
+        let num = |k: &str| -> f64 {
+            c.split(k)
+                .nth(1)
+                .and_then(|x| x.split([',', '}']).next())
+                .and_then(|x| x.parse().ok())
+                .unwrap_or(0.0)
+        };
+        Some(Some(Cfg {
+            v: c.split("v:\"").nth(1)?.split('"').next()?.to_string(),
+            p: c.contains("p:true"),
+            g: c.contains("g:1"),
+            t: num(",T:"),
+            m: num(",m:"),
+            s: num(",s:") == 1.0,
+            e: num(",e:"),
+        }))
     }
 
     impl FakePage {
@@ -2418,6 +2723,52 @@ mod tests {
                 ended: false,
                 duree: 0.0,
                 evals: 0,
+                ms: 0.0,
+                agent: None,
+                ep: -1.0,
+                a_caler: false,
+                sauts: 0,
+                vitesse: 0.0,
+                consignes: 0,
+                ajuste: false,
+            }
+        }
+
+        /// (v489) Où en est la vidéo partagée d'après la consigne, à l'heure de la page.
+        fn voulu(&self, c: &Cfg) -> f64 {
+            c.t + if c.p || c.g { 0.0 } else { (self.ms - c.m) / 1000.0 }
+        }
+
+        /// (v489) L'agent se cale s'il le peut (comme le vrai : pas pendant un chargement ou
+        /// une pub, pas sur une autre vidéo, pas quand le temps est gelé) : en pause au temps
+        /// exact, ou parti pile sur la vidéo partagée (le vrai y met une demi-seconde, en
+        /// pause, pour partir au bon instant).
+        fn cale(&mut self) {
+            let Some(c) = self.agent.clone() else {
+                return;
+            };
+            if !self.a_caler
+                || self.loading.is_some()
+                || self.ad > 0.0
+                || c.g
+                || self.video().as_deref() != Some(c.v.as_str())
+            {
+                return;
+            }
+            self.a_caler = false;
+            let voulu = self.voulu(&c);
+            let loin = (f64::from(self.t) - voulu).abs();
+            if c.p {
+                self.paused = true;
+                if loin > 0.05 {
+                    self.t = voulu as f32;
+                    self.sauts += 1;
+                }
+            } else if self.paused || loin > 0.25 {
+                self.t = voulu as f32;
+                self.paused = false;
+                self.ended = false;
+                self.sauts += 1;
             }
         }
 
@@ -2433,6 +2784,20 @@ mod tests {
                     self.ended = false;
                 }
                 Act::Eval(_, js) => {
+                    // (v489) Une page qui a l'heure a son agent : il prend la consigne, et le
+                    // script d'avant (le secours) ne tourne pas.
+                    if let Some(c) = lire_cfg(js).filter(|_| self.ms > 0.0) {
+                        self.consignes += 1;
+                        if let Some(c) = &c {
+                            if c.e != self.ep {
+                                self.ep = c.e;
+                                self.a_caler = c.s;
+                            }
+                        }
+                        self.agent = c;
+                        self.cale();
+                        return;
+                    }
                     self.evals += 1;
                     let seek = js
                         .split("let T=")
@@ -2470,12 +2835,42 @@ mod tests {
                     self.t = *t;
                     self.paused = false;
                     self.loading = None;
+                    // (v489) La vidéo démarre : l'agent l'arrête ou la cale à l'instant.
+                    self.cale();
                 }
             } else if self.ad > 0.0 {
                 self.ad -= dt;
+                // (v489) La pub finit : un calage permis.
+                if self.ad <= 0.0 && self.agent.is_some() {
+                    self.a_caler = true;
+                    self.cale();
+                }
             } else if self.stall > 0.0 {
                 self.stall -= dt;
             } else if !self.paused && self.t >= 0.0 {
+                // (v489) En lecture, l'agent ne joue que sur la vitesse.
+                let mut r = 1.0_f64;
+                let ici = self.video();
+                if let Some(c) = self.agent.as_ref().filter(|c| !c.p && !c.g && ici.as_deref() == Some(c.v.as_str())) {
+                    // (L'heure de la page est déjà celle de la fin de ce pas.)
+                    let off = f64::from(self.t + dt) - self.voulu(c);
+                    let a = off.abs();
+                    // Comme le vrai : il s'y met au-delà de 40 ms, et ne lâche que sous 12 ms.
+                    self.ajuste = a >= if self.ajuste { 0.012 } else { 0.04 };
+                    if self.ajuste {
+                        let lim = if a <= 1.0 {
+                            0.1
+                        } else if a <= 5.0 {
+                            0.15
+                        } else {
+                            0.25
+                        };
+                        let k = a.clamp(0.01, lim);
+                        r = if off > 0.0 { 1.0 - k } else { 1.0 + k };
+                    }
+                }
+                self.vitesse = self.vitesse.max((r - 1.0).abs() as f32);
+                let dt = dt * r as f32;
                 self.t += dt;
                 if self.duree > 0.0 && self.t >= self.duree {
                     self.t = self.duree;
@@ -2495,6 +2890,17 @@ mod tests {
             } else {
                 String::new()
             };
+            // (v489) Une page qui a l'heure date son temps, à la milliseconde (comme la vraie).
+            if self.ms > 0.0 {
+                let r = format!(
+                    r#"{{"u":"{}","t":{t:.3},"p":{},"a":{ad},"e":{}{d}"#,
+                    self.url, self.paused, self.ended
+                );
+                return (r != self.last).then(|| {
+                    self.last = r.clone();
+                    format!(r#"{r},"n":{:.0}}}"#, self.ms)
+                });
+            }
             let r = format!(
                 r#"{{"u":"{}","t":{:.1},"p":{},"a":{ad},"e":{}{d}}}"#,
                 self.url,
@@ -2529,6 +2935,9 @@ mod tests {
         pas: f32,
         /// (v353) Ce que ses pages ont dit depuis sa dernière image (lu à la suivante).
         rapports: Vec<(u32, String)>,
+        /// (v489) L'heure de son PC (millisecondes), celle de son jeu et de ses pages : avec
+        /// elle, ses pages ont leur agent de suivi. `None` : comme avant (le script d'avant).
+        horloge: Option<f64>,
     }
 
     impl Player {
@@ -2544,6 +2953,15 @@ mod tests {
                 gele: false,
                 pas: 0.0,
                 rapports: Vec::new(),
+                horloge: None,
+            }
+        }
+
+        /// (v489) Un joueur dont les pages suivent par leur agent.
+        fn suit(name: &'static str, pos: Vec3) -> Self {
+            Self {
+                horloge: Some(1.0e12),
+                ..Self::new(name, pos)
             }
         }
 
@@ -2584,9 +3002,17 @@ mod tests {
                 for id in &ids {
                     p.pages.entry(*id).or_insert_with(FakePage::new);
                 }
+                // (v489) L'heure de son PC avance, pour son jeu comme pour ses pages.
+                if let Some(h) = p.horloge.as_mut() {
+                    *h += f64::from(dt) * 1000.0;
+                }
+                let heure = p.horloge;
                 // Ses pages avancent toujours (le navigateur ne s'arrête pas avec le jeu) ; ce
                 // qu'elles disent attend sa prochaine image.
                 for id in ids {
+                    if let Some(h) = heure {
+                        p.page(id).ms = h;
+                    }
                     if let Some(r) = p.page(id).step(dt) {
                         p.rapports.push((id, r));
                     }
@@ -2600,6 +3026,9 @@ mod tests {
                     continue;
                 }
                 let dt_jeu = std::mem::take(&mut attente[k]);
+                if let Some(h) = heure {
+                    p.party.set_horloge(h);
+                }
                 for (id, r) in std::mem::take(&mut p.rapports) {
                     p.party.observe(id, &r, p.name, p.peut);
                 }
@@ -4180,5 +4609,207 @@ mod tests {
         // Hors ligne : oublié.
         ps[1].party.clear();
         assert!(ps[1].party.screens(&[]).is_empty());
+    }
+
+    /// (v489) Deux joueurs devant l'écran d'Alice, dont les pages suivent par leur agent
+    /// (l'heure du PC est dite au jeu et aux pages), sur la vidéo `X` lancée par Alice.
+    fn deux_qui_suivent(duree: f32) -> (Vec<Player>, u32) {
+        let s = screen_at(0);
+        let id = s.id();
+        let mut ps = vec![
+            Player::suit(A, Vec3::new(0.0, 65.0, 6.0)),
+            Player::suit(B, Vec3::new(3.0, 65.0, 8.0)),
+        ];
+        ps[0].local.push(s);
+        ps[0].party.screens_changed();
+        run(&mut ps, 1.0);
+        for p in ps.iter_mut() {
+            p.page(id).duree = duree;
+        }
+        ps[0].page(id).act(&Act::Open(id, watch_url(X, 0.0)));
+        run(&mut ps, 7.0);
+        assert_eq!(ps[1].page(id).video().as_deref(), Some(X));
+        (ps, id)
+    }
+
+    /// (v489) « Quand j'appuie sur play, mon double compte reçoit la vidéo avec un décalage par
+    /// rapport au réel » (Viendax, 12 décembre) : avant, la page de celui qui n'appuie pas
+    /// repartait de là où elle était en pause, le temps que le geste lui arrive en retard, et
+    /// n'était recalée qu'au-delà d'une seconde d'écart. Maintenant elle part calée (un saut au
+    /// départ, là où en est la vidéo partagée), puis plus aucun saut : et peu de scripts.
+    #[test]
+    fn la_lecture_part_calee_chez_celui_qui_n_a_pas_appuye() {
+        let (mut ps, id) = deux_qui_suivent(0.0);
+        run(&mut ps, 5.0);
+        assert!(close(ps[1].page(id).t, ps[0].page(id).t, 0.06), "ensemble dès l'ouverture");
+        ps[0].page(id).paused = true;
+        run(&mut ps, 3.0);
+        assert!(ps[1].page(id).paused, "Bob en pause avec Alice");
+        assert!(close(ps[1].page(id).t, ps[0].page(id).t, 0.06), "en pause au même temps");
+        let sauts = ps[1].page(id).sauts;
+        ps[0].page(id).paused = false;
+        run(&mut ps, 1.5);
+        let (a, b) = (ps[0].page(id).t, ps[1].page(id).t);
+        assert!(!ps[1].page(id).paused && close(a, b, 0.06), "partie calée : Alice {a}, Bob {b}");
+        assert_eq!(ps[1].page(id).sauts, sauts + 1, "un saut, au départ");
+        assert_eq!(ps[0].page(id).sauts, 0, "celle qui appuie n'est jamais déplacée");
+        let (sauts, consignes) = (ps[1].page(id).sauts, ps[1].page(id).consignes);
+        run(&mut ps, 30.0);
+        let (a, b) = (ps[0].page(id).t, ps[1].page(id).t);
+        assert!(close(a, b, 0.06), "toujours ensemble : Alice {a}, Bob {b}");
+        assert_eq!(ps[1].page(id).sauts, sauts, "plus aucun saut en lecture");
+        assert!(ps[1].page(id).consignes - consignes <= 12, "la consigne n'est redite que de loin en loin");
+        assert_eq!(ps[1].page(id).evals, 0, "le script d'avant ne sert plus à une page qui a son agent");
+    }
+
+    /// (v489) « Sans jamais déplacer les gens dans la vidéo en cours de lecture » : une page
+    /// qui a bloqué 3 s (chargement) rattrape les autres à la vitesse, sans saut (avant, elle
+    /// était recalée d'un saut au-delà de 3 s d'écart). Très loin seulement (plus de `LOIN_S`),
+    /// elle y est ramenée d'un saut.
+    #[test]
+    fn une_page_qui_lit_n_est_jamais_deplacee_d_un_saut() {
+        let (mut ps, id) = deux_qui_suivent(0.0);
+        run(&mut ps, 5.0);
+        let sauts = ps[1].page(id).sauts;
+        ps[1].page(id).stall = 3.0;
+        run(&mut ps, 3.5);
+        assert!(ps[0].page(id).t - ps[1].page(id).t > 2.0, "en retard après le blocage");
+        run(&mut ps, 30.0);
+        let (a, b) = (ps[0].page(id).t, ps[1].page(id).t);
+        assert!(close(a, b, 0.06), "revenue à la vitesse : Alice {a}, Bob {b}");
+        assert_eq!(ps[1].page(id).sauts, sauts, "aucun saut");
+        let v = ps[1].page(id).vitesse;
+        assert!((0.1..=0.2501).contains(&v), "un peu plus vite, un quart au plus : {v}");
+        assert_eq!(ps[0].page(id).sauts, 0, "Alice n'a pas bougé");
+        assert!(ps[0].page(id).vitesse < 0.02, "ni ralenti pour l'attendre");
+        // Vingt secondes de blocage : trop loin pour la vitesse.
+        ps[1].page(id).stall = 20.0;
+        run(&mut ps, 23.0);
+        assert_eq!(ps[1].page(id).sauts, sauts + 1, "très loin : un saut");
+        let (a, b) = (ps[0].page(id).t, ps[1].page(id).t);
+        assert!(close(a, b, 0.06), "Alice {a}, Bob {b}");
+    }
+
+    /// (v489) « La vidéo était en pause quand j'ai rejoint avec Fox, elle s'est lancée » : la
+    /// page de celui qui arrive s'ouvre, le site lance la vidéo, et (avant) elle jouait 5 s et
+    /// plus avant d'être mise en pause. Maintenant elle a sa consigne avant de démarrer : elle
+    /// ne joue jamais, elle est en pause au temps de la vidéo partagée, celle d'Alice ne bouge
+    /// pas, et quand Alice relance, les deux partent ensemble.
+    #[test]
+    fn qui_arrive_sur_une_video_en_pause_la_trouve_en_pause() {
+        let s = screen_at(0);
+        let id = s.id();
+        let mut ps = vec![
+            Player::suit(A, Vec3::new(0.0, 65.0, 6.0)),
+            Player::suit(B, Vec3::new(500.0, 65.0, 8.0)),
+        ];
+        ps[0].local.push(s);
+        ps[0].party.screens_changed();
+        run(&mut ps, 1.0);
+        ps[0].page(id).act(&Act::Open(id, watch_url(X, 0.0)));
+        run(&mut ps, 20.0);
+        ps[0].page(id).paused = true;
+        run(&mut ps, 3.0);
+        let t = ps[0].page(id).t;
+        assert!(t > 15.0 && ps[0].party.tracks[&id].video.paused);
+        ps[1].pos = Vec3::new(3.0, 65.0, 8.0);
+        let mut vue = false;
+        for _ in 0..200 {
+            run(&mut ps, 0.05);
+            if let Some(p) = ps[1].pages.get(&id).filter(|p| p.video().as_deref() == Some(X)) {
+                vue = true;
+                assert!(p.paused, "la page de Bob ne joue jamais (à {} s)", p.t);
+            }
+        }
+        assert!(vue, "la page de Bob est sur la vidéo");
+        assert!(close(ps[1].page(id).t, t, 0.06), "en pause au temps de la vidéo partagée");
+        assert!(ps[0].page(id).paused && close(ps[0].page(id).t, t, 0.01), "Alice n'a pas bougé");
+        assert!(ps[0].party.tracks[&id].video.paused && ps[1].party.tracks[&id].video.paused);
+        ps[0].page(id).paused = false;
+        run(&mut ps, 2.0);
+        let (a, b) = (ps[0].page(id).t, ps[1].page(id).t);
+        assert!(!ps[1].page(id).paused && close(a, b, 0.06), "repartis ensemble : Alice {a}, Bob {b}");
+        // Et qui arrive pendant la lecture part calé lui aussi.
+        ps[1].pos = Vec3::new(500.0, 65.0, 8.0);
+        run(&mut ps, 70.0);
+        assert!(!ps[1].pages.contains_key(&id), "Bob est parti");
+        ps[1].pos = Vec3::new(3.0, 65.0, 8.0);
+        run(&mut ps, 4.0);
+        let (a, b) = (ps[0].page(id).t, ps[1].page(id).t);
+        assert!(!ps[1].page(id).paused && close(a, b, 0.06), "arrivé en lecture, calé : Alice {a}, Bob {b}");
+    }
+
+    /// (v489) Ce que fait l'agent quand il tient la vidéo lui-même (une pause le temps de se
+    /// caler, ou pour débloquer une vidéo qui charge sans fin) n'est pas un geste du joueur :
+    /// la page le dit (`h`), et la vidéo partagée ne se met pas en pause pour tout le monde.
+    /// La même pause sans lui en est un.
+    #[test]
+    fn ce_que_fait_l_agent_qui_tient_la_video_n_est_pas_un_geste() {
+        let (mut ps, id) = deux_qui_suivent(0.0);
+        run(&mut ps, 5.0);
+        let seq = ps[1].party.tracks[&id].video.seq;
+        let (u, h, t) = (watch_url(X, 0.0), ps[1].horloge.unwrap(), ps[1].page(id).t);
+        ps[1].party.set_horloge(h);
+        let dit = |tenu: &str, p: bool| format!(r#"{{"u":"{u}","t":{t},"p":{p}{tenu},"n":{h}}}"#);
+        ps[1].party.observe(id, &dit(r#","h":true"#, true), B, true);
+        ps[1].party.observe(id, &dit("", false), B, true);
+        run(&mut ps, 2.0);
+        assert_eq!(ps[1].party.tracks[&id].video.seq, seq, "pas un geste");
+        assert!(!ps[0].page(id).paused && !ps[0].party.tracks[&id].video.paused, "Alice lit toujours");
+        let h = ps[1].horloge.unwrap();
+        ps[1].party.set_horloge(h);
+        let t = ps[1].page(id).t;
+        let dit = |p: bool| format!(r#"{{"u":"{u}","t":{t},"p":{p},"n":{h}}}"#);
+        ps[1].party.observe(id, &dit(false), B, true);
+        ps[1].party.observe(id, &dit(true), B, true);
+        assert_eq!(ps[1].party.tracks[&id].video.seq, seq + 1, "sans l'agent, une pause est un geste");
+    }
+
+    /// (v489) La pub d'Alice fait attendre Bob (v354) ; chacun avait arrêté le temps partagé
+    /// quand il l'a sue, pas au même instant. À sa fin, Alice redit où repart la vidéo (rang
+    /// suivant) : les deux temps partagés sont les mêmes, et les deux pages ensemble.
+    #[test]
+    fn a_la_fin_d_une_pub_tout_le_monde_repart_du_meme_temps() {
+        let (mut ps, id) = deux_qui_suivent(0.0);
+        run(&mut ps, 30.0);
+        let seq = ps[0].party.tracks[&id].video.seq;
+        ps[0].page(id).ad = 6.0;
+        run(&mut ps, 3.0);
+        assert!(ps[1].page(id).paused, "Bob attend la pub d'Alice");
+        run(&mut ps, 8.0);
+        assert!(ps[0].party.tracks[&id].video.seq > seq, "Alice a redit où repart la vidéo");
+        assert_eq!(ps[1].party.tracks[&id].video.seq, ps[0].party.tracks[&id].video.seq);
+        let (ta, tb) = (ps[0].party.tracks[&id].now(), ps[1].party.tracks[&id].now());
+        assert!(close(ta, tb, 0.03), "le même temps partagé : {ta} / {tb}");
+        let (a, b) = (ps[0].page(id).t, ps[1].page(id).t);
+        assert!(!ps[0].page(id).paused && !ps[1].page(id).paused, "les deux lisent");
+        assert!(close(a, b, 0.08) && close(a, ta, 0.08), "ensemble : Alice {a}, Bob {b}, partagé {ta}");
+    }
+
+    /// (v489) La consigne de l'agent : ce qu'elle dit, et le script d'avant en secours pour une
+    /// page sans agent.
+    #[test]
+    fn la_consigne_de_l_agent_de_suivi() {
+        let h = 1_765_000_000_000.0;
+        let js = suivi_js(X, Consigne::Lecture(42.5 - h / 1000.0), h, true, false, h, Some("AVANT()"));
+        assert!(js.contains(&format!(r#"if(window.__mlb_suit&&window.__mlb_suit({{v:"{X}",p:false,T:42.500,m:1765000000000,s:1,o:0,e:1765000000000}}))return;AVANT();"#)), "{js}");
+        let c = lire_cfg(&js).unwrap().unwrap();
+        assert!((c.v.as_str(), c.p, c.g, c.s) == (X, false, false, true) && c.t == 42.5 && c.m == h && c.e == h);
+        let js = suivi_js(X, Consigne::Pause(12.0), h, false, true, 7.0, None);
+        assert!(js.contains(r#",p:true,T:12.000,m:1765000000000,s:0,o:1,e:7})"#) && !js.contains("return"), "{js}");
+        assert!(suivi_js(X, Consigne::Gel(3.0), h, false, false, 7.0, None).contains(",g:1,T:3.000,"));
+        let js = suivi_js(X, Consigne::Libre, h, false, false, 7.0, None);
+        assert!(js.contains(&format!(r#"window.__mlb_suit({{v:"{X}",l:1,T:0,m:"#)) && lire_cfg(&js).unwrap().is_none(), "{js}");
+        // Un Short, Vimeo, Dailymotion, plus rien en cours : pas d'agent pour eux.
+        let v = |id: &str, short: bool| Video { id: id.into(), t: 0.0, paused: false, seq: 1, by: A.into(), short, queue: vec![], lus: vec![] };
+        assert!(suivable(&v(X, false)));
+        assert!(!suivable(&v(X, true)) && !suivable(&v("vm:123456", false)) && !suivable(&v("dm:x8abcd", false)) && !suivable(&v("", false)));
+        // La même consigne, à ce que l'agent rattrape sans qu'on le lui redise.
+        assert!(Consigne::Lecture(1.0).comme(&Consigne::Lecture(1.005)) && !Consigne::Lecture(1.0).comme(&Consigne::Lecture(1.05)));
+        assert!(Consigne::Pause(5.0).comme(&Consigne::Pause(5.01)) && !Consigne::Pause(5.0).comme(&Consigne::Gel(5.0)));
+        // L'état d'une page dit quand son agent tient la vidéo.
+        let u = watch_url(X, 0.0);
+        assert!(parse_page(&format!(r#"{{"u":"{u}","t":1.0,"p":true,"h":true}}"#)).unwrap().tenu);
+        assert!(!parse_page(&format!(r#"{{"u":"{u}","t":1.0,"p":true}}"#)).unwrap().tenu);
     }
 }

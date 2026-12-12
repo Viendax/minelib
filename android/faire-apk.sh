@@ -19,6 +19,9 @@
 #   ANDROID_HOME (ou ANDROID_SDK_ROOT) avec platforms/android-36 et des build-tools 35 ou plus,
 #   ou bien ANDROID_JAR et BUILD_TOOLS ; NDK seulement si le jeu demande libc++_shared.so ;
 #   javac (JDK 17 ou plus), zip, unzip, readelf (ou celui du NDK), sha256sum, openssl.
+#   ABI : (v489) le processeur du jeu compilé, `arm64-v8a` par défaut (les téléphones) ;
+#   `x86_64` pour l'émulateur Android d'un PC (`--target x86_64-linux-android`). Un APK fait
+#   pour l'émulateur ne se publie pas : la publication ne fait que celui des téléphones.
 set -euo pipefail
 
 if [ $# -lt 4 ]; then
@@ -33,6 +36,12 @@ ici=$(cd "$(dirname "$0")" && pwd)
 cert=${5:-$ici/signature/certificat.pem}
 case "$n" in
   '' | *[!0-9]*) echo "numéro de version invalide : $n" >&2; exit 2 ;;
+esac
+abi=${ABI:-arm64-v8a}
+case "$abi" in
+  arm64-v8a) triple=aarch64-linux-android ;;
+  x86_64) triple=x86_64-linux-android ;;
+  *) echo "ABI inconnue : $abi (arm64-v8a ou x86_64)" >&2; exit 2 ;;
 esac
 
 sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}
@@ -65,6 +74,17 @@ if [ "$("$readelf" --dyn-syms -W "$so" | grep -c ' ANativeActivity_onCreate$')" 
   echo "$so n'exporte pas ANativeActivity_onCreate" >&2
   exit 1
 fi
+# (v489) Rien du C++ ne doit rester à trouver ailleurs quand la bibliothèque C++ n'est pas
+# demandée (`libc++_shared.so`) : Android refuserait de charger le jeu. De la v477 à la v488,
+# `__cxa_pure_virtual` et d'autres manquaient ainsi, et le jeu ne s'ouvrait sur aucun appareil.
+if [ "$("$readelf" -d -W "$so" | grep -c 'libc++_shared.so')" = 0 ]; then
+  manque=$("$readelf" --dyn-syms -W "$so" | awk '$7 == "UND" { print $8 }' \
+    | grep -E '^(__cxa_(pure_virtual|guard_|begin_catch|end_catch|throw|allocate)|__gxx_personality|_Zn[wa]|_Zd[la]|_ZSt|_ZTV)' | sort -u | tr '\n' ' ' || true)
+  if [ -n "$manque" ]; then
+    echo "$so : la bibliothèque C++ n'y est pas liée en entier, il manque : $manque" >&2
+    exit 1
+  fi
+fi
 # Pages de 16 Ko : chaque segment chargé aligné sur 0x4000 au moins.
 for a in $("$readelf" -l -W "$so" | awk '$1 == "LOAD" { print $NF }'); do
   if [ $((a)) -lt 16384 ]; then
@@ -72,8 +92,8 @@ for a in $("$readelf" -l -W "$so" | awk '$1 == "LOAD" { print $NF }'); do
     exit 1
   fi
 done
-mkdir -p "$t/natif/lib/arm64-v8a"
-cp "$so" "$t/natif/lib/arm64-v8a/libminelib.so"
+mkdir -p "$t/natif/lib/$abi"
+cp "$so" "$t/natif/lib/$abi/libminelib.so"
 for lib in $("$readelf" -d -W "$so" | sed -n 's/.*Shared library: \[\(.*\)\].*/\1/p'); do
   case "$lib" in
     libc.so | libm.so | libdl.so | liblog.so | libandroid.so | libEGL.so | libGLESv1_CM.so | \
@@ -81,8 +101,8 @@ for lib in $("$readelf" -d -W "$so" | sed -n 's/.*Shared library: \[\(.*\)\].*/\
       libnativewindow.so | libmediandk.so | libz.so | libjnigraphics.so | libsync.so | \
       libamidi.so | libcamera2ndk.so | libbinder_ndk.so) ;;
     libc++_shared.so)
-      cp "${NDK:?NDK manquant : le jeu demande libc++_shared.so}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" \
-        "$t/natif/lib/arm64-v8a/"
+      cp "${NDK:?NDK manquant : le jeu demande libc++_shared.so}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/$triple/libc++_shared.so" \
+        "$t/natif/lib/$abi/"
       ;;
     *)
       echo "bibliothèque inattendue demandée par le jeu : $lib" >&2

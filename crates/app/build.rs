@@ -24,6 +24,18 @@ fn main() {
     if target.contains("apple-ios") {
         println!("cargo:rustc-link-arg-bins=-Wl,-stack_size,0x800000");
     }
+    // (v489) Android : le son (cpal, par oboe, du C++) est lié à la bibliothèque C++ du NDK
+    // sans sa moitié « abi » (`libc++_static.a` seule : il manquait `__cxa_pure_virtual`,
+    // `operator new`, `__gxx_personality_v0`…). L'éditeur de liens ne dit rien d'un symbole
+    // absent dans une bibliothèque partagée, et Android refusait de charger le jeu (« dlopen
+    // failed: cannot locate symbol "__cxa_pure_virtual" ») : depuis la v477, le jeu ne
+    // s'ouvrait sur aucun appareil Android (vu le 12 décembre dans l'émulateur). L'autre moitié
+    // est liée ici, et plus aucun symbole absent n'est permis : la compilation échoue au lieu
+    // de publier un jeu qui ne s'ouvre pas.
+    if target.contains("android") {
+        println!("cargo:rustc-link-lib=c++abi");
+        println!("cargo:rustc-link-arg=-Wl,--no-undefined");
+    }
     if target.contains("windows") {
         // Nom, éditeur et version dans l'exécutable (même numéro que `update::VERSION`).
         let update = std::fs::read_to_string("src/update.rs").unwrap_or_default();

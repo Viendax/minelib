@@ -155,6 +155,7 @@ let vr=null;const vb=v||cadre();if(vb&&innerWidth>0&&innerHeight>0){const b=vb.g
 vr=[q(b.left,innerWidth),q(b.top,innerHeight),q(b.right,innerWidth),q(b.bottom,innerHeight)];}
 const FS=window.__mlb_fin_short;
 let o={u:location.href,t:v?Math.round(v.currentTime*1000)/1000:-1,p:v?v.paused:true,a:!!document.querySelector('.ad-showing')||pubShort(),w:attend(),i:i,e:!!(v&&v.ended)||Date.now()-fin<1600||!!(FS&&FS.u===location.href&&Date.now()-FS.t<1600),d:du>0&&isFinite(du)?Math.round(du*1000)/1000:-1,fs:!!document.fullscreenElement,fy:!!(mp&&mp.classList&&mp.classList.contains('ytp-fullscreen')),vr:vr};
+if(window.__mlb_tient&&Date.now()<window.__mlb_tient)o.h=true;
 if(!v&&dmS&&Date.now()-dmQ<2000){o.t=Math.round((dmS.videoTime||0)*1000)/1000;o.p=!(dmS.playerIsPlaying||dmS.playerIsBuffering);
 o.a=!!dmS.adIsPlaying;o.e=dmFin||!!dmS.playerIsReplayScreen;o.i=dmS.videoId&&/^[A-Za-z0-9]{5,12}$/.test(dmS.videoId)?'dm:'+dmS.videoId:'';
 o.d=dmS.videoDuration>0?Math.round(dmS.videoDuration*1000)/1000:-1;o.t=Math.round((o.t+(o.p?0:(Date.now()-dmQ)/1000))*1000)/1000;}
@@ -211,6 +212,121 @@ if(AC.state==='suspended')AC.resume();
 AN.getByteFrequencyData(AB);const hz=AC.sampleRate/AN.fftSize;
 const moy=(a,b)=>{const i0=Math.max(1,Math.round(a/hz)),i1=Math.min(AB.length-1,Math.round(b/hz));let x=0;for(let i=i0;i<=i1;i++)x+=AB[i];return Math.round(x/Math.max(1,i1-i0+1));};
 AS=1;dit('__minelib_son__'+moy(40,150)+','+moy(300,2000)+','+moy(4000,12000));}catch(e){note('écoute impossible : '+((e&&e.name)||'erreur'));tait();}},40);})();"#;
+
+/// (v489) L'agent de suivi : sur le site de YouTube (le cadre principal, hors Shorts), il tient
+/// la vidéo de la page sur la vidéo partagée que lui dit le jeu (`watch::Consigne`,
+/// `window.__mlb_suit({v,p,T,m,s,o,e})` : la vidéo `v` est au temps `T` à l'heure `m`, en
+/// pause si `p`, gelée si `g`, libre si `l` ; il répond `false` s'il ne s'en charge pas : la
+/// page n'est pas celle de cette vidéo). Demandes de Viendax (12 décembre) :
+/// « démarrer un peu plus loin la vidéo pour ceux qui n'appuient pas sur play », « sans jamais
+/// déplacer les gens dans la vidéo en cours de lecture », « la vidéo était en pause quand j'ai
+/// rejoint, elle s'est lancée », « elle chargeait à l'infini […] clique une fois pour faire
+/// pause et une fois pour reprendre ».
+/// - **Départ calé** (une fois par époque `e`, si `s`, et à la fin d'une pub de la page) : si
+///   la page est en pause ou à plus de 0,25 s de la vidéo partagée, elle saute 0,35 s plus loin
+///   qu'elle (1 s si ce n'est pas déjà chargé), reste en pause, et part à la milliseconde où la
+///   vidéo partagée y arrive. Saut trop lent (plus de 1,5 s de retard) : il recommence avec
+///   deux puis trois fois plus d'avance, puis lit sans attendre.
+/// - **En lecture, la vitesse seulement** : au-delà de 40 ms d'écart, `playbackRate` s'écarte
+///   de 1 de l'écart en secondes (1 % au moins ; 10 % au plus jusqu'à 1 s d'écart, 15 % jusqu'à
+///   5 s, 25 % au-delà), et revient à 1 sous 12 ms. Jamais de saut ; rien si le joueur a mis en
+///   pause (c'est son geste), ni 1,2 s après un saut qu'il a fait lui-même.
+/// - **En pause** : mise en pause et amenée au temps exact, une fois. Page qu'on vient d'ouvrir
+///   (`o`) : il attend que la vidéo démarre (20 s au plus), l'arrête à l'instant où le site la
+///   lance (et la place au temps exact 0,35 s après, une fois sûr que ce n'est pas une pub), et
+///   encore pendant 2,5 s si le site insiste ; ensuite le joueur en fait ce qu'il veut.
+/// - **Bloquée** : elle devrait jouer et son temps n'avance plus depuis 4 s (le rond qui tourne
+///   sans fin) : pause, puis lecture 0,35 s après ; de nouveau toutes les 6 s tant qu'elle
+///   bloque (6 fois au plus ; à partir de la troisième, en la ramenant sur la vidéo partagée).
+/// - Pendant une pub de la page (le lecteur dit alors le numéro de la pub : la vidéo se
+///   reconnaît à l'adresse de la page, puis au lecteur une fois la pub finie), un temps gelé,
+///   une autre vidéo que `v` : rien. Une pub n'est jamais déplacée, et si elle a été arrêtée
+///   par erreur (elle démarrait, la page ne la montrait pas encore), elle est relancée. Une
+///   vidéo qui vient d'apparaître (page ouverte, fin de pub) n'est touchée qu'après 150 ms.
+/// - Personne d'autre près de l'écran (`l`) : rien à tenir, mais une vidéo bloquée est
+///   relancée de même.
+/// Tant qu'il tient la vidéo lui-même (départ calé, déblocage), il le dit (`window.__mlb_tient`,
+/// l'heure jusqu'à laquelle) : `PAGE_JS` l'ajoute à l'état (`h`), et le jeu n'y voit pas un geste
+/// du joueur. Une ligne au journal du navigateur par départ calé et par déblocage.
+pub const SUIVI_JS: &str = r#"(()=>{if(window.top!==window||window.__mlb_suit)return;
+if(!/(^|\.)youtube\.com$/.test(location.hostname))return;
+const dit=s=>{try{window.chrome.webview.postMessage(s);}catch(e){}};
+const D=m=>dit('__minelib_diag__suivi : '+m);
+const P=()=>document.getElementById('movie_player');
+const V=()=>{const p=P();return(p&&p.querySelector&&p.querySelector('video'))||null;};
+const PUB=()=>!!document.querySelector('.ad-showing');
+const NUM=()=>{try{const p=P();return(p&&p.getVideoData&&p.getVideoData().video_id)||'';}catch(e){return'';}};
+const ADR=()=>{try{return location.pathname==='/watch'?new URLSearchParams(location.search).get('v')||'':'';}catch(e){return'';}};
+const ETAT=p=>{try{return p&&p.getPlayerState?p.getPlayerState():-9;}catch(e){return-9;}};
+let c=null,ep=-1,ph=0,au=0,essais=0,mn=0,vuPub=false,permis=false,ouv=false,force=0,regle=false,trim=false;
+let derT=-1,derMs=0,coups=0,coupMs=0,libre=0,moi=0,bon=0,pose=0,place=0;
+const pos=()=>c.T+(c.p||c.g?0:(Date.now()-c.m)/1000);
+const tient=ms=>{window.__mlb_tient=Math.max(window.__mlb_tient||0,Date.now()+ms);};
+const taux=(v,r)=>{if(r!==1)regle=true;else if(!regle)return;
+if(Math.abs(v.playbackRate-r)>0.004){try{v.playbackRate=r;}catch(e){}}if(r===1)regle=false;};
+const joue=(p,v)=>{pose=0;try{if(p&&p.playVideo)p.playVideo();else v.play().catch(()=>{});}catch(e){}};
+const arrete=(p,v)=>{pose=Date.now();try{if(p&&p.pauseVideo)p.pauseVideo();else v.pause();}catch(e){}};
+const va=(p,v,t)=>{moi=Date.now()+2000;try{if(p&&p.seekTo)p.seekTo(t,true);else v.currentTime=t;}catch(e){}};
+const dans=(v,t)=>{try{const b=v.buffered;for(let i=0;i<b.length;i++)if(t>=b.start(i)&&t<=b.end(i)-0.5)return true;}catch(e){}return false;};
+const suite=e0=>{let k=0;const voit=()=>{if(e0!==ep||!c||c.p||c.g||c.l)return;const v=V(),p=P();if(!v||PUB())return;
+if(v.paused&&!v.ended&&k<3){k++;tient(1200);joue(p,v);setTimeout(voit,500);}};setTimeout(voit,500);};
+const cale=(p,v)=>{essais++;const d=+v.duration||0;
+let av=(dans(v,pos()+0.35)?0.35:1)*essais;if(av>3)av=3;
+let t=pos()+av;if(t<0)t=0;
+if(d>0&&t>d-0.5){taux(v,1);return;}
+arrete(p,v);va(p,v,t);au=c.m+(t-c.T)*1000;ph=1;tient(av*1000+2500);
+const e0=ep,n0=essais;
+const tente=()=>{if(e0!==ep||ph!==1||n0!==essais||!c)return;const v2=V(),p2=P();if(!v2){ph=0;return;}
+if(PUB()){ph=0;joue(p2,v2);return;}
+const n=Date.now();
+if(v2.seeking||v2.readyState<3){
+if(n>au+1500){ph=0;if(essais<3){permis=true;return;}joue(p2,v2);tient(1200);D('calage trop lent : lecture sans attendre');suite(e0);return;}
+mn=setTimeout(tente,30);return;}
+if(n<au-3){mn=setTimeout(tente,Math.min(100,au-n));return;}
+ph=0;joue(p2,v2);tient(1200);
+D('lecture calée à '+t.toFixed(2)+' s (avance '+Math.round(av*1000)+' ms, partie '+Math.round(n-au)+' ms après l\'heure)');
+suite(e0);};
+mn=setTimeout(tente,30);};
+const bloquee=(p,v,n,ramene)=>{if(v.currentTime!==derT||n<libre){derT=v.currentTime;derMs=n;if(coups&&n-coupMs>20000)coups=0;return false;}
+if(n-derMs<=4000||n-coupMs<=6000||coups>=6)return false;
+coups++;coupMs=n;derMs=n;tient(2000);
+D('vidéo bloquée (état '+ETAT(p)+', prête '+v.readyState+') : pause puis lecture, essai '+coups);
+arrete(p,v);const e0=ep,k=coups;setTimeout(()=>{if(e0!==ep||!c||c.p||c.g)return;const v2=V(),p2=P();if(!v2)return;
+if(PUB()){joue(p2,v2);return;}
+if(ramene&&k>=3)va(p2,v2,pos()+0.5);joue(p2,v2);tient(1500);},350);return true;};
+const pas=()=>{if(!c)return;const p=P(),v=V(),n=Date.now();
+if(!v||ADR()!==c.v){derMs=n;bon=0;return;}
+if(PUB()){vuPub=true;bon=0;derMs=n;taux(v,1);if(ph){ph=0;clearTimeout(mn);}
+if(pose&&n-pose<4000&&v.paused)joue(p,v);pose=0;place=0;return;}
+if(NUM()!==c.v){derMs=n;bon=0;return;}
+if(!bon)bon=n;
+if(n-bon<150){derMs=n;return;}
+if(vuPub){vuPub=false;permis=true;essais=0;}
+if(c.g){taux(v,1);derMs=n;return;}
+if(c.l){taux(v,1);if(v.paused||v.ended||ETAT(p)===0){derMs=n;return;}bloquee(p,v,n,false);return;}
+if(ouv){if(v.paused&&v.played.length===0&&n<c.r+20000){derMs=n;return;}ouv=false;permis=true;force=n+2500;if(!c.p){bon=n+50;derMs=n;return;}}
+if(c.p){taux(v,1);derMs=n;
+if(permis){permis=false;if(!v.paused){arrete(p,v);tient(1500);}place=n+(n<force?350:0);}
+else if(n<force&&!v.paused){arrete(p,v);tient(1500);}
+if(place&&n>=place){place=0;if(!v.ended&&Math.abs(v.currentTime-c.T)>0.05){const d=+v.duration||0;va(p,v,d>0?Math.min(c.T,Math.max(0,d-0.3)):c.T);tient(1500);}}
+return;}
+if(ph===1){derMs=n;return;}
+if(v.ended||ETAT(p)===0){taux(v,1);derMs=n;permis=false;return;}
+const off=v.currentTime-pos();
+if(permis){permis=false;if(v.paused||Math.abs(off)>0.25){cale(p,v);derMs=n;return;}}
+if(v.paused){taux(v,1);derMs=n;return;}
+if(bloquee(p,v,n,true))return;
+if(n<libre||v.seeking||v.readyState<3)return;
+const a=Math.abs(off);
+if(a>=(trim?0.012:0.04)){trim=true;const k=Math.min(a<=1?0.1:a<=5?0.15:0.25,Math.max(0.01,a));taux(v,off>0?1-k:1+k);}
+else{trim=false;taux(v,1);}};
+window.__mlb_suit=x=>{if(!x){if(c){const v=V();if(v)taux(v,1);}c=null;ph=0;clearTimeout(mn);return true;}
+if(ADR()!==x.v)return false;
+x.r=c&&x.e===ep?c.r:Date.now();c=x;
+if(x.e!==ep){ep=x.e;ph=0;essais=0;clearTimeout(mn);permis=!!x.s;ouv=!!x.o;force=0;place=0;}pas();return true;};
+document.addEventListener('seeking',e=>{if(e.target&&e.target.tagName==='VIDEO'&&Date.now()>moi)libre=Date.now()+1200;},true);
+['play','playing'].forEach(k=>document.addEventListener(k,e=>{if(e.target&&e.target.tagName==='VIDEO')pas();},true));
+setInterval(pas,100);})();"#;
 
 /// (v444) « Sur la télé, un Short est censé se mettre en pause quand il est fini, même quand il
 /// n'y a plus de vidéo dans la playlist après » (Viendax, 5 décembre). YouTube fait tourner un
@@ -363,6 +479,64 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    /// (v489) L'agent de suivi dans une fausse page de YouTube (Node, s'il est là ; l'horloge
+    /// avancée à la main par pas de 5 ms, une vidéo qui met 60 ms à sauter) :
+    /// - reprise après une pause, le geste arrivé 0,6 s après : un saut, en pause tenue, puis
+    ///   partie sur la vidéo partagée à moins de 20 ms, vitesse 1 ;
+    /// - saut lent (1,9 s, hors de ce qui est chargé) : partie en retard, rattrapée à 10 % au
+    ///   plus, sans autre saut ;
+    /// - un blocage de 300 ms en lecture : la vitesse seule, ni saut ni pause ;
+    /// - page ouverte sur une vidéo partagée en pause : arrêtée à l'instant où le site la
+    ///   lance, au temps exact, encore si le site insiste ; plus tard, le joueur la lance : rien ;
+    /// - bloquée 4 s : pause puis lecture, dit au journal, tenue ;
+    /// - la pause du joueur n'est pas défaite ; pendant une pub rien, puis un départ calé ;
+    /// - temps gelé, autre vidéo : rien ; plus de consigne : la vitesse revient à 1.
+    #[test]
+    fn l_agent_de_suivi_cale_les_departs_et_ne_saute_jamais_en_lecture() {
+        let page = include_str!("suivi_banc.js").replace("__SCRIPT__", &serde_json::to_string(SUIVI_JS).unwrap());
+        let Some(sortie) = node(&page, "suivi") else {
+            eprintln!("Node absent : essai sauté");
+            return;
+        };
+        let v: serde_json::Value = serde_json::from_str(&sortie).unwrap();
+        let n = |a: &str, b: &str| v[a][b].as_f64().unwrap_or(f64::NAN);
+        let b = |a: &str, b: &str| v[a][b].as_bool().unwrap_or(false);
+        // Reprise.
+        assert!(b("reprise", "tenuAuDebut") && b("reprise", "enPauseAvant") && !b("reprise", "tenuALaFin"), "{v}");
+        assert!(n("reprise", "ecartAuDepartMs").abs() <= 20.0 && n("reprise", "ecartApres3sMs").abs() <= 20.0, "{v}");
+        assert!(n("reprise", "sauts") == 1.0 && n("reprise", "taux") == 1.0 && b("reprise", "joue") && n("reprise", "diag") == 1.0, "{v}");
+        // Saut lent.
+        assert!(n("lent", "ecartAuDepartMs") < -500.0 && n("lent", "sauts") == 1.0 && n("lent", "sautsApres") == 1.0, "{v}");
+        assert!(n("lent", "tauxMax") > 1.05 && n("lent", "tauxMax") <= 1.1001 && n("lent", "rattrapeEnMs") > 0.0, "{v}");
+        assert!(n("lent", "ecartFinalMs").abs() <= 40.0 && n("lent", "tauxFinal") == 1.0, "{v}");
+        // Blocage court.
+        assert!(n("blocageCourt", "calme") == 1.0 && n("blocageCourt", "sauts") == 0.0 && n("blocageCourt", "pauses") == 0.0, "{v}");
+        assert!(n("blocageCourt", "tauxMax") > 1.0 && n("blocageCourt", "tauxMax") <= 1.1001 && n("blocageCourt", "ecartFinalMs").abs() <= 40.0, "{v}");
+        // Ouverte en pause.
+        let o = &v["ouvertEnPause"];
+        assert!(o["avant"]["paused"] == true && o["avant"]["sauts"] == 0, "elle attend que la vidéo démarre : {v}");
+        assert!(o["toutDeSuite"] == true && o["pose"]["paused"] == true && o["pose"]["t"] == 50 && o["pose"]["tenu"] == true, "{v}");
+        assert!(o["relanceeParLeSite"] == true && o["joueurJoue"] == true && o["sauts"] == 1, "{v}");
+        // Bloquée.
+        assert!(n("bloquee", "avant4s") == 0.0 && v["bloquee"]["coup"] == "pause,joue" && b("bloquee", "tenu"), "{v}");
+        assert!(b("bloquee", "rejoue") && n("bloquee", "diag") == 1.0 && n("bloquee", "sauts") == 0.0, "{v}");
+        // Le reste.
+        assert!(b("pauseDuJoueur", "paused") && v["pauseDuJoueur"]["appels"] == "pause" && n("pauseDuJoueur", "taux") == 1.0, "{v}");
+        assert!(n("pub", "pendant") == 0.0 && n("pub", "sauts") == 1.0 && n("pub", "ecartMs").abs() <= 20.0 && b("pub", "joue"), "{v}");
+        assert!(n("rien", "gel") == 0.0 && n("rien", "autre") == 0.0 && n("rien", "regle") < 1.0, "{v}");
+        assert!(n("rien", "rendu") == 1.0 && n("rien", "apres") == 1.0 && n("rien", "sauts") == 0.0, "{v}");
+        assert!(b("pause", "paused") && n("pause", "t") == 80.0 && n("pause", "sauts") == 1.0, "{v}");
+        // Seul devant l'écran : rien à tenir, mais une vidéo bloquée est relancée quand même.
+        assert!(n("seul", "libreTaux") == 1.0 && v["seul"]["coup"] == "pause,joue" && b("seul", "rejoue") && n("seul", "sauts") == 0.0, "{v}");
+        // Une pub qui démarre à l'ouverture, arrêtée par erreur avant que la page la montre :
+        // relancée, jamais déplacée ; à sa fin, la vidéo est en pause au temps voulu.
+        let a = &v["pubAuDepart"];
+        assert!(a["arretee"] == true && a["pubRelancee"] == true && a["pendant"] == "joue,pause,joue", "{v}");
+        assert!(a["paused"] == true && a["t"] == 50, "{v}");
+        // La page dit quand l'agent tient la vidéo.
+        assert!(PAGE_JS.contains("if(window.__mlb_tient&&Date.now()<window.__mlb_tient)o.h=true;"));
     }
 
     /// (v457) « Tout le travail fait à partir du son et de la vidéo fonctionne sur YouTube mais

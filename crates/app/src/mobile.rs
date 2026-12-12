@@ -65,6 +65,32 @@ static BIG_STACK: extern "C" fn() = {
     set_big_stack
 };
 
+/// (v489) `syncfs` n'est dans la bibliothèque C d'Android que depuis Android 9 (API 28), et le
+/// jeu est fait pour Android 8 (API 26) : iroh-blobs l'appelle (il prend Android pour un Linux),
+/// et sans elle Android refuserait de charger le jeu sur un appareil sous Android 8. Trouvé le
+/// 12 décembre en interdisant tout symbole absent à l'édition des liens (`build.rs`). Le noyau,
+/// lui, la connaît depuis toujours sur ces appareils : la voici, par son appel système.
+#[cfg(target_os = "android")]
+mod syncfs_android {
+    use std::os::raw::{c_int, c_long};
+
+    extern "C" {
+        fn syscall(num: c_long, ...) -> c_long;
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    const SYS_SYNCFS: c_long = 267;
+    #[cfg(target_arch = "x86_64")]
+    const SYS_SYNCFS: c_long = 306;
+
+    /// # Safety
+    /// Comme `syncfs(2)` : `fd` est un descripteur de fichier ouvert (ou l'appel échoue).
+    #[no_mangle]
+    pub unsafe extern "C" fn syncfs(fd: c_int) -> c_int {
+        syscall(SYS_SYNCFS, fd) as c_int
+    }
+}
+
 /// Point d'entrée Android : la « NativeActivity » charge `libminelib.so` et appelle cette
 /// fonction sur un fil à elle.
 #[cfg(target_os = "android")]
