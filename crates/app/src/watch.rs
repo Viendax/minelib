@@ -254,7 +254,41 @@ enum Msg {
     /// retire comme s'il l'avait cassé (ce qu'il lâche tombe là). Ajouté au bout : un jeu
     /// d'avant ne sait pas le lire et l'ignore.
     Casse { screen: u32 },
+    /// (v509) La cadence de l'écran `screen` chez celui qui l'envoie, son meneur (voir
+    /// `machines::Cadence` et `Session::update_machines`) : temps forts, tempo, phase commune
+    /// des figures, au temps où le message arrive au relais ; les niveaux de son oreille et les
+    /// couleurs de son image (sRGB 8 bits ; aucune : pas encore relevées) ; son noir ; sa
+    /// clarté (négative : aucune). Ajouté au bout : un jeu d'avant ne sait pas le lire et
+    /// l'ignore.
+    Cadence {
+        screen: u32,
+        beats: u32,
+        since: f32,
+        bpm: f32,
+        phase: f32,
+        levels: [u8; 3],
+        colors: Vec<[u8; 3]>,
+        dark: bool,
+        scene: f32,
+    },
+    /// (v509) Le test (« Tester ») de la machine du bloc `block` (à sa place absolue) lancé ou
+    /// arrêté (`on`) par celui qui l'envoie, avec son heure commune (secondes du jour) au temps
+    /// où le message arrive au relais. Ajouté au bout.
+    Essai {
+        block: [i32; 3],
+        on: bool,
+        clock: f64,
+    },
 }
+
+/// (v509) Une cadence reçue n'est suivie que tant de secondes après son départ (son meneur
+/// l'envoie deux fois par seconde) ; au-delà, chacun suit la sienne.
+pub const CADENCE_S: f32 = 1.5;
+/// (v509) Une cadence d'un autre meneur n'est pas prise moins de tant de secondes après la
+/// précédente du même (au plus dix par seconde).
+const CADENCE_GAP: f32 = 0.1;
+/// (v509) Au plus tant de tests de machines reçus en attente.
+const MAX_ESSAIS: usize = 16;
 
 /// Ce qu'il faut faire à la page d'un écran pour l'amener à la vidéo partagée.
 #[derive(Clone, Debug, PartialEq)]
@@ -554,6 +588,13 @@ pub struct Party {
     /// place ici (`set_monde`) : montrés et partagés comme ceux des joueurs proches, même
     /// quand celui qui les a posés n'est pas là.
     monde: Vec<(Placed, String)>,
+    /// (v509) La cadence de chaque écran (numéro ici) reçue de son meneur : son pseudo en
+    /// minuscules, la cadence, et depuis combien de secondes elle vaut (le chemin depuis le
+    /// relais compris).
+    cadences: HashMap<u32, (String, crate::machines::Cadence, f32)>,
+    /// (v509) Tests de machines reçus : de qui, le bloc ici, lancé ou arrêté, son heure commune
+    /// maintenant (à son arrivée ici).
+    essais: Vec<(String, [i32; 3], bool, f64)>,
 }
 
 /// (v353) Un écran dont on a demandé le retrait reste caché tant de secondes au plus.
@@ -587,6 +628,79 @@ fn local_placed(s: &Placed, origin: [i32; 3]) -> Placed {
     }
 }
 
+/// (v509) Un bloc d'ici (compté depuis `origin`) à sa place absolue, sur la carte bouclée.
+fn abs_block(b: [i32; 3], origin: [i32; 3]) -> [i32; 3] {
+    let w = minelib_world::lap::wrap_block;
+    [
+        w(b[0] as i64 + origin[0] as i64),
+        b[1],
+        w(b[2] as i64 + origin[2] as i64),
+    ]
+}
+
+/// (v509) Un bloc absolu (reçu), compté depuis `origin`.
+fn local_block(b: [i32; 3], origin: [i32; 3]) -> [i32; 3] {
+    let w = minelib_world::lap::wrap_block;
+    [
+        w(b[0] as i64 - origin[0] as i64),
+        b[1],
+        w(b[2] as i64 - origin[2] as i64),
+    ]
+}
+
+/// (v509) La cadence que dit un message (`Msg::Cadence`), si elle est possible : tempo de 50 à
+/// 230 par minute (celui de l'oreille), au plus 4 s depuis le temps fort, une phase d'un tour,
+/// trois couleurs au plus, une clarté de 1 au plus.
+#[allow(clippy::too_many_arguments)]
+fn cadence_of(
+    beats: u32,
+    since: f32,
+    bpm: f32,
+    phase: f32,
+    levels: [u8; 3],
+    colors: &[[u8; 3]],
+    dark: bool,
+    scene: f32,
+) -> Option<crate::machines::Cadence> {
+    let ok = (50.0..=230.0).contains(&bpm)
+        && (0.0..=crate::machines::Cadence::AHEAD_MAX).contains(&since)
+        && (0.0..=std::f32::consts::TAU + 1e-3).contains(&phase)
+        && colors.len() <= 3
+        && scene.is_finite()
+        && scene <= 1.0;
+    if !ok {
+        return None;
+    }
+    let f = |k: [u8; 3]| {
+        [
+            k[0] as f32 / 255.0,
+            k[1] as f32 / 255.0,
+            k[2] as f32 / 255.0,
+        ]
+    };
+    let palette = colors.first().map(|&first| {
+        let at = |i: usize| f(colors.get(i).copied().unwrap_or(first));
+        crate::machines::Palette {
+            colors: [at(0), at(1), at(2)],
+            count: colors.len(),
+        }
+    });
+    Some(crate::machines::Cadence {
+        beats,
+        since,
+        bpm,
+        phase: phase.min(std::f32::consts::TAU),
+        levels: [
+            levels[0] as f32 / 255.0,
+            levels[1] as f32 / 255.0,
+            levels[2] as f32 / 255.0,
+        ],
+        palette,
+        dark,
+        scene: (scene >= 0.0).then_some(scene),
+    })
+}
+
 impl Party {
     pub fn new() -> Self {
         Self {
@@ -604,6 +718,8 @@ impl Party {
             latence: 0.0,
             horloge_ms: None,
             casses: Vec::new(),
+            cadences: HashMap::new(),
+            essais: Vec::new(),
             cachees: HashMap::new(),
             monde: Vec::new(),
         }
@@ -1525,8 +1641,149 @@ impl Party {
                     }
                 }
             }
+            Msg::Cadence {
+                screen,
+                beats,
+                since,
+                bpm,
+                phase,
+                levels,
+                colors,
+                dark,
+                scene,
+            } => {
+                // (v509) Ce qui n'est pas une cadence possible est ignoré.
+                let c = cadence_of(beats, since, bpm, phase, levels, &colors, dark, scene);
+                let (Some(c), false, true) = (c, from.is_empty(), from.len() <= 32) else {
+                    return true;
+                };
+                // L'écran, ici : un des nôtres ou un de ceux qu'on montre.
+                let o = self.origin;
+                let shown = self.screens(local);
+                let Some(id) = local
+                    .iter()
+                    .chain(shown.iter().map(|s| &s.0))
+                    .find(|s| abs_placed(s, o).id() == screen)
+                    .map(Placed::id)
+                else {
+                    return true;
+                };
+                let who = from.to_lowercase();
+                // Le meneur est le plus petit pseudo de ceux qui l'envoient : un plus grand
+                // n'est pris que si le plus petit s'est tu.
+                let take = match self.cadences.get(&id) {
+                    Some((w, _, age)) if *w == who => *age >= CADENCE_GAP,
+                    Some((w, _, age)) => *age >= CADENCE_S || who < *w,
+                    None => true,
+                };
+                if take {
+                    // Elle vaut au temps où elle est arrivée au relais : le chemin d'ici au
+                    // relais en plus.
+                    self.cadences.insert(id, (who, c, self.latence));
+                }
+            }
+            Msg::Essai { block, on, clock } => {
+                // (v509) Seulement d'un joueur qu'on voit près de la machine (celui qui l'a
+                // lancée la regarde), et une heure du jour.
+                let here = local_block(block, self.origin);
+                let at = Vec3::new(
+                    here[0] as f32 + 0.5,
+                    here[1] as f32 + 0.5,
+                    here[2] as f32 + 0.5,
+                );
+                let near = from_pos.is_some_and(|p| p.distance(at) <= crate::machines::HEAR + 16.0);
+                if near
+                    && clock.is_finite()
+                    && (0.0..86_400.0).contains(&clock)
+                    && !from.is_empty()
+                    && from.len() <= 32
+                    && self.essais.len() < MAX_ESSAIS
+                {
+                    let now = (clock + f64::from(self.latence)).rem_euclid(86_400.0);
+                    self.essais.push((from.to_string(), here, on, now));
+                }
+            }
         }
         true
+    }
+
+    /// (v509) La cadence de l'écran `id` (numéro ici) reçue de son meneur depuis moins de
+    /// `CADENCE_S` : son pseudo (minuscules) et la cadence, avancée jusqu'à maintenant.
+    pub fn cadence(&self, id: u32) -> Option<(&str, crate::machines::Cadence)> {
+        self.cadences
+            .get(&id)
+            .filter(|c| c.2 < CADENCE_S)
+            .map(|(w, c, age)| (w.as_str(), c.now(*age)))
+    }
+
+    /// (v509) Dit la cadence `c` de l'écran `id` (numéro ici, un des nôtres ou un de ceux qu'on
+    /// montre) aux joueurs qui peuvent voir des machines qui le suivent (`machines::SEEN_FAR`
+    /// autour de lui). Elle part au temps où le message arrivera au relais.
+    pub fn send_cadence(
+        &mut self,
+        id: u32,
+        c: &crate::machines::Cadence,
+        local: &[Placed],
+        players: &[(String, Vec3)],
+    ) {
+        let o = self.origin;
+        let shown = self.screens(local);
+        let Some(s) = local
+            .iter()
+            .chain(shown.iter().map(|s| &s.0))
+            .find(|s| s.id() == id)
+            .copied()
+        else {
+            return;
+        };
+        let to = near(
+            players,
+            center(&s),
+            crate::machines::SEEN_FAR + crate::machines::HEAR,
+        );
+        let c = c.now(self.latence);
+        let byte = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let colors = c.palette.map_or(Vec::new(), |p| {
+            p.colors[..p.count.clamp(1, 3)]
+                .iter()
+                .map(|k| [byte(k[0]), byte(k[1]), byte(k[2])])
+                .collect()
+        });
+        let msg = Msg::Cadence {
+            screen: abs_placed(&s, o).id(),
+            beats: c.beats,
+            since: c.since,
+            bpm: c.bpm,
+            phase: c.phase,
+            levels: c.levels.map(byte),
+            colors,
+            dark: c.dark,
+            scene: c.scene.unwrap_or(-1.0),
+        };
+        self.send(to, &msg);
+    }
+
+    /// (v509) Dit le test de la machine du bloc `block` (ici), lancé ou arrêté (`on`), aux
+    /// joueurs près d'elle, avec l'heure commune `clock` (secondes du jour) de ce PC.
+    pub fn send_test(&mut self, block: [i32; 3], on: bool, clock: f64, players: &[(String, Vec3)]) {
+        let at = Vec3::new(
+            block[0] as f32 + 0.5,
+            block[1] as f32 + 0.5,
+            block[2] as f32 + 0.5,
+        );
+        let to = near(players, at, crate::machines::SEEN_FAR);
+        let msg = Msg::Essai {
+            block: abs_block(block, self.origin),
+            on,
+            clock: (clock + f64::from(self.latence)).rem_euclid(86_400.0),
+        };
+        self.send(to, &msg);
+    }
+
+    /// (v509) Les tests de machines reçus depuis la dernière fois : de qui, le bloc ici, lancé
+    /// ou arrêté, et son heure commune à son arrivée ici.
+    pub fn take_essais(&mut self) -> Vec<(String, [i32; 3], bool, f64)> {
+        std::mem::take(&mut self.essais)
     }
 
     /// (v458) Vidéo d'un de nos écrans lue dans l'annonce de `from` (le même écran chez lui) :
@@ -1713,6 +1970,13 @@ impl Party {
         }
         self.tracks.retain(|id, _| shown.contains_key(id));
         self.pages.retain(|id, _| shown.contains_key(id));
+        // (v509) Les cadences reçues vieillissent ; celles des écrans qu'on ne montre plus, et
+        // les muettes depuis longtemps, sont oubliées.
+        for c in self.cadences.values_mut() {
+            c.2 += dt;
+        }
+        self.cadences
+            .retain(|id, c| shown.contains_key(id) && c.2 < 10.0 * CADENCE_S);
 
         // Vidéos changées ici : aux joueurs près de l'écran, et à son propriétaire.
         for id in std::mem::take(&mut self.changed) {
@@ -4116,6 +4380,162 @@ mod tests {
         run(&mut ps, 8.0);
         assert_eq!(ps[1].page(id).video().as_deref(), Some(X));
         assert_eq!(ps[0].page(id).video().as_deref(), Some(X));
+    }
+
+    /// (v509) La graine commune des machines de soirée : la cadence de l'écran d'Alice, dite par
+    /// elle, est chez Bob la même (avancée au tempo depuis son départ), puis plus suivie quand
+    /// elle se tait ; de deux meneurs, le plus petit pseudo reste, le plus grand ne reprend que
+    /// quand l'autre s'est tu ; ce qui n'est pas une cadence est ignoré ; un test de machine
+    /// part chez les joueurs proches avec l'heure de celui qui l'a lancé (et pas d'un joueur
+    /// loin de la machine).
+    #[test]
+    fn la_cadence_d_un_ecran_est_la_meme_chez_tous() {
+        use crate::machines::{Cadence, Palette};
+        let s = screen_at(0);
+        let id = s.id();
+        let mut ps = vec![
+            Player::new(A, Vec3::new(0.0, 65.0, 6.0)),
+            Player::new(B, Vec3::new(3.0, 65.0, 8.0)),
+        ];
+        // (Des origines différentes : l'écran part à sa place absolue.)
+        ps[1].origin = [16, 0, -32];
+        ps[1].pos = moved(ps[1].pos, [0; 3], ps[1].origin);
+        ps[0].local.push(s);
+        ps[0].party.screens_changed();
+        run(&mut ps, 1.0);
+        let chez_bob = ps[1].party.screens(&[]);
+        assert_eq!(chez_bob.len(), 1);
+        let id_bob = chez_bob[0].0.id();
+        let c = Cadence {
+            beats: 40,
+            since: 0.1,
+            bpm: 124.0,
+            phase: 1.0,
+            levels: [0.5, 0.4, 0.3],
+            palette: Some(Palette {
+                colors: [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0; 3]],
+                count: 2,
+            }),
+            dark: false,
+            scene: Some(0.7),
+        };
+        // Bob, vu d'Alice.
+        let bob = vec![(B.to_string(), moved(ps[1].pos, ps[1].origin, ps[0].origin))];
+        let local = ps[0].local.clone();
+        ps[0].party.send_cadence(id, &c, &local, &bob);
+        let deliver = |ps: &mut Vec<Player>, from: &str, at: Vec3| {
+            for (to, data) in ps[0].party.take_out() {
+                assert!(to.iter().any(|n| n == B));
+                let local = ps[1].local.clone();
+                assert!(ps[1].party.receive(from, &data, Some(at), &local));
+            }
+        };
+        let alice_chez_bob = moved(ps[0].pos, ps[0].origin, ps[1].origin);
+        deliver(&mut ps, A, alice_chez_bob);
+        let (who, got) = ps[1].party.cadence(id_bob).expect("reçue");
+        assert_eq!(who, "alice");
+        assert_eq!((got.beats, got.bpm, got.dark), (40, 124.0, false));
+        assert!(close(got.phase, 1.0, 1e-4) && close(got.since, 0.1, 1e-4));
+        assert!(close(got.levels[0], 0.5, 0.003) && close(got.scene.unwrap_or(0.0), 0.7, 1e-6));
+        let pal = got.palette.expect("ses couleurs");
+        assert_eq!(pal.count, 2);
+        assert!(close(pal.colors[0][0], 1.0, 1e-6) && close(pal.colors[1][2], 1.0, 1e-6));
+        // Une demi-seconde plus tard (sans nouvelle) : avancée au tempo.
+        run(&mut ps, 0.5);
+        let (_, later) = ps[1].party.cadence(id_bob).expect("encore suivie");
+        assert_eq!(later.beats, c.now(0.5).beats);
+        assert!(close(later.phase, c.now(0.5).phase, 1e-3));
+        // Plus rien depuis 1,5 s : plus suivie.
+        run(&mut ps, 1.2);
+        assert!(ps[1].party.cadence(id_bob).is_none());
+
+        // Deux meneurs : « Ana » (le plus petit) reste. (Le numéro absolu de l'écran : celui
+        // d'Alice, dont la partie compte depuis 0.)
+        let msg = |c: &Cadence, colors: Vec<[u8; 3]>, bpm: f32, phase: f32| {
+            let m = Msg::Cadence {
+                screen: id,
+                beats: c.beats,
+                since: c.since,
+                bpm,
+                phase,
+                levels: [100, 90, 80],
+                colors,
+                dark: false,
+                scene: -1.0,
+            };
+            let mut data = MAGIC.to_vec();
+            data.extend(minelib_net::game::encode(&m));
+            data
+        };
+        let local_b = ps[1].local.clone();
+        let p = ps[1].party.receive(
+            "Zoe",
+            &msg(&c, vec![], 124.0, 1.0),
+            Some(alice_chez_bob),
+            &local_b,
+        );
+        assert!(p);
+        assert_eq!(
+            ps[1].party.cadence(id_bob).map(|c| c.0.to_string()),
+            Some("zoe".into())
+        );
+        ps[1].party.receive(
+            "Ana",
+            &msg(&c, vec![], 124.0, 2.0),
+            Some(alice_chez_bob),
+            &local_b,
+        );
+        ps[1].party.receive(
+            "Zoe",
+            &msg(&c, vec![], 124.0, 3.0),
+            Some(alice_chez_bob),
+            &local_b,
+        );
+        let (w, k) = ps[1].party.cadence(id_bob).expect("Ana");
+        assert_eq!((w, k.palette), ("ana", None));
+        assert!(close(k.phase, 2.0, 1e-4) && k.scene.is_none());
+        run(&mut ps, 1.6);
+        ps[1].party.receive(
+            "Zoe",
+            &msg(&c, vec![], 124.0, 3.0),
+            Some(alice_chez_bob),
+            &local_b,
+        );
+        assert_eq!(
+            ps[1].party.cadence(id_bob).map(|c| c.0.to_string()),
+            Some("zoe".into())
+        );
+        // Pas une cadence : ignorée.
+        run(&mut ps, 1.6);
+        for bad in [
+            msg(&c, vec![], 300.0, 1.0),
+            msg(&c, vec![], 124.0, f32::NAN),
+            msg(&c, vec![[1, 2, 3]; 4], 124.0, 1.0),
+            msg(&Cadence { since: 9.0, ..c }, vec![], 124.0, 1.0),
+        ] {
+            assert!(ps[1]
+                .party
+                .receive("Ana", &bad, Some(alice_chez_bob), &local_b));
+            assert!(ps[1].party.cadence(id_bob).is_none());
+        }
+
+        // Le test d'une machine, chez Bob, avec l'heure d'Alice.
+        ps[0].party.send_test([2, 64, 3], true, 1000.0, &bob);
+        deliver(&mut ps, A, alice_chez_bob);
+        let e = ps[1].party.take_essais();
+        assert_eq!(e.len(), 1);
+        let block_bob = moved_block([2, 64, 3], ps[0].origin, ps[1].origin);
+        assert_eq!((e[0].0.as_str(), e[0].1, e[0].2), (A, block_bob, true));
+        assert!((e[0].3 - 1000.0).abs() < 1e-6);
+        // D'un joueur loin de la machine : rien.
+        ps[0].party.send_test([2, 64, 3], true, 1000.0, &bob);
+        deliver(&mut ps, A, alice_chez_bob + Vec3::new(200.0, 0.0, 0.0));
+        assert!(ps[1].party.take_essais().is_empty());
+    }
+
+    /// Le bloc `b` d'une partie comptée depuis `from`, compté depuis `to`.
+    fn moved_block(b: [i32; 3], from: [i32; 3], to: [i32; 3]) -> [i32; 3] {
+        local_block(abs_block(b, from), to)
     }
 
     /// (v353) Bob (ami d'Alice, ou OP) retire l'écran d'Alice : elle reçoit la demande (c'est

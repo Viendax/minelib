@@ -442,6 +442,12 @@ impl Ear {
         self.heard && self.quiet > Self::MUTE_S
     }
 
+    /// (v509) Ses temps forts à cet instant, pour la cadence commune de son écran
+    /// (`Cadence`) : leur nombre, les secondes depuis le dernier, le tempo.
+    pub fn timing(&self) -> (u32, f32, f32) {
+        (self.beats, self.since_beat, self.bpm)
+    }
+
     /// Ce qu'on entend maintenant ; `None` : rien (plus de niveaux depuis une demi-seconde,
     /// ou le silence depuis une seconde).
     pub fn sound(&self) -> Option<Sound> {
@@ -1668,14 +1674,14 @@ fn unsynced(prog: u8) -> u8 {
 
 /// La phase d'une figure sans musique : elle avance avec l'heure commune, au tempo tranquille
 /// (un tour tous les 8 temps), décalée d'une machine à l'autre ; la même chez tous les joueurs.
-fn idle_phase(clock: f64, seed: u32) -> f32 {
+pub(crate) fn idle_phase(clock: f64, seed: u32) -> f32 {
     let turns = clock * f64::from(IDLE_BPM) / 60.0 / 8.0;
     (turns.fract() as f32 + dice(seed, 7)).fract() * TAU
 }
 
 /// De combien la phase d'une figure avance par seconde au tempo `bpm` (un tour tous les 8
 /// temps).
-fn phase_speed(bpm: f32) -> f32 {
+pub(crate) fn phase_speed(bpm: f32) -> f32 {
     bpm.clamp(50.0, 230.0) / 60.0 / 8.0 * TAU
 }
 
@@ -2148,6 +2154,67 @@ pub struct Heard {
     /// alors au tempo tranquille, comme en test et comme le reste de la machine.
     /// (v488) Ou elle n'entend plus rien depuis `Ear::MUTE_S` secondes (`Ear::mute`).
     pub deaf: bool,
+    /// (v509) « Une sorte de seed pour les machines de soirée pour qu'on ait tous les mêmes
+    /// rotations et couleurs en même temps, obligatoirement, pendant une vidéo ou un test »
+    /// (Viendax, 12 décembre) : la phase commune des figures de l'écran qu'elle suit, la même
+    /// chez tous les joueurs (`Cadence`). Chaque machine y ajoute la sienne (`dice` de sa place),
+    /// une lyre « … sync » la prend telle quelle. `None` : chaque machine avance la sienne au
+    /// tempo entendu, comme avant.
+    pub phase: Option<f32>,
+    /// (v509) L'heure commune de son test, quand un autre joueur l'a lancé : la sienne, ramenée à
+    /// ce PC (l'écart de leurs horloges retiré) ; `None` : celle de ce PC.
+    pub clock: Option<f64>,
+}
+
+/// (v509) La cadence d'un écran, la même chez tous les joueurs qui le regardent : celle que
+/// donne l'oreille d'un seul (le meneur, voir `session.rs`), envoyée aux autres. `beats` temps
+/// forts comptés, `since` secondes depuis le dernier, au tempo `bpm` ; la phase commune des
+/// figures (`phase`, radians) ; ses couleurs, son noir et sa clarté ; les niveaux de son
+/// oreille (pour un joueur dont la page n'entend pas sa vidéo). Tout vaut à l'instant où elle a
+/// été prise : `now` la fait avancer au tempo.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cadence {
+    pub beats: u32,
+    pub since: f32,
+    pub bpm: f32,
+    pub phase: f32,
+    pub levels: [f32; 3],
+    pub palette: Option<Palette>,
+    pub dark: bool,
+    pub scene: Option<f32>,
+}
+
+impl Cadence {
+    /// Au plus tant de secondes d'avance (une cadence plus vieille n'est plus suivie).
+    pub const AHEAD_MAX: f32 = 4.0;
+
+    /// La même, `dt` secondes plus tard : les temps forts et la phase avancent au tempo.
+    pub fn now(&self, dt: f32) -> Cadence {
+        let dt = dt.clamp(0.0, Self::AHEAD_MAX);
+        let period = 60.0 / self.bpm.clamp(50.0, 230.0);
+        let t = self.since + dt;
+        let n = (t / period).floor().max(0.0);
+        Cadence {
+            beats: self.beats.wrapping_add(n as u32),
+            since: t - n * period,
+            phase: (self.phase + phase_speed(self.bpm) * dt).rem_euclid(TAU),
+            ..*self
+        }
+    }
+
+    /// Le son à suivre : les niveaux de `own` (l'oreille de ce PC), sinon les siens ; ses temps
+    /// forts et son tempo.
+    pub fn sound(&self, own: Option<&Sound>) -> Sound {
+        let [bass, mid, treble] = own.map_or(self.levels, |s| [s.bass, s.mid, s.treble]);
+        Sound {
+            bass,
+            mid,
+            treble,
+            beat: (-self.since * BEAT_FADE).exp(),
+            beats: self.beats,
+            bpm: self.bpm,
+        }
+    }
 }
 
 /// Ce que les machines ajoutent à l'image.
@@ -2416,12 +2483,19 @@ impl Rig {
             // ramenée à sa place de départ).
             let running = lights && h.playing;
             let seed = seed_of(f.pos);
+            // (v509) L'heure de son test, si un autre joueur l'a lancé.
+            let clock = h.clock.unwrap_or(clock);
             // La phase de sa figure : en musique, elle avance au tempo entendu ; sinon, c'est
-            // celle de l'heure commune.
+            // celle de l'heure commune. (v509) Avec la cadence commune de son écran, la sienne en
+            // est tirée : la même chez tous les joueurs (et gardée : sans elle, elle continue
+            // de là).
             let turn = match h.sound {
                 Some(s) => {
                     let p = self.spin.entry(f.pos).or_insert_with(|| idle_phase(clock, seed));
-                    *p = (*p + phase_speed(s.bpm) * dt).rem_euclid(TAU);
+                    *p = match h.phase {
+                        Some(common) => (common + dice(seed, 7) * TAU).rem_euclid(TAU),
+                        None => (*p + phase_speed(s.bpm) * dt).rem_euclid(TAU),
+                    };
                     *p
                 }
                 None => {
@@ -2446,9 +2520,13 @@ impl Rig {
                             let c = self.common.entry(r.seed).or_insert_with(|| (idle_phase(clock, 0), frame));
                             if c.1 != frame {
                                 c.1 = frame;
-                                c.0 = match h.sound {
-                                    Some(s) => (c.0 + phase_speed(s.bpm) * dt).rem_euclid(TAU),
-                                    None => idle_phase(clock, 0),
+                                c.0 = match (h.sound, h.phase) {
+                                    // (v509) La phase commune de l'écran, la même chez tous.
+                                    (Some(_), Some(p)) => p,
+                                    (Some(s), None) => {
+                                        (c.0 + phase_speed(s.bpm) * dt).rem_euclid(TAU)
+                                    }
+                                    (None, _) => idle_phase(clock, 0),
                                 };
                             }
                             c.0
@@ -5123,6 +5201,139 @@ mod tests {
         assert_eq!(rig.show.lights.len(), 1);
         rig.update(&w, cam, 1.0 / 60.0, 7.4, &heard(0.2), &day, true);
         assert!(rig.show.lights.is_empty());
+    }
+
+    /// (v509) « Une sorte de seed pour les machines de soirée pour qu'on ait tous les mêmes
+    /// rotations et couleurs en même temps, obligatoirement, pendant une vidéo » : la cadence
+    /// d'un écran avancée de proche en proche reste la même ; deux joueurs qui la suivent (l'un
+    /// arrivé une seconde plus tard, avec une oreille qui comptait ses temps forts depuis
+    /// ailleurs et un autre tempo) voient au même instant la même phase à chaque machine dès
+    /// son arrivée, et les mêmes rayons (programme, couleur, place) une seconde après (la tête
+    /// d'une lyre a sa vitesse) ; sans elle, leurs figures diffèrent.
+    #[test]
+    fn players_following_one_cadence_see_the_same_show() {
+        let c0 = Cadence {
+            beats: 40,
+            since: 0.1,
+            bpm: 124.0,
+            phase: 1.0,
+            levels: [0.6, 0.5, 0.4],
+            palette: Some(Palette {
+                colors: [[1.0, 0.2, 0.1], [0.1, 0.3, 1.0], [0.9, 0.9, 0.2]],
+                count: 3,
+            }),
+            dark: false,
+            scene: None,
+        };
+        // Avancée en deux fois ou d'un coup : la même.
+        for (a, b) in [(0.3, 0.9), (1.0, 0.25), (0.05, 2.0)] {
+            let (x, y) = (c0.now(a).now(b), c0.now(a + b));
+            assert_eq!(x.beats, y.beats, "{a} {b}");
+            assert!(
+                (x.since - y.since).abs() < 1e-4 && (x.phase - y.phase).abs() < 1e-4,
+                "{a} {b}"
+            );
+        }
+        // 1,3 s plus tard au tempo 124 (un temps : 0,484 s) : deux temps de plus.
+        let later = c0.now(1.3);
+        assert_eq!(later.beats, 42);
+        assert!((later.since - (1.4 - 2.0 * 60.0 / 124.0)).abs() < 1e-4);
+        assert!((later.phase - (1.0 + phase_speed(124.0) * 1.3)).abs() < 1e-4);
+        // Le son à suivre : nos niveaux, ses temps forts.
+        let own = Sound {
+            bass: 0.2,
+            mid: 0.3,
+            treble: 0.1,
+            beat: 0.9,
+            beats: 3,
+            bpm: 98.0,
+        };
+        let s = later.sound(Some(&own));
+        assert_eq!((s.beats, s.bpm, s.bass), (42, 124.0, 0.2));
+        assert_eq!(later.sound(None).bass, 0.6);
+
+        let w = world();
+        let day = |_: Vec3| [1.0; 3];
+        let cam = Vec3::new(4.5, 12.0, 0.0);
+        let laser = found(MachineKind::Laser, 1, 0, 0);
+        let lyre = Found {
+            pos: [8, 11, 4],
+            ..found(MachineKind::Lyre, 1, 0, 0)
+        };
+        let both = vec![laser, lyre];
+        let heard = |c: Option<Cadence>, own: Sound| {
+            move |_: &Found| Heard {
+                sound: Some(c.map_or(own, |c| c.sound(Some(&own)))),
+                palette: c.and_then(|c| c.palette),
+                playing: true,
+                phase: c.map(|c| c.phase),
+                ..Default::default()
+            }
+        };
+        let ear_a = Sound {
+            bass: 0.5,
+            mid: 0.5,
+            treble: 0.4,
+            beat: 0.3,
+            beats: 40,
+            bpm: 124.0,
+        };
+        let ear_b = Sound {
+            beats: 3,
+            bpm: 118.0,
+            ..ear_a
+        };
+        for shared in [true, false] {
+            let mut a = Rig {
+                found: both.clone(),
+                ..Default::default()
+            };
+            let mut b = Rig {
+                found: both.clone(),
+                ..Default::default()
+            };
+            // Bob la reçoit à 1 s (le message d'après) et la fait avancer depuis.
+            let c1 = c0.now(1.0);
+            let mut apart = 0.0f32;
+            for i in 0..240 {
+                let t = i as f32 / 60.0;
+                let clock = 50.0 + f64::from(t);
+                let ca = shared.then(|| c0.now(t));
+                a.update(&w, cam, 1.0 / 60.0, clock, &heard(ca, ear_a), &day, true);
+                if i < 60 {
+                    continue;
+                }
+                let cb = shared.then(|| c1.now(t - 1.0));
+                b.update(&w, cam, 1.0 / 60.0, clock, &heard(cb, ear_b), &day, true);
+                for f in &both {
+                    let d = (a.spin[&f.pos] - b.spin[&f.pos]).rem_euclid(TAU);
+                    apart = apart.max(d.min(TAU - d));
+                }
+                // Les rayons : mêmes nombre, places et couleurs, une fois que la tête de la
+                // lyre de Bob, qui a sa vitesse, et la taille de ses mouvements (lissée) ont
+                // rejoint celles d'Alice (une seconde après son arrivée).
+                if shared && i >= 120 {
+                    assert_eq!(a.show.beams.len(), b.show.beams.len(), "image {i}");
+                    for (x, y) in a.show.beams.iter().zip(&b.show.beams) {
+                        assert!(close_beams(x, y), "image {i} : {x:?} {y:?}");
+                    }
+                }
+            }
+            if shared {
+                assert!(apart < 1e-3, "la même phase : {apart}");
+            } else {
+                assert!(apart > 0.05, "chacun la sienne : {apart}");
+            }
+        }
+    }
+
+    /// Deux traits de rayon presque au même endroit, de la même couleur et de la même force.
+    fn close_beams(x: &BoltSeg, y: &BoltSeg) -> bool {
+        let near = |p: &[f32], q: &[f32]| p.iter().zip(q).all(|(u, v)| (u - v).abs() < 1e-3);
+        near(&x.a, &y.a)
+            && near(&x.b, &y.b)
+            && near(&x.color, &y.color)
+            && near(&[x.force_a, x.force_b], &[y.force_a, y.force_b])
     }
 
     /// (v387) « Quand la vidéo s'arrête (pendant les pubs aussi), les machines rotatives

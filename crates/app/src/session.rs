@@ -1283,8 +1283,17 @@ pub struct Session {
     saw_menu: Option<usize>,
     saw_note: f32,
     /// (v405) Les machines en test (bouton « Tester » de leur page) : les secondes qui restent.
-    /// Elles marchent avec leurs réglages, même sans vidéo ; chez ce joueur seulement.
+    /// Elles marchent avec leurs réglages, même sans vidéo. (v509) Chez les joueurs proches
+    /// aussi : le test part chez eux (`watch::Msg::Essai`).
     machine_tests: HashMap<[i32; 3], f32>,
+    /// (v509) Les tests lancés par un autre joueur : l'écart de son heure commune avec la nôtre
+    /// (secondes), pour que la machine fasse chez nous les mêmes gestes au même moment.
+    machine_test_clock: HashMap<[i32; 3], f64>,
+    /// (v509) La phase commune des figures de chaque écran à portée d'une machine (voir
+    /// `machines::Cadence`) : avancée ici quand on est son meneur, reprise de lui sinon.
+    cadence_phase: HashMap<u32, f32>,
+    /// (v509) Secondes depuis que la cadence de chaque écran est partie chez les autres.
+    cadence_sent: HashMap<u32, f32>,
     /// (v447) La page d'une lyre montre la liste de ses programmes (à la place des réglages de
     /// sa lumière) : son bouton « Liste ».
     machine_list: bool,
@@ -1964,6 +1973,9 @@ impl Session {
             saw_menu: None,
             saw_note: 0.0,
             machine_tests: HashMap::new(),
+            machine_test_clock: HashMap::new(),
+            cadence_phase: HashMap::new(),
+            cadence_sent: HashMap::new(),
             machine_list: false,
             machine_cursor: false,
             machine_latch: false,
@@ -16330,8 +16342,21 @@ impl Session {
             // (v405) « Tester » : 20 secondes avec ses réglages, même sans vidéo ; un clic
             // pendant le test l'arrête.
             Some(crate::machines::Pick::Test) => {
-                if self.machine_tests.remove(&at).is_none() {
+                let on = self.machine_tests.remove(&at).is_none();
+                if on {
                     self.machine_tests.insert(at, crate::machines::TEST_S);
+                }
+                // (v509) Notre test, à notre heure ; et chez les joueurs proches, à la même.
+                self.machine_test_clock.remove(&at);
+                if let Some(b) = &self.build {
+                    let players: Vec<(String, Vec3)> = b
+                        .others
+                        .values()
+                        .map(|o| (o.pseudo.clone(), o.pos))
+                        .collect();
+                    if !players.is_empty() {
+                        self.party.send_test(at, on, common_clock(), &players);
+                    }
                 }
                 None
             }
@@ -17261,6 +17286,101 @@ impl Session {
             .map(|(id, _)| (id, false))
     }
 
+    /// (v509) « Tu pourrais faire une sorte de seed pour les machines de soirée pour qu'on ait
+    /// tous les mêmes rotations et couleurs en même temps, obligatoirement, pendant une vidéo ou
+    /// un test » (Viendax, 12 décembre). Chaque joueur écoute la vidéo d'un écran avec sa propre
+    /// page : ses temps forts, comptés depuis qu'il écoute, son tempo, la phase des figures (que
+    /// chaque machine avançait elle-même depuis que la musique avait commencé chez lui) et les
+    /// couleurs relevées dans son image n'étaient pas les mêmes que chez les autres.
+    ///
+    /// Maintenant chaque écran à portée d'une machine (`near`) a une cadence (`Cadence`), la même
+    /// chez tous : celle du **meneur**, le joueur au plus petit pseudo parmi ceux qui l'entendent,
+    /// qui la dit deux fois par seconde (`CADENCE_EVERY`) aux joueurs qui peuvent voir ces
+    /// machines (`watch::Msg::Cadence`). Qui reçoit celle d'un pseudo plus petit que le sien la
+    /// suit (avancée au tempo depuis son départ, le chemin compté) ; sinon il mène, avec son
+    /// oreille et la phase qu'il avance ici. Un joueur dont la page n'entend pas la vidéo suit
+    /// aussi le meneur (son tempo, et ses niveaux). Sans personne qui l'entende, pas de cadence :
+    /// comme avant. En solo, sa propre oreille, comme avant.
+    fn machine_cadences(
+        &mut self,
+        near: &[(u32, Vec3)],
+        dt: f32,
+        clock: f64,
+    ) -> HashMap<u32, crate::machines::Cadence> {
+        let me = self.build.as_ref().map(|b| b.pseudo().to_lowercase());
+        let mut out = HashMap::new();
+        let mut lead = Vec::new();
+        for (id, _) in near {
+            let ear = self.ears.get(id).map(|e| &e.0);
+            let own = ear
+                .filter(|e| !e.deaf() && !e.mute())
+                .and_then(|e| e.sound().map(|s| (e.timing(), s)));
+            // Celle d'un pseudo plus petit que le nôtre ; n'importe laquelle si notre page
+            // n'entend rien.
+            let led = self
+                .party
+                .cadence(*id)
+                .filter(|(who, _)| own.is_none() || me.as_deref().is_some_and(|m| *who < m))
+                .map(|(_, c)| c);
+            let c = match (led, own) {
+                (Some(c), _) => c,
+                (None, Some(((beats, since, bpm), s))) => {
+                    let phase = self
+                        .cadence_phase
+                        .get(id)
+                        .copied()
+                        .unwrap_or_else(|| crate::machines::idle_phase(clock, 0));
+                    let colors = self.palettes.get(id);
+                    let c = crate::machines::Cadence {
+                        beats,
+                        since,
+                        bpm,
+                        phase: (phase + crate::machines::phase_speed(bpm) * dt)
+                            .rem_euclid(std::f32::consts::TAU),
+                        levels: [s.bass, s.mid, s.treble],
+                        palette: colors.and_then(|p| p.palette()),
+                        dark: colors.is_some_and(|p| p.dark()),
+                        scene: colors.map(|p| p.scene()),
+                    };
+                    lead.push((*id, c));
+                    c
+                }
+                (None, None) => {
+                    self.cadence_phase.remove(id);
+                    continue;
+                }
+            };
+            self.cadence_phase.insert(*id, c.phase);
+            out.insert(*id, c);
+        }
+        self.cadence_phase.retain(|id, _| out.contains_key(id));
+        // Celles qu'on mène, aux autres (en ligne), deux fois par seconde chacune.
+        for t in self.cadence_sent.values_mut() {
+            *t += dt;
+        }
+        self.cadence_sent.retain(|id, _| out.contains_key(id));
+        let players: Vec<(String, Vec3)> = self
+            .build
+            .as_ref()
+            .map(|b| {
+                b.others
+                    .values()
+                    .map(|o| (o.pseudo.clone(), o.pos))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !players.is_empty() {
+            for (id, c) in lead {
+                let t = self.cadence_sent.entry(id).or_insert(CADENCE_EVERY);
+                if *t >= CADENCE_EVERY {
+                    *t = 0.0;
+                    self.party.send_cadence(id, &c, &self.screens, &players);
+                }
+            }
+        }
+        out
+    }
+
     /// (v377) Les machines de soirée de l'image : on les cherche autour de la caméra, on dit
     /// aux pages des écrans voisins d'écouter leur vidéo (chaque seconde), on relève les
     /// couleurs de leur image (deux fois par seconde), et chaque machine fait son spectacle
@@ -17268,12 +17388,32 @@ impl Session {
     /// là où les lumières ne sont pas permises (`lights_allowed` : partie classée).
     fn update_machines(&mut self, dt: f32) {
         let cam = self.camera_pos();
+        // L'heure commune : la même chez tous les joueurs (leurs machines font les mêmes
+        // gestes au même moment, à l'écart de leurs horloges près).
+        let clock = common_clock();
+        // (v509) Les tests lancés ou arrêtés par d'autres joueurs, sur les machines d'ici : avec
+        // leur heure à eux (l'écart de nos horloges retiré).
+        for (_, at, on, theirs) in self.party.take_essais() {
+            if minelib_world::registry::machine_of(self.world.get(at[0], at[1], at[2])).is_none() {
+                continue;
+            }
+            if on {
+                self.machine_tests.insert(at, crate::machines::TEST_S);
+                self.machine_test_clock
+                    .insert(at, day_offset(theirs - clock));
+            } else {
+                self.machine_tests.remove(&at);
+                self.machine_test_clock.remove(&at);
+            }
+        }
         // (v405) Les tests en cours : le temps passe ; une machine retirée n'est plus en test.
         let world = &self.world;
         self.machine_tests.retain(|p, t| {
             *t -= dt;
             *t > 0.0 && minelib_world::registry::machine_of(world.get(p[0], p[1], p[2])).is_some()
         });
+        let tests = &self.machine_tests;
+        self.machine_test_clock.retain(|p, _| tests.contains_key(p));
         self.machines.scan(&self.world, cam, dt);
         for (ear, _) in self.ears.values_mut() {
             ear.tick(dt);
@@ -17283,6 +17423,8 @@ impl Session {
             self.ears.clear();
             self.palettes.clear();
             self.displays.follow(Vec::new());
+            self.cadence_phase.clear();
+            self.cadence_sent.clear();
             return;
         }
         // Les écrans à portée d'une machine.
@@ -17336,11 +17478,7 @@ impl Session {
             }
         }
         self.machine_turn = (self.machine_turn + 1) % n.max(1);
-        // L'heure commune : la même chez tous les joueurs (leurs machines font les mêmes
-        // gestes au même moment, à l'écart de leurs horloges près).
-        let clock = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0.0, |d| d.as_secs_f64() % 86_400.0);
+        let cadences = self.machine_cadences(&near, dt, clock);
         let lights = self.lights_allowed();
         // (v447) Le point commun des lyres « … sync » de chaque écran à portée d'une machine.
         let syncs: HashMap<u32, crate::machines::SyncRef> = self
@@ -17353,24 +17491,40 @@ impl Session {
         // (v387) La machine suit l'écran le plus proche à 32 blocs (v388) dont la vidéo joue
         // (hors publicité) ; sans lui, elle est arrêtée (« elles sont arrêtées par défaut »).
         let tests = &self.machine_tests;
+        let test_clock = &self.machine_test_clock;
         let heard = |f: &crate::machines::Found| {
             let mut h = match machine_hears(&near, f.center(), |id| displays.show_on(id)) {
-                Some(id) => crate::machines::Heard {
-                    sound: ears.get(&id).and_then(|e| e.0.sound()),
-                    palette: palettes.get(&id).and_then(|p| p.palette()),
-                    // (v404) Écran tout noir : les lyres coupent leur lumière.
-                    dark: palettes.get(&id).is_some_and(|p| p.dark()),
-                    // (v405) Leur intensité suit la clarté de la scène.
-                    scene: palettes.get(&id).map(|p| p.scene()),
-                    playing: true,
-                    // (v447) Le point commun de la télé qu'elle suit.
-                    sync: syncs.get(&id).copied(),
-                    test: false,
-                    // (v451) Cet écran n'a jamais rien fait entendre : sa page ne sait pas
-                    // écouter sa vidéo (l'angle des lyres bat alors au tempo tranquille).
-                    // (v488) Ou elle ne l'écoute plus (plus rien depuis quelques secondes).
-                    deaf: ears.get(&id).is_none_or(|e| e.0.deaf() || e.0.mute()),
-                },
+                Some(id) => {
+                    let own = ears.get(&id).and_then(|e| e.0.sound());
+                    // (v509) La cadence commune de l'écran (la même chez tous) : ses temps forts,
+                    // la phase de ses figures, ses couleurs ; les niveaux de notre oreille.
+                    let c = cadences.get(&id);
+                    crate::machines::Heard {
+                        sound: c.map(|c| c.sound(own.as_ref())).or(own),
+                        palette: c.map_or_else(
+                            || palettes.get(&id).and_then(|p| p.palette()),
+                            |c| c.palette,
+                        ),
+                        // (v404) Écran tout noir : les lyres coupent leur lumière.
+                        dark: c.map_or_else(
+                            || palettes.get(&id).is_some_and(|p| p.dark()),
+                            |c| c.dark,
+                        ),
+                        // (v405) Leur intensité suit la clarté de la scène.
+                        scene: c.map_or_else(|| palettes.get(&id).map(|p| p.scene()), |c| c.scene),
+                        playing: true,
+                        // (v447) Le point commun de la télé qu'elle suit.
+                        sync: syncs.get(&id).copied(),
+                        test: false,
+                        // (v451) Cet écran n'a jamais rien fait entendre : sa page ne sait pas
+                        // écouter sa vidéo (l'angle des lyres bat alors au tempo tranquille).
+                        // (v488) Ou elle ne l'écoute plus (plus rien depuis quelques secondes).
+                        // (v509) Sauf si un autre joueur l'entend : sa cadence.
+                        deaf: c.is_none() && ears.get(&id).is_none_or(|e| e.0.deaf() || e.0.mute()),
+                        phase: c.map(|c| c.phase),
+                        clock: None,
+                    }
+                }
                 None => Default::default(),
             };
             // (v405) En test : elle marche et s'allume avec ses réglages, à pleine intensité,
@@ -17381,6 +17535,10 @@ impl Session {
                 h.dark = false;
                 h.scene = None;
                 h.test = true;
+                // (v509) Lancé par un autre joueur : à son heure.
+                h.clock = test_clock
+                    .get(&f.pos)
+                    .map(|off| (clock + off).rem_euclid(86_400.0));
                 if h.sync.is_none() {
                     h.sync = near
                         .iter()
@@ -23125,6 +23283,28 @@ const GEAR_DETAIL: f32 = 40.0;
 /// départ) : 1 s au début, 0,39 s à 5 s de la fin, 0,15 s tout à la fin.
 fn bomb_beep_gap(left: f32) -> f32 {
     0.15 + 0.85 * (left / 40.0).clamp(0.0, 1.0).powf(0.6)
+}
+
+/// (v509) Les machines de soirée disent la cadence d'un écran qu'elles mènent tant de fois par
+/// seconde (voir `Session::machine_cadences`).
+const CADENCE_EVERY: f32 = 0.5;
+
+/// L'heure commune (secondes du jour) : la même chez tous les joueurs, à l'écart de leurs
+/// horloges près.
+fn common_clock() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64() % 86_400.0)
+}
+
+/// (v509) L'écart de deux heures du jour (secondes), ramené à moins d'une demi-journée.
+fn day_offset(d: f64) -> f64 {
+    let d = d.rem_euclid(86_400.0);
+    if d > 43_200.0 {
+        d - 86_400.0
+    } else {
+        d
+    }
 }
 
 /// (v387) L'écran que suit une machine en `at` : le plus proche à 32 blocs au plus (v388)
