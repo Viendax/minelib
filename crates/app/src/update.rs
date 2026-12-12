@@ -70,7 +70,7 @@ pub fn clear_match_lock(root: &std::path::Path) {
 }
 
 /// Numéro de cette version (l'étiquette GitHub est `v` suivi de ce nombre).
-pub const VERSION: u32 = 502;
+pub const VERSION: u32 = 503;
 const REPO: &str = "https://api.github.com/repos/Viendax/minelib/releases";
 const EVERY: Duration = Duration::from_secs(120);
 
@@ -437,15 +437,20 @@ pub fn relaunch() -> Result<()> {
 /// (v498) La commande qui relance le jeu (`exe`, avec `args`) : « quand le jeu se relance tout
 /// seul, s'il n'était pas en focus, ne le fais pas passer devant ; si tu ne peux pas le remettre
 /// où il était, derrière, démarre-le réduit » (Viendax, 12 décembre) : sans la main, le jeu
-/// relancé s'ouvre réduit, sans prendre la main (`minelib_platform::BACKGROUND_ENV`).
+/// relancé s'ouvre sans prendre la main (`minelib_platform::BACKGROUND_ENV`) ; (v503) sous
+/// Windows, là où était sa fenêtre, derrière les mêmes fenêtres (réduit seulement si elle
+/// l'était, ou si la fenêtre de devant n'est plus là) : `relaunch_background`.
 fn relaunch_command(exe: &Path, args: Vec<String>) -> std::process::Command {
     let mut cmd = std::process::Command::new(exe);
     cmd.args(args);
-    if minelib_platform::window_focused() {
-        cmd.env_remove(minelib_platform::BACKGROUND_ENV);
-    } else {
-        log::info!("le jeu n'a pas la main : relancé réduit, sans passer devant");
-        cmd.env(minelib_platform::BACKGROUND_ENV, "1");
+    match minelib_platform::relaunch_background() {
+        None => {
+            cmd.env_remove(minelib_platform::BACKGROUND_ENV);
+        }
+        Some(place) => {
+            log::info!("le jeu n'a pas la main : relancé sans passer devant ({place})");
+            cmd.env(minelib_platform::BACKGROUND_ENV, place);
+        }
     }
     cmd
 }
@@ -975,6 +980,8 @@ mod tests {
         }));
         assert_eq!(cmd.get_args().collect::<Vec<_>>(), vec!["--essai"]);
         let src = include_str!("update.rs");
+        // (v503) Ce que dit la variable : `relaunch_background` (où était la fenêtre).
+        assert!(src.contains("match minelib_platform::relaunch_background() {"));
         for f in [
             "fn restart() -> Result<()> {",
             "pub fn relaunch() -> Result<()> {",

@@ -8005,7 +8005,11 @@ impl GameLoop for Game {
             // que le joueur n'ait pas envie de fermer de force le jeu car la fenêtre reste
             // grande ouverte » (Viendax) : s'il reste des mondes à ranger, la fenêtre se réduit
             // tout de suite dans la barre des tâches, son coupé ; le jeu finit sans elle.
-            if !c.minimized && !c.hidden && !c.update && !c.done && c.left > 0 {
+            // (v503) Pas pour un redémarrage (↻) : comme pour une mise à jour, l'écran
+            // « Redémarrage du jeu… » reste. Réduite, la fenêtre perdait la main, et le jeu
+            // relancé s'ouvrait réduit (« le jeu s'est ouvert minimisé alors qu'il était pas
+            // minimisé ni derrière une autre fenêtre », Viendax, 12 décembre, 19 h 47).
+            if !c.minimized && !c.hidden && !c.update && !c.relaunch && !c.done && c.left > 0 {
                 c.minimized = true;
                 window.set_minimized(true);
                 crate::audio::set_master(0.0);
@@ -8015,7 +8019,10 @@ impl GameLoop for Game {
                     c.left
                 );
             }
-            if !c.hidden && (c.hide_asked || (!c.update && c.since.elapsed() >= CLOSING_SHOWN)) {
+            if !c.hidden
+                && (c.hide_asked
+                    || (!c.update && !c.relaunch && c.since.elapsed() >= CLOSING_SHOWN))
+            {
                 c.hidden = true;
                 c.update = false;
                 window.set_visible(false);
@@ -9720,6 +9727,10 @@ mod joining_tests {
         assert!(frame.contains("self.closing_tick();"));
         assert!(frame.contains("window.set_visible(false);"));
         assert!(frame.contains("c.since.elapsed() >= CLOSING_SHOWN"));
+        // (v503) Un redémarrage (↻) garde sa fenêtre comme une mise à jour : ni réduite (elle
+        // perdrait la main, et le jeu relancé s'ouvrirait réduit) ni cachée.
+        assert!(frame.contains("!c.update && !c.relaunch && !c.done && c.left > 0"));
+        assert!(frame.contains("(!c.update && !c.relaunch && c.since.elapsed() >= CLOSING_SHOWN)"));
         assert!(src.contains("update::hold_instance_lock_waiting(&dir, Duration::from_secs(70))"));
         assert!(frame.contains("self.updater.poll(!self.played, may_restart);"));
         assert!(frame.contains("self.request_quit(true);"));

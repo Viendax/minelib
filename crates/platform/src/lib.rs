@@ -176,8 +176,101 @@ pub fn window_focused() -> bool {
 }
 
 /// (v498) Donnée au jeu relancé quand l'ancien n'avait pas la main : sa fenêtre s'ouvre réduite,
-/// sans prendre la main ni passer devant (`App::background`).
+/// sans prendre la main ni passer devant (`App::start`). (v503) Sous Windows, elle dit aussi où
+/// était la fenêtre (`Place`, `relaunch_background`) : le jeu relancé la remet là, sans prendre
+/// la main.
 pub const BACKGROUND_ENV: &str = "MINELIB_ARRIERE_PLAN";
+
+/// (v503) Comment la fenêtre du jeu apparaît (`App::start`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Start {
+    /// Lancé par le joueur, ou relancé par un jeu qui avait la main : elle prend la main.
+    Focused,
+    /// Relancé par un jeu sans la main, sans savoir où était sa fenêtre : réduite (v498).
+    Minimized,
+    /// (v503) Relancé par un jeu sans la main, sous Windows : là où était sa fenêtre.
+    Placed(Place),
+}
+
+/// (v503) Où était la fenêtre d'un jeu qui se relance sans avoir la main (`BACKGROUND_ENV`) :
+/// « le jeu s'est ouvert minimisé alors qu'il était pas minimisé ni derrière une autre fenêtre »
+/// (Viendax, 12 décembre, 19 h 47).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Place {
+    /// Visible (sans la main) ; sinon réduite (ou cachée) : le jeu relancé s'ouvre réduit.
+    pub visible: bool,
+    /// Son rectangle quand elle n'est ni agrandie ni réduite (gauche, haut, droite, bas ; le
+    /// `rcNormalPosition` de Windows).
+    pub rect: (i32, i32, i32, i32),
+    /// Agrandie (réduite : elle se rouvrira agrandie).
+    pub max: bool,
+    /// La fenêtre visible juste au-dessus d'elle (Windows : son numéro ; 0 : aucune) : le jeu
+    /// relancé se glisse dessous, donc derrière les mêmes fenêtres.
+    pub above: isize,
+}
+
+/// (v503) Le texte de `BACKGROUND_ENV` pour `place` (lu par `parse_background`).
+#[cfg(any(windows, test))]
+fn background_value(place: &Place) -> String {
+    let (l, t, r, b) = place.rect;
+    format!(
+        "{};{l},{t},{r},{b};{};{}",
+        if place.visible { "visible" } else { "reduite" },
+        u8::from(place.max),
+        place.above
+    )
+}
+
+/// (v503) Où était la fenêtre (`background_value`) ; `None` pour « 1 » (un jeu d'avant la
+/// v503, ou sans fenêtre connue) ou un texte qui ne se lit pas : réduite, sans plus.
+fn parse_background(v: &str) -> Option<Place> {
+    let mut it = v.split(';');
+    let visible = match it.next()? {
+        "visible" => true,
+        "reduite" => false,
+        _ => return None,
+    };
+    let r = it
+        .next()?
+        .split(',')
+        .map(|x| x.parse::<i32>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    let [l, t, rr, b] = r[..] else {
+        return None;
+    };
+    if rr <= l || b <= t {
+        return None;
+    }
+    let max = match it.next()? {
+        "1" => true,
+        "0" => false,
+        _ => return None,
+    };
+    let above = it.next()?.parse::<isize>().ok()?;
+    if it.next().is_some() {
+        return None;
+    }
+    Some(Place {
+        visible,
+        rect: (l, t, rr, b),
+        max,
+        above,
+    })
+}
+
+/// (v503) Ce que le jeu relancé doit savoir de cette fenêtre (`BACKGROUND_ENV`) : rien si elle a
+/// la main (il la prendra) ; sinon, sous Windows, où elle est (`Place`) ; ailleurs, ou sans
+/// fenêtre connue, « 1 » (il s'ouvrira réduit).
+pub fn relaunch_background() -> Option<String> {
+    if window_focused() {
+        return None;
+    }
+    #[cfg(windows)]
+    if let Some(place) = win_place::of_game_window() {
+        return Some(background_value(&place));
+    }
+    Some("1".to_string())
+}
 
 /// (v490) Voir `GAME_TOUCH`.
 pub fn set_game_touch(oui: bool) {
@@ -960,7 +1053,9 @@ pub fn run<G: GameLoop>(title: &str, game: G) -> anyhow::Result<()> {
         pads: Pads::new(),
         keyboard_shown: false,
         paused: false,
-        background: take_background_start(),
+        start: take_start(),
+        #[cfg(windows)]
+        transitions_off: false,
     };
     // (Réglage du clavier laissé par un plantage : remis d'abord.)
     key_repeat::restore_leftover();
@@ -1213,8 +1308,12 @@ struct App<G: GameLoop> {
     /// plus aucune image jusqu'à son retour (iOS refuse le travail du GPU en arrière-plan).
     paused: bool,
     /// (v498) Relancé par un jeu qui n'avait pas la main (`BACKGROUND_ENV`) : la fenêtre
-    /// apparaît réduite, sans prendre la main.
-    background: bool,
+    /// apparaît réduite, sans prendre la main ; (v503) sous Windows, là où était l'autre.
+    start: Start,
+    /// (v503) Les animations de la fenêtre coupées le temps de la remettre agrandie
+    /// (`win_place::show`) : rendues quand elle prend la main.
+    #[cfg(windows)]
+    transitions_off: bool,
 }
 
 impl<G: GameLoop> App<G> {
@@ -1375,6 +1474,15 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
         );
         #[cfg(windows)]
         set_exe_icon(&window);
+        // (v503) Le numéro de la fenêtre (`relaunch_background`) ; relancé sans la main, la
+        // fenêtre encore cachée prend la place de l'autre (`win_place::hidden`).
+        #[cfg(windows)]
+        {
+            win_place::remember(&window);
+            if let Start::Placed(place) = self.start {
+                win_place::hidden(&window, &place);
+            }
+        }
         // (v484) Ce que l'iPhone donne : de quoi comprendre une image mal placée.
         #[cfg(target_os = "ios")]
         {
@@ -1429,6 +1537,13 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
                 log::info!("fenêtre : au premier plan");
                 self.input.focused = true;
                 WINDOW_FOCUSED.store(true, std::sync::atomic::Ordering::Relaxed);
+                // (v503) Les animations de la fenêtre, coupées pour la remettre agrandie.
+                #[cfg(windows)]
+                if std::mem::take(&mut self.transitions_off) {
+                    if let Some(w) = &self.window {
+                        win_place::transitions(w, true);
+                    }
+                }
             }
             WindowEvent::Focused(false) => {
                 log::info!("fenêtre : plus au premier plan");
@@ -1778,19 +1893,35 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
         // Chargé (ou trop long) : la fenêtre apparaît, déjà dessinée.
         if !self.shown && (self.game.loaded() || self.created.elapsed() > SHOW_AFTER) {
             self.shown = true;
-            // Au centre de l'écran, sauf en plein écran (déjà posé sur l'écran) et sur téléphone
-            // (la fenêtre est l'écran).
-            if !MOBILE && w.fullscreen().is_none() {
+            // Au centre de l'écran, sauf en plein écran (déjà posé sur l'écran), sur téléphone
+            // (la fenêtre est l'écran) et (v503) quand elle reprend la place de l'autre.
+            if !MOBILE && w.fullscreen().is_none() && !matches!(self.start, Start::Placed(_)) {
                 center(&w);
             }
-            if self.background {
-                // (v498) Le jeu d'avant n'avait pas la main : réduit, sans passer devant ; (v501)
-                // tout de suite réduit, jamais montré d'abord en grand.
-                log::info!("fenêtre : relancé en arrière-plan, ouverte réduite");
-                show_minimized_without_focus(&w);
-            } else {
-                w.set_visible(true);
-                w.focus_window();
+            match self.start {
+                Start::Focused => {
+                    w.set_visible(true);
+                    w.focus_window();
+                }
+                Start::Minimized => {
+                    // (v498) Le jeu d'avant n'avait pas la main : réduit, sans passer devant ;
+                    // (v501) tout de suite réduit, jamais montré d'abord en grand.
+                    log::info!("fenêtre : relancé en arrière-plan, ouverte réduite");
+                    show_minimized_without_focus(&w);
+                }
+                Start::Placed(place) => {
+                    // (v503) Là où était l'autre : visible derrière les mêmes fenêtres, ou
+                    // réduite ; sans prendre la main.
+                    #[cfg(windows)]
+                    {
+                        self.transitions_off = win_place::show(&w, &place);
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let _ = place;
+                        show_minimized_without_focus(&w);
+                    }
+                }
             }
             self.game.on_shown();
         }
@@ -1882,16 +2013,19 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
     }
 }
 
-/// Place la fenêtre au centre de l'écran où elle s'ouvre (l'écran principal sinon).
 /// (v498) Ce jeu a-t-il été relancé par un jeu qui n'avait pas la main (`BACKGROUND_ENV`) ? La
 /// variable est lue une fois puis retirée : une relance suivante ne la donne que si elle aussi
 /// part d'un jeu sans la main.
-fn take_background_start() -> bool {
-    let on = std::env::var_os(BACKGROUND_ENV).is_some();
-    if on {
-        std::env::remove_var(BACKGROUND_ENV);
+fn take_start() -> Start {
+    let Some(v) = std::env::var_os(BACKGROUND_ENV) else {
+        return Start::Focused;
+    };
+    std::env::remove_var(BACKGROUND_ENV);
+    // (v503) Sous Windows, où était la fenêtre (`Place`).
+    match v.to_str().and_then(parse_background) {
+        Some(place) => Start::Placed(place),
+        None => Start::Minimized,
     }
-    on
 }
 
 /// (v498) La fenêtre réduite, sans prendre la main ni passer devant ; (v501) « elle démarre puis
@@ -1935,6 +2069,264 @@ fn show_minimized_without_focus(w: &Window) {
     w.set_minimized(true);
 }
 
+/// (v503) La place de la fenêtre du jeu sous Windows, pour un jeu qui se relance sans avoir la
+/// main (`Place`) : lue par le jeu qui part (`of_game_window`), reprise par celui qui arrive
+/// (`hidden` à la création de sa fenêtre, `show` quand elle apparaît). « Si il était pas en focus,
+/// le fais pas passer devant ; si tu peux pas le remettre où il était, derrière, démarre-le en
+/// minimisé » (Viendax, 12 décembre, 17 h 40) ; « le jeu s'est ouvert minimisé alors qu'il était
+/// pas minimisé ni derrière une autre fenêtre » (19 h 47).
+#[cfg(windows)]
+mod win_place {
+    use super::Place;
+    use std::sync::atomic::{AtomicIsize, Ordering};
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WPARAM};
+    use windows::Win32::Graphics::Dwm::{
+        DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED,
+        DWMWA_TRANSITIONS_FORCEDISABLED,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowPlacement, IsIconic, IsWindow,
+        IsWindowVisible, IsZoomed, SendMessageW, SetWindowPlacement, SetWindowPos, ShowWindow,
+        GWL_EXSTYLE, GW_HWNDPREV, HWND_TOP, SC_MINIMIZE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_SHOWWINDOW, SW_HIDE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, WINDOWPLACEMENT,
+        WINDOWPLACEMENT_FLAGS, WM_SYSCOMMAND, WPF_RESTORETOMAXIMIZED, WS_EX_TOPMOST,
+    };
+    use winit::window::Window;
+
+    // SAFETY (pour tous les `unsafe` de ce module) : des fonctions de Windows appelées sur des
+    // numéros de fenêtres, la nôtre (vivante : on la tient) ou d'autres vérifiées juste avant
+    // (`IsWindow`) ; une fenêtre fermée entre-temps les fait seulement échouer.
+
+    /// La fenêtre du jeu, notée à sa création (`remember`).
+    static GAME_WINDOW: AtomicIsize = AtomicIsize::new(0);
+
+    fn hwnd_of(w: &Window) -> Option<HWND> {
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        match w.window_handle().ok()?.as_raw() {
+            RawWindowHandle::Win32(h) => Some(HWND(h.hwnd.get() as *mut core::ffi::c_void)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn remember(w: &Window) {
+        if let Some(h) = hwnd_of(w) {
+            GAME_WINDOW.store(h.0 as isize, Ordering::Relaxed);
+        }
+    }
+
+    /// Une fenêtre « toujours devant » (au-dessus de toutes les autres).
+    fn topmost(h: HWND) -> bool {
+        unsafe { GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 }
+    }
+
+    /// Une fenêtre d'un autre bureau virtuel (ou mise de côté par Windows) : pas vue.
+    fn cloaked(h: HWND) -> bool {
+        let mut c = 0u32;
+        unsafe {
+            DwmGetWindowAttribute(
+                h,
+                DWMWA_CLOAKED,
+                &mut c as *mut u32 as *mut core::ffi::c_void,
+                std::mem::size_of::<u32>() as u32,
+            )
+        }
+        .is_ok()
+            && c != 0
+    }
+
+    /// Une fenêtre que l'on voit, dans la même couche que celle du jeu.
+    fn seen(h: HWND) -> bool {
+        let shown = unsafe { IsWindow(h).as_bool() && IsWindowVisible(h).as_bool() };
+        shown && !topmost(h) && !cloaked(h)
+    }
+
+    /// La fenêtre que l'on voit juste au-dessus de `hwnd` (0 : aucune). Les fenêtres « toujours
+    /// devant » sont au-dessus de toutes les autres : la recherche s'arrête à la première.
+    fn above(hwnd: HWND) -> isize {
+        let mut h = hwnd;
+        for _ in 0..100_000 {
+            match unsafe { GetWindow(h, GW_HWNDPREV) } {
+                Ok(p) if !p.0.is_null() => {
+                    if topmost(p) {
+                        return 0;
+                    }
+                    if seen(p) {
+                        return p.0 as isize;
+                    }
+                    h = p;
+                }
+                _ => return 0,
+            }
+        }
+        0
+    }
+
+    /// Où est la fenêtre du jeu (`relaunch_background`).
+    pub(super) fn of_game_window() -> Option<Place> {
+        let hwnd = HWND(GAME_WINDOW.load(Ordering::Relaxed) as *mut core::ffi::c_void);
+        if hwnd.0.is_null() || !unsafe { IsWindow(hwnd) }.as_bool() {
+            return None;
+        }
+        let mut wp = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        unsafe { GetWindowPlacement(hwnd, &mut wp) }.ok()?;
+        let iconic = unsafe { IsIconic(hwnd) }.as_bool();
+        let visible = unsafe { IsWindowVisible(hwnd) }.as_bool() && !iconic;
+        let r = wp.rcNormalPosition;
+        Some(Place {
+            visible,
+            rect: (r.left, r.top, r.right, r.bottom),
+            max: if iconic {
+                wp.flags.0 & WPF_RESTORETOMAXIMIZED.0 != 0
+            } else {
+                unsafe { IsZoomed(hwnd) }.as_bool()
+            },
+            above: if visible { above(hwnd) } else { 0 },
+        })
+    }
+
+    fn placement(place: &Place, show: u32, flags: WINDOWPLACEMENT_FLAGS) -> WINDOWPLACEMENT {
+        let (left, top, right, bottom) = place.rect;
+        WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            flags,
+            showCmd: show,
+            rcNormalPosition: RECT {
+                left,
+                top,
+                right,
+                bottom,
+            },
+            ..Default::default()
+        }
+    }
+
+    /// À la création de la fenêtre, encore cachée : le rectangle de l'autre (deux fois : posée
+    /// sur un écran d'une autre finesse, winit change d'abord sa taille).
+    pub(super) fn hidden(w: &Window, place: &Place) {
+        let Some(hwnd) = hwnd_of(w) else {
+            return;
+        };
+        let wp = placement(place, SW_HIDE.0 as u32, WINDOWPLACEMENT_FLAGS(0));
+        for _ in 0..2 {
+            let _ = unsafe { SetWindowPlacement(hwnd, &wp) };
+        }
+    }
+
+    /// Les animations de la fenêtre (agrandir, réduire), coupées ou rendues.
+    pub(super) fn transitions(w: &Window, on: bool) {
+        let Some(hwnd) = hwnd_of(w) else {
+            return;
+        };
+        let off = BOOL::from(!on);
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                &off as *const BOOL as *const core::ffi::c_void,
+                std::mem::size_of::<BOOL>() as u32,
+            )
+        };
+    }
+
+    /// La fenêtre apparaît là où était l'autre, sans prendre la main : visible, glissée sous la
+    /// fenêtre qui était au-dessus de l'autre (donc derrière les mêmes ; aucune : en haut, mais
+    /// sous celle qui a pris la main depuis), agrandie si l'autre l'était ; réduite si l'autre
+    /// l'était, ou si la fenêtre du dessus n'est plus là. winit est mis d'accord ensuite
+    /// (`set_visible` : sans effet sur une fenêtre visible). Rend vrai si les animations de la
+    /// fenêtre sont coupées (à rendre quand elle prend la main).
+    pub(super) fn show(w: &Window, place: &Place) -> bool {
+        let Some(hwnd) = hwnd_of(w) else {
+            super::show_minimized_without_focus(w);
+            return false;
+        };
+        let under = if !place.visible {
+            None
+        } else if place.above != 0 {
+            let a = HWND(place.above as *mut core::ffi::c_void);
+            (a != hwnd && seen(a)).then_some(a)
+        } else {
+            let fg = unsafe { GetForegroundWindow() };
+            Some(if !fg.0.is_null() && fg != hwnd && seen(fg) {
+                fg
+            } else {
+                HWND_TOP
+            })
+        };
+        let Some(under) = under else {
+            log::info!(
+                "fenêtre : relancé sans la main, ouverte réduite ({})",
+                if place.visible {
+                    "la fenêtre qui était devant n'est plus là"
+                } else {
+                    "elle l'était"
+                }
+            );
+            // Réduite sans prendre la main, à sa place (rouverte agrandie si elle l'était) ;
+            // puis winit le sait (comme `show_minimized_without_focus`).
+            let flags = if place.max {
+                WPF_RESTORETOMAXIMIZED
+            } else {
+                WINDOWPLACEMENT_FLAGS(0)
+            };
+            let wp = placement(place, SW_SHOWMINNOACTIVE.0 as u32, flags);
+            let iconic =
+                unsafe { SetWindowPlacement(hwnd, &wp).is_ok() && IsIconic(hwnd).as_bool() };
+            if iconic {
+                unsafe {
+                    SendMessageW(hwnd, WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0));
+                }
+                w.set_visible(true);
+            } else {
+                super::show_minimized_without_focus(w);
+            }
+            return false;
+        };
+        log::info!(
+            "fenêtre : relancé sans la main, remise à sa place, derrière les mêmes fenêtres{}",
+            if place.max { " (agrandie)" } else { "" }
+        );
+        if place.max {
+            // Agrandie sans prendre la main (Windows n'a pas de commande pour ça) : réduite
+            // d'abord, sans la main, puis rouverte agrandie par « afficher sans activer », qui
+            // ne change pas non plus sa place parmi les fenêtres ; animations coupées.
+            transitions(w, false);
+            let wp = placement(place, SW_SHOWMINNOACTIVE.0 as u32, WPF_RESTORETOMAXIMIZED);
+            unsafe {
+                let _ = SetWindowPlacement(hwnd, &wp);
+                let _ = SetWindowPos(
+                    hwnd,
+                    under,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+            w.set_visible(true);
+            return true;
+        }
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                under,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+        w.set_visible(true);
+        false
+    }
+}
+
+/// Place la fenêtre au centre de l'écran où elle s'ouvre (l'écran principal sinon).
 fn center(w: &Window) {
     let Some(m) = w.current_monitor().or_else(|| w.primary_monitor()) else {
         return;
@@ -2531,14 +2923,84 @@ mod tests {
 
     /// (v498) Le jeu relancé par un jeu sans la main le sait une fois (`BACKGROUND_ENV`, lue
     /// puis retirée : ses propres relances ne la transmettent que si elles partent, elles
-    /// aussi, d'un jeu sans la main) ; sans fenêtre, il n'a pas la main.
+    /// aussi, d'un jeu sans la main) ; sans fenêtre, il n'a pas la main. (v503) Sous Windows, la
+    /// variable dit aussi où était la fenêtre ; « 1 » (un jeu d'avant) : réduite, sans plus.
     #[test]
     fn a_relaunch_from_the_background_is_known_once() {
         std::env::set_var(super::BACKGROUND_ENV, "1");
-        assert!(super::take_background_start());
+        assert_eq!(super::take_start(), super::Start::Minimized);
         assert!(std::env::var_os(super::BACKGROUND_ENV).is_none());
-        assert!(!super::take_background_start());
+        assert_eq!(super::take_start(), super::Start::Focused);
         assert!(!super::window_focused());
+        // Sans la main et sans fenêtre connue : « 1 ».
+        assert_eq!(super::relaunch_background().as_deref(), Some("1"));
+    }
+
+    /// (v503) « Le jeu s'est ouvert minimisé alors qu'il était pas minimisé ni derrière une
+    /// autre fenêtre » : le jeu qui se relance sans la main dit où était sa fenêtre (visible ou
+    /// réduite, son rectangle, agrandie ou non, la fenêtre juste au-dessus) ; le nouveau la
+    /// remet là, sans prendre la main (jamais une commande de Windows qui active la fenêtre).
+    #[test]
+    fn a_window_relaunched_without_focus_comes_back_where_it_was() {
+        let place = super::Place {
+            visible: true,
+            rect: (-1500, 40, -200, 800),
+            max: false,
+            above: 0x3a_09c4,
+        };
+        let v = super::background_value(&place);
+        assert_eq!(v, "visible;-1500,40,-200,800;0;3803588");
+        assert_eq!(super::parse_background(&v), Some(place));
+        let reduite = super::Place {
+            visible: false,
+            max: true,
+            above: 0,
+            ..place
+        };
+        assert_eq!(
+            super::parse_background(&super::background_value(&reduite)),
+            Some(reduite)
+        );
+        for faux in [
+            "1",
+            "",
+            "visible",
+            "visible;1,2,3;0;0",
+            "visible;10,10,5,20;0;0",
+            "visible;0,0,10,10;2;0",
+            "devant;0,0,10,10;0;0",
+            "visible;0,0,10,10;0;0;encore",
+        ] {
+            assert_eq!(super::parse_background(faux), None, "{faux}");
+        }
+        std::env::set_var(super::BACKGROUND_ENV, &v);
+        assert_eq!(super::take_start(), super::Start::Placed(place));
+        assert!(std::env::var_os(super::BACKGROUND_ENV).is_none());
+        // Sous Windows : jamais une commande qui active la fenêtre ; la fenêtre du dessus vérifiée.
+        let src = include_str!("lib.rs");
+        let m = &src[src.find("mod win_place {").unwrap()..];
+        let m = &m[..m.find("\n}\n").unwrap()];
+        for active in [
+            "SW_SHOWNORMAL",
+            "SW_SHOWMAXIMIZED",
+            "SW_RESTORE",
+            "SW_SHOW,",
+            "SetForegroundWindow",
+        ] {
+            assert!(!m.contains(active), "{active}");
+        }
+        let show = &m[m.find("pub(super) fn show(").unwrap()..];
+        assert!(show.contains("(a != hwnd && seen(a)).then_some(a)"));
+        assert_eq!(show.matches("SetWindowPos(").count(), 2);
+        assert_eq!(show.matches("SWP_NOACTIVATE").count(), 2);
+        assert!(show.contains("WPF_RESTORETOMAXIMIZED"));
+        // La place est prise par la fenêtre encore cachée, puis montrée sans être recentrée.
+        let created = &src[src.find("win_place::remember(&window);").unwrap()..];
+        assert!(
+            created.find("win_place::hidden(&window, &place);").unwrap()
+                < created.find("self.game.on_ready(window.clone());").unwrap()
+        );
+        assert!(src.contains("&& !matches!(self.start, Start::Placed(_))"));
     }
 
     /// (v501) « Elle démarre puis elle se minimise : tu peux pas la démarrer directement
@@ -2548,8 +3010,8 @@ mod tests {
     #[test]
     fn a_relaunched_window_appears_minimized_at_once() {
         let src = include_str!("lib.rs");
-        let show = &src[src.find("            if self.background {\n").unwrap()..];
-        let background = &show[..show.find("} else {").unwrap()];
+        let show = &src[src.find("                Start::Minimized => {\n").unwrap()..];
+        let background = &show[..show.find("                }\n").unwrap()];
         assert!(background.contains("show_minimized_without_focus(&w);"));
         assert!(!background.contains("set_visible"));
         assert!(!src.contains(concat!(".with_", "active(")));
