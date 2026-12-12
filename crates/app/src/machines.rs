@@ -3369,11 +3369,17 @@ fn inside(r: &Rect, c: (f32, f32)) -> bool {
 impl Page {
     /// La page d'une machine de cette sorte dans une fenêtre de taille `size`.
     pub fn new(size: (f32, f32), kind: MachineKind) -> Self {
-        let s = (size.1 / 360.0).floor().max(1.0);
-        let extra = match kind {
-            MachineKind::Lyre => LYRE_PANEL_H * s,
-            MachineKind::Laser | MachineKind::Strobe => INTENSITY_PANEL_H * s,
+        let extra1 = match kind {
+            MachineKind::Lyre => LYRE_PANEL_H,
+            MachineKind::Laser | MachineKind::Strobe => INTENSITY_PANEL_H,
         };
+        // (v517) L'échelle de l'interface en jeu, jamais plus que ce qui tient à l'écran (sur
+        // téléphone, plus grande, la page d'une lyre le débordait).
+        let s = crate::menu::echelle_jeu(size.1)
+            .min((size.1 / (150.0 + extra1)).floor())
+            .min((size.0 / 484.0).floor())
+            .max(1.0);
+        let extra = extra1 * s;
         // (Un nom de programme fait neuf lettres au plus, de 8 pixels : 72 par bouton.)
         // (v405) 150 de haut (136 avant) : ce qu'elle entend tient sur deux lignes, au-dessus des
         // boutons « Tester » et « Fermer ».

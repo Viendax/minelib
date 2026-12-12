@@ -848,7 +848,7 @@ impl Chat {
     }
 
     fn build_layout(&self, size: (f32, f32)) -> Layout {
-        let s = (size.1 / 360.0).floor().max(1.0);
+        let s = crate::menu::echelle_jeu(size.1);
         let line_h = 10.0 * s;
         let width = (320.0 * s).min(size.0 - 8.0 * s);
         // (v262) « L'aide des commandes à gauche et le tchat à droite quand elle apparaît. »
@@ -903,7 +903,7 @@ impl Chat {
     }
 
     pub fn draw(&self, ui: &mut Ui, size: (f32, f32)) {
-        let s = (size.1 / 360.0).floor().max(1.0);
+        let s = crate::menu::echelle_jeu(size.1);
         let line_h = 10.0 * s;
         let (gauche, _, bas) = self.bords(size);
         let x = 4.0 * s + gauche;

@@ -816,7 +816,7 @@ const CAT_ROWS: usize = 6;
 
 impl Creative {
     fn new(w: f32, h: f32) -> Self {
-        let s = (h / 360.0).floor().max(1.0);
+        let s = crate::menu::echelle_jeu(h);
         let slot = 20.0 * s;
         let pad = 6.0 * s;
         let title = 14.0 * s;
@@ -924,7 +924,7 @@ pub fn bas_sur() -> f32 {
 
 impl Layout {
     fn new(w: f32, h: f32) -> Self {
-        let s = (h / 360.0).floor().max(1.0);
+        let s = crate::menu::echelle_jeu(h);
         let slot = 20.0 * s;
         let pad = 6.0 * s;
         // (v490) Au-dessus du bord sûr du bas de l'écran (le trait d'accueil d'un iPhone, qui

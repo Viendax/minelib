@@ -2321,7 +2321,7 @@ impl Fps {
         debug: bool,
         doigt: Option<f32>,
     ) {
-        let s = (size.1 / 360.0).floor().max(1.0);
+        let s = crate::menu::echelle_jeu(size.1);
         let col = |c: [u8; 3], a: f32| {
             let l = |v: u8| (v as f32 / 255.0).powf(2.2);
             [l(c[0]), l(c[1]), l(c[2]), a]
@@ -2588,7 +2588,7 @@ impl Fps {
     /// portent et leur rectangle (x, y, côté, côté), à droite de la vie, dans les bords sûrs.
     /// `dp` : pixels par dp (des cases de 7 mm).
     fn loadout_bar(&self, size: (f32, f32), dp: f32) -> Vec<(Sel, [f32; 4])> {
-        let s = (size.1 / 360.0).floor().max(1.0);
+        let s = crate::menu::echelle_jeu(size.1);
         let b = minelib_platform::safe_insets();
         let (case, gap) = (44.0 * dp, 4.0 * dp);
         let x = b[0] + 8.0 * s + 88.0 * s + 12.0 * dp;
@@ -2988,11 +2988,16 @@ impl Fps {
     /// Dimensions du menu d'achat : coin, largeur, hauteur, échelle, largeur et hauteur
     /// d'une case.
     fn buy_layout(size: (f32, f32)) -> (f32, f32, f32, f32, f32, f32, f32) {
-        let s = (size.1 / 360.0).floor().max(1.0);
+        let rows = Self::buy_cells_rows();
+        // (v517) L'échelle de l'interface en jeu, mais jamais plus que ce qui tient à l'écran
+        // (sur téléphone, plus grande, elle le débordait).
+        let s = crate::menu::echelle_jeu(size.1)
+            .min((size.1 / (42.0 + 20.0 * rows as f32)).floor())
+            .min((size.0 / 616.0).floor())
+            .max(1.0);
         let cw = 150.0 * s;
         let rh = 20.0 * s;
         let w = cw * 4.0 + 16.0 * s;
-        let rows = Self::buy_cells_rows();
         let h = 30.0 * s + rh * rows as f32 + 12.0 * s;
         ((size.0 - w) / 2.0, (size.1 - h) / 2.0, w, h, s, cw, rh)
     }
@@ -3140,7 +3145,10 @@ impl Fps {
         s: f32,
         col: &dyn Fn([u8; 3], f32) -> [f32; 4],
     ) {
-        let (px, py, w, h, _, cw, rh) = Self::buy_layout(size);
+        // (v517) L'échelle du menu (celle qui tient à l'écran), pas celle du reste de
+        // l'interface (sur téléphone, plus grande).
+        let (px, py, w, h, s_menu, cw, rh) = Self::buy_layout(size);
+        let s = s_menu.min(s);
         ui.rect(0.0, 0.0, size.0, size.1, [0.0, 0.0, 0.0, 0.35]);
         ui.rect(px, py, w, h, [0.02, 0.025, 0.03, 0.92]);
         ui.text(

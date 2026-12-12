@@ -234,6 +234,9 @@ pub struct Options {
     /// « tirer » (0,5 à 4 ; 2 par défaut : « 2 fois plus rapide de base », Viendax ;
     /// `vitesse_vue_doigt`).
     pub touch_look_speed: f32,
+    /// (v517) L'aide à la visée au doigt et à la manette, en FPS (oui par défaut ;
+    /// `aide_visee`) : « oui fais un truc sympa pas trop cheaté » (Viendax).
+    pub aim_assist: bool,
     /// (v499) L'onglet FPS des réglages des touches a déjà été ouvert (sinon : une pastille
     /// rouge dessus, « pour qu'on voie bien qu'il y a deux menus »). `touches_fps_vues=true`.
     pub fps_keys_seen: bool,
@@ -375,6 +378,7 @@ impl Default for Options {
             pad_sensitivity: 1.0,
             pad_invert_y: false,
             touch_look_speed: 2.0,
+            aim_assist: true,
             fps_keys_seen: false,
             igpu: false,
             invisible: false,
@@ -469,6 +473,9 @@ impl Options {
                 .and_then(|v| v.parse::<f32>().ok())
             {
                 o.touch_look_speed = v.clamp(0.5, 4.0);
+            }
+            if let Some(v) = kv.get("aide_visee") {
+                o.aim_assist = v != "false";
             }
             if let Some(v) = kv.get("touches_fps_vues") {
                 o.fps_keys_seen = v == "true";
@@ -625,7 +632,7 @@ impl Options {
         fs::write(
             path,
             format!(
-                "resource_pack={}\nrender_distance={}\nreflex={}\nsensitivity={}\nreflets_raytracing={}\nrender_scale={}\ncpu_sharing={}\nfullscreen={}\nvolume={}\naudio_out={}\naudio_in={}\nvolume_mic={}\nvolume_tele={}\nvolume_voice={}\nfps_max={}\nrelay={}\nrelay_key={}\npseudo={}\ngarant={}\nsensitivity_fps={}\nfps_color={}\nlanguage={}\nmute_screens_menu={}\ntorches_ponctuelles={}\ncarte_integree={}\ninvisible={}\nvolume_meteo={}\nhote_direct={}\ninvitation={}\njournal_reseau={}\nrecevoir_journaux={}\npasseur={}\nequipe_fps={}\nplace_mondes_mo={}\npartage_cartes_mo={}\npartage_cartes_ko={}\ncouper_arriere_plan={}\npalier={}\ndepot_dehors={}\nreseau_local={}\nrayons_lumiere={}\nsans_dechirure={}\ncasque_bt_prioritaire={}\nechelle_integree={}\nprofil_nvidia={}\nfacon_de_jouer={}\nmanette_sensibilite={}\nmanette_inverser={}\ntouches_fps_vues={}\nvitesse_vue_doigt={}\n",
+                "resource_pack={}\nrender_distance={}\nreflex={}\nsensitivity={}\nreflets_raytracing={}\nrender_scale={}\ncpu_sharing={}\nfullscreen={}\nvolume={}\naudio_out={}\naudio_in={}\nvolume_mic={}\nvolume_tele={}\nvolume_voice={}\nfps_max={}\nrelay={}\nrelay_key={}\npseudo={}\ngarant={}\nsensitivity_fps={}\nfps_color={}\nlanguage={}\nmute_screens_menu={}\ntorches_ponctuelles={}\ncarte_integree={}\ninvisible={}\nvolume_meteo={}\nhote_direct={}\ninvitation={}\njournal_reseau={}\nrecevoir_journaux={}\npasseur={}\nequipe_fps={}\nplace_mondes_mo={}\npartage_cartes_mo={}\npartage_cartes_ko={}\ncouper_arriere_plan={}\npalier={}\ndepot_dehors={}\nreseau_local={}\nrayons_lumiere={}\nsans_dechirure={}\ncasque_bt_prioritaire={}\nechelle_integree={}\nprofil_nvidia={}\nfacon_de_jouer={}\nmanette_sensibilite={}\nmanette_inverser={}\ntouches_fps_vues={}\nvitesse_vue_doigt={}\naide_visee={}\n",
                 self.resource_pack, self.render_distance, self.low_latency, self.sensitivity, self.raytracing, self.render_scale, if self.cpu_uniform { "uniform" } else { "reserved" }, self.fullscreen,
                 self.volume,
                 self.audio_out.replace('\n', " "),
@@ -681,6 +688,7 @@ impl Options {
                 self.pad_invert_y,
                 self.fps_keys_seen,
                 self.touch_look_speed,
+                self.aim_assist,
             ),
         )?;
         Ok(())
@@ -1699,7 +1707,10 @@ mod tests {
         );
         // (v513) La vue au doigt : x2 de base.
         assert_eq!(back.touch_look_speed, 2.0);
+        // (v517) L'aide à la visée : oui de base.
+        assert!(back.aim_assist);
         let mut o = back.clone();
+        o.aim_assist = false;
         o.play_style = PlayStyle::Pad;
         o.pad_sensitivity = 1.6;
         o.pad_invert_y = true;
@@ -1713,6 +1724,7 @@ mod tests {
             (1.6, true, true)
         );
         assert_eq!(back.touch_look_speed, 3.5);
+        assert!(!back.aim_assist);
         for p in PlayStyle::ALL {
             assert_eq!(PlayStyle::from_key(p.key()), p);
         }

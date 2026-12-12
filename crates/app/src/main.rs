@@ -72,6 +72,8 @@
 //!                               graphiques, lumieres, son, avances, multi, hote, cartes, fps
 //!                               (v513) ou demarrage[,<barre>] : le démarrage du téléphone,
 //!                               gardé, sa barre arrêtée là
+//!                               (v517) ou inventaire@<s> : l'inventaire ouvert dans le monde,
+//!                               achat@<s> : le menu d'achat du FPS
 //!   MINELIB_TELEPHONE=1         (v510) les menus du téléphone sur un PC : la toile qui défile
 //!                               (avec MINELIB_DENSITE et MINELIB_BORDS) (essais)
 //!   MINELIB_DEFILE=<0 à 1>      (v510) un menu qui s'ouvre sur la toile y est déjà défilé
@@ -8151,6 +8153,25 @@ impl Game {
                 if c.button(&inverse, ix, iy, iw, true) {
                     self.options.pad_invert_y = !self.options.pad_invert_y;
                 }
+                // (v517) En FPS : l'aide à la visée (la même au doigt et à la manette), une
+                // ligne de plus.
+                let aide_y = if tel { iy + 24.0 * s } else { y + 25.0 * s };
+                let decale = if fps {
+                    if aide_visee_bouton(
+                        &mut c,
+                        &mut self.options,
+                        cx,
+                        aide_y,
+                        if tel { bw } else { 228.0 },
+                    ) {
+                        if let Some(sess) = &mut self.session {
+                            sess.aim_assist = self.options.aim_assist;
+                        }
+                    }
+                    24.0 * s
+                } else {
+                    0.0
+                };
                 let (etat, couleur) = match &pad {
                     Some((kind, name)) => (
                         format!("Manette branchée : {name} ({})", kind.label()),
@@ -8174,12 +8195,12 @@ impl Game {
                     ),
                 };
                 if tel {
-                    let ey = iy + 25.0 * s;
+                    let ey = iy + 25.0 * s + decale;
                     let n = c.text_center_wrapped(&etat, ey, ds, 10.0 * ds, couleur);
                     top = ey + n as f32 * 10.0 * ds + 6.0 * s;
                 } else {
-                    text_fit_center(&mut c, &etat, y + 25.0 * s, couleur);
-                    top = y + 39.0 * s;
+                    text_fit_center(&mut c, &etat, y + 25.0 * s + decale, couleur);
+                    top = y + 39.0 * s + decale;
                 }
                 let kind = pad.as_ref().map_or_else(Default::default, |(k, _)| *k);
                 liste.extend(
@@ -8223,7 +8244,17 @@ impl Game {
                         sess.touch_look_speed = self.options.touch_look_speed;
                     }
                 }
-                top = y + 28.0 * s;
+                // (v517) En FPS : l'aide à la visée, sous la vitesse.
+                let mut haut = y + 28.0 * s;
+                if fps {
+                    if aide_visee_bouton(&mut c, &mut self.options, cx, haut - 4.0 * s, sw) {
+                        if let Some(sess) = &mut self.session {
+                            sess.aim_assist = self.options.aim_assist;
+                        }
+                    }
+                    haut += 24.0 * s;
+                }
+                top = haut;
                 liste.extend(
                     tactile::commandes(fps)
                         .iter()
@@ -9504,6 +9535,21 @@ impl GameLoop for Game {
                 if premier == Some("fps") {
                     self.screen = Screen::FpsHome;
                 }
+                // (v517) `MINELIB_ECRAN=inventaire@<s>` : l'inventaire ouvert dans le monde (essais
+                // de l'interface en jeu du téléphone).
+                if premier == Some("inventaire") {
+                    if let Some(s) = &mut self.session {
+                        if !s.inventory.open {
+                            s.inventory.toggle();
+                        }
+                    }
+                }
+                // (v517) `MINELIB_ECRAN=achat@<s>` : le menu d'achat du FPS ouvert (essais).
+                if premier == Some("achat") {
+                    if let Some(s) = &mut self.session {
+                        s.fps.buy_open = true;
+                    }
+                }
                 // (v513) `MINELIB_ECRAN=demarrage[,<barre>]` : l'écran du démarrage du téléphone,
                 // gardé, la barre arrêtée là (0 : l'image des écrans de lancement de l'appli).
                 if premier == Some("demarrage") {
@@ -9582,6 +9628,7 @@ impl GameLoop for Game {
             s.facon = filtre.facon;
             s.pad_sensitivity = self.options.pad_sensitivity;
             s.touch_look_speed = self.options.touch_look_speed;
+            s.aim_assist = self.options.aim_assist;
             s.pad_invert_y = self.options.pad_invert_y;
         }
         let tactile = self
@@ -10021,7 +10068,7 @@ impl GameLoop for Game {
             // (v499) Le curseur de la manette, dans une interface ouverte par-dessus le jeu.
             if interface {
                 self.manette
-                    .dessine_curseur(&mut self.ui, (sizef.1 / 360.0).floor().max(1.0));
+                    .dessine_curseur(&mut self.ui, menu::echelle_jeu(sizef.1));
             }
             if let Some(s) = &self.session {
                 self.last_stats = s.render(
@@ -10112,7 +10159,7 @@ impl GameLoop for Game {
             menu::impose_echelle(None, 0.0);
             // (v499) Le curseur de la manette, dans les menus.
             self.manette
-                .dessine_curseur(&mut self.ui, (sizef.1 / 360.0).floor().max(1.0));
+                .dessine_curseur(&mut self.ui, menu::echelle_jeu(sizef.1));
             renderer.render_ui(&self.ui);
         }
         // Conversion après avoir affiché au moins une image de l'écran d'attente.
@@ -10346,6 +10393,20 @@ fn world_loading_screen(
 /// va et vient). `texte` : la hauteur (unités de l'interface) de ce qui sera écrit sous le nom :
 /// le logo, le nom et ce texte sont centrés ensemble au-dessus de la barre. Rend la hauteur
 /// (pixels) où écrire la première ligne.
+/// (v517) Le bouton « Aide à la visée : oui / non » des réglages de la manette et du tactile
+/// (onglet FPS), centré en `x`, en haut à `y`, de `largeur` points. Vrai s'il a changé l'option.
+fn aide_visee_bouton(c: &mut Ctx, options: &mut Options, x: f32, y: f32, largeur: f32) -> bool {
+    let label = format!(
+        "Aide à la visée : {}",
+        if options.aim_assist { "oui" } else { "non" }
+    );
+    let clic = c.button(&label, x, y, largeur, true);
+    if clic {
+        options.aim_assist = !options.aim_assist;
+    }
+    clic
+}
+
 fn loading_frame(c: &mut Ctx, part: Option<f32>, time: f32, texte: f32) -> f32 {
     c.background();
     let s = c.s;

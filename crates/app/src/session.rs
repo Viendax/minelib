@@ -925,6 +925,11 @@ pub struct Session {
     pub pad_sensitivity: f32,
     /// (v513) La vitesse de la vue au doigt (`Options::touch_look_speed`).
     pub touch_look_speed: f32,
+    /// (v517) L'aide à la visée au doigt et à la manette (`Options::aim_assist`, `aide_visee`).
+    pub aim_assist: bool,
+    /// (v517) L'ennemi que l'aide à la visée suivait à l'image d'avant : son pseudo et la
+    /// direction où il était vu (lacet, tangage, radians).
+    aide_cible: Option<(String, f32, f32)>,
     pub pad_invert_y: bool,
     /// (v499) Façon de jouer fixée ailleurs qu'au doigt : secondes depuis le dernier doigt posé
     /// sur l'écran (la croix qui ouvre le menu se montre trois secondes : sans clavier ni
@@ -1725,6 +1730,8 @@ impl Session {
             facon: Default::default(),
             pad_sensitivity: 1.0,
             touch_look_speed: 2.0,
+            aim_assist: true,
+            aide_cible: None,
             pad_invert_y: false,
             touch_sortie: f32::MAX,
             touch_croix: None,
@@ -3263,7 +3270,22 @@ impl Session {
                     // (v474) La caméra de haut : la souris la fait glisser (`deathcam`).
                     c.turn(dx as f32 * k, dy as f32 * k);
                 } else {
-                    self.player.rotate(dx as f32 * k, dy as f32 * k);
+                    let (mut ax, mut ay) = (dx as f32 * k, dy as f32 * k);
+                    // (v517) Au doigt et à la manette, en FPS : l'aide à la visée.
+                    if fps_mode && self.aim_assist && (self.pad_live || self.touch_live) {
+                        let bouge = [
+                            Action::FpsForward,
+                            Action::FpsBack,
+                            Action::FpsLeft,
+                            Action::FpsRight,
+                        ]
+                        .iter()
+                        .any(|&a| self.keys.held(input, a));
+                        (ax, ay) = self.aide_visee(ax, ay, dt, bouge);
+                    } else {
+                        self.aide_cible = None;
+                    }
+                    self.player.rotate(ax, ay);
                 }
             }
             if editing {
@@ -6397,7 +6419,7 @@ impl Session {
         }
         self.cursor_free = true;
         self.machine_cursor = true;
-        let s = (self.screen_size.1 / 360.0).floor().max(1.0);
+        let s = crate::menu::echelle_jeu(self.screen_size.1);
         let (frame, buttons) = Self::saw_menu_layout(self.screen_size, s);
         let inside = |p: (f32, f32), r: [f32; 4]| {
             p.0 >= r[0] && p.0 < r[0] + r[2] && p.1 >= r[1] && p.1 < r[1] + r[3]
@@ -6431,7 +6453,7 @@ impl Session {
         let Some(Item::Saw(current)) = self.inventory.slots[slot].map(|s| s.item) else {
             return;
         };
-        let s = (size.1 / 360.0).floor().max(1.0);
+        let s = crate::menu::echelle_jeu(size.1);
         let (frame, buttons) = Self::saw_menu_layout(size, s);
         let [x, y, w, h] = frame;
         ui.rect(
@@ -9945,6 +9967,54 @@ impl Session {
         self.tactile.visible()
     }
 
+    /// (v517) L'aide à la visée au doigt et à la manette : « oui fais un truc sympa pas trop
+    /// cheaté » (Viendax, 12 décembre, 23 h 33). Comme sur console, en léger, sur la rotation
+    /// `dx`, `dy` (radians) que le joueur donne à cette image :
+    /// - quand le viseur passe sur un ennemi visible (vivant, de l'autre équipe, à 48 blocs au
+    ///   plus, rien entre lui et nous), la vue ralentit (de moitié au milieu de son corps, pas
+    ///   du tout au bord) : on ne le dépasse pas ;
+    /// - s'il bouge (ou si l'on se déplace), la vue suit un tiers de son déplacement, 60° par
+    ///   seconde au plus, seulement tant que le joueur vise ou se déplace lui-même.
+    ///
+    /// Jamais de rotation sans geste du joueur, jamais vers la tête (le milieu du corps), rien
+    /// à la souris ; les familles du FPS en ligne (v505) mettent ensemble ceux qui l'ont.
+    fn aide_visee(&mut self, dx: f32, dy: f32, dt: f32, bouge: bool) -> (f32, f32) {
+        let Some(n) = &self.net else {
+            self.aide_cible = None;
+            return (dx, dy);
+        };
+        let equipe = n.hud().team;
+        let oeil = self.player.eye();
+        // Les ennemis vivants, leur poitrine, et rien entre eux et nous.
+        let cibles: Vec<(String, Vec3)> = n
+            .views()
+            .into_iter()
+            .filter(|v| v.alive && v.team != equipe)
+            .filter_map(|v| {
+                let poitrine = v.pos + Vec3::Y * (1.1 - 0.35 * v.crouch);
+                let d = poitrine - oeil;
+                let dist = d.length();
+                if !(1.0..=AIDE_PORTEE).contains(&dist) {
+                    return None;
+                }
+                let cache = raycast(&self.world, oeil.into(), (d / dist).into(), dist)
+                    .is_some_and(|h| h.distance < dist - 0.6);
+                (!cache).then_some((v.pseudo, poitrine))
+            })
+            .collect();
+        let (sortie, suivie) = aide_visee_calcul(
+            oeil,
+            (self.player.yaw, self.player.pitch),
+            &cibles,
+            (dx, dy),
+            dt,
+            bouge,
+            self.aide_cible.take(),
+        );
+        self.aide_cible = suivie;
+        sortie
+    }
+
     /// (v500) « … du coup ses pieds reculent pour l'équivalent de normalement se pencher en
     /// avant, sauf que vu qu'il doit pas pouvoir se pencher dans le bloc c'est ses pieds qui
     /// reculent » : de combien le corps d'un joueur accroupi recule (monde), quand un bloc
@@ -10164,7 +10234,7 @@ impl Session {
             .filter(|_| fps)
             .and_then(|n| n.hud().vote)
             .filter(|v| v.can_vote)
-            .map(|_| size.1 * 0.35 + 50.0 * (size.1 / 360.0).floor().max(1.0));
+            .map(|_| size.1 * 0.35 + 50.0 * crate::menu::echelle_jeu(size.1));
         crate::tactile::Cadre {
             size,
             bords: minelib_platform::safe_insets(),
@@ -15423,7 +15493,12 @@ impl Session {
             .into_iter()
             .max()
             .unwrap_or(0);
-        let head = if most > 5 { 10.0 * s } else { 14.0 * s };
+        // (v517) Et au doigt : les boutons du haut à droite laissent la place au bandeau.
+        let head = if most > 5 || doigt {
+            10.0 * s
+        } else {
+            14.0 * s
+        };
         for (side, sign) in [(CT, -1.0f32), (minelib_net::game::T, 1.0)] {
             let mut team: Vec<&minelib_net::game::ScoreRow> =
                 rows.iter().filter(|r| r.team == side).collect();
@@ -15557,13 +15632,32 @@ impl Session {
                 None => "   Achats ouverts (B)".to_string(),
             };
         }
-        ui.text(
-            cx - Ui::text_width(&line, s) / 2.0,
-            top + 26.0 * s,
-            s,
-            team_color(my_team),
-            line,
-        );
+        // (v517) Au doigt (l'interface en jeu plus grande sur téléphone, les boutons en haut à
+        // droite) : chaque partie sur sa ligne, coupée à la largeur du milieu de l'écran.
+        if doigt {
+            let max = (size.0 * 0.42).max(160.0 * s);
+            let mut y = top + 26.0 * s;
+            for partie in line.split("   ") {
+                for morceau in lignes_coupees(partie, s, max) {
+                    ui.text(
+                        cx - Ui::text_width(&morceau, s) / 2.0,
+                        y,
+                        s,
+                        team_color(my_team),
+                        morceau,
+                    );
+                    y += 10.0 * s;
+                }
+            }
+        } else {
+            ui.text(
+                cx - Ui::text_width(&line, s) / 2.0,
+                top + 26.0 * s,
+                s,
+                team_color(my_team),
+                line,
+            );
+        }
         // Vote de son équipe : à gauche, comme dans CS (F1 oui, F2 non).
         if let Some(v) = hud.vote {
             let name = |id: u64| {
@@ -16387,9 +16481,11 @@ impl Session {
     /// Curseurs de volume : (pseudo, x, y, largeur, hauteur), à droite du tableau des
     /// scores (FPS) ou dans la liste des joueurs proches (construction).
     fn volume_sliders(&self, size: (f32, f32)) -> Vec<(String, f32, f32, f32, f32)> {
-        let s = (size.1 / 360.0).floor().max(1.0);
+        let s = crate::menu::echelle_jeu(size.1);
         let mut out = Vec::new();
         if let Some(n) = &self.net {
+            // (v517) À côté du tableau des scores : à son échelle.
+            let s = s.min(scoreboard_scale(size));
             let me = n.me();
             for (row, y) in scoreboard_lines(size, &n.rows()) {
                 if row.id != me {
@@ -16809,6 +16905,8 @@ impl Session {
         over: Option<&minelib_net::game::MatchSummary>,
     ) {
         use minelib_net::game::{CT, T};
+        // (v517) Son échelle à lui (`scoreboard_scale`), pas celle du reste de l'interface.
+        let s = s.min(scoreboard_scale(size));
         let rows = n.rows();
         let hud = n.hud();
         let me = n.me();
@@ -16944,7 +17042,7 @@ impl Session {
     }
 
     pub fn draw_hud(&self, ui: &mut Ui, size: (f32, f32), input: &Input, debug: bool) {
-        let s = (size.1 / 360.0).floor().max(1.0);
+        let s = crate::menu::echelle_jeu(size.1);
         // (v492) La télé en plein écran : rien du jeu par-dessus, des bandes noires là où la
         // fenêtre n'a pas sa forme ; le tchat seulement ouvert (« pas visible de base » : son
         // bouton est dans le volet de la télé) ; au doigt, la croix qui en sort tant qu'on
@@ -17124,7 +17222,11 @@ impl Session {
             crate::machines::Page::new(size, m.kind).draw(ui, m, input.cursor, note, auto, test, list);
         }
         self.draw_tele_mot(ui, size, s, false);
-        self.chat.draw(ui, size);
+        // (v517) Le menu d'achat ouvert : les messages du tchat ne passent plus dessus (le tchat
+        // ouvert pour écrire, si).
+        if !self.fps.buy_open || self.chat.open {
+            self.chat.draw(ui, size);
+        }
         // (v499) Le menu des actions rares de la manette, s'il est ouvert.
         self.manette
             .dessine_menu(ui, size, self.game.mode == GameMode::Fps, s, self.pad_kind);
@@ -17584,7 +17686,7 @@ impl Session {
         if self.pings.is_empty() {
             return;
         }
-        let s = (size.1 / 360.0).floor().max(1.0);
+        let s = crate::menu::echelle_jeu(size.1);
         let proj = glam::Mat4::perspective_infinite_reverse_rh(
             self.fov.to_radians(),
             size.0 / size.1,
@@ -21115,8 +21217,95 @@ const SPRINT_TAP_S: f32 = 0.35;
 const VOICE_LISTENERS: usize = 256;
 
 /// Cadre du tableau des scores : (x, y, largeur).
+/// (v517) `texte` coupé en lignes d'au plus `max` pixels (police à l'échelle `s`), entre les
+/// mots (un mot plus long qu'une ligne reste entier).
+fn lignes_coupees(texte: &str, s: f32, max: f32) -> Vec<String> {
+    let mut lignes = Vec::new();
+    let mut ligne = String::new();
+    for mot in texte.split_whitespace() {
+        let essai = if ligne.is_empty() {
+            mot.to_string()
+        } else {
+            format!("{ligne} {mot}")
+        };
+        if !ligne.is_empty() && Ui::text_width(&essai, s) > max {
+            lignes.push(std::mem::replace(&mut ligne, mot.to_string()));
+        } else {
+            ligne = essai;
+        }
+    }
+    if !ligne.is_empty() {
+        lignes.push(ligne);
+    }
+    lignes
+}
+
+/// (v517) L'aide à la visée ne regarde pas les ennemis plus loin (blocs).
+const AIDE_PORTEE: f32 = 48.0;
+
+/// (v517) Le calcul de l'aide à la visée (`Session::aide_visee`) : depuis `oeil`, la vue à
+/// `vue` (lacet, tangage), les ennemis visibles `cibles` (pseudo, poitrine), la rotation que
+/// le joueur donne `geste` (radians, comme `Player::rotate`), pendant `dt`, le joueur qui se
+/// déplace ou non (`bouge`), et l'ennemi suivi à l'image d'avant : la rotation à faire, et
+/// l'ennemi suivi maintenant (son pseudo, la direction où il est vu).
+fn aide_visee_calcul(
+    oeil: Vec3,
+    vue: (f32, f32),
+    cibles: &[(String, Vec3)],
+    geste: (f32, f32),
+    dt: f32,
+    bouge: bool,
+    avant: Option<(String, f32, f32)>,
+) -> ((f32, f32), Option<(String, f32, f32)>) {
+    use std::f32::consts::{PI, TAU};
+    let enroule = |a: f32| (a + PI).rem_euclid(TAU) - PI;
+    let (lacet, tangage) = vue;
+    let mut meilleure: Option<(&str, f32, f32, f32)> = None;
+    for (qui, poitrine) in cibles {
+        let d = *poitrine - oeil;
+        let dist = d.length();
+        if !(1.0..=AIDE_PORTEE).contains(&dist) {
+            continue;
+        }
+        // La direction de l'ennemi, comme `Player::look_dir` (sin lacet, -cos lacet).
+        let cible = (d.x.atan2(-d.z), (d.y / dist).clamp(-1.0, 1.0).asin());
+        let ecart = (enroule(cible.0 - lacet) * tangage.cos()).hypot(cible.1 - tangage);
+        // Le corps vu d'ici (0,9 bloc autour du milieu), entre 1,5° et 8°.
+        let rayon = (0.9 / dist)
+            .atan()
+            .clamp(1.5f32.to_radians(), 8.0f32.to_radians());
+        let t = ecart / rayon;
+        if t < 1.0 && meilleure.is_none_or(|m| t < m.1) {
+            meilleure = Some((qui.as_str(), t, cible.0, cible.1));
+        }
+    }
+    let Some((qui, t, cible_lacet, cible_tangage)) = meilleure else {
+        return (geste, None);
+    };
+    // Le viseur sur lui : la vue ralentit (de moitié au milieu, pas du tout au bord).
+    let lent = 0.5 + 0.5 * t;
+    let (mut x, mut y) = (geste.0 * lent, geste.1 * lent);
+    // Il bouge dans la vue (ou nous) : un tiers de son déplacement, si le joueur agit.
+    if let Some((_, avant_lacet, avant_tangage)) = avant.filter(|a| a.0 == qui) {
+        if bouge || geste != (0.0, 0.0) {
+            let max = 60f32.to_radians() * dt;
+            x += (enroule(cible_lacet - avant_lacet) / 3.0).clamp(-max, max);
+            // (`Player::rotate` retire le second du tangage.)
+            y -= ((cible_tangage - avant_tangage) / 3.0).clamp(-max, max);
+        }
+    }
+    ((x, y), Some((qui.to_string(), cible_lacet, cible_tangage)))
+}
+
+/// (v517) L'échelle du tableau des scores : celle de toujours (la plus grande qui lui laisse
+/// 360 points de haut), même sur téléphone, où le reste de l'interface en jeu est plus grand :
+/// avec vingt joueurs, il débordait.
+fn scoreboard_scale(size: (f32, f32)) -> f32 {
+    (size.1 / 360.0).floor().max(1.0)
+}
+
 fn scoreboard_frame(size: (f32, f32)) -> (f32, f32, f32) {
-    let s = (size.1 / 360.0).floor().max(1.0);
+    let s = scoreboard_scale(size);
     let w = (420.0 * s).min(size.0 - 80.0 * s);
     ((size.0 - w) / 2.0 - 35.0 * s, size.1 * 0.12, w)
 }
@@ -21128,7 +21317,7 @@ fn scoreboard_lines(
     rows: &[minelib_net::game::ScoreRow],
 ) -> Vec<(minelib_net::game::ScoreRow, f32)> {
     use minelib_net::game::{CT, T};
-    let s = (size.1 / 360.0).floor().max(1.0);
+    let s = scoreboard_scale(size);
     let row = 11.0 * s;
     let (_, mut y, _) = scoreboard_frame(size);
     y += 30.0 * s;
@@ -23603,5 +23792,80 @@ mod world_screen_tests {
             screen_from_world(&mut nos, &mut monde, "Fox", origin, abs(100 + x, 0), true, "Eve");
         }
         assert_eq!(monde.len(), 4 * crate::screen::MAX_SCREENS);
+    }
+}
+
+/// (v517) L'aide à la visée au doigt et à la manette (`aide_visee_calcul`).
+#[cfg(test)]
+mod aide_visee_tests {
+    use super::*;
+
+    /// La vue regarde vers -z (lacet 0, tangage 0), les yeux à l'origine.
+    const VUE: (f32, f32) = (0.0, 0.0);
+
+    #[test]
+    fn the_view_slows_down_on_a_visible_enemy() {
+        let ennemi = vec![("Bot".to_string(), Vec3::new(0.0, 0.0, -10.0))];
+        // En plein sur lui : la moitié de la vitesse.
+        let ((x, y), suivi) =
+            aide_visee_calcul(Vec3::ZERO, VUE, &ennemi, (0.02, 0.01), 0.016, false, None);
+        assert!(
+            (x - 0.01).abs() < 1e-5 && (y - 0.005).abs() < 1e-5,
+            "{x} {y}"
+        );
+        assert_eq!(suivi.as_ref().map(|s| s.0.as_str()), Some("Bot"));
+        // Personne (ou caché : pas dans la liste), ou loin du viseur : rien ne change.
+        let ((x, _), suivi) =
+            aide_visee_calcul(Vec3::ZERO, VUE, &[], (0.02, 0.0), 0.016, false, None);
+        assert_eq!((x, suivi), (0.02, None));
+        let a_cote = vec![("Bot".to_string(), Vec3::new(3.0, 0.0, -10.0))];
+        let ((x, _), _) =
+            aide_visee_calcul(Vec3::ZERO, VUE, &a_cote, (0.02, 0.0), 0.016, false, None);
+        assert_eq!(x, 0.02);
+        // Trop loin : rien.
+        let loin = vec![("Bot".to_string(), Vec3::new(0.0, 0.0, -60.0))];
+        let ((x, _), _) =
+            aide_visee_calcul(Vec3::ZERO, VUE, &loin, (0.02, 0.0), 0.016, false, None);
+        assert_eq!(x, 0.02);
+    }
+
+    #[test]
+    fn the_view_follows_a_moving_enemy_only_while_the_player_acts() {
+        let ennemi = vec![("Bot".to_string(), Vec3::new(0.2, 0.0, -10.0))];
+        // À l'image d'avant, il était vu un peu plus à gauche.
+        let avant = Some(("Bot".to_string(), -0.01f32, 0.0f32));
+        let lacet = 0.2f32.atan2(10.0);
+        // Le joueur se déplace : la vue suit un tiers de son déplacement dans la vue.
+        let ((x, _), _) = aide_visee_calcul(
+            Vec3::ZERO,
+            VUE,
+            &ennemi,
+            (0.0, 0.0),
+            0.016,
+            true,
+            avant.clone(),
+        );
+        assert!((x - (lacet + 0.01) / 3.0).abs() < 1e-5, "{x}");
+        // Le joueur ne fait rien : aucune rotation (jamais de visée toute seule).
+        let ((x, y), _) = aide_visee_calcul(
+            Vec3::ZERO,
+            VUE,
+            &ennemi,
+            (0.0, 0.0),
+            0.016,
+            false,
+            avant.clone(),
+        );
+        assert_eq!((x, y), (0.0, 0.0));
+        // Un autre ennemi qu'à l'image d'avant : pas de suivi, seulement le ralenti.
+        let autre = Some(("Autre".to_string(), -0.01f32, 0.0f32));
+        let ((x, _), _) =
+            aide_visee_calcul(Vec3::ZERO, VUE, &ennemi, (0.0, 0.0), 0.016, true, autre);
+        assert_eq!(x, 0.0);
+        // Un grand saut (réapparition) : 60° par seconde au plus.
+        let saut = Some(("Bot".to_string(), -1.0f32, 0.0f32));
+        let ((x, _), _) =
+            aide_visee_calcul(Vec3::ZERO, VUE, &ennemi, (0.0, 0.0), 0.016, true, saut);
+        assert!(x <= 60f32.to_radians() * 0.016 + 1e-6, "{x}");
     }
 }

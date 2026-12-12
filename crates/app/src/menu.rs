@@ -62,6 +62,27 @@ pub fn telephone() -> bool {
     ECHELLE.with(|e| e.get()).is_some()
 }
 
+/// (v517) L'échelle de l'interface en jeu (barre d'objets, cœurs, inventaire, tchat, écran du
+/// FPS, menu d'achat, tableau des scores…) pour un écran de `h` pixels de haut : sur PC et sur
+/// tablette, la plus grande qui leur laisse 360 points de haut, comme avant ; sur un téléphone
+/// (moins de 520 dp de haut : un téléphone couché), 270 : « l'interface en jeu est encore petite
+/// sur téléphone » (une case de la barre d'objets faisait 3,5 mm sur un iPhone 13, 4,7 mm
+/// maintenant ; un tiers de plus partout).
+pub fn echelle_jeu(h: f32) -> f32 {
+    (h / hauteur_jeu(h, crate::toile::active(), crate::toile::densite()))
+        .floor()
+        .max(1.0)
+}
+
+/// (v517) Les points de haut que garde l'interface en jeu (voir `echelle_jeu`).
+pub fn hauteur_jeu(h: f32, telephone: bool, densite: f32) -> f32 {
+    if telephone && h / densite.max(1.0) < 520.0 {
+        270.0
+    } else {
+        360.0
+    }
+}
+
 /// (v510) Le bas de ce qu'a dessiné le menu de cette image (points de menu), s'il l'a dit
 /// (`Ctx::contenu`), et on l'oublie.
 pub fn prends_contenu() -> Option<f32> {
@@ -696,6 +717,22 @@ pub fn edit_text(value: &mut String, input: &Input, max_len: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (v517) L'interface en jeu garde 270 points de haut sur un téléphone couché (plus
+    /// grande), 360 sur PC et sur tablette (comme avant).
+    #[test]
+    fn the_game_interface_is_bigger_on_a_phone_only() {
+        // iPhone 13 couché : 1 170 pixels à 3 par point (390 points) → échelle 4 au lieu de 3.
+        assert_eq!(hauteur_jeu(1170.0, true, 3.0), 270.0);
+        assert_eq!((1170.0 / hauteur_jeu(1170.0, true, 3.0)).floor(), 4.0);
+        // Un téléphone Android de 1 080 pixels à 2,625 → 4 au lieu de 3.
+        assert_eq!((1080.0 / hauteur_jeu(1080.0, true, 2.625)).floor(), 4.0);
+        // Un iPad (1 536 pixels à 2 : 768 points) : comme avant.
+        assert_eq!(hauteur_jeu(1536.0, true, 2.0), 360.0);
+        // Un PC : comme avant.
+        assert_eq!(hauteur_jeu(1080.0, false, 1.0), 360.0);
+        assert_eq!(hauteur_jeu(720.0, false, 1.25), 360.0);
+    }
 
     /// (v490) « Un message trop grand en haut de l'écran, mets-le à la ligne » : aucune ligne ne
     /// dépasse la largeur donnée, aucun mot n'est perdu, et un message court reste sur une ligne.
