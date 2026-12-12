@@ -153,11 +153,13 @@ fn bouton(p: vec2<f32>, c: vec2<f32>, d_icone: f32, reveal: f32, aa: f32, dessou
     return mix(fond, vec3<f32>(0.92, 0.93, 0.95), icone * rond * reveal);
 }
 
-fn buttons(uv: vec2<f32>, reveal: vec2<f32>, dessous: vec3<f32>) -> vec3<f32> {
+fn buttons(uv: vec2<f32>, reveal: vec2<f32>, dessous: vec3<f32>, fw: vec2<f32>) -> vec3<f32> {
     let p = btn_space(uv);
-    // Lissage sur la largeur d'un pixel de l'écran, quelle que soit la distance (calculé
-    // avant tout test : une dérivée se prend partout pareil).
-    let aa = max(length(fwidth(p)) * 0.7071, 1e-6);
+    // Lissage sur la largeur d'un pixel de l'écran, quelle que soit la distance. (v506) `fw` :
+    // l'étendue de l'uv sur un pixel (`fwidth(uv)`, prise par l'appelant avant tout test : une
+    // dérivée se prend partout pareil ; ou calculée, voir `fs_native`) ; `btn_space` divise sa
+    // hauteur comme celle de l'uv.
+    let aa = max(length(vec2<f32>(fw.x, fw.y / BTN_ASPECT)) * 0.7071, 1e-6);
     if reveal.x <= 0.001 {
         return dessous;
     }
@@ -203,9 +205,9 @@ fn anneau(px: vec2<f32>, c: vec2<f32>, rayon: f32, epais: f32, couleur: vec3<f32
     return mix(dessous, couleur, a);
 }
 
-fn marks(uv: vec2<f32>, cursor: vec4<f32>, ripple: vec4<f32>, dessous: vec3<f32>) -> vec3<f32> {
+fn marks(uv: vec2<f32>, cursor: vec4<f32>, ripple: vec4<f32>, dessous: vec3<f32>, fw: vec2<f32>) -> vec3<f32> {
     let px = uv * PAGE_PX;
-    let aa = max(length(fwidth(px)) * 0.7071, 1e-4);
+    let aa = max(length(fw * PAGE_PX) * 0.7071, 1e-4);
     var col = dessous;
     // Onde : un cercle qui s'agrandit et s'efface (blanc vers le noir, comme avant).
     if ripple.z >= 0.0 {
@@ -223,8 +225,14 @@ fn marks(uv: vec2<f32>, cursor: vec4<f32>, ripple: vec4<f32>, dessous: vec3<f32>
     return col;
 }
 
+// (v506) Les boutons, le curseur et l'onde par-dessus la page, lissés sur `fw` (l'étendue de
+// l'uv sur un pixel).
+fn overlay_fw(uv: vec2<f32>, reveal: vec2<f32>, cursor: vec4<f32>, ripple: vec4<f32>, page: vec3<f32>, fw: vec2<f32>) -> vec3<f32> {
+    return marks(uv, cursor, ripple, buttons(uv, reveal, page, fw), fw);
+}
+
 fn overlay(i: VOut, page: vec3<f32>) -> vec3<f32> {
-    return marks(i.uv, i.cursor, i.ripple, buttons(i.uv, i.reveal, page));
+    return overlay_fw(i.uv, i.reveal, i.cursor, i.ripple, page, fwidth(i.uv));
 }
 
 @fragment

@@ -28,6 +28,7 @@ mod latency;
 mod lazy;
 mod lights;
 mod lissage;
+mod netete;
 mod overlay;
 pub mod perf;
 // (v472) Public : le jeu écrit son profil NVIDIA (`pilote::write_profile`).
@@ -318,6 +319,10 @@ struct Globals {
     shadow_x: [[f32; 4]; MAX_SHADOW_BOXES],
     shadow_y: [[f32; 4]; MAX_SHADOW_BOXES],
     shadow_z: [[f32; 4]; MAX_SHADOW_BOXES],
+    /// (v506) x : pixels de l'image du monde par pixel de l'écran (l'échelle de rendu, 1 sans
+    /// anticrénelage) : les textures des blocs sont lues au niveau de détail de l'écran (voir
+    /// `fine_grad` de world.wgsl). yzw : libres.
+    detail: [f32; 4],
 }
 
 /// Rayon de la caméra qui passe par le point `ndc` de l'écran, à l'échelle d'une unité de
@@ -1110,6 +1115,9 @@ pub struct Renderer {
     /// (v190) Miroirs redessinés sans raytracing (voir `planar`), et leurs pipelines
     /// (prêts un peu après le lancement).
     planar: planar::Planar,
+    /// (v506) Ce que voient les images des miroirs, gardé d'une image à l'autre (voir
+    /// `Sights`).
+    sights: Sights,
     planar_pipes: lazy::Lazy<planar::Pipes>,
     /// (v200) Joueurs et objets reflétés dans l'eau, sans raytracing (voir `water_mirror`),
     /// et le pipeline de ses blocs.
@@ -1234,6 +1242,9 @@ pub struct Renderer {
     /// (v472) Les rayons de lumière lissés avec la réserve de la carte au-delà de la fréquence
     /// de l'écran (`lissage.rs`).
     lissage: lissage::Rays,
+    /// (v506) L'échelle de rendu qui monte avec la réserve de la partie graphique intégrée
+    /// (`netete.rs`).
+    sharpness: netete::Sharpness,
     /// (v496) La chaîne d'images de Windows qui retient le jeu (`retenue.rs`) : son suivi, la fin
     /// de l'image d'avant, l'heure de départ de ses mesures, la fréquence de l'écran (pour le
     /// journal) et la fenêtre au premier plan (`set_foreground`).
@@ -2056,6 +2067,7 @@ impl Renderer {
             cull_boxes_for: None,
             cull_key: None,
             cull_stats: FrameStats::default(),
+            sights: Sights::default(),
             mesh_version: 0,
             vis_version: 0,
             render_scale: 1.0,
@@ -2113,6 +2125,9 @@ impl Renderer {
             raytracing: false,
             rt_quality: rt::RtQuality::default(),
             lissage: lissage::Rays::default(),
+            sharpness: netete::Sharpness::new(
+                netete::forced().unwrap_or(info.device_type == wgpu::DeviceType::IntegratedGpu),
+            ),
             retenue: retenue::Retenue::default(),
             hold_mark: None,
             hold_t0: std::time::Instant::now(),
@@ -3866,52 +3881,54 @@ impl Renderer {
             return;
         }
         let _s = perf::scope("rendu : miroirs (préparation)");
-        // Chunks dans le cône d'une image, à portée du brouillard depuis le reflet de l'œil,
-        // de l'avant vers l'arrière.
+        // (v506) « La lumière est fixe et les blocs aussi, il n'y a pas de raison de la mettre
+        // à jour » (Viendax, 12 décembre, 14 h 05), « recherche tous les autres cas […] dans
+        // la même idée » (15 h 17), « même sur des choses en mouvement » (15 h 28) : les chunks
+        // vus dans chaque image de miroir étaient cherchés deux fois par image (pour trouver
+        // les miroirs qu'on y voit, puis pour la dessiner), dans toute la table des maillages,
+        // la caméra immobile comprise (0,4 à 1,2 ms de processeur par image chez lui, le
+        // 11 décembre). Maintenant une seule fois par image de miroir qui a changé, dans les
+        // boîtes à la suite de `cull` ; une image qui n'a pas changé (même prise de vue, mêmes
+        // maillages, même portée) reprend sa liste et ses commandes de l'image d'avant.
+        self.sights.start((self.mesh_version, fog_end.to_bits()));
         let meshes = &self.meshes;
-        let seen_by = |n: &planar::Node| -> Vec<(f32, MeshKey)> {
-            let mut list: Vec<(f32, MeshKey)> = meshes
-                .iter()
-                .filter_map(|(key, c)| {
-                    let dx = (c.min.x - n.eye.x).max(0.0).max(n.eye.x - c.max.x);
-                    let dz = (c.min.z - n.eye.z).max(0.0).max(n.eye.z - c.max.z);
-                    let d = (dx * dx + dz * dz).sqrt();
-                    // (v387) Pour un métal : seulement à portée de ce qu'on y voit.
-                    (d <= fog_end && n.sees(c.min, c.max)).then_some((d, *key))
-                })
-                .collect();
-            list.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-            list
+        let flat = self.cull_boxes_for == Some((self.mesh_version, self.vis_version));
+        let boxes = &self.cull_boxes;
+        let look = |n: &planar::Node| -> Vec<(f32, MeshKey)> {
+            if flat {
+                mirror_list(n, boxes.iter().map(|b| (b.0, b.1, b.2)), fog_end)
+            } else {
+                mirror_list(n, meshes.iter().map(|(k, c)| (c.min, c.max, *k)), fog_end)
+            }
         };
+        let sights = &mut self.sights;
         let nodes = planar::plan(roots, (vp, eye), size, |n| {
-            let list = seen_by(n);
-            let rects = list.iter().flat_map(|(_, k)| meshes[k].mirrors.iter());
+            let s = sights.of(n, || look(n));
+            let rects = s
+                .list
+                .iter()
+                .filter_map(|(_, k)| meshes.get(k))
+                .flat_map(|c| c.mirrors.iter());
             planar::candidates(rects, n.eye, &n.portal, planar::RANGE)
         });
-        let mut cmds = std::mem::take(&mut self.planar.cmds);
-        cmds.clear();
+        let mut cmds: Vec<u8> = Vec::with_capacity(self.planar.cmds.len());
         let mut draws = Vec::with_capacity(nodes.len());
         for n in &nodes {
-            let list = seen_by(n);
-            let mut by_page: Vec<&(f32, MeshKey)> = list.iter().collect();
-            by_page.sort_by_key(|(_, k)| self.meshes[k].slot.page);
-            let mut groups = Vec::new();
-            // (v387) Pour un métal : seulement les tranches à portée.
-            let sections = n.sections();
-            for (_, key) in by_page {
-                let c = &self.meshes[key];
-                if c.count > 0 {
-                    chunk_commands(c, sections, n.eye, &mut cmds, &mut groups);
-                }
+            // (v506) Ses commandes : celles de l'image d'avant si elle n'a pas changé.
+            let s = sights.of(n, || look(n));
+            if s.cmds.is_none() {
+                s.cmds = Some(mirror_commands(&s.list, n, meshes));
             }
-            let chunks = list
+            let Some((own, own_groups, chunks)) = &s.cmds else {
+                continue;
+            };
+            let base = (cmds.len() / 20) as u32;
+            cmds.extend_from_slice(own);
+            let groups = own_groups
                 .iter()
-                .filter(|(_, k)| {
-                    let c = &self.meshes[k];
-                    c.reflective > 0 || c.translucent > 0
-                })
-                .map(|&(_, k)| k)
+                .map(|&(page, first, count)| (page, first + base, count))
                 .collect();
+            let chunks = chunks.clone();
             // Uniformes vus de l'image : sa caméra, rien derrière son plan, pas de bloc visé,
             // les images des miroirs qu'on y voit ; l'eau y renvoie ses rayons à peu de
             // rebonds ; pas de lumière des torches renvoyée par les miroirs (un rayon par
@@ -3961,9 +3978,19 @@ impl Renderer {
             ));
         }
         mirror_uniforms(g, eye, nodes.iter().filter(|n| n.parent.is_none()));
+        // (v506) Au journal : combien d'images de miroir ont été cherchées de nouveau (0 caméra
+        // immobile), sur combien.
+        perf::gauge("miroirs : images", nodes.len() as f32);
+        perf::gauge(
+            "miroirs : images cherchées de nouveau",
+            self.sights.looked as f32,
+        );
         // Les images des miroirs vus dans un miroir avant celle où on les voit.
         draws.sort_by_key(|d| std::cmp::Reverse(d.0));
         let n = (cmds.len() / 20) as u64;
+        // (v506) Le tampon des commandes garde celles de l'image d'avant : rien à envoyer à
+        // la carte si ce sont les mêmes.
+        let mut same = cmds == self.planar.cmds;
         if n > self.planar.indirect_cap {
             self.planar.indirect_cap = n.next_power_of_two();
             self.planar.indirect = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -3972,8 +3999,9 @@ impl Renderer {
                 usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
+            same = false;
         }
-        if !cmds.is_empty() {
+        if !cmds.is_empty() && !same {
             self.queue.write_buffer(&self.planar.indirect, 0, &cmds);
         }
         self.planar.cmds = cmds;
@@ -4380,6 +4408,7 @@ impl Renderer {
             shadow_x: sg.rows[0],
             shadow_y: sg.rows[1],
             shadow_z: sg.rows[2],
+            detail: [1.0, 0.0, 0.0, 0.0],
         };
         let mut globals = globals;
 
@@ -4526,7 +4555,12 @@ impl Renderer {
         let Some(mut taa) = self.taa.take() else {
             return FrameStats::default();
         };
-        taa.prepare(&self.device, size, self.render_scale);
+        // (v506) L'échelle du joueur, ou plus si la partie graphique intégrée en a les moyens.
+        let scale = self.sharpness.scale(self.render_scale);
+        taa.prepare(&self.device, size, scale);
+        if self.sharpness.on {
+            perf::gauge("échelle de rendu (netteté, %)", scale * 100.0);
+        }
         // Taille du monde dessiné (plus petite que l'écran si l'échelle de rendu < 100 %).
         let world_size = taa.targets.as_ref().map_or(size, |t| t.internal);
         // (v362) Au journal : la taille de l'image du monde. Les passes par pixel (lumières,
@@ -4680,6 +4714,9 @@ impl Renderer {
             shadow_x: sg.rows[0],
             shadow_y: sg.rows[1],
             shadow_z: sg.rows[2],
+            // (v506) L'image du monde plus petite que l'écran : ses textures au niveau de détail
+            // de l'écran.
+            detail: [world_size.0 as f32 / size.0.max(1) as f32, 0.0, 0.0, 0.0],
         };
         self.overlay
             .prepare(&self.device, &self.queue, p.overlay, p.ui, size);
@@ -5103,6 +5140,16 @@ impl Renderer {
                 .filter(|_| after)
                 .map(|t| &t.depth_views[scene_depth]),
         );
+        // (v506) Les télés à la taille de l'écran, si le monde est dessiné plus petit.
+        self.screen.prepare_native(
+            &self.device,
+            &self.queue,
+            &self.globals,
+            taa.targets.as_ref(),
+            scene_depth,
+            eye_relative(view_proj),
+            p.eye,
+        );
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("écran (TAA)"),
@@ -5131,6 +5178,9 @@ impl Renderer {
                 occlusion_query_set: None,
             });
             taa.present(&mut pass);
+            // (v506) Juste après la copie de l'image agrandie : la télé nette, sous la pluie, le
+            // feu et l'interface.
+            self.screen.draw_native(&mut pass);
             if let Some(depth) = self.scene_depth.group() {
                 // (v249) Les traces sur les blocs d'abord : le feu, la pluie et les éclairs
                 // passent devant.
@@ -5205,6 +5255,11 @@ impl Renderer {
                 // (v472) La réserve de la carte pour lisser les rayons (`lissage.rs`) ; au bilan
                 // de 10 s, leur niveau quand il y en a à l'écran.
                 if let Some(line) = self.lissage.measure(&g) {
+                    log::info!("{line}");
+                }
+                // (v506) La netteté sur la partie graphique intégrée : le temps de la carte pour
+                // toute l'image.
+                if let Some(line) = self.sharpness.measure(gpu_frame_ms(&g), self.render_scale) {
                     log::info!("{line}");
                 }
                 if g.volumetric > 0.0 {
@@ -5496,6 +5551,135 @@ fn planar_groups(
 /// (v190) Images de miroir que lit une passe (vue de la caméra, ou image d'un miroir) :
 /// vue-projection et plan de chacune, et leur nombre.
 /// (v254) Comptées depuis `cam`, la caméra de la passe qui les lit.
+/// (v506) Ce que voit une image de miroir : sa prise de vue (`planar::Shot`), sa place à cette
+/// image (image des miroirs, couche), ses chunks de l'avant vers l'arrière (distance
+/// horizontale au reflet de l'œil), et une fois préparées, ses commandes de dessin (voir
+/// `mirror_commands`).
+struct Seen {
+    shot: planar::Shot,
+    at: (usize, usize),
+    list: Vec<(f32, MeshKey)>,
+    cmds: Option<MirrorCommands>,
+}
+
+/// (v506) Les commandes de dessin des opaques d'une image de miroir (tampon indirect), ses
+/// groupes (page, première commande dans ces commandes, nombre), et ses chunks qui reflètent
+/// ou ont des faces translucides (de l'avant vers l'arrière).
+type MirrorCommands = (Vec<u8>, Vec<(usize, u32, u32)>, Vec<MeshKey>);
+
+/// (v506) Ce que voient les images des miroirs, gardé d'une image à l'autre : une image de
+/// miroir qui a la même prise de vue qu'à l'image d'avant (la caméra n'a pas bougé), avec
+/// les mêmes maillages et la même portée, voit les mêmes chunks et les dessine avec les mêmes
+/// commandes.
+#[derive(Default)]
+struct Sights {
+    /// Pour quels maillages et quelle portée (`mesh_version`, `fog_end`).
+    versions: Option<(u64, u32)>,
+    /// Celles de l'image d'avant pas encore reprises, et celles de cette image.
+    kept: Vec<Seen>,
+    now: Vec<Seen>,
+    /// Images de miroir cherchées de nouveau à cette image (pour le journal).
+    looked: u32,
+}
+
+impl Sights {
+    /// Une nouvelle image : ce qu'ont vu les images de miroir de l'image d'avant ne sert que si
+    /// les maillages et la portée n'ont pas changé.
+    fn start(&mut self, versions: (u64, u32)) {
+        let last = std::mem::take(&mut self.now);
+        self.kept = if self.versions == Some(versions) {
+            last
+        } else {
+            Vec::new()
+        };
+        self.versions = Some(versions);
+        self.looked = 0;
+    }
+
+    /// Ce que voit l'image de miroir `n` à cette image : déjà trouvé à cette image, ou repris
+    /// d'une image de l'image d'avant de même prise de vue, sinon cherché par `look`.
+    fn of(&mut self, n: &planar::Node, look: impl FnOnce() -> Vec<(f32, MeshKey)>) -> &mut Seen {
+        let at = (n.array, n.layer);
+        let i = match self.now.iter().position(|s| s.at == at) {
+            Some(i) => i,
+            None => {
+                let shot = n.shot();
+                let s = match self.kept.iter().position(|s| s.shot == shot) {
+                    Some(k) => {
+                        let mut s = self.kept.swap_remove(k);
+                        s.at = at;
+                        s
+                    }
+                    None => {
+                        self.looked += 1;
+                        Seen {
+                            shot,
+                            at,
+                            list: look(),
+                            cmds: None,
+                        }
+                    }
+                };
+                self.now.push(s);
+                self.now.len() - 1
+            }
+        };
+        &mut self.now[i]
+    }
+}
+
+/// (v506) Les chunks (boîtes `min`, `max` et clé) dans le cône de l'image de miroir `n`, à
+/// portée du brouillard (`fog_end`, distance horizontale au reflet de l'œil), de l'avant vers
+/// l'arrière. (v387) Pour un métal : seulement à portée de ce qu'on y voit (`Node::sees`).
+fn mirror_list(
+    n: &planar::Node,
+    boxes: impl Iterator<Item = (Vec3, Vec3, MeshKey)>,
+    fog_end: f32,
+) -> Vec<(f32, MeshKey)> {
+    let mut list: Vec<(f32, MeshKey)> = boxes
+        .filter_map(|(min, max, key)| {
+            let dx = (min.x - n.eye.x).max(0.0).max(n.eye.x - max.x);
+            let dz = (min.z - n.eye.z).max(0.0).max(n.eye.z - max.z);
+            let d = (dx * dx + dz * dz).sqrt();
+            (d <= fog_end && n.sees(min, max)).then_some((d, key))
+        })
+        .collect();
+    list.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    list
+}
+
+/// (v506) Les commandes de dessin de l'image de miroir `n` qui voit les chunks `list` (voir
+/// `MirrorCommands`) : par page du tampon, de l'avant vers l'arrière dans chacune ; (v387)
+/// pour un métal, seulement les tranches à portée.
+fn mirror_commands(
+    list: &[(f32, MeshKey)],
+    n: &planar::Node,
+    meshes: &HashMap<MeshKey, ChunkGpu>,
+) -> MirrorCommands {
+    let mut by_page: Vec<(&ChunkGpu, MeshKey)> = list
+        .iter()
+        .filter_map(|(_, k)| meshes.get(k).map(|c| (c, *k)))
+        .collect();
+    by_page.sort_by_key(|(c, _)| c.slot.page);
+    let (mut cmds, mut groups) = (Vec::new(), Vec::new());
+    let sections = n.sections();
+    for (c, _) in &by_page {
+        if c.count > 0 {
+            chunk_commands(c, sections, n.eye, &mut cmds, &mut groups);
+        }
+    }
+    let chunks = list
+        .iter()
+        .filter(|(_, k)| {
+            meshes
+                .get(k)
+                .is_some_and(|c| c.reflective > 0 || c.translucent > 0)
+        })
+        .map(|&(_, k)| k)
+        .collect();
+    (cmds, groups, chunks)
+}
+
 fn mirror_uniforms<'a>(
     g: &mut Globals,
     cam: Vec3,
@@ -5852,6 +6036,18 @@ pub fn screen_rect(view_proj: Mat4, min: Vec3, max: Vec3) -> Option<[f32; 4]> {
     ])
 }
 
+/// (v506) Le temps de la carte pour une image entière (ms), comme le compte `lissage.rs` : du
+/// premier au dernier horodatage de l'image s'il y en a, sinon la somme des passes.
+fn gpu_frame_ms(g: &perf::GpuTimes) -> f32 {
+    if g.whole_n > 0 {
+        g.whole / g.whole_n as f32
+    } else if g.span > 0.0 {
+        g.span
+    } else {
+        g.total()
+    }
+}
+
 fn frustum_planes(m: Mat4) -> [Vec4; 4] {
     let (r0, r1, r3) = (m.row(0), m.row(1), m.row(3));
     [r3 + r0, r3 - r0, r3 + r1, r3 - r1]
@@ -6030,6 +6226,213 @@ mod tests {
             fresh.len(),
             items.iter().filter(|(_, c, _)| c.count > 0).count()
         );
+    }
+
+    /// (v506) Ce que voient les images des miroirs (`Sights`) : cherché dans les boîtes à la
+    /// suite (`cull_boxes`) comme dans la table des maillages ; repris d'une image à l'autre
+    /// tant que leur prise de vue, les maillages et la portée n'ont pas changé, et alors sans
+    /// rien chercher (la caméra immobile, ou qui tourne sur place) ; et ce qui est repris est
+    /// toujours ce qu'on trouverait de nouveau : les mêmes images de miroir (deux miroirs face
+    /// à face : l'un se voit dans l'autre), les mêmes chunks dans le même ordre, les mêmes
+    /// commandes, quand la caméra fait un pas, quand un chunk est refait, quand la portée
+    /// change.
+    #[test]
+    fn mirror_images_keep_what_they_saw_while_nothing_changes() {
+        use minelib_world::mesh::MirrorRect;
+        let mut seed = 777u32;
+        let mut rnd = move |n: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) % n
+        };
+        let rect = |axis: u8, side: i8, coord: i32, lo: [i32; 2], hi: [i32; 2]| MirrorRect {
+            axis,
+            side,
+            coord,
+            lo,
+            hi,
+        };
+        let mut meshes: HashMap<MeshKey, ChunkGpu> = HashMap::new();
+        let mut istart = 0u64;
+        for cz in -3..=3 {
+            for cx in -3..=3 {
+                let mut ranges = Vec::new();
+                let mut rel = 0u32;
+                for k in 0..6u8 {
+                    for sec in 0..10u8 {
+                        if rnd(3) == 0 {
+                            let n = 3 * (1 + rnd(40));
+                            ranges.push((k, sec, rel, n));
+                            rel += n;
+                        }
+                    }
+                }
+                // Deux miroirs face à face (x = 4, tourné vers +x ; x = 28, tourné vers −x),
+                // et un troisième en z = 20, tourné vers −z.
+                let mirrors = match (cx, cz) {
+                    (0, 0) => vec![rect(0, 1, 4, [60, 2], [70, 12])],
+                    (1, 0) => vec![rect(0, -1, 28, [60, 2], [70, 12])],
+                    (0, 1) => vec![rect(2, -1, 20, [6, 60], [14, 68])],
+                    _ => Vec::new(),
+                };
+                let (x0, z0) = (cx as f32 * 16.0, cz as f32 * 16.0);
+                let c = ChunkGpu {
+                    slot: arena::Slot {
+                        page: rnd(2) as usize,
+                        vstart: istart / 2,
+                        vlen: 0,
+                        istart,
+                        ilen: rel as u64,
+                    },
+                    count: rel,
+                    reflective: if rnd(4) == 0 { 6 } else { 0 },
+                    ranges,
+                    translucent: if rnd(3) == 0 { 9 } else { 0 },
+                    bytes: 0,
+                    min: Vec3::new(x0, 0.0, z0),
+                    max: Vec3::new(x0 + 16.0, 140.0, z0 + 16.0),
+                    water: (Vec3::ZERO, Vec3::ZERO),
+                    mirrors,
+                    metals: Vec::new(),
+                    cmds_cache: None,
+                };
+                istart += rel as u64 + 64;
+                meshes.insert(MeshKey::Chunk(ChunkPos { x: cx, z: cz }), c);
+            }
+        }
+        let size = (1600u32, 900u32);
+        let camera = |eye: Vec3, look: Vec3| {
+            let view = Mat4::look_at_rh(eye, look, Vec3::Y);
+            Mat4::perspective_infinite_reverse_rh(1.2, 16.0 / 9.0, 0.05) * view
+        };
+        let roots = |meshes: &HashMap<MeshKey, ChunkGpu>, vp: Mat4, eye: Vec3| {
+            let frustum = frustum_planes(vp);
+            let rects = meshes.values().flat_map(|c| c.mirrors.iter());
+            planar::candidates(rects, eye, &frustum, planar::RANGE)
+        };
+        // De nouveau, sans rien garder : comme avant, dans la table des maillages.
+        let afresh = |meshes: &HashMap<MeshKey, ChunkGpu>, vp: Mat4, eye: Vec3, fog: f32| {
+            let look = |n: &planar::Node| {
+                mirror_list(n, meshes.iter().map(|(k, c)| (c.min, c.max, *k)), fog)
+            };
+            let nodes = planar::plan(roots(meshes, vp, eye), (vp, eye), size, |n| {
+                let list = look(n);
+                let rects = list.iter().flat_map(|(_, k)| meshes[k].mirrors.iter());
+                planar::candidates(rects, n.eye, &n.portal, planar::RANGE)
+            });
+            nodes
+                .iter()
+                .map(|n| {
+                    let list = look(n);
+                    let cmds = mirror_commands(&list, n, meshes);
+                    (n.shot(), (n.array, n.layer), list, cmds)
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut sights = Sights::default();
+        let mut version = 1u64;
+        let mut boxes: Vec<(Vec3, Vec3, MeshKey)> = Vec::new();
+        let mut boxes_for = 0u64;
+        // Ce que fait `prepare_mirrors`, avec ce qu'il garde ; et combien de listes cherchées.
+        let mut kept =
+            |meshes: &HashMap<MeshKey, ChunkGpu>, version: u64, vp: Mat4, eye: Vec3, fog: f32| {
+                if boxes_for != version {
+                    boxes = meshes.iter().map(|(k, c)| (c.min, c.max, *k)).collect();
+                    boxes_for = version;
+                }
+                sights.start((version, fog.to_bits()));
+                let looked = std::cell::Cell::new(0usize);
+                let look = |n: &planar::Node| {
+                    looked.set(looked.get() + 1);
+                    mirror_list(n, boxes.iter().copied(), fog)
+                };
+                let sights = &mut sights;
+                let nodes = planar::plan(roots(meshes, vp, eye), (vp, eye), size, |n| {
+                    let s = sights.of(n, || look(n));
+                    let rects = s
+                        .list
+                        .iter()
+                        .filter_map(|(_, k)| meshes.get(k))
+                        .flat_map(|c| c.mirrors.iter());
+                    planar::candidates(rects, n.eye, &n.portal, planar::RANGE)
+                });
+                let got = nodes
+                    .iter()
+                    .map(|n| {
+                        let s = sights.of(n, || look(n));
+                        if s.cmds.is_none() {
+                            s.cmds = Some(mirror_commands(&s.list, n, meshes));
+                        }
+                        (
+                            n.shot(),
+                            (n.array, n.layer),
+                            s.list.clone(),
+                            s.cmds.clone().unwrap(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                (got, looked.get())
+            };
+        // Entre les deux miroirs face à face, la caméra regarde celui de x = 28.
+        let mut eye = Vec3::new(16.0, 65.0, 7.0);
+        let mut at = Vec3::new(28.0, 65.0, 7.0);
+        let mut fog = 200.0;
+        let mut check = |meshes: &HashMap<MeshKey, ChunkGpu>,
+                         version: u64,
+                         eye: Vec3,
+                         at: Vec3,
+                         fog: f32,
+                         what: &str| {
+            let vp = camera(eye, at);
+            let want = afresh(meshes, vp, eye, fog);
+            let (got, looked) = kept(meshes, version, vp, eye, fog);
+            assert_eq!(got.len(), want.len(), "{what}");
+            for (g, w) in got.iter().zip(&want) {
+                assert_eq!(g.0, w.0, "{what}");
+                assert_eq!(g.1, w.1, "{what}");
+                assert_eq!(g.2, w.2, "{what}");
+                assert_eq!(g.3, w.3, "{what}");
+            }
+            (want.len(), looked)
+        };
+        let (n, looked) = check(&meshes, version, eye, at, fog, "première image");
+        // Le miroir d'en face, et l'autre vu dedans.
+        assert!(n >= 2, "{n}");
+        assert_eq!(looked, n, "chaque image cherchée une fois (avant : deux)");
+        // Immobile : rien de cherché.
+        for _ in 0..3 {
+            assert_eq!(check(&meshes, version, eye, at, fog, "immobile"), (n, 0));
+        }
+        // Elle tourne un peu sur place (le miroir reste en entier dans le champ) : rien non
+        // plus.
+        at += Vec3::new(0.0, 0.3, 0.4);
+        assert_eq!(check(&meshes, version, eye, at, fog, "tourne"), (n, 0));
+        // Un pas : tout est cherché de nouveau, une fois.
+        for step in 0..20 {
+            eye.x += 0.05 * step as f32;
+            eye.z += 0.01;
+            let (n, looked) = check(&meshes, version, eye, at, fog, "un pas");
+            assert_eq!(looked, n, "un pas");
+            assert_eq!(check(&meshes, version, eye, at, fog, "arrêtée"), (n, 0));
+        }
+        // Un chunk refait (vu dans les miroirs) : tout est cherché de nouveau.
+        let k = MeshKey::Chunk(ChunkPos { x: 1, z: 0 });
+        meshes.get_mut(&k).unwrap().slot.page ^= 1;
+        version += 1;
+        let (n, looked) = check(&meshes, version, eye, at, fog, "chunk refait");
+        assert_eq!(looked, n);
+        // Un chunk retiré, puis la portée plus courte.
+        meshes.remove(&MeshKey::Chunk(ChunkPos { x: 2, z: 0 }));
+        version += 1;
+        let (n, looked) = check(&meshes, version, eye, at, fog, "chunk retiré");
+        assert_eq!(looked, n);
+        fog = 20.0;
+        let (n, looked) = check(&meshes, version, eye, at, fog, "portée");
+        assert_eq!(looked, n);
+        assert_eq!(check(&meshes, version, eye, at, fog, "immobile"), (n, 0));
+        // La caméra tourne vers le troisième miroir, puis revient.
+        let away = Vec3::new(10.0, 64.0, 30.0);
+        check(&meshes, version, eye, away, fog, "vers le troisième");
+        check(&meshes, version, eye, at, fog, "retour");
     }
 
     /// (v480) Le contour d'un écran vidéo est marqué (`sel_max.w`), celui d'un bloc non ; le
@@ -6561,7 +6964,7 @@ mod tests {
         use wgpu::naga;
         // Nom, source, constantes fixées.
         type Variant = (&'static str, String, &'static [(&'static str, f64)]);
-        let cases: [Variant; 17] = [
+        let cases: [Variant; 19] = [
             (
                 "éclairage différé",
                 lights::with_dynlights_glass(include_str!("shaders/dyn_deferred.wgsl")),
@@ -6641,6 +7044,13 @@ mod tests {
             ),
             // (v448) Et sa variante allégée (partie graphique intégrée).
             ("anticrénelage allégé", taa::light_source(), &[]),
+            // (v506) L'écran vidéo, et la télé redessinée à la taille de l'écran.
+            (
+                "écran",
+                include_str!("shaders/screen.wgsl").to_string(),
+                &[],
+            ),
+            ("télé à la taille de l'écran", screen::native_source(), &[]),
         ];
         for (name, src, constants) in cases {
             let module = naga::front::wgsl::parse_str(&src)
@@ -6839,6 +7249,9 @@ mod tests {
             ("flammes", include_str!("shaders/flame.wgsl").to_string()),
             ("explosions", include_str!("shaders/blast.wgsl").to_string()),
             ("traces", include_str!("shaders/decal.wgsl").to_string()),
+            ("écran", include_str!("shaders/screen.wgsl").to_string()),
+            // (v506) La télé à la taille de l'écran (screen.wgsl suivi de screen_native.wgsl).
+            ("télé à la taille de l'écran", screen::native_source()),
         ] {
             let src = src.as_str();
             let module = naga::front::wgsl::parse_str(src)

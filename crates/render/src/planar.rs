@@ -355,6 +355,18 @@ pub struct Node {
     pub children: Vec<usize>,
 }
 
+/// (v506) Ce qui décide de ce que voit l'image d'un miroir et de la façon de le dessiner : le
+/// reflet de l'œil, son cône, et si c'est un métal ([`Node::sees`], [`Node::sections`]). Pas
+/// sa vue-projection : la caméra qui tourne sur place ne change ni l'un ni l'autre. Deux images
+/// de même prise de vue voient les mêmes chunks avec les mêmes commandes (à maillages et
+/// portée égaux).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Shot {
+    eye: [f32; 3],
+    portal: [[f32; 4]; 5],
+    metal: bool,
+}
+
 impl Node {
     /// `plane` vu par une caméra `vp` placée en `eye`, dans le rectangle `within` de son
     /// image ; `None` s'il n'y paraît pas.
@@ -391,6 +403,15 @@ impl Node {
         aabb_inside(&self.portal, min, max)
             && (!self.plane.metal
                 || (min - self.eye).max(self.eye - max).max(Vec3::ZERO).length() <= METAL_REACH)
+    }
+
+    /// (v506) Sa prise de vue (voir [`Shot`]).
+    pub fn shot(&self) -> Shot {
+        Shot {
+            eye: self.eye.to_array(),
+            portal: self.portal.map(|p| p.to_array()),
+            metal: self.plane.metal,
+        }
     }
 
     /// (v387) Tranches de 16 blocs de haut (bits comme `occlusion`) qui peuvent paraître dans

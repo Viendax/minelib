@@ -84,6 +84,8 @@ struct Globals {
     shadow_x: array<vec4<f32>, 64>,
     shadow_y: array<vec4<f32>, 64>,
     shadow_z: array<vec4<f32>, 64>,
+    // (v506) x : pixels de l'image du monde par pixel de l'écran (voir `fine_grad`).
+    detail: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -687,6 +689,18 @@ fn from_behind(i: VOut) -> bool {
 }
 
 /// (v209) Ce pixel sera-t-il jeté (trou de la texture sous `cut`, face vue de dos) ? Testé
+/// (v506) « Fais que ça soit un peu moins flou d'un peu plus loin autour de nous » (Viendax,
+/// 12 décembre, sur la partie graphique intégrée) : l'image du monde y est dessinée à la moitié
+/// de l'écran (son échelle de rendu), et chacun de ses pixels couvre deux fois plus de texture
+/// de côté : la carte choisissait un niveau de détail (mipmap) plus flou, deux fois plus près de
+/// la caméra qu'à pleine échelle. Les dérivées de la texture des blocs, multipliées par
+/// l'échelle (`detail.x`), la font lire au niveau de détail de l'écran ; l'anticrénelage, qui
+/// décale chaque image d'une fraction de pixel du monde, en rassemble le détail. À pleine
+/// échelle, 1 : rien ne change.
+fn fine_grad() -> f32 {
+    return select(1.0, clamp(g.detail.x, 0.25, 1.0), g.detail.x > 0.0);
+}
+
 /// avant l'ombrage, avec la texture lue comme dans `shade_rt` (même échantillon, mêmes
 /// dérivées) : mêmes pixels gardés, mais ceux qui partent (feuillage, grillages, vitres
 /// claires) ne paient plus l'ombrage entier (soleil, ombres des joueurs, brouillard).
@@ -701,7 +715,7 @@ fn cut_out(i: VOut, cut: f32) -> bool {
     if (i.tex & 4096u) != 0u {
         return false;
     }
-    let sharp = select(1.0, 0.0, (i.tex & 16384u) != 0u);
+    let sharp = select(fine_grad(), 0.0, (i.tex & 16384u) != 0u);
     let a = textureSampleGrad(blocks, block_sampler, fract(raw), i.tex & 4095u, dx * sharp, dy * sharp).a;
     return a < cut;
 }
@@ -1105,7 +1119,8 @@ fn shade_rt(i: VOut, reflections: bool, cached: bool, cheap: bool, rt: bool) -> 
     let raw = block_uv(i);
     let layer = i.tex & 4095u;
     // Torche (TEX_SHARP, bit 14) : toujours en pleine résolution, sinon elle s'efface de loin.
-    let sharp = select(1.0, 0.0, (i.tex & 16384u) != 0u);
+    // (v506) Les autres au niveau de détail de l'écran (`fine_grad`).
+    let sharp = select(fine_grad(), 0.0, (i.tex & 16384u) != 0u);
     let tex = textureSampleGrad(blocks, block_sampler, fract(raw), layer, dpdx(raw) * sharp, dpdy(raw) * sharp);
 
     // Flamme : émissive, cœur plus clair, légère ondulation.
