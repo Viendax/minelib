@@ -1316,6 +1316,61 @@ fn fits(world: &World, pos: Vec3, h: f32) -> bool {
     })
 }
 
+/// (v500) La boîte d'un joueur (ou d'un PNJ) pour L'Évidé : ses pieds, la largeur des joueurs,
+/// jusqu'au haut de sa tête (ses yeux et 0,18 : 1,8 debout, 1,5 accroupi).
+fn prey_box(p: &Prey) -> (Vec3, Vec3) {
+    let w = crate::player::HALF_WIDTH;
+    let top = (p.eye.y - p.feet.y + crate::player::HEIGHT - crate::player::EYE).max(0.5);
+    (p.feet - Vec3::new(w, 0.0, w), p.feet + Vec3::new(w, top, w))
+}
+
+/// (v500) Deux boîtes (coins min et max) se recouvrent-elles (un contact ne compte pas) ?
+fn boxes_overlap(a: (Vec3, Vec3), b: (Vec3, Vec3)) -> bool {
+    (0..3).all(|k| a.0[k] < b.1[k] - 1e-4 && a.1[k] > b.0[k] + 1e-4)
+}
+
+/// (v500) Marge gardée entre sa tête et la boîte d'un joueur (blocs).
+const HEAD_KEEP: f32 = 0.02;
+
+/// (v500) « L'Évidé arrive encore à mettre sa tête à l'intérieur de moi ; ça doit être
+/// impossible de toute façon, il doit avoir une hitbox et moi aussi pour qu'on ne se traverse
+/// pas mutuellement ; ça doit le faire reculer d'essayer de mettre sa tête à travers moi »
+/// (Viendax, 12 décembre). De combien (et vers où, à l'horizontale) reculer L'Évidé `e` pour
+/// que sa tête sorte de la boîte `b` d'un joueur (`HEAD_KEEP` de marge) ; `None` : elle n'y
+/// est pas. Sa tête se penche, se baisse, plonge vers ce qu'il mord : sa boîte à lui (ses
+/// pieds, sa largeur) ne la contient pas.
+fn head_push(e: &Evide, b: (Vec3, Vec3)) -> Option<Vec3> {
+    let (lo, hi) = (b.0 - Vec3::splat(HEAD_KEEP), b.1 + Vec3::splat(HEAD_KEEP));
+    let (xf, a, c) = parts(e.pos, e.yaw, &e.anim)[HEAD];
+    let (a, c) = (Vec3::from(a), Vec3::from(c));
+    // Vers où : de son milieu à lui, à l'horizontale (sinon : en arrière).
+    let mid = (lo + hi) * 0.5;
+    let mut dir = Vec3::new(e.pos.x - mid.x, 0.0, e.pos.z - mid.z);
+    if dir.length_squared() < 1e-6 {
+        dir = -forward(e.yaw);
+    }
+    let dir = dir.normalize();
+    let mut need = 0.0f32;
+    for k in 0..27 {
+        let t = Vec3::new((k % 3) as f32, (k / 3 % 3) as f32, (k / 9) as f32) * 0.5;
+        let q = xf.transform_point3(a + (c - a) * t);
+        if !(q.cmpgt(lo).all() && q.cmplt(hi).all()) {
+            continue;
+        }
+        // Le chemin jusqu'au bord de la boîte, dans cette direction.
+        let mut out = f32::MAX;
+        for ax in [0usize, 2] {
+            if dir[ax] > 1e-6 {
+                out = out.min((hi[ax] - q[ax]) / dir[ax]);
+            } else if dir[ax] < -1e-6 {
+                out = out.min((lo[ax] - q[ax]) / dir[ax]);
+            }
+        }
+        need = need.max(out);
+    }
+    (need > 0.0).then(|| dir * (need + 1e-3))
+}
+
 /// (v277) La plus grande hauteur, de `CRAWL_H` à `HEIGHT`, à laquelle sa boîte tient là ;
 /// `None` : même à plat ventre il n'y tient pas (un mur, une marche).
 fn room(world: &World, pos: Vec3) -> Option<f32> {
@@ -1991,6 +2046,39 @@ impl Evide {
             hit[0] || hit[2],
             hit[1] && delta.y < 0.0,
             hit[1] && delta.y > 0.0,
+        )
+    }
+
+    /// (v500) Sa tête dans le corps d'un joueur (ou d'un PNJ) proche : il recule jusqu'à
+    /// l'en sortir (`head_push`), sans entrer dans un mur ; ce qui le portait vers ce joueur
+    /// s'arrête. Quatre essais au plus (deux joueurs côte à côte).
+    fn keep_head_out(&mut self, world: &World, preys: &[Prey]) {
+        for _ in 0..4 {
+            let push = preys
+                .iter()
+                .filter(|p| p.feet.distance_squared(self.pos) < 64.0)
+                .find_map(|p| head_push(self, prey_box(p)));
+            let Some(push) = push else {
+                return;
+            };
+            let to = self.pos + push;
+            if !fits(world, to, self.tall) {
+                return;
+            }
+            self.pos = to;
+            let toward = -push.normalize();
+            let v = self.vel.dot(toward);
+            if v > 0.0 {
+                self.vel -= toward * v;
+            }
+        }
+    }
+
+    /// (v500) La boîte de son corps en ce moment (coins min et max) : solide pour les joueurs.
+    pub fn body_box(&self) -> (Vec3, Vec3) {
+        (
+            self.pos - Vec3::new(HALF, 0.0, HALF),
+            self.pos + Vec3::new(HALF, self.tall, HALF),
         )
     }
 
@@ -3100,6 +3188,7 @@ impl Horde {
 
     fn step_all(&mut self, world: &World, dt: f32, preys: &[Prey], night: bool) -> Vec<Event> {
         let mut events = Vec::new();
+        let tvs = SOLIDS.with(|s| s.borrow().len());
         for e in &mut self.list {
             let near = |p: &Prey| p.feet.distance_squared(e.pos);
             let prey = preys
@@ -3107,7 +3196,32 @@ impl Horde {
                 .copied()
                 .filter(|p| p.hunted)
                 .min_by(|a, b| near(a).total_cmp(&near(b)));
+            // (v500) Les joueurs (et les PNJ) proches sont solides pour lui pendant son pas :
+            // il ne les traverse pas. Pas celui où il est déjà (un joueur qui vient de lui
+            // entrer dedans) : il pourrait sinon ne plus bouger du tout ; il en sort ci-dessous.
+            let own = (
+                e.pos - Vec3::new(HALF, 0.0, HALF),
+                e.pos + Vec3::new(HALF, e.tall, HALF),
+            );
+            let mine = e.lead.is_none() && e.dying.is_none() && !e.frozen;
+            if mine {
+                SOLIDS.with(|s| {
+                    let mut s = s.borrow_mut();
+                    s.truncate(tvs);
+                    s.extend(
+                        preys
+                            .iter()
+                            .filter(|p| p.feet.distance_squared(e.pos) < 64.0)
+                            .map(prey_box)
+                            .filter(|b| !boxes_overlap(*b, own)),
+                    );
+                });
+            }
             events.extend(e.update(world, dt, prey));
+            SOLIDS.with(|s| s.borrow_mut().truncate(tvs));
+            if mine {
+                e.keep_head_out(world, preys);
+            }
         }
         let prey = preys.iter().copied().find(|p| p.tag == 0);
         let keep_eggs = self.keep_eggs;
@@ -3256,6 +3370,16 @@ impl Horde {
 
     /// (v312) En ligne : nos Évidés tels que le relais doit les voir, les plus proches de
     /// `center` d'abord (`minelib_net::evide::MAX_PER_OWNER` au plus).
+    /// (v500) Les corps des Évidés vivants à moins de `r` blocs de `at` : solides pour le
+    /// joueur (`Player::mobs`).
+    pub fn bodies_near(&self, at: Vec3, r: f32) -> Vec<(Vec3, Vec3)> {
+        self.list
+            .iter()
+            .filter(|e| e.dying.is_none() && !e.is_dead() && e.pos.distance_squared(at) < r * r)
+            .map(Evide::body_box)
+            .collect()
+    }
+
     pub fn wire(&self, center: Vec3) -> Vec<minelib_net::evide::Mob> {
         let mut own: Vec<&Evide> =
             self.list.iter().filter(|e| e.lead.is_none() && !e.frozen).collect();
@@ -4863,6 +4987,60 @@ mod tests {
         }
         // Hors de `Horde::update`, plus rien de solide en plus des blocs.
         assert!(SOLIDS.with(|s| s.borrow().is_empty()));
+    }
+
+    /// (v500) « L'Évidé arrive encore à mettre sa tête à l'intérieur de moi ; ça doit être
+    /// impossible, il doit avoir une hitbox et moi aussi ; ça doit le faire reculer d'essayer
+    /// de mettre sa tête à travers moi. » Il court sur nous et nous mord ; puis nous marchons
+    /// droit sur lui, à travers sa tête, pendant qu'il mord, de face, de côté, de dos : après
+    /// chacun de ses pas (`Horde::update`), ni sa tête ni son corps ne sont dans notre boîte ;
+    /// il recule quand nous avançons ; et il mord encore.
+    #[test]
+    fn its_head_never_enters_us_even_when_we_walk_into_it() {
+        let w = flat();
+        for (n, from) in [Vec3::Z, Vec3::X, -Vec3::Z, Vec3::new(-0.7, 0.0, 0.7)]
+            .into_iter()
+            .enumerate()
+        {
+            let start = Vec3::new(0.5, 11.0, 0.5);
+            let mut h = Horde::default();
+            // (Tourné vers nous : il nous voit.)
+            assert!(h.spawn(start + from * 6.0, (-from.x).atan2(from.z)));
+            let mut me = start;
+            let (mut bites, mut backed) = (0, 0.0f32);
+            for frame in 0..(12 * 60) {
+                // Après 6 s, nous marchons vers lui (1,5 bloc par seconde) : en plein dans sa
+                // tête penchée.
+                if frame >= 6 * 60 {
+                    let e = &h.list[0];
+                    let to = Vec3::new(e.pos.x - me.x, 0.0, e.pos.z - me.z);
+                    if to.length() > 0.05 {
+                        me += to.normalize() * (1.5 / 60.0);
+                    }
+                }
+                let p = prey(me);
+                let before = h.list[0].pos;
+                for ev in h.update(&w, 1.0 / 60.0, &[p], false) {
+                    bites += usize::from(matches!(ev, Event::Bites { .. }));
+                }
+                let e = &h.list[0];
+                if frame >= 6 * 60 {
+                    backed += (e.pos - before).length();
+                }
+                let b = prey_box(&p);
+                assert!(
+                    head_push(e, b).is_none(),
+                    "{n}, image {frame} : sa tête en nous (lui en {}, nous en {me})",
+                    e.pos
+                );
+                assert!(
+                    !boxes_overlap(e.body_box(), b),
+                    "{n}, image {frame} : son corps en nous"
+                );
+            }
+            assert!(bites >= 1, "{n} : il ne mord plus ({bites})");
+            assert!(backed > 1.0, "{n} : il ne recule pas ({backed})");
+        }
     }
 
     /// (v272) Enregistrés avec le monde : on les retrouve où ils étaient, entamés comme on

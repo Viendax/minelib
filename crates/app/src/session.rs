@@ -8034,8 +8034,11 @@ impl Session {
         held: Option<crate::player_model::Held>,
     ) -> crate::player_model::Pose {
         let w = self.walks.get(&o.pseudo);
+        // (v500) Accroupi contre un bloc : sa tête s'y arrête, ses pieds reculent
+        // (`crouch_recoil`), comme les nôtres.
+        let eye = o.pos + Vec3::Y * (crate::player::EYE - crate::player::CROUCH_DROP * o.crouch);
         crate::player_model::Pose {
-            feet: o.pos,
+            feet: o.pos + Self::crouch_recoil(&self.world, eye, o.yaw, o.crouch),
             yaw: o.yaw,
             pitch: o.pitch,
             walk: w.map_or(0.0, |w| w.phase),
@@ -9493,7 +9496,7 @@ impl Session {
     fn body_pose(&self) -> crate::player_model::Pose {
         let (walk, swing) = self.stride();
         crate::player_model::Pose {
-            feet: self.player.pos,
+            feet: self.own_feet(),
             yaw: self.player.yaw + self.eat_turn.0,
             pitch: self.player.pitch + self.eat_turn.1,
             walk,
@@ -9575,7 +9578,7 @@ impl Session {
     fn own_pose(&self, held: crate::player_model::Held) -> crate::player_model::Pose {
         let (walk, swing) = self.stride();
         let mut p = crate::player_model::Pose {
-            feet: self.player.pos,
+            feet: self.own_feet(),
             yaw: self.player.yaw + self.eat_turn.0,
             pitch: self.player.pitch + self.eat_turn.1,
             walk,
@@ -9593,6 +9596,19 @@ impl Session {
             p.feet = crate::player_model::first_person_feet(&p);
         }
         p
+    }
+
+    /// (v500) Les pieds de notre modèle : accroupi contre un bloc, la tête s'y arrête
+    /// (`first_person_eye`) et les pieds reculent d'autant (`crouch_recoil`) ; à la première
+    /// personne, en F5, dans les miroirs, pour son ombre et ce qu'il tient.
+    fn own_feet(&self) -> Vec3 {
+        self.player.pos
+            + Self::crouch_recoil(
+                &self.world,
+                self.model_eye() + Vec3::Y * self.step_offset,
+                self.player.yaw + self.eat_turn.0,
+                self.pose_crouch(),
+            )
     }
 
     fn open_light_editor(&mut self) {
@@ -9794,9 +9810,12 @@ impl Session {
         let len = ahead.length();
         if len > 1e-4 {
             let dir = ahead / len;
-            let room = raycast(&self.world, eye.into(), dir.into(), len + 0.1)
-                .map_or(len, |h| (h.distance - 0.1).max(0.0));
-            eye += dir * len.min(room);
+            // (v500) « Quand un joueur sneak contre des blocs […] sa tête bloque là au niveau
+            // du bloc, qu'il puisse pas voir dans le bloc » (Viendax, 12 décembre) : la tête
+            // avance tant qu'elle garde `CAM_CLEAR` de place autour d'elle (`camera_room`).
+            // Avant : jusqu'à 0,1 bloc du bloc d'en face, sur un seul rayon ; les coins de
+            // l'image (à 0,19 bloc des yeux) entraient dans ce bloc et dans ceux d'à côté.
+            eye += dir * camera_room(&self.world, eye, dir, len);
         }
         eye
     }
@@ -9887,6 +9906,21 @@ impl Session {
     /// (v499) Joue-t-on au doigt ? (Les commandes tactiles sont montrées.)
     pub fn au_doigt(&self) -> bool {
         self.tactile.visible()
+    }
+
+    /// (v500) « … du coup ses pieds reculent pour l'équivalent de normalement se pencher en
+    /// avant, sauf que vu qu'il doit pas pouvoir se pencher dans le bloc c'est ses pieds qui
+    /// reculent » : de combien le corps d'un joueur accroupi recule (monde), quand un bloc
+    /// arrête sa tête avant qu'elle ait fait tout son chemin (`first_person_ahead`). Ses yeux
+    /// sont à `eye` avant d'avancer. Rien debout, ni sans bloc devant.
+    fn crouch_recoil(world: &World, eye: Vec3, yaw: f32, crouch: f32) -> Vec3 {
+        let ahead = crate::player_model::first_person_ahead(yaw, crouch);
+        let len = ahead.length();
+        if len <= 1e-4 {
+            return Vec3::ZERO;
+        }
+        let dir = ahead / len;
+        -dir * (len - camera_room(world, eye, dir, len)).max(0.0)
     }
 
     /// (v490) Les commandes tactiles : ce que les doigts de cette image demandent, rendu
@@ -10164,16 +10198,11 @@ impl Session {
     }
 
     /// (v359) Place de la caméra F5 derrière (ou devant) les yeux, jusqu'au premier bloc plein.
+    /// (v500) Avec de la place tout autour d'elle (`camera_room`).
     fn third_person_room(&self) -> f32 {
         let look = self.player.look_dir();
         let back = if self.perspective == 2 { look } else { -look };
-        minelib_world::raycast::raycast_solid(
-            &self.world,
-            self.model_eye().into(),
-            back.into(),
-            THIRD_PERSON_DIST,
-        )
-        .map_or(THIRD_PERSON_DIST, |h| (h.distance - 0.25).max(0.3))
+        camera_room(&self.world, self.model_eye(), back, THIRD_PERSON_DIST)
     }
 
     fn view_camera(&self) -> (Vec3, Mat4, Vec3) {
@@ -10223,6 +10252,8 @@ impl Session {
             let back = if third == 1 { -look } else { look };
             // (v359) Seulement ce qui est plein l'arrête (pas une fleur, une herbe haute, une
             // torche : il sautait en les traversant), et elle repart doucement (`f5_dist`).
+            // (v500) Jamais plus loin que la place qu'elle a (`camera_room`), même à moins de
+            // 0,3 bloc des yeux (le dos contre un mur : avant, elle était poussée dedans).
             let dist = self.third_person_room().min(self.f5_dist.max(0.3));
             let cam = eye + back * dist;
             (cam, Mat4::look_to_rh(cam, -back, Vec3::Y), -back)
@@ -10446,8 +10477,33 @@ impl Session {
             } else {
                 250
             };
-            // En ligne (FPS) : les autres joueurs sont solides.
-            self.player.others = self.net.as_ref().map_or_else(Vec::new, |n| n.obstacles());
+            // En ligne (FPS) : les autres joueurs sont solides. (v500) « Garde la même hitbox
+            // que le FPS en /gm 0 pour les joueurs aussi, qu'on puisse monter empilés jusqu'à
+            // trois ; en /gm 1 pas de hitbox, par contre on peut monter sur le crâne des autres
+            // avec les mêmes règles » (Viendax, 12 décembre) : en construction en ligne, en
+            // survie comme en FPS, en créatif seulement le dessus de leur tête (`heads_only`).
+            let here = self.player.pos;
+            let mode = self.game.mode;
+            self.player.heads_only = mode == GameMode::Creative;
+            self.player.others = match (&self.net, &self.build) {
+                (Some(n), _) => n.obstacles(),
+                (None, Some(b)) if matches!(mode, GameMode::Survival | GameMode::Creative) => {
+                    let feet: Vec<Vec3> = b
+                        .others
+                        .values()
+                        .map(|o| o.pos)
+                        .filter(|f| f.distance_squared(here) < 64.0)
+                        .collect();
+                    crate::player::others_from(&feet)
+                }
+                _ => Vec::new(),
+            };
+            if self.net.is_some() {
+                self.player.heads_only = false;
+            }
+            // (v500) Les Évidés proches : solides pour nous (et nous pour eux, voir
+            // `evide::Horde::step_all`).
+            self.player.mobs = self.evides.bodies_near(here, 8.0);
             // « Courir » vient d'être lâchée après un long appui sur « avancer » : ralenti
             // (jamais arrêté) le temps de savoir si « avancer » suit (voir `keycomp`).
             if key_lag > 0.0 && !by_input && mt.forward > 0.0 {
@@ -17546,7 +17602,7 @@ impl Session {
         let held = self.model_held();
         let (walk, swing) = self.stride();
         let pose = crate::player_model::Pose {
-            feet: self.player.pos,
+            feet: self.own_feet(),
             yaw: self.player.yaw + self.eat_turn.0,
             pitch: self.player.pitch + self.eat_turn.1,
             walk,
@@ -20028,6 +20084,65 @@ fn sun_cut(world: &World, b: &ShadowBox, sun: [f32; 3]) -> Option<minelib_render
 
 /// Recul de la caméra à la 3e personne (F5), en blocs, comme dans Minecraft.
 const THIRD_PERSON_DIST: f32 = 4.0;
+/// (v500) « La caméra ne doit jamais pouvoir voir sous les blocs comme ici », « ni au-dessus
+/// comme là » (Viendax, 12 décembre, ses captures en F5 : le dessous du sol, le dessus d'un
+/// plafond). Place gardée libre tout autour de la caméra F5 (demi-côté d'un cube, blocs) :
+/// l'image se forme à 0,05 bloc devant elle (`minelib_render::NEAR`) sur un rectangle dont les
+/// coins sont à moins de 0,2 bloc d'elle (champ de vision de 110°, écran 21:9) ; rien de ce
+/// rectangle ne peut alors entrer dans un bloc.
+const CAM_CLEAR: f32 = 0.2;
+/// (v500) Pas de la recherche de la place de la caméra F5 (blocs).
+const CAM_STEP: f32 = 0.05;
+
+/// (v500) Le cube de demi-côté `r` autour de `c` ne touche-t-il aucun bloc qui arrête la caméra
+/// (les blocs pleins et leurs formes : ce qui arrête le joueur, sans les blocs invisibles ni
+/// les plaques d'un pixel, comme `raycast_solid`) ?
+fn camera_clear(world: &World, c: Vec3, r: f32) -> bool {
+    let (lo, hi) = (c - Vec3::splat(r), c + Vec3::splat(r));
+    let cell = |v: f32| v.floor() as i32;
+    for z in cell(lo.z)..=cell(hi.z) {
+        for y in cell(lo.y)..=cell(hi.y) {
+            for x in cell(lo.x)..=cell(hi.x) {
+                if !minelib_world::raycast::stops_bullets(world.get(x, y, z)) {
+                    continue;
+                }
+                for (bmin, bmax) in crate::player::collision_boxes(world, x, y, z) {
+                    if lo.cmplt(bmax).all() && hi.cmpgt(bmin).all() {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// (v500) Jusqu'où la caméra F5 peut reculer des yeux `eye` vers `back` (unitaire), `max` au
+/// plus, en gardant libre autour d'elle un cube de `CAM_CLEAR` de demi-côté tout le long du
+/// chemin. Avant : un seul rayon, arrêté à 0,25 bloc du bloc touché, et jamais à moins de 0,3
+/// bloc des yeux. Un rayon qui rase le sol, un plafond ou un mur ne les touche que très loin :
+/// la caméra se posait à quelques centièmes d'eux et l'image passait à travers ; et le dos
+/// contre un mur, les 0,3 bloc la poussaient dedans. La tête elle-même à moins de `CAM_CLEAR`
+/// d'un bloc (sous un plafond bas) : la place qu'elle a (la moitié, le quart).
+fn camera_room(world: &World, eye: Vec3, back: Vec3, max: f32) -> f32 {
+    let mut r = CAM_CLEAR;
+    while !camera_clear(world, eye, r) {
+        r *= 0.5;
+        if r < CAM_CLEAR / 4.0 {
+            // Les yeux dans un bloc : la caméra y reste.
+            return 0.0;
+        }
+    }
+    let mut d = 0.0;
+    while d < max {
+        let next = (d + CAM_STEP).min(max);
+        if !camera_clear(world, eye + back * next, r) {
+            break;
+        }
+        d = next;
+    }
+    d
+}
 /// (v359) Vitesse à laquelle la caméra F5 repart vers sa place quand rien ne la gêne plus.
 const F5_RELEASE: f32 = 6.0;
 /// (v359) Sans sol depuis moins que ça (secondes), notre modèle garde son allure au sol.
@@ -21394,6 +21509,139 @@ mod light_grid_tests {
         let mut ids = new.clone();
         light_grid_keep(&mut ids, &old[1..], origin, &[gone]);
         assert_eq!(ids, new);
+    }
+}
+
+#[cfg(test)]
+mod f5_room_tests {
+    use super::*;
+
+    fn room_world() -> World {
+        let mut w = World::new(0);
+        w.insert_empty(ChunkPos { x: 0, z: 0 });
+        // Un sol à y = 10, un plafond à y = 14 (trois blocs d'air), un mur en x = 12.
+        for z in 0..16 {
+            for x in 0..16 {
+                w.set(x, 10, z, BlockId::STONE);
+                w.set(x, 14, z, BlockId::STONE);
+            }
+            for y in 11..14 {
+                w.set(12, y, z, BlockId::STONE);
+            }
+        }
+        w
+    }
+
+    /// (v500) « La caméra ne doit jamais pouvoir voir sous les blocs », « ni au-dessus » : où
+    /// que regarde le joueur, la caméra F5 garde `CAM_CLEAR` de place autour d'elle (le
+    /// rectangle où se forme l'image n'entre dans aucun bloc) ; sans obstacle, elle recule de
+    /// toute sa distance ; le dos contre un mur, elle reste entre lui et les yeux.
+    #[test]
+    fn the_f5_camera_keeps_clear_of_every_block() {
+        let w = room_world();
+        let eye = Vec3::new(6.5, 11.0 + 1.62, 8.5);
+        // Tout autour, de −85° à +85° de hauteur : jamais à moins de CAM_CLEAR d'un bloc.
+        let mut grazing = 0;
+        for yaw in 0..36 {
+            for pitch in -17..=17 {
+                let (y, p) = (
+                    (yaw as f32 * 10.0).to_radians(),
+                    (pitch as f32 * 5.0).to_radians(),
+                );
+                let back = Vec3::new(y.sin() * p.cos(), p.sin(), -y.cos() * p.cos());
+                let d = camera_room(&w, eye, back, THIRD_PERSON_DIST);
+                assert!((0.0..=THIRD_PERSON_DIST).contains(&d));
+                let cam = eye + back * d;
+                // À CAM_CLEAR près (au pas de la recherche près) du sol, du plafond et du mur.
+                assert!(
+                    cam.y >= 11.0 + CAM_CLEAR - 1e-3,
+                    "sol : {cam} ({yaw}, {pitch})"
+                );
+                assert!(
+                    cam.y <= 14.0 - CAM_CLEAR + 1e-3,
+                    "plafond : {cam} ({yaw}, {pitch})"
+                );
+                assert!(
+                    cam.x <= 12.0 - CAM_CLEAR + 1e-3,
+                    "mur : {cam} ({yaw}, {pitch})"
+                );
+                // Un rayon qui rase le sol (5° sous l'horizontale) le touche à plus de 4 blocs :
+                // l'ancienne caméra finissait à 0,27 bloc de lui sans rien toucher ; une pente
+                // plus forte la posait à 0,25 × sin(pente) du sol.
+                grazing += usize::from(pitch == -4);
+                if d < THIRD_PERSON_DIST - 1e-3 {
+                    // Arrêtée : un pas de plus toucherait un bloc.
+                    assert!(!camera_clear(&w, eye + back * (d + CAM_STEP), CAM_CLEAR));
+                }
+            }
+        }
+        assert_eq!(grazing, 36);
+        // Rien derrière : toute la distance.
+        let open = Vec3::new(-1.0, 0.0, 0.0);
+        assert_eq!(
+            camera_room(&w, eye, open, THIRD_PERSON_DIST),
+            THIRD_PERSON_DIST
+        );
+        // Le dos contre le mur (les yeux à 0,3 bloc de lui) : la caméra reste entre les deux,
+        // à CAM_CLEAR du mur (avant : 0,3 bloc derrière les yeux, c'est-à-dire sur le mur).
+        let at_wall = Vec3::new(12.0 - 0.3, 11.0 + 1.62, 8.5);
+        let d = camera_room(&w, at_wall, Vec3::X, THIRD_PERSON_DIST);
+        assert!(
+            (0.3 - CAM_CLEAR - CAM_STEP - 1e-3..=0.3 - CAM_CLEAR + 1e-3).contains(&d),
+            "{d}"
+        );
+        // La tête sous un plafond bas (à 0,15 bloc) : elle recule quand même, avec la place
+        // qu'elle a.
+        let low = Vec3::new(6.5, 14.0 - 0.15, 8.5);
+        assert!(!camera_clear(&w, low, CAM_CLEAR));
+        assert_eq!(
+            camera_room(&w, low, open, THIRD_PERSON_DIST),
+            THIRD_PERSON_DIST
+        );
+        // Les yeux dans un bloc : elle y reste.
+        assert_eq!(
+            camera_room(&w, Vec3::new(6.5, 10.5, 8.5), open, THIRD_PERSON_DIST),
+            0.0
+        );
+        // Elle prend bien ce chemin.
+        let src = include_str!("session.rs");
+        assert!(src.contains("camera_room(&self.world, self.model_eye(), back, THIRD_PERSON_DIST)"));
+    }
+
+    /// (v500) « Quand un joueur sneak contre des blocs […] sa tête bloque là au niveau du bloc,
+    /// qu'il puisse pas voir dans le bloc (du coup ses pieds reculent […]) » : accroupi face au
+    /// mur, la tête avance de ce qu'elle peut en gardant sa place (`CAM_CLEAR`), et le corps
+    /// recule du reste ; loin du mur, debout, ou dos au mur : rien ne recule.
+    #[test]
+    fn crouching_against_a_block_stops_the_head_and_moves_the_feet_back() {
+        let w = room_world();
+        let full = crate::player_model::first_person_ahead(0.0, 1.0).length();
+        assert!(full > 0.25, "{full}");
+        // Lacet d'un quart de tour : il regarde vers +x, le mur (x = 12).
+        let yaw = std::f32::consts::FRAC_PI_2;
+        let eye_y = 11.0 + crate::player::EYE - crate::player::CROUCH_DROP;
+        // Contre le mur (son corps à 0,3 bloc) : la tête ne peut avancer que de 0,1 bloc.
+        let eye = Vec3::new(12.0 - 0.3, eye_y, 8.5);
+        let back = Session::crouch_recoil(&w, eye, yaw, 1.0);
+        assert!(
+            back.x < 0.0 && back.y == 0.0 && back.z.abs() < 1e-5,
+            "{back}"
+        );
+        let went = full + back.x;
+        assert!((0.0..=0.3 - CAM_CLEAR + 1e-3).contains(&went), "{went}");
+        assert!(went > 0.0 && camera_clear(&w, eye + Vec3::X * (went - 0.01), CAM_CLEAR));
+        // À un bloc du mur : toute la place, rien ne recule. Debout : rien non plus.
+        let far = Vec3::new(10.5, eye_y, 8.5);
+        assert_eq!(Session::crouch_recoil(&w, far, yaw, 1.0), Vec3::ZERO);
+        assert_eq!(Session::crouch_recoil(&w, eye, yaw, 0.0), Vec3::ZERO);
+        // Dos au mur : la tête part de l'autre côté, rien ne la gêne.
+        assert_eq!(Session::crouch_recoil(&w, eye, -yaw, 1.0), Vec3::ZERO);
+        // Notre modèle (dessiné, ses gestes, ce qu'il tient) et ceux des autres reculent ainsi.
+        let src = include_str!("session.rs");
+        assert_eq!(src.matches("feet: self.own_feet(),").count(), 3 + 1);
+        assert!(
+            src.contains("feet: o.pos + Self::crouch_recoil(&self.world, eye, o.yaw, o.crouch),")
+        );
     }
 }
 

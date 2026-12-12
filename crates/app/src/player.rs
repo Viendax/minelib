@@ -238,8 +238,17 @@ pub struct Player {
     /// Les autres joueurs, solides : on ne les traverse pas, on peut monter sur une tête.
     /// À remplir avant chaque pas (vide : personne).
     pub others: Vec<Other>,
+    /// (v500) Les autres joueurs ne comptent que par le dessus de leur tête : on les traverse,
+    /// mais on tient debout sur leur crâne, avec les mêmes règles (le troisième d'une pile
+    /// glisse et ne peut pas sauter de là). « En /gm 1, pas de hitbox par contre on peut monter
+    /// sur le crâne des autres avec les mêmes règles » (Viendax, 12 décembre).
+    pub heads_only: bool,
     /// Boîtes solides en plus des blocs (hitbox des écrans vidéo) : coins min et max.
     pub solids: Vec<(Vec3, Vec3)>,
+    /// (v500) Les corps des Évidés proches (coins min et max), solides comme les écrans : « il
+    /// doit avoir une hitbox et moi aussi, pour qu'on ne se traverse pas mutuellement »
+    /// (Viendax, 12 décembre). À remplir avant chaque pas.
+    pub mobs: Vec<(Vec3, Vec3)>,
     /// Atterri sur un joueur déjà perché sur un autre : on glisse de sa tête (son centre).
     slide: Option<Vec3>,
     /// Accroché à une échelle (pas de chute : on y monte et descend).
@@ -339,7 +348,9 @@ impl Player {
             jump_buffer: 0.0,
             sneak_was_held: false,
             others: Vec::new(),
+            heads_only: false,
             solids: Vec::new(),
+            mobs: Vec::new(),
             slide: None,
             on_ladder: false,
             swimming: None,
@@ -1374,7 +1385,8 @@ impl Player {
             let (pmin, pmax) = self.bounds();
             let side = (0..3)
                 .all(|k| k == axis || (pmin[k] < bmax[k] - TOUCH && pmax[k] > bmin[k] + TOUCH));
-            if !side {
+            // (v500) Seulement le dessus de leur tête, en descendant (`heads_only`).
+            if !side || (self.heads_only && (axis != 1 || d > 0.0)) {
                 continue;
             }
             if d > 0.0 {
@@ -1390,9 +1402,12 @@ impl Player {
                 }
             }
         }
-        // Boîtes solides (écrans vidéo) : mêmes règles que les blocs.
-        for i in 0..self.solids.len() {
-            let (bmin, bmax) = self.solids[i];
+        // Boîtes solides (écrans vidéo ; (v500) corps des Évidés) : mêmes règles que les blocs.
+        for i in 0..self.solids.len() + self.mobs.len() {
+            let (bmin, bmax) = match self.solids.get(i) {
+                Some(b) => *b,
+                None => self.mobs[i - self.solids.len()],
+            };
             let (pmin, pmax) = self.bounds();
             let side = (0..3)
                 .all(|k| k == axis || (pmin[k] < bmax[k] - TOUCH && pmax[k] > bmin[k] + TOUCH));
@@ -2618,6 +2633,67 @@ mod tests {
             d.update(&w, &run, TICK);
         }
         assert!(d.pos.x > a.x + 1.0, "{:?}", d.pos);
+    }
+
+    /// (v500) « En /gm 1 pas de hitbox, par contre on peut monter sur le crâne des autres avec
+    /// les mêmes règles » : avec `heads_only`, on traverse un joueur en marchant, mais on tient
+    /// debout sur sa tête en y tombant ; et le troisième d'une pile y glisse, comme en survie.
+    /// Et (v500) le corps d'un Évidé (`mobs`) arrête comme un mur.
+    #[test]
+    fn in_creative_players_are_crossed_but_their_heads_hold() {
+        let w = flat_world();
+        let a = Vec3::new(8.5, 11.0, 8.5);
+        let run = MoveInput {
+            forward: 1.0,
+            sprint: true,
+            ..fps_input()
+        };
+        // On marche à travers A.
+        let mut p = Player::new(Vec3::new(6.5, 11.0, 8.5));
+        p.yaw = std::f32::consts::FRAC_PI_2;
+        p.others = others_from(&[a]);
+        p.heads_only = true;
+        for _ in 0..ticks(256) {
+            p.update(&w, &run, TICK);
+        }
+        assert!(p.pos.x > a.x + 1.0, "traversé : {:?}", p.pos);
+        // B tombe sur la tête de A : il y tient.
+        let mut b = Player::new(a + Vec3::Y * 3.0);
+        b.others = others_from(&[a]);
+        b.heads_only = true;
+        for _ in 0..ticks(256) {
+            b.update(&w, &fps_input(), TICK);
+        }
+        assert!(
+            b.on_ground && (b.pos.y - (a.y + HEIGHT)).abs() < 1e-3,
+            "{:?}",
+            b.pos
+        );
+        // C tombe sur B, perché sur A : il glisse et finit au sol.
+        let mut c = Player::new(b.pos + Vec3::new(0.1, 3.0, 0.0));
+        c.others = others_from(&[a, b.pos]);
+        c.heads_only = true;
+        for _ in 0..ticks(512) {
+            c.update(&w, &fps_input(), TICK);
+        }
+        assert!(
+            c.on_ground && (c.pos.y - 11.0).abs() < 1e-3,
+            "au sol : {:?}",
+            c.pos
+        );
+        // Un Évidé devant : arrêté contre son corps, comme contre un mur.
+        let mut q = Player::new(Vec3::new(6.5, 11.0, 8.5));
+        q.yaw = std::f32::consts::FRAC_PI_2;
+        let h = Vec3::new(HALF_WIDTH, 0.0, HALF_WIDTH);
+        q.mobs = vec![(a - h, a + h + Vec3::Y * 3.5)];
+        for _ in 0..ticks(512) {
+            q.update(&w, &run, TICK);
+        }
+        assert!(
+            (q.pos.x - (a.x - 2.0 * HALF_WIDTH)).abs() < 1e-3,
+            "{:?}",
+            q.pos
+        );
     }
 
     /// (v495) « Quand un 3e joueur monte sur la tête de deux autres déjà empilés, il doit
