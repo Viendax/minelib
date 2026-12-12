@@ -4931,6 +4931,44 @@ impl Session {
         // à la vidéo (`touches_video`), et une lettre n'y écrit rien.
         if !champ {
             self.screen_shortcuts(input, id);
+            // (v494) Et ses touches seules, comme dans un navigateur : une lettre ou un chiffre
+            // (les raccourcis de YouTube : K, J, L, M, F, les chiffres…) ; Espace met la vidéo
+            // en pause ou la reprend, et fait défiler une page sans vidéo. Pas la touche du
+            // micro (on parle encore en plein écran), ni avec Ctrl, Alt ou Alt Gr.
+            let modifie = [
+                KeyCode::ControlLeft,
+                KeyCode::ControlRight,
+                KeyCode::AltLeft,
+                KeyCode::AltRight,
+            ]
+            .into_iter()
+            .any(|k| input.held(k));
+            if modifie {
+                return;
+            }
+            let micro = self.keys.get(self.talk_action());
+            for k in input.pressed_keys() {
+                if micro == Some(crate::keys::Bind::Key(k)) {
+                    continue;
+                }
+                if k == KeyCode::Space {
+                    if self.displays.montre_video(id) {
+                        self.displays.eval(id, crate::screen::TOGGLE_JS);
+                    } else {
+                        self.displays.key(id, "space");
+                    }
+                    continue;
+                }
+                let Some(l) = input.key_labels.get(&k).map(|l| l.to_lowercase()) else {
+                    continue;
+                };
+                let mut c = l.chars();
+                if let (Some(ch), None) = (c.next(), c.next()) {
+                    if ch.is_ascii_alphanumeric() {
+                        self.displays.key(id, &format!("char:{ch}"));
+                    }
+                }
+            }
             return;
         }
         let text: String = input.text.chars().filter(|c| !c.is_control()).collect();
@@ -5213,7 +5251,8 @@ impl Session {
             .unwrap_or((size.0 / 2.0, size.1 / 2.0));
         let (uv, sur_la_page) = crate::tele::point(cadre, pos);
         let dedans = sur_la_page && (tape.is_some() || input.cursor.is_some());
-        // La croix : au doigt seulement (à la souris : le clic droit, Échap).
+        // La croix : pour le doigt (à la souris : le clic droit) ; montrée aussi trois secondes
+        // en entrant.
         let (centre, r) = crate::tactile::fermer(&self.touch_frame(size));
         let croix =
             (pos.0 - centre.0).hypot(pos.1 - centre.1) <= r * 1.3 && (au_doigt || croix_visible);
@@ -5437,7 +5476,10 @@ impl Session {
             return;
         }
         let fps = self.game.mode == GameMode::Fps;
-        let libre = |k: KeyCode| !self.keys.uses(k, fps);
+        // (v494) La télé en plein écran : le clavier est à sa page, les flèches et Entrée
+        // aussi, même données à une action du jeu.
+        let plein = self.tele_plein == Some(id);
+        let libre = |k: KeyCode| plein || !self.keys.uses(k, fps);
         for (k, dt_s) in [
             (KeyCode::ArrowLeft, -SCREEN_SEEK_S),
             (KeyCode::ArrowRight, SCREEN_SEEK_S),
@@ -20671,6 +20713,19 @@ mod pick_tests {
         );
         let update = body(src, "    pub fn update(&mut self, input: &Input, dt: f32");
         assert!(update.contains("input.only_keys(|k| writes_nothing(crate::keys::Bind::Key(k)))"));
+        // (v494) Hors d'un champ de texte : les lettres, les chiffres et Espace vont à la page,
+        // sauf la touche du micro ; les flèches et Entrée à la vidéo quoi qu'il arrive.
+        let clavier = body(src, "fn screen_keyboard(");
+        let seul = &clavier
+            [clavier.find("if !champ {").unwrap()..clavier.find("let text: String").unwrap()];
+        assert!(seul.contains("self.screen_shortcuts(input, id);"));
+        assert!(
+            seul.contains("if micro == Some(crate::keys::Bind::Key(k))")
+                && seul.contains("\"char:{ch}\"")
+        );
+        assert!(seul.contains("crate::screen::TOGGLE_JS") && seul.contains("\"space\""));
+        let video = body(src, "fn touches_video(");
+        assert!(video.contains("let libre = |k: KeyCode| plein || !self.keys.uses(k, fps);"));
         let ecrit = body(src, "fn typing_on_screen(");
         assert!(
             ecrit.contains("self.tele_plein.is_some() ||"),

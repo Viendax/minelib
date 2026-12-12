@@ -267,6 +267,47 @@ pub struct Touche {
 const CTRL: i32 = 2;
 const MAJ: i32 = 8;
 
+/// (v494) Les lettres et les chiffres qu'une page peut recevoir seuls (`char:<c>`) : leur
+/// `key` et leur `code`.
+const CARACTERES: [(&str, &str); 36] = [
+    ("a", "KeyA"),
+    ("b", "KeyB"),
+    ("c", "KeyC"),
+    ("d", "KeyD"),
+    ("e", "KeyE"),
+    ("f", "KeyF"),
+    ("g", "KeyG"),
+    ("h", "KeyH"),
+    ("i", "KeyI"),
+    ("j", "KeyJ"),
+    ("k", "KeyK"),
+    ("l", "KeyL"),
+    ("m", "KeyM"),
+    ("n", "KeyN"),
+    ("o", "KeyO"),
+    ("p", "KeyP"),
+    ("q", "KeyQ"),
+    ("r", "KeyR"),
+    ("s", "KeyS"),
+    ("t", "KeyT"),
+    ("u", "KeyU"),
+    ("v", "KeyV"),
+    ("w", "KeyW"),
+    ("x", "KeyX"),
+    ("y", "KeyY"),
+    ("z", "KeyZ"),
+    ("0", "Digit0"),
+    ("1", "Digit1"),
+    ("2", "Digit2"),
+    ("3", "Digit3"),
+    ("4", "Digit4"),
+    ("5", "Digit5"),
+    ("6", "Digit6"),
+    ("7", "Digit7"),
+    ("8", "Digit8"),
+    ("9", "Digit9"),
+];
+
 /// (v353) `nom` sans ses préfixes `ctrl+` et `shift+` (dans cet ordre, comme les écrit le
 /// jeu), et ce qu'ils valent pour le protocole.
 fn modificateurs(nom: &str) -> (i32, &str) {
@@ -302,6 +343,23 @@ pub fn key_event(name: &str) -> Option<Touche> {
     // vidéo en plein écran, que le jeu appuie à la place du joueur.
     if name == "f" {
         return Some(t(0x46, "f", "KeyF", None, None, 0));
+    }
+    // (v494) La télé en plein écran, hors d'un champ de texte : une lettre ou un chiffre seul
+    // (`char:k`) et Espace (`space`), sans texte comme « F » : les raccourcis de la page (K, J,
+    // L, M, les chiffres de YouTube ; Espace fait défiler une page).
+    if name == "space" {
+        return Some(t(0x20, " ", "Space", None, None, 0));
+    }
+    if let Some(c) = name.strip_prefix("char:") {
+        let (key, code) = CARACTERES.iter().find(|x| x.0 == c)?;
+        return Some(t(
+            i32::from(key.as_bytes()[0].to_ascii_uppercase()),
+            key,
+            code,
+            None,
+            None,
+            0,
+        ));
     }
     // (v353) Les touches de déplacement et d'effacement, avec Ctrl et Maj : sélectionner au
     // clavier (Maj + flèche), aller d'un mot à l'autre (Ctrl + flèche), les deux (Ctrl + Maj),
@@ -603,6 +661,43 @@ mod tests {
         );
         assert!(e.get("text").is_none() && e.get("commands").is_none());
         assert!(key_json("ctrl+escape").is_none() && key_json("shift+escape").is_none());
+        // (v494) Une lettre, un chiffre, Espace, seuls : sans texte, comme F.
+        let e = j("char:k");
+        assert_eq!(
+            (
+                e["type"].as_str(),
+                e["key"].as_str(),
+                e["code"].as_str(),
+                e["windowsVirtualKeyCode"].as_i64()
+            ),
+            (Some("rawKeyDown"), Some("k"), Some("KeyK"), Some(0x4B))
+        );
+        assert!(e.get("text").is_none());
+        let e = j("char:7");
+        assert_eq!(
+            (e["code"].as_str(), e["windowsVirtualKeyCode"].as_i64()),
+            (Some("Digit7"), Some(0x37))
+        );
+        let e = j("space");
+        assert_eq!(
+            (
+                e["key"].as_str(),
+                e["code"].as_str(),
+                e["windowsVirtualKeyCode"].as_i64()
+            ),
+            (Some(" "), Some("Space"), Some(32))
+        );
+        assert_eq!(j("char:f"), j("f"));
+        for refuse in [
+            "char:",
+            "char:é",
+            "char:ab",
+            "char:K",
+            "char:/",
+            "ctrl+char:k",
+        ] {
+            assert!(key_json(refuse).is_none(), "{refuse}");
+        }
         // (v354) F seul : un appui sans texte (le raccourci de YouTube), rien ne s'écrit.
         let e = j("f");
         assert_eq!((e["type"].as_str(), e["key"].as_str(), e["modifiers"].as_i64()), (Some("rawKeyDown"), Some("f"), Some(0)));
