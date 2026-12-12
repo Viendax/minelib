@@ -1646,6 +1646,7 @@ impl Brain {
             yaw: self.yaw,
             pitch: self.pitch,
             carry,
+            famille: 0,
         };
         acts.push(Act::Input(me.id, input));
     }

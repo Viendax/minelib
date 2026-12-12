@@ -1827,6 +1827,9 @@ struct Conn {
     /// Version du jeu (annoncée au bonjour, 0 : inconnue). Une partie FPS se joue entre
     /// jeux de la même version, avec un garant de cette version.
     version: u32,
+    /// (v505) La famille de ce jeu pour le FPS en ligne (`Request::Famille` ; 0 : rien dit,
+    /// compte comme clavier-souris).
+    famille: u8,
     /// Empreinte de la machine (connexion au compte) : une seule partie FPS à la fois par
     /// machine.
     hw: Vec<[u8; 32]>,
@@ -1866,6 +1869,7 @@ impl Conn {
             garant_only: false,
             pow_extra: 0,
             garant_banned: false,
+            famille: 0,
             rtt: None,
             rtt_dev: 0.0,
             probe: None,
@@ -2201,6 +2205,11 @@ struct Room {
     ready_standby: Vec<u64>,
     /// La partie est servie par un garant indépendant (pas par un joueur).
     garant_hosted: bool,
+    /// (v505) FPS : la famille de la partie (`proto::FAMILLE_*`) ; seuls ceux de cette famille
+    /// la rejoignent par une recherche. Et les joueurs dont un changement de famille a déjà été
+    /// compté dans cette partie (en minuscules : une fois par partie).
+    famille: u8,
+    famille_vus: Vec<String>,
     /// Monde de construction : son relais de secours.
     standby: Option<StandbyRef>,
     /// Monde de construction : ses gardiens, qui l'empêchent de se séparer en deux (voir
@@ -6294,6 +6303,9 @@ fn upkeep(st: &mut State) {
                 },
             );
         }
+        // (v505) Le garant vérificateur contrôle les mouvements impossibles pour la famille
+        // de la partie.
+        dire_famille_partie(st, g, rid);
         if let Some(c) = st.conns.get(&host) {
             transport::push(&c.tx, &Response::BackupIs { peer: g });
         }
@@ -8695,6 +8707,8 @@ fn open_room(
             hidden: std::collections::BTreeSet::new(),
             ready_standby: Vec::new(),
             garant_hosted: false,
+            famille: 0,
+            famille_vus: Vec::new(),
             standby: None,
             guards: None,
             rebalanced: None,
@@ -8725,6 +8739,14 @@ fn open_room(
     }
     // (v493) Un compte ne joue qu'à un endroit à la fois (`one_game_per_account`).
     one_game_per_account(st, id, pseudo);
+    // (v505) FPS : la famille de celui qui l'ouvre (une recherche la remet à celle de son
+    // groupe, une partie servie par un garant à celle de qui cherche).
+    if kind == 0 {
+        let f = famille_de(st, id);
+        if let Some(room) = st.rooms.get_mut(&rid) {
+            room.famille = f;
+        }
+    }
     // Monde de construction : ses zones froides dormiront sur le disque du relais.
     if kind == 1 {
         let dir = st.cfg.dir.join("zones").join(rid.to_string());
@@ -8979,6 +9001,9 @@ fn join_room(st: &mut State, id: u64, pseudo: &str, room: u64) -> Response {
             transport::push(&tx, &Response::Standby { at: Some(at) });
         }
     }
+    // (v505) La famille de sa partie FPS (son jeu la montre, et ne laisse pas commander un
+    // appareil plus fort qu'elle).
+    dire_famille_partie(st, id, room);
     let world = world_of(st, room);
     // (v330) La clé de terrain d'un monde de construction (pas dans sa carte).
     let terrain = st
@@ -9011,6 +9036,160 @@ struct Seeker {
     /// (v446) Un visiteur : les joueurs qu'il a signalés ailleurs, par leurs empreintes
     /// courtes (`Conn::avoid_marks`).
     marks: Option<([u8; 32], Vec<u32>)>,
+    /// (v505) La famille du groupe (`famille_du_groupe`) : il ne rejoint qu'une partie de la
+    /// même famille.
+    famille: u8,
+}
+
+/// (v505) Les changements de famille vers une famille plus forte que la partie, vus par les
+/// garants, comptent pendant… ; au troisième, le relais fait chercher le joueur avec les
+/// clavier-souris pendant… Une vue plus rapide qu'un stick : avec les clavier-souris pendant…
+const FAMILLE_CHANGEMENTS_S: u64 = 3 * 86_400;
+const FAMILLE_CHANGEMENTS_PENALITE_S: u64 = 86_400;
+const FAMILLE_VUE_PENALITE_S: u64 = 7 * 86_400;
+
+/// (v505) Le garant vérificateur de la partie `rid` dit ce qu'il a vu chez `target` :
+/// - `CHEAT_CHANGE_FAMILLE` : il a commandé avec une famille plus forte que la partie (un
+///   changement, compté une fois par partie ; « de temps en temps, ça va » : au troisième en
+///   trois jours, il cherche avec les clavier-souris pendant un jour, comme son jeu le fait
+///   lui-même : un jeu qui ne dirait rien n'y échappe pas) ;
+/// - `CHEAT_VUE_MANETTE` : il déclarait une manette, et sa vue a tourné plus vite qu'un stick
+///   ne le peut (« s'il dit au jeu j'ai une manette alors qu'il est à la souris ») : avec les
+///   clavier-souris pendant une semaine ; la deuxième fois, vue par un autre garant, c'est une
+///   triche, comptée comme un script (confiance à zéro ; deux garants : banni).
+fn famille_vue(st: &mut State, rid: u64, target: &str, kind: u8, by: &str, detail: &str) {
+    let now = unix_now();
+    let low = target.to_ascii_lowercase();
+    if kind == proto::CHEAT_CHANGE_FAMILLE {
+        let Some(room) = st.rooms.get_mut(&rid) else {
+            return;
+        };
+        if room.famille_vus.contains(&low) {
+            return;
+        }
+        room.famille_vus.push(low);
+        let s = st.stats.get_mut(target);
+        s.changements
+            .retain(|&t| now.saturating_sub(t) < FAMILLE_CHANGEMENTS_S && t <= now + 60);
+        s.changements.push(now);
+        let n = s.changements.len();
+        if n >= 3 {
+            s.changements.clear();
+            s.clavier_jusqu_a = s.clavier_jusqu_a.max(now + FAMILLE_CHANGEMENTS_PENALITE_S);
+            s.clavier_raison = proto::FAMILLE_RAISON_CHANGEMENTS;
+        }
+        st.stats.save(target);
+        log::info!(
+            "familles : « {target} » a changé de famille dans la partie {rid} ({detail}) : {n} en trois jours{}",
+            if n >= 3 { " ; il cherche avec les clavier-souris pendant un jour" } else { "" }
+        );
+        return;
+    }
+    let s = st.stats.get_mut(target);
+    if s.vue_by.iter().any(|b| b == by) {
+        // Le même garant ne compte qu'une fois.
+        return;
+    }
+    s.vue_by.push(by.to_string());
+    s.clavier_jusqu_a = s.clavier_jusqu_a.max(now + FAMILLE_VUE_PENALITE_S);
+    s.clavier_raison = proto::FAMILLE_RAISON_VUE;
+    let fois = s.vue_by.len();
+    let mut bannir = false;
+    if fois >= 2 && !s.script_by.iter().any(|b| b == by) {
+        s.scripts += 1;
+        s.script_by.push(by.to_string());
+        s.trust_by(stats::trust::SCRIPT);
+        bannir = s.script_by.len() >= 2;
+    }
+    st.stats.save(target);
+    log::warn!(
+        "familles : « {target} » déclarait une manette, et sa vue a tourné plus vite qu'un stick ({detail}), vu par le garant « {by} » ; {}",
+        if fois >= 2 {
+            "la deuxième fois : comptée comme une triche"
+        } else {
+            "il cherche avec les clavier-souris pendant une semaine"
+        }
+    );
+    if bannir {
+        let _ = ban_cheater(
+            st,
+            target,
+            &format!("vue plus rapide qu'un stick ({detail})"),
+        );
+    }
+}
+
+/// (v505) La famille d'un joueur connecté pour le FPS en ligne : celle que dit son jeu
+/// (`Request::Famille` ; rien dit : clavier-souris), ou clavier-souris tant que le relais l'y
+/// range (`Stats::clavier_jusqu_a` : une vue plus rapide qu'un stick, trop de changements).
+fn famille_de(st: &State, id: u64) -> u8 {
+    let Some(c) = st.conns.get(&id) else {
+        return proto::FAMILLE_CLAVIER;
+    };
+    let range = c
+        .pseudo
+        .as_deref()
+        .and_then(|p| st.stats.get(p))
+        .is_some_and(|s| s.clavier_jusqu_a > unix_now());
+    if range {
+        proto::FAMILLE_CLAVIER
+    } else {
+        proto::famille_groupe([c.famille])
+    }
+}
+
+/// (v505) La famille d'un groupe qui cherche ensemble (un joueur seul, ou un lobby) : la plus
+/// forte des leurs (`proto::famille_groupe`).
+fn famille_du_groupe(st: &State, group: &[String]) -> u8 {
+    proto::famille_groupe(
+        group
+            .iter()
+            .map(|p| conn_of(st, p).map_or(proto::FAMILLE_CLAVIER, |m| famille_de(st, m))),
+    )
+}
+
+/// (v505) Pourquoi la partie de famille `famille` n'est pas celle de ce joueur, et jusqu'à
+/// quand (`Response::RoomFamily`).
+fn raison_famille(st: &State, id: u64, famille: u8) -> (u8, u64) {
+    let Some(c) = st.conns.get(&id) else {
+        return (proto::FAMILLE_RAISON_AUCUNE, 0);
+    };
+    let range = c
+        .pseudo
+        .as_deref()
+        .and_then(|p| st.stats.get(p))
+        .filter(|s| s.clavier_jusqu_a > unix_now());
+    match range {
+        Some(s) if famille == proto::FAMILLE_CLAVIER => (s.clavier_raison, s.clavier_jusqu_a),
+        _ if proto::famille_groupe([c.famille]) != famille => (proto::FAMILLE_RAISON_GROUPE, 0),
+        _ => (proto::FAMILLE_RAISON_AUCUNE, 0),
+    }
+}
+
+/// (v505) Dit à ce jeu la famille de sa partie FPS `room` (`Response::RoomFamily`), s'il sait
+/// la lire. `room` 0 : celle de sa recherche (avant qu'il soit envoyé dans la file commune).
+fn dire_famille(st: &State, id: u64, room: u64, famille: u8) {
+    let Some(c) = st.conns.get(&id) else { return };
+    if c.version < proto::FAMILLE_SINCE || famille == 0 {
+        return;
+    }
+    let (raison, jusqu_a) = raison_famille(st, id, famille);
+    transport::push(
+        &c.tx,
+        &Response::RoomFamily {
+            room,
+            famille,
+            raison,
+            jusqu_a,
+        },
+    );
+}
+
+/// (v505) Dit à ce jeu la famille de la partie FPS où il vient d'entrer.
+fn dire_famille_partie(st: &State, id: u64, room: u64) {
+    if let Some(r) = st.rooms.get(&room).filter(|r| r.kind == 0) {
+        dire_famille(st, id, room, r.famille);
+    }
 }
 
 /// (v446) Ce pseudo est-il parmi les joueurs signalés que disent ces empreintes ?
@@ -9044,6 +9223,7 @@ fn seeker(st: &State, group: &[String]) -> Seeker {
         elo,
         new,
         marks: None,
+        famille: famille_du_groupe(st, group),
     }
 }
 
@@ -9062,6 +9242,10 @@ fn room_key(
 ) -> Option<(i64, u8, i32, usize)> {
     let size = group.len().max(1);
     if r.kind != 0 || r.started || r.map_sig != map_sig || r.version != version {
+        return None;
+    }
+    // (v505) « Joueurs manette avec joueurs manette, clavier-souris avec clavier-souris. »
+    if r.famille != who.famille {
         return None;
     }
     let n = r.player_count() + r.reserved_count();
@@ -11978,6 +12162,11 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
                 return Some(join_room(st, id, pseudo, rid));
             }
             let version = st.conns.get(&id).map_or(0, |c| c.version);
+            // (v505) La famille de sa recherche : celle de son groupe (la plus forte des leurs),
+            // clavier-souris tant que le relais l'y range. Son jeu la reprend s'il est envoyé
+            // dans une partie d'un autre relais (la file commune).
+            let famille = famille_du_groupe(st, &names);
+            dire_famille(st, id, 0, famille);
             let resp = match find_room(st, &names, map_sig, version) {
                 Some(room) => join_room(st, id, pseudo, room),
                 // Personne en attente : un garant indépendant ouvre la partie s'il y en a un.
@@ -11997,6 +12186,7 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
                     );
                     if let Some(r) = st.rooms.get_mut(&rid) {
                         r.garant_hosted = true;
+                        r.famille = famille;
                     }
                     // (v446) Elle attend des joueurs : son avis part au dépôt (file commune).
                     st.attente.ouverte(rid, unix_now());
@@ -12012,6 +12202,7 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
                             },
                         );
                     }
+                    dire_famille_partie(st, g, rid);
                     join_room(st, id, pseudo, rid)
                 }
                 None => {
@@ -12026,6 +12217,10 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
                         players,
                         None,
                     );
+                    if let Some(r) = st.rooms.get_mut(&rid) {
+                        r.famille = famille;
+                    }
+                    dire_famille_partie(st, id, rid);
                     // (v446) Elle attend des joueurs : son avis part au dépôt (file commune).
                     st.attente.ouverte(rid, unix_now());
                     Response::Hosted {
@@ -12815,6 +13010,11 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
                 return None;
             }
             let by = pseudo.to_ascii_lowercase();
+            // (v505) Les familles du FPS en ligne : ce que voit le garant vérificateur.
+            if proto::cheat_famille(kind) {
+                famille_vue(st, rid, &target, kind, &by, &detail);
+                return None;
+            }
             let s = st.stats.get_mut(&target);
             if s.script_by.contains(&by) && s.scripts > 0 {
                 // Le même garant ne compte qu'une fois.
@@ -14598,6 +14798,17 @@ fn handle_locked(
     id: u64,
 ) -> Option<Response> {
     st.prepared = prepared;
+    // (v505) La famille de ce jeu pour le FPS en ligne : gardée telle quelle, connecté ou pas
+    // encore (un visiteur de la file commune la dit avant d'entrer). Sans réponse.
+    if let Request::Famille { famille } = req {
+        if let Some(c) = st.conns.get_mut(&id) {
+            c.famille = match famille {
+                proto::FAMILLE_CLAVIER | proto::FAMILLE_MANETTE | proto::FAMILLE_TACTILE => famille,
+                _ => 0,
+            };
+        }
+        return None;
+    }
     // (v446) Un visiteur de la file commune ne peut que jouer sa partie.
     if st.conns.get(&id).is_some_and(|c| c.visitor) && !attente::visitor_may(&req) {
         return (!req.is_oneway()).then(|| {
@@ -15280,6 +15491,18 @@ fn handle_account(
             let group = [pseudo.clone()];
             let mut who = seeker(st, &group);
             who.marks = marks.clone();
+            // (v505) Sa famille : celle que son jeu vient de dire (`Request::Famille`, avant
+            // d'entrer), clavier-souris si ce relais l'y range lui aussi. Une partie d'une autre
+            // famille ne le prend pas.
+            who.famille = if st
+                .stats
+                .get(&pseudo)
+                .is_some_and(|s| s.clavier_jusqu_a > unix_now())
+            {
+                proto::FAMILLE_CLAVIER
+            } else {
+                proto::famille_groupe([st.conns.get(&id).map_or(0, |c| c.famille)])
+            };
             let fits = st
                 .rooms
                 .get(&room)
@@ -21837,6 +22060,231 @@ mod tests {
         wait(&guest, |e| matches!(e, Event::Promoted { .. }));
         guest.send(Cmd::Leave);
         wait(&guest, |e| matches!(e, Event::Left));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// (v505) « Joueurs manette avec joueurs manette, clavier-souris avec clavier-souris » : la
+    /// recherche ne met ensemble que ceux de la même famille (rien dit : clavier-souris) ; un
+    /// joueur que le relais range avec les clavier-souris y va, quoi que dise son jeu ; un groupe
+    /// joue avec la plus forte de ses familles.
+    #[test]
+    fn search_pairs_players_of_the_same_family_only() {
+        let dir = std::env::temp_dir().join(format!("minelib-familles-{}", rand::random::<u32>()));
+        ONE_FPS_PER_MACHINE.store(false, std::sync::atomic::Ordering::Relaxed);
+        let h = start(Config {
+            dir: dir.clone(),
+            bind: "127.0.0.1:0".into(),
+            pow_bits: 4,
+            name: "essai".into(),
+        })
+        .unwrap();
+        let addr = h.addr.to_string();
+        let login = |pseudo: &str| {
+            let c = Client::spawn(addr.clone(), Some(h.public));
+            c.send(Cmd::Register {
+                pseudo: pseudo.into(),
+                password: "motdepasse".into(),
+            });
+            wait(&c, |e| matches!(e, Event::LoggedIn { .. }));
+            c
+        };
+        let map = [5u8; 32];
+        let search = |cl: &Client| {
+            cl.send(Cmd::Search {
+                map_sig: map,
+                map: "dust".into(),
+                players: 10,
+            });
+            match wait(cl, |e| matches!(e, Event::Hosted(_) | Event::Joined { .. })) {
+                Event::Hosted(r) => r,
+                Event::Joined { room, .. } => room,
+                _ => unreachable!(),
+            }
+        };
+        let (ana, bob, cid, dan, eve) = (
+            login("Ana"),
+            login("Bob"),
+            login("Cid"),
+            login("Dan"),
+            login("Eve"),
+        );
+        ana.send(Cmd::Famille(proto::FAMILLE_MANETTE));
+        let manettes = search(&ana);
+        bob.send(Cmd::Famille(proto::FAMILLE_CLAVIER));
+        let claviers = search(&bob);
+        assert_ne!(
+            manettes, claviers,
+            "une manette et un clavier-souris ne se rencontrent pas"
+        );
+        cid.send(Cmd::Famille(proto::FAMILLE_MANETTE));
+        assert_eq!(search(&cid), manettes, "deux manettes se rencontrent");
+        // Rien dit : clavier-souris.
+        assert_eq!(search(&dan), claviers);
+        // Eve dit « manette », mais le relais la range avec les clavier-souris (une vue plus
+        // rapide qu'un stick vue par un garant) : elle va chez les clavier-souris.
+        {
+            let mut st = h.state.lock().unwrap();
+            let s = st.stats.get_mut("Eve");
+            s.clavier_jusqu_a = unix_now() + 3600;
+            s.clavier_raison = proto::FAMILLE_RAISON_VUE;
+        }
+        eve.send(Cmd::Famille(proto::FAMILLE_MANETTE));
+        assert_eq!(search(&eve), claviers);
+        {
+            let st = h.state.lock().unwrap();
+            assert_eq!(
+                st.rooms.get(&manettes).map(|r| r.famille),
+                Some(proto::FAMILLE_MANETTE)
+            );
+            assert_eq!(
+                st.rooms.get(&claviers).map(|r| r.famille),
+                Some(proto::FAMILLE_CLAVIER)
+            );
+            // Un groupe : la plus forte de ses familles.
+            assert_eq!(
+                famille_du_groupe(&st, &["Ana".into(), "Bob".into()]),
+                proto::FAMILLE_CLAVIER
+            );
+            assert_eq!(
+                famille_du_groupe(&st, &["Ana".into(), "Cid".into()]),
+                proto::FAMILLE_MANETTE
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// (v505) Ce que dit le garant vérificateur des familles : un changement vers une famille
+    /// plus forte compte une fois par partie, et au troisième en trois jours le joueur cherche
+    /// avec les clavier-souris pendant un jour ; une vue plus rapide qu'un stick : une semaine,
+    /// et la deuxième fois (un autre garant), une triche comptée comme un script. Ce ne sont pas
+    /// des preuves de script pour un relais d'avant : le jeu ne les y envoie pas.
+    #[test]
+    fn family_reports_from_the_verifier() {
+        let dir =
+            std::env::temp_dir().join(format!("minelib-familles-vues-{}", rand::random::<u32>()));
+        let h = start(Config {
+            dir: dir.clone(),
+            bind: "127.0.0.1:0".into(),
+            pow_bits: 4,
+            name: "essai".into(),
+        })
+        .unwrap();
+        let now = unix_now();
+        let mut st = h.state.lock().unwrap();
+        let mut parties = Vec::new();
+        for i in 0..3u64 {
+            parties.push(open_room(
+                &mut st,
+                900 + i,
+                "",
+                0,
+                String::new(),
+                "dust".into(),
+                [9; 32],
+                10,
+                None,
+            ));
+        }
+        let (p1, p2, p3) = (parties[0], parties[1], parties[2]);
+        famille_vue(
+            &mut st,
+            p1,
+            "Zed",
+            proto::CHEAT_CHANGE_FAMILLE,
+            "g1",
+            "manette → clavier",
+        );
+        famille_vue(
+            &mut st,
+            p1,
+            "Zed",
+            proto::CHEAT_CHANGE_FAMILLE,
+            "g1",
+            "encore",
+        );
+        assert_eq!(
+            st.stats.get("Zed").map(|s| s.changements.len()),
+            Some(1),
+            "une fois par partie"
+        );
+        famille_vue(&mut st, p2, "Zed", proto::CHEAT_CHANGE_FAMILLE, "g2", "");
+        assert_eq!(
+            st.stats.get("Zed").map(|s| s.clavier_jusqu_a),
+            Some(0),
+            "deux : rien encore"
+        );
+        famille_vue(&mut st, p3, "Zed", proto::CHEAT_CHANGE_FAMILLE, "g3", "");
+        let s = st.stats.get("Zed").unwrap();
+        assert!(s.clavier_jusqu_a >= now + 86_400 - 5 && s.changements.is_empty());
+        assert_eq!(s.clavier_raison, proto::FAMILLE_RAISON_CHANGEMENTS);
+        assert_eq!(s.scripts, 0, "changer n'est pas tricher");
+        // Une vue plus rapide qu'un stick : une semaine ; le même garant ne compte qu'une fois ;
+        // un autre garant : une triche.
+        famille_vue(
+            &mut st,
+            p1,
+            "Yan",
+            proto::CHEAT_VUE_MANETTE,
+            "g1",
+            "1800°/s",
+        );
+        famille_vue(
+            &mut st,
+            p2,
+            "Yan",
+            proto::CHEAT_VUE_MANETTE,
+            "g1",
+            "1800°/s",
+        );
+        let s = st.stats.get("Yan").unwrap();
+        assert!(s.clavier_jusqu_a >= now + 7 * 86_400 - 5);
+        assert_eq!(
+            (s.clavier_raison, s.scripts),
+            (proto::FAMILLE_RAISON_VUE, 0)
+        );
+        famille_vue(
+            &mut st,
+            p3,
+            "Yan",
+            proto::CHEAT_VUE_MANETTE,
+            "g2",
+            "2000°/s",
+        );
+        assert_eq!(st.stats.get("Yan").map(|s| s.scripts), Some(1));
+        assert!(
+            proto::cheat_famille(proto::CHEAT_VUE_MANETTE)
+                && !proto::cheat_famille(proto::CHEAT_MACRO)
+        );
+        drop(st);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// (v505) Les statistiques d'avant les familles se relisent (rien de perdu), puis gardent
+    /// les champs des familles.
+    #[test]
+    fn stats_from_before_the_families_still_load() {
+        let dir = std::env::temp_dir().join(format!("minelib-stats-v4-{}", rand::random::<u32>()));
+        {
+            let mut store = stats::Store::open(dir.clone()).unwrap();
+            let s = store.get_mut("Ana");
+            s.wins = 7;
+            s.certified_ms = 1234;
+            store.save("Ana");
+        }
+        // Le fichier tel qu'une version d'avant l'écrivait : sans les quatre champs de la fin
+        // (u64 0, u8 0, deux listes vides : quatre octets de zéros en postcard).
+        let f = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .find(|e| e.path().extension().is_some_and(|x| x == "stats"))
+            .unwrap()
+            .path();
+        let b = std::fs::read(&f).unwrap();
+        assert_eq!(&b[b.len() - 4..], &[0, 0, 0, 0]);
+        std::fs::write(&f, &b[..b.len() - 4]).unwrap();
+        let store = stats::Store::open(dir.clone()).unwrap();
+        let s = store.get("Ana").expect("relue");
+        assert_eq!((s.wins, s.certified_ms, s.clavier_jusqu_a), (7, 1234, 0));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -30078,6 +30526,7 @@ mod tests {
             // Plus ancien que tout : il garderait sa place.
             created: 1,
             locked: false,
+            famille: proto::FAMILLE_CLAVIER,
         };
         // 1. Un relais qui n'existe pas : pas de réponse, il n'est plus demandé.
         pose_avis(&f, &sig, &avis([0x66; 32], [0x67; 32], 5), [0x61; 32]);

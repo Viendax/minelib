@@ -704,6 +704,9 @@ pub struct LobbyView<'a> {
     pub invites: &'a [String],
     /// Couleur préférée (255 : aucune).
     pub color: u8,
+    /// (v505) « Tu cherches avec les manettes » : la famille avec laquelle on cherche, écrite
+    /// au-dessus du bouton « Jouer » (vide : rien).
+    pub famille: &'a str,
 }
 
 /// État de l'écran FPS gardé entre les images.
@@ -988,6 +991,15 @@ pub fn fps_screen(
     let after_label = x + Ui::text_width("Carte", big) + 8.0 * s;
     let field_w = ((x + w - after_label) / s).min(160.0);
     let field_x = x + w - field_w * s;
+    // (v505) La famille avec laquelle on cherche (« Tu cherches avec les manettes »), en petit,
+    // entre « Carte » et la recherche (raccourcie s'il n'y a pas la place).
+    if !lobby.famille.is_empty() {
+        let place = field_x - after_label - 8.0 * s;
+        if place > 40.0 * s {
+            let t = crate::menu::fit(lobby.famille, place, ds);
+            c.ui.text(after_label, my + 4.0 * s + (big - ds) * 4.0, ds, GREY, t);
+        }
+    }
     if c.text_field(
         "",
         &st.map_search,

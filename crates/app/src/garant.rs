@@ -247,6 +247,12 @@ impl Garant {
                 net.designate_backup(*peer);
                 Vec::new()
             }
+            // (v505) La famille de la partie : le vérificateur y contrôle les mouvements
+            // impossibles et les changements de famille.
+            Event::RoomFamily { room, famille, .. } if *room == self.room => {
+                net.set_partie_famille(*famille);
+                Vec::new()
+            }
             _ => Vec::new(),
         };
         self.apply(locals);

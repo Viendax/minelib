@@ -124,10 +124,11 @@ pub const PROTOCOL: u32 = 75;
 /// lui-même combien de paquets de positions il envoie à chacun de ses joueurs joints par les
 /// serveurs relais d'iroh (`POSES_PLANNED_LEVEL`) ; (v497) 497, il fait voir les joueurs de
 /// la partie FPS d'un monde, au rythme de la partie, à tous ceux qui la regardent
-/// (`MATCH_WATCH_LEVEL`). Un relais qui
+/// (`MATCH_WATCH_LEVEL`) ; (v505) 505, il met ensemble ceux qui visent pareil en FPS
+/// (`FAMILLE_LEVEL`). Un relais qui
 /// ne dit rien est d'avant. (Un seuil, pas un numéro de version : les versions 371 à 377 sont
 /// parues sans ce niveau, et leurs relais disent 352.)
-pub const RELAY_LEVEL: u32 = 497;
+pub const RELAY_LEVEL: u32 = 505;
 /// Relais qui tient un dépôt (`minelib_net::depot`) : il garde les objets scellés des comptes
 /// (dernier skin, sauvegarde de secours, droit de certifier) et va les poser pour eux chez
 /// des gardiens du dehors. Il lit aussi les actes du propriétaire (`Request::Owner`) et les
@@ -180,6 +181,57 @@ pub const POSES_PLANNED_LEVEL: u32 = 486;
 /// (`minelib_relay::zones::STAR_HZ`). Avec un relais de ce niveau, un joueur de la partie lui
 /// envoie sa position 128 fois par seconde, quelle que soit la foule autour.
 pub const MATCH_WATCH_LEVEL: u32 = 497;
+/// (v505) Les familles du FPS en ligne, d'après ce avec quoi on vise : on cherche une partie
+/// avec ceux de sa famille (« joueurs manette avec joueurs manette, clavier-souris avec
+/// clavier-souris », Viendax, 12 décembre). 0 : inconnue (un jeu d'avant, ou rien dit).
+pub const FAMILLE_CLAVIER: u8 = 1;
+pub const FAMILLE_MANETTE: u8 = 2;
+pub const FAMILLE_TACTILE: u8 = 3;
+/// (v505) Relais qui met ensemble ceux de la même famille : il prend la famille de chaque jeu
+/// (`Request::Famille`), ne fait se rencontrer que ceux d'une même famille (un groupe d'amis :
+/// la plus forte des leurs, `famille_groupe`), dit à chacun la famille de sa partie
+/// (`Response::RoomFamily`), la pose dans l'avis de la file commune (`depot::Avis::famille`)
+/// et la redit à qui demande si sa partie attend (`Waiting::famille`) ; il compte aussi ce que
+/// voient les garants vérificateurs (`CHEAT_VUE_MANETTE`, `CHEAT_CHANGE_FAMILLE`). Au
+/// protocole 75 : seulement avec un relais de ce niveau.
+pub const FAMILLE_LEVEL: u32 = 505;
+/// (v505) Le relais ne pousse `Response::RoomFamily` qu'à un jeu de cette version au moins.
+pub const FAMILLE_SINCE: u32 = 505;
+/// (v505) Pourquoi la partie n'est pas de la famille du joueur (`Response::RoomFamily`) : son
+/// groupe a un joueur d'une famille plus forte ; un garant a vu chez lui une vue plus rapide
+/// qu'un stick (`CHEAT_VUE_MANETTE`) ; trop de changements de famille en trois jours.
+pub const FAMILLE_RAISON_AUCUNE: u8 = 0;
+pub const FAMILLE_RAISON_GROUPE: u8 = 1;
+pub const FAMILLE_RAISON_VUE: u8 = 2;
+pub const FAMILLE_RAISON_CHANGEMENTS: u8 = 3;
+
+/// (v505) La force d'une famille pour viser : 0 tactile, 1 manette, 2 clavier-souris (une
+/// famille inconnue compte comme la plus forte).
+pub fn famille_force(f: u8) -> u8 {
+    match f {
+        FAMILLE_TACTILE => 0,
+        FAMILLE_MANETTE => 1,
+        _ => 2,
+    }
+}
+
+/// (v505) La famille d'un groupe qui cherche ensemble : la plus forte des leurs (inconnue :
+/// clavier-souris). Un groupe d'amis qui ne jouent pas tous pareil joue avec la plus forte de
+/// ses familles : jamais un joueur plus fort que sa partie.
+pub fn famille_groupe(fs: impl IntoIterator<Item = u8>) -> u8 {
+    let mut best: Option<u8> = None;
+    for f in fs {
+        let f = if matches!(f, FAMILLE_MANETTE | FAMILLE_TACTILE) {
+            f
+        } else {
+            FAMILLE_CLAVIER
+        };
+        if best.is_none_or(|b| famille_force(f) > famille_force(b)) {
+            best = Some(f);
+        }
+    }
+    best.unwrap_or(FAMILLE_CLAVIER)
+}
 /// (v446) Au plus tant de joueurs signalés dans `Request::Avoids` et `Request::VisitorProve`.
 pub const AVOIDS_MAX: usize = 200;
 
@@ -210,6 +262,10 @@ pub struct Waiting {
     pub version: u32,
     pub created: u64,
     pub locked: bool,
+    /// (v505) La famille de la partie (`FAMILLE_*`). À la fin : un relais d'avant lit la
+    /// réponse d'un relais de la v505 sans la voir ; l'inverse ne se lit pas (la partie d'un
+    /// relais d'avant ne mélange pas les familles qu'on y enverrait : on n'y va pas).
+    pub famille: u8,
 }
 /// (v442) État d'un monde dans `Response::WorldStates` : fermé (liste d'invités : seuls son
 /// créateur, ses OP et ses invités le voient et y entrent) ; une copie en est gardée chez les
@@ -404,6 +460,20 @@ pub fn weather_span(kind: u8) -> Option<(f32, f32)> {
 /// plus rapides qu'une main (macro).
 pub const CHEAT_BHOP_SCRIPT: u8 = 1;
 pub const CHEAT_MACRO: u8 = 2;
+/// (v505) Une vue plus rapide qu'un stick chez un joueur qui déclarait une manette : le relais
+/// le range avec les clavier-souris ; la deuxième fois (un autre garant), c'est une triche.
+pub const CHEAT_VUE_MANETTE: u8 = 3;
+/// (v505) Un joueur a commandé avec une famille plus forte que celle de sa partie : un
+/// changement, compté par le relais comme le jeu le compte lui-même (pas une triche).
+/// Seulement à un relais de niveau `FAMILLE_LEVEL` : un relais d'avant prendrait ces deux
+/// sortes pour des preuves de script.
+pub const CHEAT_CHANGE_FAMILLE: u8 = 4;
+
+/// (v505) Une sorte de `Request::CheatFound` qui n'est pas une preuve de script : un relais
+/// d'avant le niveau `FAMILLE_LEVEL` ne doit pas la recevoir.
+pub fn cheat_famille(kind: u8) -> bool {
+    matches!(kind, CHEAT_VUE_MANETTE | CHEAT_CHANGE_FAMILLE)
+}
 // (Elle renvoie aussi `BuildSpawn` : la position qu'on avait sur ce serveur.)
 
 pub fn valid_pseudo(p: &str) -> bool {
@@ -1465,6 +1535,13 @@ pub enum Request {
         owner: String,
         node: Option<[u8; 32]>,
     },
+    /// (v505) La famille de ce jeu pour le FPS en ligne (`FAMILLE_*` : avec quoi il vise),
+    /// dite quand elle change et juste avant une recherche ; d'un visiteur de la file commune,
+    /// juste avant d'entrer (une partie d'une autre famille ne le prend pas). Sans réponse. À
+    /// un relais de niveau `FAMILLE_LEVEL`.
+    Famille {
+        famille: u8,
+    },
 }
 
 /// (v446) Ce que signe la clé d'un compte pour entrer en visiteur dans une partie en attente
@@ -1588,6 +1665,7 @@ impl Request {
         matches!(
             self,
             Request::ToHost { .. }
+                | Request::Famille { .. }
                 | Request::StandbyReady { .. }
                 | Request::Lease { .. }
                 | Request::Resign { .. }
@@ -2781,6 +2859,16 @@ pub enum Response {
         version: u64,
         empreinte: [u8; 32],
     },
+    /// (v505) Poussée à qui entre dans une partie FPS du relais (joueur, visiteur, garant) :
+    /// la famille de cette partie (`FAMILLE_*`), et, quand elle n'est pas celle du joueur,
+    /// pourquoi (`FAMILLE_RAISON_*`) et jusqu'à quand le relais le range ainsi (secondes unix ;
+    /// 0 : pas de date). Seulement aux jeux de la version `FAMILLE_SINCE` au moins.
+    RoomFamily {
+        room: u64,
+        famille: u8,
+        raison: u8,
+        jusqu_a: u64,
+    },
 }
 
 /// (v349) Un monde endormi oublié par le relais (`Response::WorldsForgotten`) : de quoi faire
@@ -2897,6 +2985,7 @@ impl Response {
         matches!(
             self,
             Response::PeerJoined { .. }
+                | Response::RoomFamily { .. }
                 | Response::PasseurTask { .. }
                 | Response::TunnelWay { .. }
                 | Response::PasseursKnown { .. }

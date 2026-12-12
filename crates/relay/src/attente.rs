@@ -235,6 +235,7 @@ pub(crate) fn visitor_may(req: &Request) -> bool {
         req,
         Request::Ping
             | Request::Leave
+            | Request::Famille { .. }
             | Request::ToHost { .. }
             | Request::ToPeer { .. }
             | Request::Broadcast { .. }
@@ -328,6 +329,7 @@ pub(crate) fn etat(st: &mut State, room: u64, map_sig: &[u8; 32], now: u64) -> O
             version: a.version,
             created: a.created,
             locked: a.locked,
+            famille: a.famille,
         })
 }
 
@@ -470,6 +472,7 @@ fn mes_avis(st: &mut State, now: u64) -> Vec<([u8; 32], d::Avis)> {
             version: r.version,
             created,
             locked,
+            famille: r.famille,
         };
         match out.iter_mut().find(|(s, _)| *s == r.map_sig) {
             Some((_, x)) if a.rang() < x.rang() => *x = a,
@@ -792,6 +795,8 @@ fn cibles(st: &State, sig: &[u8; 32], moi: &d::Avis, joueurs: &[(u64, String)], 
             let a = &v.avis;
             a.version == moi.version
                 && a.players == moi.players
+                // (v505) Seulement une partie de la même famille.
+                && a.famille == moi.famille
                 && a.rang() < moi.rang()
                 && usize::from(a.waiting) + n <= usize::from(a.players)
                 && st.attente.sourds.get(&(a.home, a.node)).is_none_or(|(jusque, _)| now >= *jusque)
@@ -878,7 +883,15 @@ fn partir(st: &mut State, dep: Depart, reponses: Vec<Option<Option<proto::Waitin
             }
             Some(Some(w)) => {
                 st.attente.sourds.remove(&(a.home, a.node));
-                confirmees.push(d::Avis { players: w.players, waiting: w.waiting, version: w.version, created: w.created, locked: w.locked, ..a.clone() });
+                confirmees.push(d::Avis {
+                    players: w.players,
+                    waiting: w.waiting,
+                    version: w.version,
+                    created: w.created,
+                    locked: w.locked,
+                    famille: w.famille,
+                    ..a.clone()
+                });
             }
         }
     }
@@ -892,6 +905,7 @@ fn partir(st: &mut State, dep: Depart, reponses: Vec<Option<Option<proto::Waitin
     let Some(cible) = confirmees.into_iter().find(|a| {
         a.version == moi.version
             && a.players == moi.players
+            && a.famille == moi.famille
             && a.rang() < moi.rang()
             && usize::from(a.waiting) + n <= usize::from(a.players)
     }) else {
@@ -984,6 +998,7 @@ mod tests {
             version: 0,
             created: 900,
             locked: false,
+            famille: proto::FAMILLE_CLAVIER,
         };
         let mut a = Attente::default();
         a.vus.insert(

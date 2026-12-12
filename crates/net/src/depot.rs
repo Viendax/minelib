@@ -278,6 +278,11 @@ pub struct Avis {
     pub version: u32,
     pub created: u64,
     pub locked: bool,
+    /// (v505) La famille de la partie (`proto::FAMILLE_*`) : on n'y envoie que ceux de cette
+    /// famille. À la fin : un relais d'avant lit l'avis d'un relais de la v505 sans la voir ;
+    /// l'avis d'un relais d'avant ne se lit pas ici (sa partie mélange les familles : on n'y
+    /// envoie personne).
+    pub famille: u8,
 }
 
 impl Avis {
@@ -651,6 +656,7 @@ mod tests {
             version: 443,
             created: now - 40,
             locked: false,
+            famille: crate::proto::FAMILLE_MANETTE,
         };
         let ev = avis_evenement(&relais, &[7; 32], &carte, &a, now).unwrap();
         let (lu, par, serie) = avis_lu(&carte, &ev, now + 5).unwrap();

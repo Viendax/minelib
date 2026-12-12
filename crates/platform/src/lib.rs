@@ -610,6 +610,25 @@ impl Input {
         i
     }
 
+    /// (v505) Ces entrées sans ce qui fait jouer au clavier et à la souris : seules les touches
+    /// que garde `garde` restent (tenues ou pressées), sans boutons de souris, ni mouvement, ni
+    /// molette ; les doigts, la manette et le texte restent. (Les familles du FPS en ligne : la
+    /// souris dans une partie de manettes ne commande rien avant la manche suivante.)
+    pub fn without_keyboard_mouse(&self, garde: impl Fn(KeyCode) -> bool) -> Input {
+        let mut i = self.clone();
+        i.held.retain(|k| garde(*k));
+        i.pressed.retain(|k| garde(*k));
+        i.drop_mouse_buttons();
+        i.mouse_delta = (0.0, 0.0);
+        i.scroll = 0.0;
+        i
+    }
+
+    /// (v505) Un bouton de la souris pressé à cette image ?
+    pub fn any_mouse_pressed(&self) -> bool {
+        self.mouse_pressed.iter().any(|b| *b)
+    }
+
     /// (v490) Plus aucun bouton de souris dans ces entrées : sur un PC à écran tactile, Windows
     /// fait aussi un clic de chaque toucher ; en jeu, c'est le doigt qui compte (les commandes
     /// tactiles), pas ce clic au centre de l'écran.

@@ -1328,7 +1328,8 @@ fn run(
                 | Event::Fast(_)
                 | Event::Promoted { .. }
                 | Event::HostChanged(_)
-                | Event::BackupIs(_) => {
+                | Event::BackupIs(_)
+                | Event::RoomFamily { .. } => {
                     if let Some(g) = &mut garant {
                         g.event(&e);
                     }

@@ -156,6 +156,9 @@ pub struct Cadre {
 pub struct Sortie {
     /// Le joystick : à droite (−1 à 1), en avant (−1 à 1).
     pub marche: (f32, f32),
+    /// (v505) Où se sont posés, à cette image, les pouces qui commencent un joystick (le
+    /// déplacement, ou la vue) : la forme des gestes (`familles::Gestes`).
+    pub departs: Vec<(f32, f32)>,
     /// Rotation de la vue (pixels de glissé, comme ceux d'une souris).
     pub vue: (f32, f32),
     /// Une tape nette, ici (pixels) : poser ou utiliser à cet endroit.
@@ -339,8 +342,10 @@ impl Tactile {
                     } else if d.pos.0 < c.size.0 / 2.0 {
                         if self.manche.is_none() {
                             self.manche = Some((d.id, d.pos, d.pos));
+                            s.departs.push(d.pos);
                         }
                     } else if self.pouce.is_none() {
+                        s.departs.push(d.pos);
                         self.pouce = Some(Pouce {
                             id: d.id,
                             depart: d.pos,

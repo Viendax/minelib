@@ -214,6 +214,11 @@ pub enum Cmd {
         world: String,
     },
     Leave,
+    /// (v505) La famille de ce jeu pour le FPS en ligne (`proto::FAMILLE_*` : avec quoi il
+    /// vise) : dite au relais s'il la connaît (niveau `FAMILLE_LEVEL`), puis redite à chaque
+    /// entrée du compte, avant chaque recherche, et au relais d'une partie où l'on entre en
+    /// visiteur.
+    Famille(u8),
     /// Cherche une partie FPS sur cette carte (ou en ouvre une).
     Search {
         map_sig: [u8; 32],
@@ -726,6 +731,15 @@ pub enum Event {
     Party {
         id: u64,
         members: Vec<String>,
+    },
+    /// (v505) La famille de la partie FPS où l'on entre (`room` 0 : celle de sa recherche,
+    /// avant d'être envoyé dans la file commune), pourquoi elle n'est pas la sienne
+    /// (`proto::FAMILLE_RAISON_*`) et jusqu'à quand (`Response::RoomFamily`).
+    RoomFamily {
+        room: u64,
+        famille: u8,
+        raison: u8,
+        jusqu_a: u64,
     },
     PartyGo {
         room: u64,
@@ -1461,6 +1475,8 @@ struct Worker {
     logs_at: Instant,
     /// (v352) Ce que sait faire le relais connecté (`Response::RelayLevel`, 0 : rien dit).
     relay_level: u32,
+    /// (v505) La famille de ce jeu pour le FPS en ligne (`Cmd::Famille` ; 0 : pas encore dite).
+    famille: u8,
     /// (Dépôt) Clé du compte connecté : elle signe ce qu'il range au dépôt. Et la dernière
     /// série donnée, par genre (toujours plus grande que la précédente).
     identity: Option<ed25519_dalek::SigningKey>,
@@ -1548,6 +1564,7 @@ impl Worker {
             relay_passeurs: false,
             relay_logs: false,
             relay_level: 0,
+            famille: 0,
             identity: None,
             depot_serie: [0; 16],
             logged: false,
@@ -2111,6 +2128,7 @@ impl Worker {
                 // puis redit à l'entrée du compte.
                 if self.logged {
                     self.announce_maps();
+                    self.dire_famille();
                 }
                 self.emit(Event::RelayLevel(level));
                 return;
@@ -2181,6 +2199,17 @@ impl Worker {
             Response::SkinChanged { pseudo } => Event::SkinChanged(pseudo),
             Response::Party { id, members } => Event::Party { id, members },
             Response::PartyGo { room, map, map_sig } => Event::PartyGo { room, map, map_sig },
+            Response::RoomFamily {
+                room,
+                famille,
+                raison,
+                jusqu_a,
+            } => Event::RoomFamily {
+                room,
+                famille,
+                raison,
+                jusqu_a,
+            },
             Response::SearchElsewhere {
                 relay_key,
                 relay_node,
@@ -3381,11 +3410,18 @@ impl Worker {
                 }
                 r => self.unexpected(r),
             },
+            Cmd::Famille(f) => {
+                self.famille = f;
+                self.dire_famille();
+                Ok(())
+            }
             Cmd::Search {
                 map_sig,
                 map,
                 players,
             } => {
+                // (v505) La famille d'abord : le relais met ensemble ceux de la même famille.
+                self.dire_famille();
                 match self.request(&Request::Search {
                     map_sig,
                     map,
@@ -3534,6 +3570,11 @@ impl Worker {
                 kind,
                 detail,
             } => {
+                // (v505) Ce que voit le garant des familles n'est pas une preuve de script : un
+                // relais d'avant le prendrait pour une (`proto::cheat_famille`).
+                if proto::cheat_famille(kind) && self.relay_level < proto::FAMILLE_LEVEL {
+                    return Ok(());
+                }
                 self.oneway(&Request::CheatFound {
                     pseudo,
                     kind,
@@ -3801,6 +3842,9 @@ impl Worker {
                 use ed25519_dalek::Signer;
                 self.chan = None;
                 self.connect()?;
+                // (v505) Sa famille, avant d'entrer : une partie d'une autre famille ne le prend
+                // pas.
+                self.dire_famille();
                 let relay = self.relay_pub;
                 let pubkey = key.verifying_key().to_bytes();
                 let pow = crypto::pow_solve(&pseudo, &pubkey, self.pow_bits);
@@ -4220,6 +4264,14 @@ impl Worker {
                 maps: Vec::new(),
                 gone,
             });
+        }
+    }
+
+    /// (v505) Dit au relais la famille de ce jeu, s'il la connaît (sans réponse).
+    fn dire_famille(&mut self) {
+        if self.famille != 0 && self.relay_level >= proto::FAMILLE_LEVEL && self.chan.is_some() {
+            let famille = self.famille;
+            let _ = self.oneway(&Request::Famille { famille });
         }
     }
 

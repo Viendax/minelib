@@ -151,6 +151,9 @@ mod pa;
 mod mcimport;
 mod menu;
 mod manette;
+// (v505) Les familles du FPS en ligne : manette avec manette, clavier-souris avec
+// clavier-souris.
+mod familles;
 mod tactile;
 mod tele;
 // (v477) Téléphones : le lancement Android (`android_main`) et le presse-papier de secours.
@@ -700,6 +703,11 @@ struct Game {
     keys: keys::Bindings,
     /// (v499) La manette dans les menus : son curseur.
     manette: manette::Manette,
+    /// (v505) Les familles du FPS en ligne (`familles`), le compte dont elles sont relues
+    /// (`comptes/<pseudo>.familles`), et la manche vue à l'image d'avant (partie, manche).
+    familles: familles::Familles,
+    familles_de: String,
+    familles_manche: Option<(u64, u8)>,
     binding: Option<keys::Action>,
     /// Menu des touches : onglet FPS (sinon Build) et lignes défilées.
     keys_tab_fps: bool,
@@ -1101,6 +1109,13 @@ impl Game {
             sens_focus: false,
             keys,
             manette: Default::default(),
+            familles: familles::Familles::new(if minelib_platform::MOBILE {
+                minelib_net::proto::FAMILLE_TACTILE
+            } else {
+                minelib_net::proto::FAMILLE_CLAVIER
+            }),
+            familles_de: String::new(),
+            familles_manche: None,
             binding: None,
             keys_tab_fps: false,
             keys_device: Default::default(),
@@ -2335,6 +2350,83 @@ impl Game {
         }
     }
 
+    /// (v505) Les familles du FPS en ligne, à chaque image : le fichier du compte, la partie
+    /// en cours et sa manche, ce qui a commandé le jeu, la forme des gestes, ce que la partie
+    /// permet (`familles::Filtre`), la famille déclarée à chaque pas et celle qui cherche, les
+    /// messages.
+    fn familles_image(&mut self, input: &Input, dt: f32, interface: bool) -> familles::Filtre {
+        let now = familles::maintenant();
+        // Le fichier du compte connecté : relu quand il change, écrit quand il y a du neuf.
+        let pseudo = self.accounts.pseudo();
+        if pseudo != self.familles_de {
+            self.familles_de = pseudo.clone();
+            let texte = self
+                .accounts
+                .familles_path()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .unwrap_or_default();
+            self.familles.lire(&texte);
+        }
+        if std::mem::take(&mut self.familles.a_ecrire) {
+            if let Some(p) = self.accounts.familles_path() {
+                if let Some(d) = p.parent() {
+                    let _ = std::fs::create_dir_all(d);
+                }
+                let _ = std::fs::write(p, self.familles.ecrire());
+            }
+        }
+        // La partie FPS en ligne où l'on est, et sa famille (dite par le relais).
+        let partie = self
+            .session
+            .as_ref()
+            .filter(|s| s.ranked_match())
+            .and(self.accounts.famille_partie)
+            .map(|(room, f, _, _)| (room, f));
+        self.familles.entre(partie);
+        // Une manche commence (la première aussi, après l'échauffement) : l'appareil plus fort
+        // qui a servi en dernier commande.
+        let manche = partie.and_then(|(room, _)| {
+            let n = self.session.as_ref()?.net.as_ref()?;
+            n.in_progress().then(|| (room, n.hud().round))
+        });
+        if manche.is_some() && manche != self.familles_manche {
+            self.familles.nouvelle_manche(now);
+        }
+        self.familles_manche = manche;
+        // La forme des gestes : les départs des joysticks tactiles, le stick de la manette.
+        if let Some(s) = &mut self.session {
+            for p in s.take_touch_starts() {
+                self.familles.gestes.pose(p);
+            }
+        }
+        if !interface {
+            if let Some(pad) = input.pad.as_ref().filter(|p| p.used()) {
+                self.familles.gestes.stick(pad.left);
+            }
+        }
+        let keys = &self.keys;
+        let usage = self
+            .familles
+            .usage(input, |k| familles::controle(keys, k), dt);
+        let filtre = self
+            .familles
+            .image(usage, self.options.play_style, interface);
+        // Déclarée à chaque pas ; celle qui cherche, dite au relais.
+        let declaree = self.familles.declaree();
+        if let Some(n) = self.session.as_mut().and_then(|s| s.net.as_mut()) {
+            n.set_famille(declaree);
+        }
+        let recherche = self.familles.recherche(self.options.play_style, now);
+        self.accounts.set_famille(recherche);
+        for m in self.familles.messages() {
+            match &mut self.session {
+                Some(s) => s.chat.say(m, chat::YELLOW),
+                None => self.notify(m),
+            }
+        }
+        filtre
+    }
+
     /// Événements de partie en ligne reçus du relais.
     fn handle_game_events(&mut self) {
         use minelib_net::client::{Cmd, Event};
@@ -2364,7 +2456,8 @@ impl Game {
                     | Event::Fast(_)
                     | Event::Promoted { .. }
                     | Event::HostChanged(_)
-                    | Event::BackupIs(_) => {
+                    | Event::BackupIs(_)
+                    | Event::RoomFamily { .. } => {
                         if let Some(g) = &mut self.garant {
                             g.event(&e);
                         }
@@ -2631,6 +2724,49 @@ impl Game {
                         self.party_go = Some(*room);
                         self.fps_status = Some("Téléchargement de la carte…".into());
                         self.accounts.room(Cmd::DownloadMap(*map_sig));
+                    }
+                }
+                // (v505) La famille de la partie où l'on entre (`room` 0 : celle de sa
+                // recherche). Le relais range ce joueur avec les clavier-souris pendant un temps
+                // (une vue plus rapide qu'un stick, trop de changements) : son jeu le sait ; et
+                // il lui dit pourquoi sa partie n'est pas de sa famille.
+                Event::RoomFamily {
+                    room,
+                    famille,
+                    raison,
+                    jusqu_a,
+                } => {
+                    use minelib_net::proto as p;
+                    if matches!(
+                        *raison,
+                        p::FAMILLE_RAISON_VUE | p::FAMILLE_RAISON_CHANGEMENTS
+                    ) {
+                        self.familles.force_clavier(*jusqu_a);
+                    }
+                    let pourquoi = match *raison {
+                        p::FAMILLE_RAISON_GROUPE => Some(format!(
+                            "Ton groupe joue {} : un de vous joue comme eux.",
+                            familles::avec(*famille)
+                        )),
+                        p::FAMILLE_RAISON_VUE => Some(format!(
+                            "Tu joues {} pendant encore {} : un garant a vu ta vue tourner plus \
+                             vite qu'un stick alors que tu déclarais une manette.",
+                            familles::avec(*famille),
+                            familles::reste(*jusqu_a, familles::maintenant())
+                        )),
+                        p::FAMILLE_RAISON_CHANGEMENTS => Some(format!(
+                            "Tu joues {} pendant encore {} : trop de changements de façon de \
+                             jouer en pleine partie.",
+                            familles::avec(*famille),
+                            familles::reste(*jusqu_a, familles::maintenant())
+                        )),
+                        _ => None,
+                    };
+                    if let (Some(t), true) = (pourquoi, *room != 0) {
+                        match &mut self.session {
+                            Some(s) => s.chat.say(t, chat::YELLOW),
+                            None => self.notify(t),
+                        }
                     }
                 }
                 // (v446) File commune : une partie plus ancienne attend des joueurs sur la même
@@ -3865,6 +4001,19 @@ impl Game {
         let time = self.time;
         let busy = self.searching.is_some();
         let me = self.accounts.pseudo();
+        // (v505) La famille avec laquelle on cherche (manette avec manette, clavier-souris avec
+        // clavier-souris), dite tant que rien d'autre ne l'est.
+        let now = familles::maintenant();
+        let famille = self.familles.recherche(self.options.play_style, now);
+        let famille_txt = if self.familles.clavier_jusqu_a > now {
+            format!(
+                "Tu cherches {} (encore {}).",
+                familles::avec(famille),
+                familles::reste(self.familles.clavier_jusqu_a, now)
+            )
+        } else {
+            format!("Tu cherches {}.", familles::avec(famille))
+        };
         let mut c = Ctx::new(&mut self.ui, input, size);
         let lobby = multiplayer::LobbyView {
             me: &me,
@@ -3872,6 +4021,7 @@ impl Game {
             members: &self.accounts.party.1,
             invites: &self.accounts.invites,
             color: self.options.fps_color,
+            famille: &famille_txt,
         };
         let action = multiplayer::fps_screen(
             &mut c,
@@ -8237,7 +8387,12 @@ impl GameLoop for Game {
             if self.time >= quand {
                 self.auto_screen = None;
                 let mut mots = quoi.split(',').map(str::trim);
-                if mots.next() == Some("commandes") {
+                let premier = mots.next();
+                // (v505) `MINELIB_ECRAN=fps` : l'écran du FPS en ligne (la famille qui cherche).
+                if premier == Some("fps") {
+                    self.screen = Screen::FpsHome;
+                }
+                if premier == Some("commandes") {
                     self.keys_device = manette::Onglet::premier(
                         self.options.play_style,
                         input.pad.is_some(),
@@ -8265,9 +8420,22 @@ impl GameLoop for Game {
             }
         }
         let interface = self.ui_open();
+        // (v505) Les familles du FPS en ligne : ce qui a commandé le jeu à cette image, et ce
+        // que permet la partie (un appareil plus fort qu'elle ne commande pas avant la manche
+        // suivante ; ailleurs, rien ne change).
+        let filtre = self.familles_image(input, dt, interface);
+        let sans_clavier_souris;
+        let input: &Input = if filtre.sans_clavier && !interface {
+            let keys = &self.keys;
+            sans_clavier_souris = input.without_keyboard_mouse(|k| !familles::controle(keys, k));
+            &sans_clavier_souris
+        } else {
+            input
+        };
         // (v499) La façon de jouer choisie et les réglages de la manette, pour la partie.
+        // (v505) En partie FPS en ligne, celle que permet la famille de la partie.
         if let Some(s) = &mut self.session {
-            s.facon = self.options.play_style;
+            s.facon = filtre.facon;
             s.pad_sensitivity = self.options.pad_sensitivity;
             s.pad_invert_y = self.options.pad_invert_y;
         }

@@ -57,6 +57,79 @@ pub struct Stats {
     /// déduites : ce qui fait un compte de confiance (`trusted`). Ne redescend jamais : une
     /// carte dont la certification est retirée ensuite ne retire rien à ceux qui y ont joué.
     pub certified_ms: u64,
+    /// (v505) Les familles du FPS en ligne : ce relais le fait chercher avec les
+    /// clavier-souris jusqu'à (secondes unix ; 0 : non), et pourquoi
+    /// (`proto::FAMILLE_RAISON_*`) ; ses changements de famille vus par les garants
+    /// vérificateurs (secondes unix, les trois derniers jours) ; les garants qui ont vu chez lui
+    /// une vue plus rapide qu'un stick (en minuscules).
+    pub clavier_jusqu_a: u64,
+    pub clavier_raison: u8,
+    pub changements: Vec<u64>,
+    pub vue_by: Vec<String>,
+}
+
+/// (v505) Statistiques enregistrées avant les familles du FPS en ligne (relues, puis
+/// complétées).
+#[derive(Deserialize)]
+struct StatsV4 {
+    pseudo: String,
+    elo: f64,
+    matches: u32,
+    wins: u32,
+    losses: u32,
+    ties: u32,
+    kills: u32,
+    deaths: u32,
+    assists: u32,
+    headshots: u32,
+    damage: u64,
+    rounds: u32,
+    mvps: u32,
+    games: u32,
+    reports: u32,
+    reported: Vec<String>,
+    reported_by: Vec<String>,
+    friends: Vec<String>,
+    trust: i32,
+    teamkills: u32,
+    absences: u32,
+    scripts: u32,
+    script_by: Vec<String>,
+    odd_games: u32,
+    certified_ms: u64,
+}
+
+impl From<StatsV4> for Stats {
+    fn from(o: StatsV4) -> Self {
+        Stats {
+            pseudo: o.pseudo,
+            elo: o.elo,
+            matches: o.matches,
+            wins: o.wins,
+            losses: o.losses,
+            ties: o.ties,
+            kills: o.kills,
+            deaths: o.deaths,
+            assists: o.assists,
+            headshots: o.headshots,
+            damage: o.damage,
+            rounds: o.rounds,
+            mvps: o.mvps,
+            games: o.games,
+            reports: o.reports,
+            reported: o.reported,
+            reported_by: o.reported_by,
+            friends: o.friends,
+            trust: o.trust,
+            teamkills: o.teamkills,
+            absences: o.absences,
+            scripts: o.scripts,
+            script_by: o.script_by,
+            odd_games: o.odd_games,
+            certified_ms: o.certified_ms,
+            ..Default::default()
+        }
+    }
 }
 
 /// Statistiques enregistrées avant le temps de jeu sur cartes certifiées (relues, puis
@@ -117,6 +190,7 @@ impl From<StatsV3> for Stats {
             script_by: o.script_by,
             odd_games: o.odd_games,
             certified_ms: 0,
+            ..Default::default()
         }
     }
 }
@@ -414,6 +488,11 @@ impl Store {
                 let bytes = std::fs::read(e.path()).unwrap_or_default();
                 let read = postcard::from_bytes::<Stats>(&bytes)
                     .ok()
+                    .or_else(|| {
+                        postcard::from_bytes::<StatsV4>(&bytes)
+                            .ok()
+                            .map(Stats::from)
+                    })
                     .or_else(|| {
                         postcard::from_bytes::<StatsV3>(&bytes)
                             .ok()

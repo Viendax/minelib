@@ -251,6 +251,7 @@ pub fn to_net(m: &MoveInput, yaw: f32, pitch: f32, carry: u8) -> NetInput {
         yaw,
         pitch,
         carry,
+        famille: 0,
     }
 }
 
@@ -1186,6 +1187,9 @@ pub struct Auditor {
     door_orig: HashMap<[i32; 3], u16>,
     /// Sauts des joueurs (scripts de bunny hop, macros).
     hops: crate::anticheat::HopTracker,
+    /// (v505) Les familles : une vue plus rapide qu'un stick chez qui déclare une manette, un
+    /// changement vers une famille plus forte que la partie.
+    familles: crate::anticheat::FamilyTracker,
     /// Triches prouvées en rejouant (pseudo, preuve), à envoyer au relais.
     pub cheats: Vec<(String, crate::anticheat::Finding)>,
 }
@@ -1352,6 +1356,14 @@ impl Auditor {
                     let jumped = before && !p.on_ground && p.vel.y > 0.0;
                     self.hops
                         .observe(who, t, input.jump_pressed, before, p.on_ground, jumped);
+                    self.familles.observe(
+                        who,
+                        t,
+                        (input.yaw, input.pitch),
+                        input.famille,
+                        alive(&m, who),
+                        m.phase,
+                    );
                     last_seq.insert(who, *seq);
                     *inputs.entry(who).or_insert(0) += 1;
                 }
@@ -1364,6 +1376,14 @@ impl Auditor {
                     let jumped = before && !s.on_ground && s.vel.y > 0.0;
                     self.hops
                         .observe(0, t, input.jump_pressed, before, s.on_ground, jumped);
+                    self.familles.observe(
+                        0,
+                        t,
+                        (input.yaw, input.pitch),
+                        input.famille,
+                        alive(&m, 0),
+                        m.phase,
+                    );
                     // Réapparition : l'hôte la prend à la fin de son image (quelques pas
                     // plus tard), en repartant du point d'apparition.
                     if let Some(c) = &cand0 {
@@ -1711,8 +1731,10 @@ impl Auditor {
         for c in &out {
             log::warn!("vérificateur : {} (joueur {})", c.why, c.player);
         }
-        // Scripts trouvés dans les sauts (preuve sur les entrées mêmes du joueur).
-        for (who, f) in self.hops.take_found() {
+        // Scripts trouvés dans les sauts (preuve sur les entrées mêmes du joueur). (v505) Et
+        // ce que disent les familles (une vue plus rapide qu'un stick, un changement).
+        let familles = self.familles.take_found();
+        for (who, f) in self.hops.take_found().into_iter().chain(familles) {
             if let Some(p) = m.players.get(&who) {
                 log::warn!("vérificateur : « {} » : {}", p.pseudo, f.detail());
                 self.cheats.push((p.pseudo.clone(), f));
@@ -1915,6 +1937,9 @@ pub struct Host {
     /// (v260) Regard (cap, hauteur) de la dernière entrée notée de l'hôte qui joue
     /// (`Move::Own`) : celui de ses boîtes des coups (`Frame`), comme `Remote::look`.
     look0: (f32, f32),
+    /// (v505) La famille de ce qui commande chez lui (`NetInput::famille` de ses entrées ;
+    /// `NetGame::set_famille`).
+    famille: u8,
     /// Journal des coups depuis la dernière copie, et tête de la chaîne.
     log: Vec<(u32, u64, Move)>,
     chain: [u8; 32],
@@ -2060,6 +2085,8 @@ pub struct Guest {
     /// Garant indépendant en attente : vérifie chaque copie en rejouant les coups.
     auditor: bool,
     audit: Auditor,
+    /// (v505) La famille de ce qui commande chez lui (`NetInput::famille` de ses entrées).
+    famille: u8,
     /// (v258) Portes posées pour la partie de la carte (`FpsMap::door_list`, de son
     /// `fps.txt`) : remises dans chaque copie reçue (`Backup::with_doors`).
     map_doors: Vec<game::Zone>,
@@ -2469,6 +2496,7 @@ impl NetGame {
             designated: None,
             playing: true,
             look0: (0.0, 0.0),
+            famille: 0,
             log: Vec::new(),
             chain: [0; 32],
             last_shot: HashMap::new(),
@@ -2977,6 +3005,7 @@ impl NetGame {
             parts: Vec::new(),
             auditor: false,
             audit: Auditor::default(),
+            famille: 0,
             map_doors: Vec::new(),
             conflicts: Vec::new(),
             hello_timer: 1.0,
@@ -3093,6 +3122,23 @@ impl NetGame {
                     g.audit.witness(from, msg);
                 }
             }
+        }
+    }
+
+    /// (v505) La famille de ce qui commande chez ce jeu (`familles::Familles::declaree`) :
+    /// déclarée dans chacune de ses entrées.
+    pub fn set_famille(&mut self, f: u8) {
+        match self {
+            NetGame::Host(h) => h.famille = f,
+            NetGame::Guest(g) => g.famille = f,
+        }
+    }
+
+    /// (v505) La famille de la partie (`Response::RoomFamily`) : le vérificateur y contrôle les
+    /// mouvements impossibles et les changements de famille.
+    pub fn set_partie_famille(&mut self, f: u8) {
+        if let NetGame::Guest(g) = self {
+            g.audit.familles.partie = f;
         }
     }
 
@@ -3515,7 +3561,8 @@ impl NetGame {
         match self {
             NetGame::Host(h) => {
                 if h.playing {
-                    let n = to_net(input, local.yaw, local.pitch, local.carry);
+                    let mut n = to_net(input, local.yaw, local.pitch, local.carry);
+                    n.famille = h.famille;
                     h.look0 = (n.yaw, n.pitch);
                     let mv = Move::Own(n, local.net_state());
                     h.record(0, mv);
@@ -3524,7 +3571,8 @@ impl NetGame {
             }
             NetGame::Guest(g) => {
                 g.seq += 1;
-                let n = to_net(input, local.yaw, local.pitch, local.carry);
+                let mut n = to_net(input, local.yaw, local.pitch, local.carry);
+                n.famille = g.famille;
                 g.pending.push_back((g.seq, n, local.net_state()));
                 g.predicted.push_back((g.seq, local.pos.to_array()));
                 if g.predicted.len() > 2048 {
@@ -3924,6 +3972,7 @@ impl NetGame {
             designated: None,
             playing: true,
             look0: (0.0, 0.0),
+            famille: 0,
             log: Vec::new(),
             chain: b.chain,
             last_shot: HashMap::new(),
@@ -8471,6 +8520,7 @@ mod tests {
             yaw: 1.2 + k as f32 * 0.001,
             pitch: -0.2,
             carry: 230,
+            famille: (k % 4) as u8,
         };
         let mut log: Vec<(u32, u64, Move)> = Vec::new();
         for t in 5000..5300u32 {

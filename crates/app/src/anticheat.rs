@@ -10,6 +10,11 @@
 //!
 //! Macro : plus de 9 appuis sur saut en 300 ms (plus de 30 par seconde), impossible avec
 //! une touche du clavier ou un bouton de souris (la molette ne peut pas servir à sauter).
+//!
+//! (v505) Les familles du FPS en ligne (`FamilyTracker`) : une vue plus rapide qu'un stick chez
+//! un joueur qui déclare une manette (« s'il dit au jeu j'ai une manette alors qu'il est à la
+//! souris », Viendax, 12 décembre), et un joueur qui commande avec une famille plus forte que
+//! celle de sa partie.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -31,12 +36,20 @@ pub enum Finding {
     PerfectRate { chained: u32, perfect: u32 },
     /// Appuis sur saut dans la fenêtre de 300 ms.
     Spam(usize),
+    /// (v505) Une vue plus rapide qu'un stick chez qui déclarait une manette : combien de fois
+    /// (à une seconde au moins l'une de l'autre), et la plus rapide (degrés par seconde).
+    VueTropRapide { fois: u32, deg_s: u32 },
+    /// (v505) Il a commandé avec une famille plus forte que celle de sa partie (`de` : la
+    /// partie, `a` : la sienne).
+    Changement { de: u8, a: u8 },
 }
 
 impl Finding {
     pub fn kind(&self) -> u8 {
         match self {
             Finding::Spam(_) => minelib_net::proto::CHEAT_MACRO,
+            Finding::VueTropRapide { .. } => minelib_net::proto::CHEAT_VUE_MANETTE,
+            Finding::Changement { .. } => minelib_net::proto::CHEAT_CHANGE_FAMILLE,
             _ => minelib_net::proto::CHEAT_BHOP_SCRIPT,
         }
     }
@@ -48,7 +61,174 @@ impl Finding {
                 format!("{perfect} sauts parfaits sur {chained} enchaînés")
             }
             Finding::Spam(n) => format!("{n} appuis sur saut en 0,3 s"),
+            Finding::VueTropRapide { fois, deg_s } => format!(
+                "vue jusqu'à {deg_s}°/s, {fois} fois (un stick : {}°/s au plus)",
+                STICK_MAX_DEG_S.0 as u32
+            ),
+            Finding::Changement { de, a } => format!(
+                "partie {}, il a joué {}",
+                crate::familles::nom(*de),
+                crate::familles::nom(*a)
+            ),
         }
+    }
+}
+
+/// (v505) Ce que le jeu permet à un stick : la vue tourne de 300°/s de côté et 190 de haut en
+/// bas, stick à fond (`manette::VUE_DEG_S`), fois sa vitesse réglée, au plus 3 (`Session::
+/// pad_sensitivity`). La lunette ne fait que ralentir.
+pub const STICK_MAX_DEG_S: (f32, f32) = (900.0, 570.0);
+/// Marge : un pas de plus ou de moins entre deux images du jeu fausse la mesure d'autant.
+const STICK_MARGE: f32 = 1.4;
+/// La vitesse se mesure entre deux images du jeu (les pas où la vue a changé) d'au moins
+/// `MESURE_MIN` d'écart, parmi celles des `MESURE_FENETRE` derniers pas. (Le premier
+/// changement de la mesure n'y compte pas : il dit ce qui s'est passé avant lui.)
+const MESURE_MIN: u32 = TICKS_PER_S * 3 / 100;
+const MESURE_FENETRE: u32 = TICKS_PER_S * 15 / 100;
+/// Un saut de plus de tant de degrés d'un pas à l'autre n'est pas un geste : la vue a été
+/// remise (la mesure repart de zéro).
+const REMISE_DEG: f32 = 90.0;
+/// Après une réapparition, un changement de phase (une manche qui commence), une remise :
+/// tant de pas ne comptent pas.
+const CALME: u32 = TICKS_PER_S / 4;
+/// Il faut tant de mesures trop rapides, à une seconde au moins l'une de l'autre.
+const DEPASSEMENTS: u32 = 2;
+
+/// (v505) La vue d'un joueur, pas à pas.
+#[derive(Default)]
+struct Vue {
+    /// Les pas où sa vue a changé : (pas, lacet, tangage), en degrés.
+    changes: VecDeque<(u32, f32, f32)>,
+    /// La vue du pas d'avant, et la phase de la partie.
+    avant: Option<(f32, f32)>,
+    phase: u8,
+    vivant: bool,
+    /// Rien ne se mesure avant ce pas.
+    calme: u32,
+    fois: u32,
+    dernier: Option<u32>,
+    pire: f32,
+    vue_dite: bool,
+    change_dit: bool,
+}
+
+/// (v505) L'écart entre deux angles (degrés), de -180 à 180.
+fn ecart(a: f32, b: f32) -> f32 {
+    (a - b + 180.0).rem_euclid(360.0) - 180.0
+}
+
+/// (v505) Les familles du FPS en ligne, vues par le garant vérificateur en rejouant les entrées
+/// (`NetInput::famille`, le regard de chaque pas) :
+/// - **une vue plus rapide qu'un stick** chez un joueur qui déclare une manette : sa vitesse
+///   se mesure entre deux images de son jeu (les pas où sa vue change) ; au-delà de ce que le jeu
+///   permet à un stick (`STICK_MAX_DEG_S`, avec une marge), deux fois à une seconde d'écart au
+///   moins : la souris (ou un jeu modifié). Ni mort, ni juste après une réapparition ou le début
+///   d'une manche (la vue y est remise), ni un saut de plus de 90° d'un pas à l'autre ;
+/// - **un changement vers une famille plus forte que la partie** (la souris dans une partie de
+///   manettes), une fois par joueur : le relais le compte.
+#[derive(Default)]
+pub struct FamilyTracker {
+    joueurs: HashMap<u64, Vue>,
+    found: Vec<(u64, Finding)>,
+    /// La famille de la partie (`Response::RoomFamily` ; 0 : inconnue, rien n'est dit).
+    pub partie: u8,
+}
+
+impl FamilyTracker {
+    /// Un pas du joueur `who` : son regard (radians), la famille qu'il déclare, en vie ou non,
+    /// la phase de la partie.
+    pub fn observe(
+        &mut self,
+        who: u64,
+        tick: u32,
+        look: (f32, f32),
+        famille: u8,
+        vivant: bool,
+        phase: u8,
+    ) {
+        use minelib_net::proto::{famille_force, FAMILLE_MANETTE};
+        let partie = self.partie;
+        let t = self.joueurs.entry(who).or_default();
+        if partie != 0
+            && famille != 0
+            && !t.change_dit
+            && famille_force(famille) > famille_force(partie)
+        {
+            t.change_dit = true;
+            self.found.push((
+                who,
+                Finding::Changement {
+                    de: partie,
+                    a: famille,
+                },
+            ));
+        }
+        let (y, p) = (look.0.to_degrees(), look.1.to_degrees());
+        let remise = t
+            .avant
+            .is_some_and(|(ay, ap)| ecart(y, ay).abs() > REMISE_DEG || (p - ap).abs() > REMISE_DEG);
+        if phase != t.phase || (vivant && !t.vivant) || remise {
+            t.changes.clear();
+            t.calme = tick + CALME;
+        }
+        let change = t.avant != Some((y, p));
+        t.avant = Some((y, p));
+        t.phase = phase;
+        t.vivant = vivant;
+        if !vivant || famille != FAMILLE_MANETTE || t.vue_dite {
+            t.changes.clear();
+            return;
+        }
+        if tick < t.calme {
+            t.changes.clear();
+            return;
+        }
+        if change {
+            t.changes.push_back((tick, y, p));
+        }
+        while t
+            .changes
+            .front()
+            .is_some_and(|&(k, _, _)| tick.saturating_sub(k) > MESURE_FENETRE)
+        {
+            t.changes.pop_front();
+        }
+        let (Some(&(k0, y0, p0)), Some(&(k1, y1, p1))) = (t.changes.front(), t.changes.back())
+        else {
+            return;
+        };
+        let duree = k1.saturating_sub(k0);
+        if duree < MESURE_MIN {
+            return;
+        }
+        let s = duree as f32 / TICKS_PER_S as f32;
+        let (vy, vp) = (ecart(y1, y0).abs() / s, (p1 - p0).abs() / s);
+        let trop = vy > STICK_MAX_DEG_S.0 * STICK_MARGE || vp > STICK_MAX_DEG_S.1 * STICK_MARGE;
+        if !trop {
+            return;
+        }
+        t.pire = t.pire.max(vy).max(vp);
+        if t.dernier
+            .is_none_or(|d| tick.saturating_sub(d) >= TICKS_PER_S)
+        {
+            t.fois += 1;
+            t.dernier = Some(tick);
+        }
+        if t.fois >= DEPASSEMENTS {
+            t.vue_dite = true;
+            self.found.push((
+                who,
+                Finding::VueTropRapide {
+                    fois: t.fois,
+                    deg_s: t.pire.round() as u32,
+                },
+            ));
+        }
+    }
+
+    /// Ce qui a été trouvé depuis la dernière fois (une fois chaque chose par joueur).
+    pub fn take_found(&mut self) -> Vec<(u64, Finding)> {
+        std::mem::take(&mut self.found)
     }
 }
 
@@ -187,6 +367,157 @@ impl HopTracker {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod familles_tests {
+    use super::*;
+    use minelib_net::proto::{FAMILLE_CLAVIER, FAMILLE_MANETTE, FAMILLE_TACTILE};
+
+    /// Un joueur joue `secondes` à `fps` images par seconde, sa vue tournant à `deg_s` degrés par
+    /// seconde de côté ; chaque pas porte le regard de la dernière image (comme son jeu
+    /// l'envoie). Rend ce que le garant a trouvé.
+    fn joue(
+        f: &mut FamilyTracker,
+        famille: u8,
+        deg_s: f32,
+        fps: f32,
+        secondes: f32,
+        debut: u32,
+    ) -> Vec<Finding> {
+        let pas = (secondes * TICKS_PER_S as f32) as u32;
+        let image = TICKS_PER_S as f32 / fps;
+        // La vue repart d'où elle était (`dernier_regard`).
+        let mut yaw = f
+            .joueurs
+            .get(&1)
+            .and_then(|v| v.avant)
+            .map_or(0.0, |(y, _)| y.to_radians());
+        let mut prochaine = 0.0f32;
+        let mut out = Vec::new();
+        for k in 0..pas {
+            if k as f32 >= prochaine {
+                // Une image : la vue a tourné du temps de l'image.
+                yaw += (deg_s * image / TICKS_PER_S as f32).to_radians();
+                prochaine += image;
+            }
+            f.observe(1, debut + k, (yaw, 0.1), famille, true, 2);
+            out.extend(f.take_found().into_iter().map(|(_, x)| x));
+        }
+        out
+    }
+
+    /// « S'il dit au jeu j'ai une manette alors qu'il est à la souris » : un stick ne tourne
+    /// jamais la vue plus vite que le jeu ne le permet, même à 20 images par seconde, même à la
+    /// vitesse réglée la plus haute ; la souris, si (un demi-tour en 0,1 s).
+    #[test]
+    fn une_vue_plus_rapide_qu_un_stick() {
+        for fps in [20.0, 30.0, 60.0, 144.0, 240.0] {
+            let mut f = FamilyTracker {
+                partie: FAMILLE_MANETTE,
+                ..Default::default()
+            };
+            let trouve = joue(&mut f, FAMILLE_MANETTE, STICK_MAX_DEG_S.0, fps, 5.0, 0);
+            assert!(
+                trouve.is_empty(),
+                "un stick à fond à {fps} images/s : {trouve:?}"
+            );
+        }
+        // La souris : des demi-tours en 0,1 s (1 800°/s), deux à deux secondes d'écart.
+        let mut f = FamilyTracker {
+            partie: FAMILLE_MANETTE,
+            ..Default::default()
+        };
+        assert!(joue(&mut f, FAMILLE_MANETTE, 100.0, 60.0, 1.0, 0).is_empty());
+        let un = joue(&mut f, FAMILLE_MANETTE, 1800.0, 60.0, 0.1, 256);
+        assert!(un.is_empty(), "une fois ne suffit pas");
+        joue(&mut f, FAMILLE_MANETTE, 0.0, 60.0, 2.0, 300);
+        let deux = joue(&mut f, FAMILLE_MANETTE, 1800.0, 60.0, 0.1, 812);
+        assert!(
+            matches!(deux.as_slice(), [Finding::VueTropRapide { fois: 2, .. }]),
+            "{deux:?}"
+        );
+        assert_eq!(deux[0].kind(), minelib_net::proto::CHEAT_VUE_MANETTE);
+        // Dit une seule fois.
+        joue(&mut f, FAMILLE_MANETTE, 0.0, 60.0, 2.0, 900);
+        assert!(joue(&mut f, FAMILLE_MANETTE, 1800.0, 60.0, 0.1, 1500).is_empty());
+    }
+
+    /// Ce qui n'est pas un geste ne compte pas : la vue remise d'un coup (réapparition, début de
+    /// manche), un mort qui regarde ailleurs, un joueur qui ne déclare pas de manette.
+    #[test]
+    fn ce_qui_n_est_pas_un_geste_ne_compte_pas() {
+        let mut f = FamilyTracker {
+            partie: FAMILLE_CLAVIER,
+            ..Default::default()
+        };
+        // La souris dans une partie de clavier-souris : rien.
+        joue(&mut f, FAMILLE_CLAVIER, 0.0, 60.0, 0.5, 0);
+        assert!(joue(&mut f, FAMILLE_CLAVIER, 3000.0, 60.0, 3.0, 128).is_empty());
+        // Une manette dont la vue est remise de 170° à chaque manche.
+        let mut g = FamilyTracker {
+            partie: FAMILLE_MANETTE,
+            ..Default::default()
+        };
+        let mut found = Vec::new();
+        for manche in 0..6u32 {
+            let t0 = manche * 512;
+            let yaw = if manche % 2 == 0 {
+                0.0
+            } else {
+                170f32.to_radians()
+            };
+            for k in 0..512 {
+                g.observe(
+                    2,
+                    t0 + k,
+                    (yaw + k as f32 * 0.001, 0.0),
+                    FAMILLE_MANETTE,
+                    true,
+                    manche as u8,
+                );
+                found.extend(g.take_found());
+            }
+        }
+        assert!(found.is_empty(), "{found:?}");
+        // Mort, il regarde ailleurs aussi vite qu'il veut.
+        for k in 0..512u32 {
+            g.observe(
+                3,
+                4000 + k,
+                ((k as f32 * 20.0).to_radians(), 0.0),
+                FAMILLE_MANETTE,
+                false,
+                9,
+            );
+        }
+        assert!(g.take_found().is_empty());
+    }
+
+    /// La souris dans une partie de manettes (ou une manette dans une partie au doigt) : un
+    /// changement, dit une fois au relais ; une famille moins forte que la partie : rien.
+    #[test]
+    fn un_changement_vers_une_famille_plus_forte() {
+        let mut f = FamilyTracker {
+            partie: FAMILLE_MANETTE,
+            ..Default::default()
+        };
+        joue(&mut f, FAMILLE_TACTILE, 10.0, 60.0, 0.5, 0);
+        assert!(f.take_found().is_empty());
+        let c = joue(&mut f, FAMILLE_CLAVIER, 10.0, 60.0, 0.5, 200);
+        assert_eq!(
+            c,
+            vec![Finding::Changement {
+                de: FAMILLE_MANETTE,
+                a: FAMILLE_CLAVIER
+            }]
+        );
+        assert_eq!(c[0].kind(), minelib_net::proto::CHEAT_CHANGE_FAMILLE);
+        assert!(joue(&mut f, FAMILLE_CLAVIER, 10.0, 60.0, 0.5, 400).is_empty());
+        // Famille de la partie inconnue (relais d'avant) : rien.
+        let mut g = FamilyTracker::default();
+        assert!(joue(&mut g, FAMILLE_CLAVIER, 10.0, 60.0, 0.5, 0).is_empty());
     }
 }
 

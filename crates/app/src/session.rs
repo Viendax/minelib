@@ -931,6 +931,9 @@ pub struct Session {
     /// (v499) Le doigt posé sur cette croix (elle agit au doigt levé sur elle : la règle des
     /// boutons).
     touch_croix: Option<u64>,
+    /// (v505) Où se sont posés les pouces qui commencent un joystick, depuis la dernière fois
+    /// (`take_touch_starts` : la forme des gestes, `familles::Gestes`).
+    touch_starts: Vec<(f32, f32)>,
     /// (v490) Les commandes tactiles sont en service à cette image (pas d'interface ouverte) :
     /// elles se dessinent, et le contour du bloc visé n'est montré que sous le doigt.
     touch_live: bool,
@@ -1713,6 +1716,7 @@ impl Session {
             pad_invert_y: false,
             touch_sortie: f32::MAX,
             touch_croix: None,
+            touch_starts: Vec::new(),
             touch_live: false,
             touch_close: false,
             test_fire_timer: 0.0,
@@ -9916,6 +9920,11 @@ impl Session {
         Some(entrees)
     }
 
+    /// (v505) Où se sont posés les pouces qui commencent un joystick depuis la dernière fois.
+    pub fn take_touch_starts(&mut self) -> Vec<(f32, f32)> {
+        std::mem::take(&mut self.touch_starts)
+    }
+
     /// (v499) Joue-t-on au doigt ? (Les commandes tactiles sont montrées.)
     pub fn au_doigt(&self) -> bool {
         self.tactile.visible()
@@ -10078,6 +10087,9 @@ impl Session {
         let fps = self.game.mode == GameMode::Fps;
         let cadre = self.touch_frame(size);
         let sortie = self.tactile.image(&input.fingers, &cadre, dt);
+        if self.touch_starts.len() < 64 {
+            self.touch_starts.extend_from_slice(&sortie.departs);
+        }
         if let Some(i) = sortie.case {
             self.inventory.select(i);
         }

@@ -1225,6 +1225,7 @@ fn visitor_cmd(cmd: &Cmd) -> bool {
     matches!(
         cmd,
         Cmd::Leave
+            | Cmd::Famille(_)
             | Cmd::RoomStarted(_)
             | Cmd::RoomPaused(_)
             | Cmd::Report(_)
@@ -1660,6 +1661,15 @@ pub enum JoinNote {
 
 pub struct Accounts {
     client: Option<Client>,
+    /// (v505) La famille de ce jeu pour le FPS en ligne (`familles::Familles::recherche`,
+    /// donnée à chaque image par `set_famille`), et la dernière dite au relais (quand).
+    famille: u8,
+    famille_dite: Option<(u8, std::time::Instant)>,
+    /// (v505) La famille de la partie FPS où l'on est (partie, famille, raison, jusqu'à quand :
+    /// `Event::RoomFamily`), et celle de sa dernière recherche (elle vaut au relais d'une
+    /// partie de la file commune où l'on entre en visiteur).
+    pub famille_partie: Option<(u64, u8, u8, u64)>,
+    famille_recherche: u8,
     relay_addr: String,
     relay_key: Option<[u8; 32]>,
     relay_dir: PathBuf,
@@ -1960,6 +1970,10 @@ impl Accounts {
         }
         Self {
             client: None,
+            famille: 0,
+            famille_dite: None,
+            famille_partie: None,
+            famille_recherche: 0,
             relay_addr,
             relay_key,
             relay_dir,
@@ -2352,6 +2366,26 @@ impl Accounts {
         self.account.is_some()
     }
 
+    /// (v505) La famille de ce jeu pour le FPS en ligne (à chaque image) : dite au relais quand
+    /// elle change, et redite toutes les dix secondes (une connexion neuve la connaît vite ; un
+    /// joueur d'un lobby n'envoie pas de recherche lui-même : c'est par elle que le relais
+    /// connaît sa famille).
+    pub fn set_famille(&mut self, f: u8) {
+        self.famille = f;
+        if f == 0 || !self.logged_in() || self.visiting.is_some() {
+            return;
+        }
+        let due = self
+            .famille_dite
+            .is_none_or(|(g, t)| g != f || t.elapsed() >= std::time::Duration::from_secs(10));
+        if due {
+            if let Some(c) = &self.client {
+                c.send(Cmd::Famille(f));
+                self.famille_dite = Some((f, std::time::Instant::now()));
+            }
+        }
+    }
+
     /// La connexion automatique du lancement est-elle finie (connecté, code 2FA demandé,
     /// refusée, ou pas de compte gardé) ?
     pub fn auto_settled(&self) -> bool {
@@ -2656,6 +2690,20 @@ impl Accounts {
                 // (v446) Une partie plus ancienne attend sur un autre relais : au jeu de quitter
                 // la sienne et d'y aller (`visit`).
                 Event::SearchElsewhere { .. } => self.game_events.push(e),
+                // (v505) La famille de sa recherche (`room` 0) ou de la partie où l'on entre.
+                Event::RoomFamily {
+                    room,
+                    famille,
+                    raison,
+                    jusqu_a,
+                } => {
+                    if room == 0 {
+                        self.famille_recherche = famille;
+                    } else {
+                        self.famille_partie = Some((room, famille, raison, jusqu_a));
+                    }
+                    self.game_events.push(e);
+                }
                 // (v446) Tous les joueurs que ce compte a signalés, ceux que le relais
                 // connaissait compris : gardés sur ce PC.
                 // (v449) Liaison directe ami par ami : ce que dit le relais où l'on est.
@@ -3596,7 +3644,14 @@ impl Accounts {
         match &cmd {
             Cmd::Report(p) => self.note_avoid(&p.clone(), true),
             Cmd::Unreport(p) => self.note_avoid(&p.clone(), false),
-            Cmd::Leave if self.visiting.is_some() => self.visit_over = true,
+            Cmd::Leave if self.visiting.is_some() => {
+                self.visit_over = true;
+                self.famille_partie = None;
+            }
+            // (v505) Plus de partie : plus de famille de partie (la suivante redit la sienne).
+            Cmd::Leave | Cmd::Join(_) | Cmd::Host { .. } | Cmd::Search { .. } => {
+                self.famille_partie = None;
+            }
             _ => {}
         }
         // (v446) En visiteur, seul ce qui sert à jouer la partie part au relais visité : le
@@ -3606,6 +3661,14 @@ impl Accounts {
             return;
         }
         if self.logged_in() {
+            // (v505) Une recherche : la famille d'abord (le relais met ensemble ceux de la même
+            // famille).
+            if matches!(cmd, Cmd::Search { .. }) && self.famille != 0 {
+                self.famille_recherche = 0;
+                let famille = self.famille;
+                self.client().send(Cmd::Famille(famille));
+                self.famille_dite = Some((self.famille, std::time::Instant::now()));
+            }
             // (v320) Une partie s'ouvre peut-être : pas de changement de connexion pendant ce
             // temps (elle s'ouvre sur celle-ci).
             // (v481) Une invitation acceptée aussi : le relais y fait entrer.
@@ -4401,6 +4464,16 @@ impl Accounts {
         self.visit_over = false;
         self.search_again = false;
         if let Some(c) = &self.client {
+            // (v505) La famille de sa recherche (celle que son relais lui a dite), avant
+            // d'entrer : une partie d'une autre famille ne le prendrait pas.
+            let famille = if self.famille_recherche != 0 {
+                self.famille_recherche
+            } else {
+                self.famille
+            };
+            if famille != 0 {
+                c.send(Cmd::Famille(famille));
+            }
             c.send(Cmd::Visit {
                 pseudo,
                 key,
@@ -5223,6 +5296,18 @@ impl Accounts {
             direct: Some(owner),
             after: Some((back2, key, avant2)),
         });
+    }
+
+    /// (v505) Le fichier des familles du compte connecté (`comptes/<pseudo>.familles` : ses
+    /// changements de façon de jouer en pleine partie, et jusqu'à quand il cherche avec les
+    /// clavier-souris).
+    pub fn familles_path(&self) -> Option<PathBuf> {
+        let pseudo = self.pseudo();
+        (!pseudo.is_empty()).then(|| {
+            self.relay_dir
+                .with_file_name("comptes")
+                .join(format!("{}.familles", pseudo.to_lowercase()))
+        })
     }
 
     fn avoids_path(&self, pseudo: &str) -> PathBuf {

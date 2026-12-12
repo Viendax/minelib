@@ -21,6 +21,12 @@ pub struct NetInput {
     pub pitch: f32,
     /// Vitesse permise par ce qu'il tient (unités de CS : 250 couteau, 200 AWP…).
     pub carry: u8,
+    /// (v505) La famille de ce qui commande à ce pas (`proto::FAMILLE_*` : clavier-souris,
+    /// manette, tactile ; 0 : rien dit). Le garant vérificateur y contrôle les mouvements
+    /// impossibles (une vue plus rapide qu'un stick chez qui dit tenir une manette) et dit au
+    /// relais un changement vers une famille plus forte que la partie. (Les joueurs d'une partie
+    /// ont tous la même version du jeu : ce champ ajouté ne gêne personne.)
+    pub famille: u8,
 }
 
 /// État complet du déplacement d'un joueur (de quoi reprendre la simulation à l'identique).
@@ -1740,7 +1746,9 @@ fn input_words(i: &NetInput) -> [u32; 6] {
         u32::from(i.jump)
             | u32::from(i.jump_pressed) << 1
             | u32::from(i.walk) << 2
-            | u32::from(i.duck) << 3,
+            | u32::from(i.duck) << 3
+            // (v505) La famille de ce qui commande (0 à 3), dans les mêmes bits.
+            | u32::from(i.famille & 3) << 4,
         u32::from(i.carry),
     ]
 }
@@ -1776,7 +1784,7 @@ pub fn unpack_inputs(data: &[u8]) -> Option<Vec<NetInput>> {
 }
 
 fn input_from(w: &[u32]) -> Option<NetInput> {
-    if w.len() != 6 || w[4] > 15 {
+    if w.len() != 6 || w[4] > 63 {
         return None;
     }
     Some(NetInput {
@@ -1789,6 +1797,7 @@ fn input_from(w: &[u32]) -> Option<NetInput> {
         walk: w[4] & 4 != 0,
         duck: w[4] & 8 != 0,
         carry: u8::try_from(w[5]).ok()?,
+        famille: (w[4] >> 4) as u8 & 3,
     })
 }
 
@@ -3243,6 +3252,7 @@ mod tests {
                     yaw,
                     pitch: -0.08 + k as f32 * 0.0003,
                     carry: 230,
+                    famille: crate::proto::FAMILLE_MANETTE,
                 }
             })
             .collect();
@@ -3312,6 +3322,7 @@ mod tests {
                     yaw,
                     pitch: -0.12 + k as f32 * 0.0004,
                     carry: 230,
+                    famille: crate::proto::FAMILLE_MANETTE,
                 }
             })
             .collect();
