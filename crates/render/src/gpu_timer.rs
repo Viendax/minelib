@@ -38,7 +38,10 @@ pub const SHADOW_MOTION: u32 = 16;
 pub const VL_RESUME: u32 = 17;
 pub const CLOUDS: u32 = 18;
 pub const MIRROR: u32 = 19;
-const PASSES: u32 = 20;
+/// (v512) Les images vues dans un miroir (deux reflets et plus, à demi-taille) : `MIRROR` ne
+/// mesure plus que les reflets directs.
+pub const MIRROR_DEEP: u32 = 20;
+const PASSES: u32 = 21;
 /// (v316) Début et fin de toutes les commandes de l'image, passes sans mesure comprises
 /// (`frame_start`, `resolve`) : seulement si la carte sait horodater hors d'une passe.
 const WHOLE_BEGIN: u32 = PASSES * 2;
@@ -419,6 +422,7 @@ impl GpuTimer {
                     vl_resume: ms(VL_RESUME),
                     clouds: ms(CLOUDS),
                     mirror: ms(MIRROR),
+                    mirror_deep: ms(MIRROR_DEEP),
                     span: if last > first && first != 0 {
                         (last - first) as f32 * self.period_ns / 1e6
                     } else {

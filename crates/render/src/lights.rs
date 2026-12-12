@@ -993,6 +993,9 @@ pub(crate) struct GpuHeader {
     /// les rayons vus à travers du verre ne cherchent que là (`glass_box`, `vl_glass`).
     glass_lo: [f32; 4],
     glass_hi: [f32; 4],
+    /// (v512) x : jusqu'à combien de blocs de l'œil la lumière est rendue au mieux, quel que soit
+    /// le cran d'économie ; y : la bande tramée autour (`lissage::near_radius`, `dl_close`).
+    near: [f32; 4],
 }
 
 /// (v496) La boîte qui contient tous les cubes de 8 où il y a du verre (`glass_bricks`) ;
@@ -4970,6 +4973,12 @@ impl DynGpu {
             panel_u,
             glass_lo,
             glass_hi,
+            near: [
+                crate::lissage::near_radius(usize::from(st.economy)),
+                crate::lissage::NEAR_BAND,
+                0.0,
+                0.0,
+            ],
         };
         queue.write_buffer(&self.header, 0, bytemuck::bytes_of(&header));
         if !self.gpu_lights.is_empty() {
@@ -6887,14 +6896,16 @@ mod tests {
         for line in [
             "const DL_WEAK: f32 = 0.25;",
             "let faint = brings < weak;",
-            "let map_tint = small || mirror || eco >= 2u || (eco >= 1u && (faint || face));",
+            "let map_tint = small || (mirror && !close) || eco >= 2u || (eco >= 1u && (faint || face));",
+            // (v512) Près de l'œil : au plus le cran 1.
+            "let eco = select(dl_eco(), min(dl_eco(), 1u), close);",
             "let map_edge = eco >= 4u || (eco >= 3u && faint) || (eco >= 2u && face);",
             "let one_read = small || kind == DL_MIRROR_PLAIN || (eco >= 5u && (faint || face));",
             "if map_tint {",
             "if edge && v > 0.0 && v < 1.0 {",
             "let spare = dl_eco() >= 1u && kind == DL_OPAQUE;",
             "weak = DL_WEAK * total;",
-            "kind = select(DL_MIRROR, DL_MIRROR_PLAIN, count > DL_MIRROR_MANY || dl_eco() >= 3u);",
+            "let plain = level >= 2u || (!near && (count > DL_MIRROR_MANY || dl_eco() >= 3u));",
         ] {
             assert!(src.contains(line), "{line}");
         }

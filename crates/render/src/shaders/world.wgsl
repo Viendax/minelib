@@ -86,6 +86,9 @@ struct Globals {
     shadow_z: array<vec4<f32>, 64>,
     // (v506) x : pixels de l'image du monde par pixel de l'écran (voir `fine_grad`).
     detail: vec4<f32>,
+    // (v512) xyz : l'œil de la vue (pas son reflet) ; w : niveau de l'image de miroir dessinée
+    // (0 : la vue ; 1 : reflet direct ; 2 et plus : reflet de reflet). Voir `mirror_lights`.
+    near: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -811,6 +814,29 @@ struct PlanarHit {
     cover: f32,
 }
 
+/// (v512) Les lumières dynamiques en `p` (normale `n`) dans l'image d'un miroir : de toutes,
+/// vues du reflet de l'œil (les tuiles de l'écran n'y disent rien), au niveau de l'image
+/// (`g.near.w`), au mieux près de l'œil de la vue (`g.near.xyz`) : le sol autour de soi dans
+/// un reflet direct ; au plus simple dans un reflet de reflet (`dyn_light_mirror`).
+fn mirror_lights(p: vec3<f32>, n: vec3<f32>, gloss: f32, frag: vec2<f32>) -> DynOut {
+    let level = u32(max(g.near.w, 1.0) + 0.5);
+    return dyn_light_mirror(p, n, g.cam_pos.xyz, gloss, frag, g.near.xyz, level);
+}
+
+/// (v512) L'image de miroir `layer` lue entre ses pixels au point `t` (en pixels de l'image,
+/// centres aux entiers), à la main (elle se lit pixel par pixel, sans échantillonneur).
+fn mirror_bilinear(t: vec2<f32>, dims: vec2<i32>, layer: i32) -> vec4<f32> {
+    let t0 = floor(t);
+    let f = t - t0;
+    let a = clamp(vec2<i32>(t0), vec2<i32>(0), dims - 1);
+    let b = clamp(vec2<i32>(t0) + 1, vec2<i32>(0), dims - 1);
+    let c00 = textureLoad(mirror_tex, a, layer, 0);
+    let c10 = textureLoad(mirror_tex, vec2<i32>(b.x, a.y), layer, 0);
+    let c01 = textureLoad(mirror_tex, vec2<i32>(a.x, b.y), layer, 0);
+    let c11 = textureLoad(mirror_tex, b, layer, 0);
+    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+}
+
 /// (v190) Reflet d'une face de miroir redessiné à part (voir planar.rs) : si la face en `p`
 /// (normale `n`) est sur l'un des plans redessinés à cette image, la scène vue de l'autre
 /// côté, lue dans son image ; sinon rien (raytracing ou ciel, comme avant). (v387) Un métal
@@ -832,8 +858,15 @@ fn planar_mirror(p: vec3<f32>, n: vec3<f32>, metal: bool) -> PlanarHit {
         }
         let uv = clip.xy / clip.w * vec2<f32>(0.5, -0.5) + 0.5;
         let dims = vec2<i32>(textureDimensions(mirror_tex).xy);
-        let px = clamp(vec2<i32>(uv * vec2<f32>(dims)), vec2<i32>(0), dims - 1);
-        let c = textureLoad(mirror_tex, px, i32(m.w), 0);
+        var c: vec4<f32>;
+        if f32(dims.x) * 1.5 < g.screen.x {
+            // (v512) Un reflet de reflet, dessiné à la moitié de la taille de côté : lu entre
+            // ses pixels (plus doux qu'en gros carrés).
+            c = mirror_bilinear(uv * vec2<f32>(dims) - 0.5, dims, i32(m.w));
+        } else {
+            let px = clamp(vec2<i32>(uv * vec2<f32>(dims)), vec2<i32>(0), dims - 1);
+            c = textureLoad(mirror_tex, px, i32(m.w), 0);
+        }
         if metal {
             return PlanarHit(true, c.rgb / max(c.a, 1e-3), c.a);
         }
@@ -1201,7 +1234,7 @@ fn shade_rt(i: VOut, reflections: bool, cached: bool, cheap: bool, rt: bool) -> 
         // ne disent rien : toutes les lumières, vues de l'œil reflété.
         var dl: DynOut;
         if any(g.clip.xyz != vec3<f32>(0.0)) {
-            dl = dyn_light_all(i.world, n, g.cam_pos.xyz, i.reflect, false, i.clip.xy);
+            dl = mirror_lights(i.world, n, i.reflect, i.clip.xy);
         } else {
             dl = dyn_light(i.world, n, g.cam_pos.xyz, i.reflect, false, i.clip.xy, g.screen.xy);
         }

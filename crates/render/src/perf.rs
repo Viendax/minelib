@@ -40,6 +40,8 @@ pub struct GpuTimes {
     pub vl_resume: f32,
     pub clouds: f32,
     pub mirror: f32,
+    /// (v512) Les reflets de reflets (`gpu_timer::MIRROR_DEEP`) ; `mirror` : les reflets directs.
+    pub mirror_deep: f32,
     /// Du début de la scène à la fin de l'affichage, temps morts entre passes compris.
     pub span: f32,
     /// Entre la fin de l'image précédente et le début de celle-ci, pour la carte graphique
@@ -91,6 +93,7 @@ impl GpuTimes {
             + self.vl_resume
             + self.clouds
             + self.mirror
+            + self.mirror_deep
     }
 
     /// Passes des lumières dynamiques et translucides, pour le journal (vide sans elles).
@@ -112,7 +115,8 @@ impl GpuTimes {
             ("mouvement des ombres des joueurs", self.shadow_motion),
             ("reprise des rayons", self.vl_resume),
             ("nuages", self.clouds),
-            ("miroirs", self.mirror),
+            ("miroirs (reflets directs)", self.mirror),
+            ("miroirs (reflets de reflets)", self.mirror_deep),
         ]
         .iter()
         .filter(|(_, v)| *v > 0.0)
@@ -462,6 +466,7 @@ pub fn gpu(t: GpuTimes) {
         p.window_gpu.0.vl_resume += t.vl_resume;
         p.window_gpu.0.clouds += t.clouds;
         p.window_gpu.0.mirror += t.mirror;
+        p.window_gpu.0.mirror_deep += t.mirror_deep;
         p.window_gpu.0.span += t.span;
         p.window_gpu.0.gap += t.gap;
         p.window_gpu.0.gap_n += t.gap_n;

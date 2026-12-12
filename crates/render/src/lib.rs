@@ -323,6 +323,11 @@ struct Globals {
     /// anticrénelage) : les textures des blocs sont lues au niveau de détail de l'écran (voir
     /// `fine_grad` de world.wgsl). yzw : libres.
     detail: [f32; 4],
+    /// (v512) xyz : l'œil de la caméra (celui de la vue, pas son reflet) ; w : le niveau de
+    /// l'image de miroir dessinée (0 : la vue de la caméra ; 1 : un miroir vu d'elle ; 2 : vu
+    /// dans un miroir…). Près de l'œil, les lumières au mieux, dans la vue et dans les reflets
+    /// directs ; dans un reflet de reflet, au plus simple (`mirror_kind` de world.wgsl).
+    near: [f32; 4],
 }
 
 /// Rayon de la caméra qui passe par le point `ndc` de l'écran, à l'échelle d'une unité de
@@ -2814,12 +2819,17 @@ impl Renderer {
             let t0 = std::time::Instant::now();
             device.push_error_scope(wgpu::ErrorFilter::Validation);
             device.push_error_scope(wgpu::ErrorFilter::Internal);
-            let world = crate::shader_module(&device, wgpu::ShaderModuleDescriptor {
-                label: Some("monde (lumières, miroirs)"),
-                source: wgpu::ShaderSource::Wgsl(
-                    lights::with_dynlights(include_str!("shaders/world.wgsl")).into(),
-                ),
-            });
+            // (v512) Avec la teinte exacte du verre (la grille de blocs, comme l'éclairage
+            // différé) : dans un reflet direct, près de l'œil (`mirror_kind` de world.wgsl).
+            let world = crate::shader_module(
+                &device,
+                wgpu::ShaderModuleDescriptor {
+                    label: Some("monde (lumières, miroirs)"),
+                    source: wgpu::ShaderSource::Wgsl(
+                        lights::with_dynlights_glass(include_str!("shaders/world.wgsl")).into(),
+                    ),
+                },
+            );
             let pipeline = planar::lit_block_pipeline(&device, &layout, &world, format);
             let internal = pollster::block_on(device.pop_error_scope());
             let validation = pollster::block_on(device.pop_error_scope());
@@ -3949,12 +3959,20 @@ impl Renderer {
                 shifted(Mat4::from_cols_array_2d(&g.psm_vp), main_eye, n.eye).to_cols_array_2d();
             mg.refl_vp =
                 shifted(Mat4::from_cols_array_2d(&g.refl_vp), main_eye, n.eye).to_cols_array_2d();
+            // (v512) À la taille de son image (la moitié de côté à deux reflets et plus).
+            let img = self.planar.image_size(n.array);
             mg.screen = [
-                size.0 as f32,
-                size.1 as f32,
+                img.0 as f32,
+                img.1 as f32,
                 g.screen[2].min(planar::MIRROR_BOUNCES),
                 g.screen[3],
             ];
+            // (v512) L'œil de la vue et le niveau de l'image (les lumières au mieux près de l'œil
+            // dans un reflet direct, au plus simple dans un reflet de reflet).
+            mg.near = [main_eye.x, main_eye.y, main_eye.z, n.level as f32];
+            // (v512) Ses textures au niveau de détail de ses pixels : l'anticrénelage ne passe
+            // pas sur l'image d'un miroir (`fine_grad` de world.wgsl).
+            mg.detail[0] = 1.0;
             mg.clip = n.plane.clip();
             mg.sel_min[3] = 0.0;
             mg.light[3] = 0.0;
@@ -3970,7 +3988,7 @@ impl Renderer {
                 planar::MirrorDraw {
                     array: n.array,
                     layer: n.layer,
-                    scissor: n.scissor,
+                    scissor: planar::scissor_in(n.array, n.scissor, size),
                     groups,
                     chunks,
                     metal: n.plane.metal,
@@ -3981,6 +3999,23 @@ impl Renderer {
         // (v506) Au journal : combien d'images de miroir ont été cherchées de nouveau (0 caméra
         // immobile), sur combien.
         perf::gauge("miroirs : images", nodes.len() as f32);
+        // (v512) Les pixels des reflets directs, et ceux des reflets de reflets (dessinés au
+        // quart : la moitié de côté).
+        let (direct, deep) = nodes.iter().fold((0.0, 0.0), |(a, b), n| {
+            if n.array == 0 {
+                (a + n.area(), b)
+            } else {
+                (a, b + n.area() / 4.0)
+            }
+        });
+        perf::gauge(
+            "miroirs : milliers de pixels des reflets directs",
+            direct / 1000.0,
+        );
+        perf::gauge(
+            "miroirs : milliers de pixels des reflets de reflets (au quart)",
+            deep / 1000.0,
+        );
         perf::gauge(
             "miroirs : images cherchées de nouveau",
             self.sights.looked as f32,
@@ -4017,14 +4052,20 @@ impl Renderer {
             return;
         };
         let count = self.planar.draws.len();
+        // (v512) Les reflets de reflets d'abord (les plus profonds d'abord), puis les reflets
+        // directs : chacun sa mesure.
+        let deep = self.planar.draws.iter().filter(|d| d.array != 0).count();
         for (k, d) in self.planar.draws.iter().enumerate() {
             let group = &self.planar.groups[d.array][d.layer];
             // (v426) Tous les miroirs en une mesure : début à la première passe, fin à la
-            // dernière.
-            let ts = self
-                .gpu_timer
-                .as_ref()
-                .and_then(|t| t.span(gpu_timer::MIRROR, k == 0, k + 1 == count));
+            // dernière. (v512) Deux : les reflets de reflets, puis les reflets directs.
+            let ts = self.gpu_timer.as_ref().and_then(|t| {
+                if k < deep {
+                    t.span(gpu_timer::MIRROR_DEEP, k == 0, k + 1 == deep)
+                } else {
+                    t.span(gpu_timer::MIRROR, k == deep, k + 1 == count)
+                }
+            });
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("miroir"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -4040,7 +4081,12 @@ impl Renderer {
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.planar.depth,
+                    // (v512) À la taille de l'image (la moitié de côté à deux reflets et plus).
+                    view: if d.array == 0 {
+                        &self.planar.depth
+                    } else {
+                        &self.planar.depth_half
+                    },
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(0.0),
                         store: wgpu::StoreOp::Discard,
@@ -4409,6 +4455,7 @@ impl Renderer {
             shadow_y: sg.rows[1],
             shadow_z: sg.rows[2],
             detail: [1.0, 0.0, 0.0, 0.0],
+            near: [p.eye.x, p.eye.y, p.eye.z, 0.0],
         };
         let mut globals = globals;
 
@@ -4717,6 +4764,7 @@ impl Renderer {
             // (v506) L'image du monde plus petite que l'écran : ses textures au niveau de détail
             // de l'écran.
             detail: [world_size.0 as f32 / size.0.max(1) as f32, 0.0, 0.0, 0.0],
+            near: [p.eye.x, p.eye.y, p.eye.z, 0.0],
         };
         self.overlay
             .prepare(&self.device, &self.queue, p.overlay, p.ui, size);
@@ -5510,7 +5558,8 @@ fn world_groups(
 
 /// (v190) Groupes de liaison du monde vus de chaque image de miroir (`planar`) : leurs
 /// propres uniformes, et l'autre image des miroirs à la place de la première, pour
-/// les miroirs qu'on y voit (une passe ne peut lire l'image où elle dessine).
+/// les miroirs qu'on y voit (une passe ne peut lire l'image où elle dessine). (v512) Celle des
+/// images du niveau suivant (`planar::reads`).
 #[allow(clippy::too_many_arguments)]
 fn planar_groups(
     device: &wgpu::Device,
@@ -5524,7 +5573,7 @@ fn planar_groups(
     water: &wgpu::TextureView,
     sky: &sky::Sky,
     psm: &wgpu::TextureView,
-) -> [Vec<wgpu::BindGroup>; 2] {
+) -> [Vec<wgpu::BindGroup>; planar::ARRAYS] {
     std::array::from_fn(|array| {
         planar.globals[array]
             .iter()
@@ -5538,7 +5587,7 @@ fn planar_groups(
                     voxels,
                     &refl.views[0],
                     dyn_gpu,
-                    &planar.images[1 - array].view,
+                    &planar.images[planar::reads(array)].view,
                     water,
                     sky,
                     psm,
@@ -6964,7 +7013,7 @@ mod tests {
         use wgpu::naga;
         // Nom, source, constantes fixées.
         type Variant = (&'static str, String, &'static [(&'static str, f64)]);
-        let cases: [Variant; 19] = [
+        let cases: [Variant; 20] = [
             (
                 "éclairage différé",
                 lights::with_dynlights_glass(include_str!("shaders/dyn_deferred.wgsl")),
@@ -6993,6 +7042,12 @@ mod tests {
             (
                 "monde éclairé",
                 lights::with_dynlights(include_str!("shaders/world.wgsl")),
+                &[],
+            ),
+            // (v512) Les blocs vus dans les miroirs : avec la teinte exacte du verre.
+            (
+                "monde éclairé (miroirs, verre exact)",
+                lights::with_dynlights_glass(include_str!("shaders/world.wgsl")),
                 &[],
             ),
             // (v199) Celui de tous les jours : ses translucides laissent leur face (eau).
@@ -7188,6 +7243,11 @@ mod tests {
             (
                 "world",
                 lights::with_dynlights(include_str!("shaders/world.wgsl")),
+            ),
+            // (v512) Les blocs vus dans les miroirs (`spawn_planar_lit`).
+            (
+                "world (miroirs, verre exact)",
+                lights::with_dynlights_glass(include_str!("shaders/world.wgsl")),
             ),
             ("entity", lights::with_dynlights(&entity::entity_wgsl())),
             // Shaders de tous les jours (sans le code des lumières de l'éditeur).

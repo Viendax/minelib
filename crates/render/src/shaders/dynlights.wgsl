@@ -79,6 +79,9 @@ struct DynHeader {
     // rayons vus à travers du verre ne cherchent que là (`vl_glass` de volumetric.wgsl).
     glass_lo: vec4<f32>,
     glass_hi: vec4<f32>,
+    // (v512) x : jusqu'à combien de blocs de l'œil la lumière est rendue au mieux, quel que soit
+    // le cran d'économie ; y : la bande tramée autour (`dl_close`, `near_radius` de lissage.rs).
+    near: vec4<f32>,
 };
 
 @group(0) @binding(7) var<uniform> dh: DynHeader;
@@ -153,6 +156,18 @@ const DL_MIRROR_PLAIN: u32 = 3u;
 /// au-delà de tant de lumières (ou au cran d'économie 3), chacune prend dans l'image d'un
 /// miroir son ombre en une lecture de sa carte (bord plus flou que le filtre à quatre lectures).
 const DL_MIRROR_MANY: u32 = 8u;
+
+/// (v512) « Tu pourrais mieux rendre où je suis, au sol et dans mon reflet, et moins bien dans
+/// le reflet du reflet, pour les couleurs des verres et les ombres au sol » ; « en tout cas,
+/// proche de moi ça doit être mieux » (Viendax, 12 décembre) : près de l'œil (`dh.near.x`
+/// blocs : dans la vue, et dans un reflet direct, le sol autour de soi), une lumière prend son
+/// ombre et la couleur du verre au mieux, quel que soit le cran d'économie (`dl_one`, `close` ;
+/// seul le verre des lumières faibles reste à sa carte). La limite est tramée sur `dh.near.y`
+/// blocs (l'anticrénelage la fond) : pas de cercle au sol entre le net et le simple. Le point
+/// `p` est-il près de l'œil `eye` (`noise` : 0 … 1) ?
+fn dl_close(p: vec3<f32>, eye: vec3<f32>, noise: f32) -> bool {
+    return distance(p, eye) < dh.near.x + (noise - 0.5) * dh.near.y;
+}
 
 // Variante compilée à part : sans ombres douces (aucune lumière n'en a), tout le code des
 // pénombres disparaît du shader, qui tient alors dans moins de registres (plus de pixels
@@ -810,7 +825,9 @@ fn dl_rough(idx: u32, p: vec3<f32>, n: vec3<f32>) -> f32 {
 /// ce qu'elle apporte, une lumière du jeu prend son ombre et sa teinte au plus simple (voir
 /// `DL_MINOR` ; négatif : jamais). (v496) `weak` : en deçà, la lumière est faible ici (voir
 /// `DL_WEAK` ; négatif : jamais) ; `kind` : ce qu'on éclaire (`DL_OPAQUE`…) ; avec le cran
-/// d'économie de l'image, ils disent ce qu'elle prend au plus simple (`dl_eco`).
+/// d'économie de l'image, ils disent ce qu'elle prend au plus simple (`dl_eco`). (v512)
+/// `close` : près de l'œil (`dl_close`), au mieux quel que soit le cran, et dans l'image d'un
+/// miroir (reflet direct) la couleur exacte du verre.
 fn dl_one(
     L: DynLight,
     p: vec3<f32>,
@@ -823,6 +840,7 @@ fn dl_one(
     minor: f32,
     weak: f32,
     kind: u32,
+    close: bool,
 ) -> DynOut {
     var o = DynOut(vec3<f32>(0.0), vec3<f32>(0.0));
     let flags = dh.vl_c.w;
@@ -859,11 +877,14 @@ fn dl_one(
             // (v496) L'économie de l'image (`dl_eco`) : la couleur du verre par sa carte seule,
             // le bord de l'ombre par sa carte seule, l'ombre en une lecture. Dans l'image d'un
             // miroir, le verre l'est toujours (même image : le chemin n'y est pas suivi).
-            let eco = dl_eco();
+            // (v512) Sauf près de l'œil (`close`) : au plus le cran 1 (le verre des lumières
+            // faibles par sa carte), et dans un reflet direct le chemin suivi dans la grille de
+            // blocs (les blocs des miroirs ont la teinte exacte).
+            let eco = select(dl_eco(), min(dl_eco(), 1u), close);
             let faint = brings < weak;
             let face = kind == DL_FACE;
             let mirror = kind == DL_MIRROR || kind == DL_MIRROR_PLAIN;
-            let map_tint = small || mirror || eco >= 2u || (eco >= 1u && (faint || face));
+            let map_tint = small || (mirror && !close) || eco >= 2u || (eco >= 1u && (faint || face));
             let map_edge = eco >= 4u || (eco >= 3u && faint) || (eco >= 2u && face);
             let one_read = small || kind == DL_MIRROR_PLAIN || (eco >= 5u && (faint || face));
             if shadows_on && L.shadow.x > 0.5 {
@@ -978,6 +999,8 @@ fn dyn_light_k(
     let words = dl_tile_words(count);
     let v = normalize(cam - p);
     let noise = dl_ign(frag);
+    // (v512) Près de l'œil (la caméra de la vue) : au mieux, quel que soit le cran.
+    let close = dl_close(p, cam, noise);
     // (v380) Toute la lumière qui arrive ici, à peu près (voir `DL_MINOR`). (v384) Sur une
     // partie graphique intégrée, toutes les lumières du jeu au plus simple : sans elle.
     // (v496) Comptée aussi quand un cran d'économie est pris (voir `DL_WEAK`).
@@ -1023,7 +1046,7 @@ fn dyn_light_k(
             if dot(tl, tl) >= pr.w * pr.w || dot(n, tl) <= 0.0 || dl_outside_cone(idx, tl) {
                 continue;
             }
-            let c = dl_one(dlights[idx], p, n, v, gloss, entity, noise, true, minor, weak, kind);
+            let c = dl_one(dlights[idx], p, n, v, gloss, entity, noise, true, minor, weak, kind, close);
             o.diffuse += c.diffuse;
             o.specular += c.specular;
         }
@@ -1070,6 +1093,8 @@ fn dyn_light_moving(
     let words = dl_tile_words(count);
     let v = normalize(cam - p);
     let noise = dl_ign(frag);
+    // (v512) Près de l'œil (la caméra de la vue) : au mieux, quel que soit le cran.
+    let close = dl_close(p, cam, noise);
     var minor = 3.0e38;
     var weak = -1.0;
     let game = (dh.vl_c.w & DL_ECONOMY) == 0u && (dh.vl_c.w & DL_GAME_LIGHTS) != 0u;
@@ -1109,7 +1134,7 @@ fn dyn_light_moving(
             if dot(tl, tl) >= pr.w * pr.w || dot(n, tl) <= 0.0 || dl_outside_cone(idx, tl) {
                 continue;
             }
-            let c = dl_one(dlights[idx], p, n, v, gloss, entity, noise, true, minor, weak, DL_OPAQUE);
+            let c = dl_one(dlights[idx], p, n, v, gloss, entity, noise, true, minor, weak, DL_OPAQUE, close);
             o.diffuse += c.diffuse;
             o.specular += c.specular;
             // Le test de `dl_player_shadowed` pour cette lumière.
@@ -1192,16 +1217,52 @@ fn dl_player_shadowed(p: vec3<f32>, n: vec3<f32>, entity: bool, frag: vec2<f32>,
 /// hors de portée, derrière la face, sûrement hors du cône (`dl_outside_cone`) ; `dl_one` n'y
 /// apportait rien. Même image.
 fn dyn_light_all(p: vec3<f32>, n: vec3<f32>, cam: vec3<f32>, gloss: f32, entity: bool, frag: vec2<f32>) -> DynOut {
+    // (Le bras est tout près de l'œil.)
+    return dyn_light_all_k(p, n, cam, gloss, entity, frag, 1u, entity);
+}
+
+/// (v512) Les lumières dans l'image d'un miroir de niveau `level` (1 : reflet direct, 2 et
+/// plus : reflet de reflet), vue du reflet de l'œil `cam` ; `eye` : l'œil de la vue (le point
+/// est-il près de lui, `dl_close`).
+fn dyn_light_mirror(
+    p: vec3<f32>,
+    n: vec3<f32>,
+    cam: vec3<f32>,
+    gloss: f32,
+    frag: vec2<f32>,
+    eye: vec3<f32>,
+    level: u32,
+) -> DynOut {
+    return dyn_light_all_k(p, n, cam, gloss, false, frag, level, dl_close(p, eye, dl_ign(frag)));
+}
+
+/// (v512) Comme `dyn_light_all`, dans l'image d'un miroir de niveau `level` (1 : reflet direct,
+/// 2 et plus : reflet de reflet), `close` : le point est près de l'œil de la vue (`dl_close`).
+/// Un reflet de reflet au plus simple ; un reflet direct près de l'œil au mieux (l'ombre
+/// entière, la couleur exacte du verre) ; ailleurs comme avant.
+fn dyn_light_all_k(
+    p: vec3<f32>,
+    n: vec3<f32>,
+    cam: vec3<f32>,
+    gloss: f32,
+    entity: bool,
+    frag: vec2<f32>,
+    level: u32,
+    close: bool,
+) -> DynOut {
     var o = DynOut(vec3<f32>(0.0), vec3<f32>(0.0));
     let count = dh.counts.x;
     let v = normalize(cam - p);
     let noise = dl_ign(frag);
     // (v496) L'image d'un miroir (le monde, pas le bras) : la couleur du verre par sa carte
     // (même image qu'avant), et l'ombre en une lecture quand les lumières sont nombreuses ou
-    // au cran d'économie 3 (`DL_MIRROR_MANY`).
+    // au cran d'économie 3 (`DL_MIRROR_MANY`). (v512) Près de l'œil dans un reflet direct :
+    // l'ombre entière ; dans un reflet de reflet : toujours au plus simple.
     var kind = DL_OPAQUE;
+    let near = close && level <= 1u;
     if !entity {
-        kind = select(DL_MIRROR, DL_MIRROR_PLAIN, count > DL_MIRROR_MANY || dl_eco() >= 3u);
+        let plain = level >= 2u || (!near && (count > DL_MIRROR_MANY || dl_eco() >= 3u));
+        kind = select(DL_MIRROR, DL_MIRROR_PLAIN, plain);
     }
     for (var i = 0u; i < count; i++) {
         let pr = dlights[i].pos_range;
@@ -1209,7 +1270,7 @@ fn dyn_light_all(p: vec3<f32>, n: vec3<f32>, cam: vec3<f32>, gloss: f32, entity:
         if dot(tl, tl) >= pr.w * pr.w || dot(n, tl) <= 0.0 || dl_outside_cone(i, tl) {
             continue;
         }
-        let c = dl_one(dlights[i], p, n, v, gloss, entity, noise, false, -1.0, -1.0, kind);
+        let c = dl_one(dlights[i], p, n, v, gloss, entity, noise, false, -1.0, -1.0, kind, near);
         o.diffuse += c.diffuse;
         o.specular += c.specular;
     }

@@ -14,6 +14,13 @@
 //! l'autre image pendant qu'elle dessine dans la sienne. Au-delà, le fond du couloir est
 //! sombre.
 //!
+//! (v512) « Moins bien dans le reflet du reflet » (Viendax, 12 décembre) : les images vues dans
+//! un miroir (deux reflets et plus) sont dessinées à la moitié de la taille de l'image du monde
+//! de côté, un quart de ses pixels ([`image_size`]) ; celles des miroirs vus de la caméra, à sa
+//! taille. Trois images des miroirs ([`ARRAYS`]) : les miroirs vus de la caméra, les niveaux
+//! pairs, les niveaux impairs à partir de trois ; une passe lit celle des images qu'on y voit
+//! ([`reads`]). Huit images au plus, comme avant ([`MAX_IMAGES`]).
+//!
 //! L'image est retournée de gauche à droite (`FLIP_X`) : le reflet inverse le sens des
 //! faces, le retournement le rétablit, et les pipelines gardent leur élimination des faces
 //! arrière. Le raytracing ne sert plus aux miroirs redessinés (il reste pour les métaux,
@@ -31,6 +38,59 @@ use minelib_world::mesh::MirrorRect;
 /// image d'un miroir : miroirs vus dedans), et couches de chacune des deux images des
 /// miroirs : huit images redessinées par image au plus.
 pub const MAX_PLANAR: usize = 4;
+
+/// (v512) Images des miroirs : les miroirs vus de la caméra (à la taille de l'image du monde),
+/// les niveaux pairs, les niveaux impairs à partir de trois (à la moitié de sa taille de côté).
+pub const ARRAYS: usize = 3;
+
+/// (v512) Images redessinées par image au plus (huit, comme avec deux images des miroirs).
+pub const MAX_IMAGES: usize = 2 * MAX_PLANAR;
+
+/// (v512) L'image des miroirs d'une image de niveau `level` (1 : vue de la caméra).
+pub fn array_of(level: u32) -> usize {
+    match level {
+        0 | 1 => 0,
+        l if l % 2 == 0 => 1,
+        _ => 2,
+    }
+}
+
+/// (v512) L'image des miroirs que lit une passe qui dessine dans `array` : celle des images
+/// qu'on y voit, au niveau suivant (jamais la sienne).
+pub fn reads(array: usize) -> usize {
+    if array == 1 {
+        2
+    } else {
+        1
+    }
+}
+
+/// (v512) De combien les images de `array` sont plus petites de côté que l'image du monde.
+pub fn shrink(array: usize) -> u32 {
+    if array == 0 {
+        1
+    } else {
+        2
+    }
+}
+
+/// (v512) Taille des images de `array`, pour une image du monde de taille `size`.
+pub fn image_size(array: usize, size: (u32, u32)) -> (u32, u32) {
+    let k = shrink(array);
+    (size.0.div_ceil(k).max(1), size.1.div_ceil(k).max(1))
+}
+
+/// (v512) Le rectangle `s` (pixels de l'image du monde : x, y, largeur, hauteur) dans une
+/// image de `array` : tout ce qu'il couvre, jamais vide, dans l'image.
+pub fn scissor_in(array: usize, s: [u32; 4], size: (u32, u32)) -> [u32; 4] {
+    let k = shrink(array);
+    let (w, h) = image_size(array, size);
+    let x0 = (s[0] / k).min(w - 1);
+    let y0 = (s[1] / k).min(h - 1);
+    let x1 = (s[0] + s[2]).div_ceil(k).clamp(x0 + 1, w);
+    let y1 = (s[1] + s[3]).div_ceil(k).clamp(y0 + 1, h);
+    [x0, y0, x1 - x0, y1 - y0]
+}
 
 /// Miroir dans le miroir plus petit que ça (pixels) : pas d'image à lui, fond sombre.
 pub const MIN_AREA: f32 = 256.0;
@@ -348,7 +408,8 @@ pub struct Node {
     pub portal: [Vec4; 5],
     pub scissor: [u32; 4],
     /// Image (0 : niveaux impairs, lue par la vue de la caméra ; 1 : niveaux pairs) et
-    /// couche.
+    /// couche. (v512) 0 : niveau 1 ; 1 : niveaux pairs ; 2 : niveaux impairs à partir de 3
+    /// ([`array_of`]).
     pub array: usize,
     pub layer: usize,
     /// Miroirs vus dans cette image qui ont la leur.
@@ -386,7 +447,7 @@ impl Node {
             eye: plane.reflect(eye),
             portal: plane.portal(eye),
             scissor,
-            array: (level as usize + 1) % 2,
+            array: array_of(level),
             layer: 0,
             children: Vec::new(),
         })
@@ -430,8 +491,8 @@ impl Node {
 /// Images de miroir à redessiner à cette image : les miroirs vus de la caméra (`roots`,
 /// voir [`candidates`]), puis ceux qu'on voit dans leurs images (`inside` : les plans de
 /// miroir dans le cône d'une image), et ainsi de suite ; la plus grande à l'écran d'abord,
-/// [`MAX_PLANAR`] par image des miroirs, [`MAX_PLANAR`] vues dans une même image au plus.
-/// Une image vient toujours après celle où on la voit.
+/// [`MAX_PLANAR`] par image des miroirs, [`MAX_PLANAR`] vues dans une même image au plus,
+/// (v512) [`MAX_IMAGES`] en tout. Une image vient toujours après celle où on la voit.
 pub fn plan(
     roots: Vec<Plane>,
     camera: (Mat4, Vec3),
@@ -444,7 +505,7 @@ pub fn plan(
         .filter_map(|p| Node::new(p, None, 1, (camera.0, camera.1, full), size))
         .collect();
     let mut nodes: Vec<Node> = Vec::new();
-    let mut used = [0usize; 2];
+    let mut used = [0usize; ARRAYS];
     while let Some(best) =
         (0..open.len()).max_by(|&a, &b| open[a].area().total_cmp(&open[b].area()))
     {
@@ -475,7 +536,7 @@ pub fn plan(
             }
         }
         nodes.push(n);
-        if used == [MAX_PLANAR; 2] {
+        if nodes.len() >= MAX_IMAGES || used == [MAX_PLANAR; ARRAYS] {
             break;
         }
     }
@@ -551,12 +612,16 @@ pub(crate) struct Planar {
     format: wgpu::TextureFormat,
     /// Niveaux impairs (lus par la vue de la caméra), niveaux pairs : la passe d'une image
     /// de l'une lit l'autre (une image ne peut être lue et dessinée dans la même passe).
-    pub images: [Images; 2],
+    /// (v512) Trois : niveau 1, niveaux pairs, niveaux impairs à partir de 3 ([`array_of`],
+    /// [`reads`]) ; les deux dernières à la moitié de la taille de côté ([`image_size`]).
+    pub images: [Images; ARRAYS],
     pub depth: wgpu::TextureView,
+    /// (v512) Profondeur des images à la moitié de la taille.
+    pub depth_half: wgpu::TextureView,
     /// Uniformes du monde vus de chaque image (par image des miroirs, puis par couche).
-    pub globals: [Vec<wgpu::Buffer>; 2],
+    pub globals: [Vec<wgpu::Buffer>; ARRAYS],
     /// Groupes de liaison du monde de chaque image (refaits avec ceux du monde).
-    pub groups: [Vec<wgpu::BindGroup>; 2],
+    pub groups: [Vec<wgpu::BindGroup>; ARRAYS],
     pub indirect: wgpu::Buffer,
     pub indirect_cap: u64,
     pub cmds: Vec<u8>,
@@ -568,26 +633,33 @@ impl Planar {
     pub fn new(device: &wgpu::Device, surface: wgpu::TextureFormat, size: (u32, u32)) -> Self {
         let size = (size.0.max(1), size.1.max(1));
         let format = format(surface);
-        let images = [
-            Images::new(device, format, size, "miroirs (vus de la caméra)"),
-            Images::new(device, format, size, "miroirs (vus dans un miroir)"),
+        let labels = [
+            "miroirs (vus de la caméra)",
+            "miroirs (deux reflets, quatre…)",
+            "miroirs (trois reflets, cinq…)",
         ];
-        let depth = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("miroirs (profondeur)"),
-                size: wgpu::Extent3d {
-                    width: size.0,
-                    height: size.1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: crate::DEPTH_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-            })
-            .create_view(&Default::default());
+        let images =
+            std::array::from_fn(|a| Images::new(device, format, image_size(a, size), labels[a]));
+        let depth_of = |(width, height): (u32, u32), label: &str| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: crate::DEPTH_FORMAT,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        };
+        let depth = depth_of(size, "miroirs (profondeur)");
+        let depth_half = depth_of(image_size(1, size), "miroirs (profondeur, à demi-taille)");
         let globals = std::array::from_fn(|_| {
             (0..MAX_PLANAR)
                 .map(|_| {
@@ -611,13 +683,19 @@ impl Planar {
             format,
             images,
             depth,
+            depth_half,
             globals,
-            groups: [Vec::new(), Vec::new()],
+            groups: std::array::from_fn(|_| Vec::new()),
             indirect,
             indirect_cap: 256,
             cmds: Vec::new(),
             draws: Vec::new(),
         }
+    }
+
+    /// (v512) Taille des images de `array`.
+    pub fn image_size(&self, array: usize) -> (u32, u32) {
+        image_size(array, self.size)
     }
 
     /// Images refaites à la taille `size` (les groupes de liaison sont à refaire).
@@ -897,11 +975,19 @@ mod tests {
         assert_eq!(nodes.len(), 8, "{nodes:?}");
         for (k, n) in nodes.iter().enumerate() {
             // Une image de plus à chaque reflet, l'autre miroir à chaque fois, dans l'autre
-            // image des miroirs que celle où on le voit.
+            // image des miroirs que celle où on le voit. (v512) Le premier reflet dans la
+            // sienne ; les autres, à demi-taille, dans celles des niveaux pairs et impairs.
             assert_eq!(n.level as usize, k + 1);
             assert_eq!(n.plane.coord, if k % 2 == 0 { 3.0 } else { 8.0 });
-            assert_eq!(n.array, k % 2);
-            assert_eq!(n.layer, k / 2);
+            assert_eq!(n.array, [0, 1, 2, 1, 2, 1, 2, 1][k]);
+            assert_eq!(n.layer, [0, 0, 0, 1, 1, 2, 2, 3][k]);
+            if let Some(p) = n.parent {
+                assert_eq!(
+                    reads(nodes[p].array),
+                    n.array,
+                    "{k} : lue par la passe de son parent"
+                );
+            }
             if k > 0 {
                 assert_eq!(n.parent, Some(k - 1));
                 assert_eq!(nodes[k - 1].children, vec![k]);
@@ -929,6 +1015,55 @@ mod tests {
                 && px.1 <= (s[1] + s[3]) as f32,
             "{px:?} hors de {s:?}"
         );
+    }
+
+    /// (v512) « Moins bien dans le reflet du reflet » : les images vues dans un miroir sont à
+    /// la moitié de la taille de côté, leur rectangle couvre tout ce qu'il couvrait à la taille
+    /// de l'image du monde (jamais vide, jamais dehors) ; une passe ne lit jamais l'image où elle
+    /// dessine, et la vue de la caméra lit celle des premiers reflets.
+    #[test]
+    fn reflections_of_reflections_are_drawn_at_half_size() {
+        assert_eq!(
+            (
+                array_of(1),
+                array_of(2),
+                array_of(3),
+                array_of(4),
+                array_of(7)
+            ),
+            (0, 1, 2, 1, 2)
+        );
+        for a in 0..ARRAYS {
+            assert_ne!(reads(a), a);
+            assert_eq!(array_of(2), reads(0));
+        }
+        assert_eq!(reads(1), 2);
+        assert_eq!(reads(2), 1);
+        let size = (1599, 899);
+        assert_eq!(image_size(0, size), size);
+        assert_eq!(image_size(1, size), (800, 450));
+        assert_eq!(image_size(2, size), (800, 450));
+        assert_eq!(scissor_in(0, [10, 20, 30, 40], size), [10, 20, 30, 40]);
+        for s in [
+            [0, 0, 1599, 899],
+            [11, 21, 31, 41],
+            [1598, 898, 1, 1],
+            [5, 7, 1, 1],
+            [0, 0, 2, 2],
+        ] {
+            let h = scissor_in(1, s, size);
+            let (w, hh) = image_size(1, size);
+            assert!(
+                h[2] >= 1 && h[3] >= 1 && h[0] + h[2] <= w && h[1] + h[3] <= hh,
+                "{s:?} → {h:?}"
+            );
+            // Tout ce que couvrait le rectangle est couvert.
+            assert!(h[0] * 2 <= s[0] && h[1] * 2 <= s[1], "{s:?} → {h:?}");
+            assert!(
+                (h[0] + h[2]) * 2 >= s[0] + s[2] && (h[1] + h[3]) * 2 >= s[1] + s[3],
+                "{s:?} → {h:?}"
+            );
+        }
     }
 
     /// (v190) La salle des miroirs de la démo : un miroir en face, deux murs de miroirs

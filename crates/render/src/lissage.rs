@@ -45,6 +45,11 @@
 //! la moitié de leurs pas, et l'ombre des lumières faibles en une lecture. Ce que rend chaque
 //! cran sur cette carte et cette scène est mesuré quand il est pris (`gain`) : on n'en prend pas
 //! plus qu'il n'en faut, et on les rend dès que la pointe tiendrait sans eux.
+//!
+//! (v512) « En tout cas, proche de moi ça doit être mieux » (Viendax, 12 décembre) : à moins de
+//! [`near_radius`] blocs de l'œil, les crans ne prennent rien (sauf le verre des lumières
+//! faibles, cran 1) ; les deux derniers crans (6 et 7) rapprochent seulement cette limite, de 8
+//! à 5 puis 3 blocs, quand la carte ne tient toujours pas l'écran.
 
 use crate::lights::DynSettings;
 use crate::perf::GpuTimes;
@@ -56,8 +61,24 @@ use crate::perf::GpuTimes;
 pub const LEVELS: [(u32, u32); 5] = [(4, 24), (4, 32), (3, 32), (2, 32), (2, 48)];
 /// Le plus haut niveau.
 pub const MAX: usize = LEVELS.len();
-/// (v496) Le dernier cran d'économie sous les réglages du joueur (voir `eco_describe`).
-pub const ECO_MAX: usize = 5;
+/// (v496) Le dernier cran d'économie sous les réglages du joueur (voir `eco_describe`). (v512)
+/// 7 : les crans 6 et 7 rapprochent de l'œil la limite du rendu au mieux (`near_radius`).
+pub const ECO_MAX: usize = 7;
+
+/// (v512) Jusqu'à combien de blocs de l'œil la lumière est rendue au mieux, quel que soit le cran
+/// (`dl_close` de dynlights.wgsl) : 8 blocs, puis 5 au cran 6 et 3 au cran 7 (le sol à tes
+/// pieds : ce qui est plus près est sous l'image quand on regarde devant soi). La limite est
+/// tramée sur [`NEAR_BAND`] blocs (l'anticrénelage la fond).
+pub fn near_radius(eco: usize) -> f32 {
+    match eco {
+        0..=5 => 8.0,
+        6 => 5.0,
+        _ => 3.0,
+    }
+}
+
+/// (v512) Largeur (blocs) de la bande tramée autour de `near_radius`.
+pub const NEAR_BAND: f32 = 3.0;
 /// Les barreaux de l'échelle entière : les crans d'économie, les réglages, les niveaux.
 const RUNGS: usize = ECO_MAX + 1 + MAX;
 /// Part de la durée d'une image de l'écran où le niveau suivant doit tenir pour qu'on y monte :
@@ -144,14 +165,20 @@ pub fn eco_describe(eco: usize, steps: u32) -> String {
              lumières faibles"
         ),
         4 => format!("le verre et les bords des ombres par leur carte, rayons à {rays} pas"),
-        _ => format!(
+        5 => format!(
             "le verre et les bords des ombres par leur carte, rayons à {rays} pas, ombres des \
              lumières faibles en une lecture"
+        ),
+        _ => format!(
+            "le verre et les bords des ombres par leur carte, rayons à {rays} pas, ombres des \
+             lumières faibles en une lecture, au mieux seulement à {} blocs de toi",
+            near_radius(eco)
         ),
     }
 }
 
-/// (v496) Essais : `MINELIB_ECONOMIE=0` à `5` impose un cran d'économie (sans rien mesurer).
+/// (v496) Essais : `MINELIB_ECONOMIE=0` à `5` ((v512) à `7`) impose un cran d'économie (sans
+/// rien mesurer).
 fn forced_eco() -> Option<usize> {
     static F: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     *F.get_or_init(|| {
@@ -392,7 +419,8 @@ impl Rays {
             g.total()
         };
         // (v496) Les passes des lumières : ce que l'économie allège.
-        let lit = g.lights + g.lights_half + g.water + g.mirror + g.volumetric;
+        // (v512) Les miroirs : les reflets directs et les reflets de reflets.
+        let lit = g.lights + g.lights_half + g.water + g.mirror + g.mirror_deep + g.volumetric;
         let dt = self.last.map_or(0.0, |l| (now - l).clamp(0.0, 0.25));
         self.last = Some(now);
         // Le bilan : le temps passé à chaque barreau avec des rayons à l'écran (ou de
@@ -934,7 +962,7 @@ mod tests {
     /// verre 0,55, les miroirs 0,8, les rayons 2,1 et leur reprise 0,36. Chaque cran d'économie
     /// garde ici de ces trois premières passes : 85 %, 70 %, 62 %, 50 %, 45 %.
     fn party(s: &DynSettings, scale: f32) -> GpuTimes {
-        let keep = [1.0, 0.85, 0.7, 0.62, 0.5, 0.45][usize::from(s.economy)] * scale;
+        let keep = [1.0, 0.85, 0.7, 0.62, 0.5, 0.45, 0.42, 0.4][usize::from(s.economy)] * scale;
         let px = (4.0 / s.vl_scale as f32).powi(2);
         let march = 2.1 * px * s.vl_steps as f32 / 16.0 * scale;
         let resume = 0.36 * px * scale;
@@ -967,7 +995,7 @@ mod tests {
         assert_eq!(logs.len(), 4, "{logs:#?}");
         assert!(
             logs[0].starts_with(
-                "économie des lumières : cran 1 sur 5 (le verre par sa carte pour les lumières \
+                "économie des lumières : cran 1 sur 7 (le verre par sa carte pour les lumières \
                  faibles) — la carte ne tient pas l'écran : 7.90 ms par image au cran 0, dont \
                  4.99 pour les lumières, "
             ),
@@ -980,7 +1008,7 @@ mod tests {
             logs[1]
         );
         assert!(
-            logs[2].contains("cran 2 sur 5 (le verre par sa carte, rayons à 12 pas)"),
+            logs[2].contains("cran 2 sur 7 (le verre par sa carte, rayons à 12 pas)"),
             "{}",
             logs[2]
         );
@@ -1005,7 +1033,7 @@ mod tests {
         assert_eq!(r.eco(), 0, "{logs:#?}");
         assert!(r.level() >= 1, "{logs:#?}");
         assert!(
-            logs[0].contains("cran 1 sur 5") && logs[0].contains("tiendrait l'écran avec moins"),
+            logs[0].contains("cran 1 sur 7") && logs[0].contains("tiendrait l'écran avec moins"),
             "{}",
             logs[0]
         );
@@ -1026,8 +1054,13 @@ mod tests {
     #[test]
     fn the_economy_steps_only_touch_what_they_say() {
         assert_eq!(
-            [0, 1, 2, 3, 4, 5].map(|e| eco_steps(e, 16)),
-            [16, 16, 12, 12, 8, 8]
+            [0, 1, 2, 3, 4, 5, 6, 7].map(|e| eco_steps(e, 16)),
+            [16, 16, 12, 12, 8, 8, 8, 8]
+        );
+        // (v512) Les crans 6 et 7 : seulement la limite du rendu au mieux, plus près de l'œil.
+        assert_eq!(
+            (0..=ECO_MAX).map(near_radius).collect::<Vec<_>>(),
+            [8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 5.0, 3.0]
         );
         assert_eq!([2, 4].map(|e| eco_steps(e, 48)), [36, 24]);
         assert_eq!([2, 5].map(|e| eco_steps(e, 8)), [8, 8]);
