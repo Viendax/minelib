@@ -97,9 +97,25 @@ pub const POSES_VALENT_S: u64 = if cfg!(test) { 3600 } else { 7 * 86_400 };
 pub const TEMOINS: usize = 2;
 /// (v493) Où ce relais garde ce qu'il sait posé chez chaque gardien (`Poses`).
 const POSES_FICHIER: &str = "mondes_poses.bin";
-/// Durée d'un bail, et tous les combien il est refait tant que le monde est ouvert.
-pub const BAIL_S: u64 = if cfg!(test) { 6 } else { 600 };
-pub const BAIL_REFAIT_S: u64 = if cfg!(test) { 2 } else { 200 };
+/// Durée d'un bail, et tous les combien il est refait tant que le monde est ouvert. (v514)
+/// Trois minutes, refait toutes les minutes (dix et trois et quelques avant) : « si le PC
+/// plante, le monde se rouvre ailleurs dès que son bail expire (10 minutes au plus) […]
+/// regarde où sont les plus grosses interruptions de service du jeu de ce type pour chercher
+/// une solution et corriger » (Viendax, 12 décembre 2026). Un relais qui n'a pas pu refaire le
+/// sien à temps (PC figé, en veille, coupé du réseau) relit le dépôt avant de continuer
+/// (`Stockes::bail_vu`).
+pub const BAIL_S: u64 = if cfg!(test) { 6 } else { 180 };
+pub const BAIL_REFAIT_S: u64 = if cfg!(test) { 2 } else { 60 };
+/// (v514) Un bail d'un autre relais compte s'il ne va pas plus loin que ceci : deux fois la
+/// durée d'un bail d'avant la v514 (dix minutes), pour les relais qui ne sont pas encore à jour.
+pub const BAIL_ACCEPTE_S: u64 = if cfg!(test) { 12 } else { 1200 };
+/// (v514) Un bail refait ne compte dans le débit de l'heure de ses gardiens qu'une fois par
+/// ce temps (le rythme d'avant la v514) : refait plus souvent, il ne prend pas la place des
+/// versions posées pendant qu'on joue.
+pub const BAIL_COMPTE_S: u64 = if cfg!(test) { 2 } else { 200 };
+/// (v514) Un bail échu (PC figé, en veille, coupé du réseau) : le dépôt est relu avant de le
+/// refaire, au plus une fois par ce temps tant qu'aucun gardien ne répond.
+pub const REPRISE_S: u64 = if cfg!(test) { 1 } else { 10 };
 /// Un relais s'est éteint en servant un monde (son bail n'a pas été rendu, et il n'a pas
 /// posé de version depuis) : les autres ne le rouvrent pas (sa dernière version n'est que
 /// chez lui) ; le relais du monde attend un jour avant de le rouvrir sans elle.
@@ -120,6 +136,8 @@ pub const RAFRAICHIR_S: u64 = 7 * 86_400;
 pub const INSTANTANE_S: u64 = if cfg!(test) { 2 } else { 30 };
 /// (v470) Le fichier des baux tenus pour le relais de secours de ce jeu (`Stockes::tenus`).
 const TENUS_FICHIER: &str = "mondes_tenus.bin";
+/// (v514) Le fichier des mondes laissés à un autre relais (`Stockes::cedes`).
+const CEDES_FICHIER: &str = "mondes_cedes.bin";
 /// Gardiens parmi lesquels on choisit où poser (les mieux prouvés, puis selon leur débit de
 /// l'heure). On lit chez tous.
 pub const LECTEURS: usize = 8;
@@ -643,7 +661,7 @@ pub fn plus_recente(l: &Lue, ici: Option<(u64, [u8; 32], u64, [u8; 32])>) -> boo
 pub fn bail_gagnant<'a>(baux: &'a [(Bail, [u8; 32])], c: &Confiance, now: u64) -> Option<&'a Bail> {
     baux.iter()
         .filter(|(b, signe)| {
-            c.compte(signe, &b.relay) && !b.rendu && b.until > now && b.until <= now + BAIL_S * 2 && b.since <= now + 60
+            c.compte(signe, &b.relay) && !b.rendu && b.until > now && b.until <= now + BAIL_ACCEPTE_S && b.since <= now + 60
         })
         .map(|(b, _)| b)
         .min_by(|a, b| {
@@ -762,6 +780,20 @@ pub struct Stockes {
     pub manques: HashMap<String, u32>,
     /// (v493) La date de la dernière tête scellée pour chaque monde (`date_tete`).
     dates: HashMap<String, u64>,
+    /// (v514) Le dernier bail de ce relais pris par un gardien au moins, pour chaque monde
+    /// ouvert ici (clé → quand il a été fait : il vaut jusqu'à `+ BAIL_S`). Passé ce temps sans
+    /// qu'un autre ait été pris (PC figé, en veille, coupé du réseau), un autre relais a pu
+    /// rouvrir le monde : le dépôt est relu avant de continuer à le servir (`en_reprise`).
+    pub bail_vu: HashMap<String, u64>,
+    pub en_reprise: HashSet<String>,
+    /// (v514) Quand le dépôt a été relu pour la dernière fois après un bail échu.
+    pub reprise_essai: HashMap<String, u64>,
+    /// (v514) Mondes d'ici laissés à un autre relais qui les avait rouverts pendant que ce PC
+    /// ne répondait plus (`stockes_cede`) : leur copie d'ici n'a pas ce qui a été fait là-bas.
+    /// Avant d'en poser une version, le dépôt est relu (comme pour une copie reprise après un
+    /// arrêt net, `gardes::Store::recovered`). Oubliés quand le monde est rouvert ici après
+    /// avoir relu le dépôt. Gardés dans un fichier (`mondes_cedes.bin`).
+    pub cedes: HashSet<String>,
 }
 
 /// (v493) Dans combien de temps revoir un monde trouvé `manques` fois de suite chez moins de
@@ -1112,12 +1144,17 @@ impl Stockes {
             .and_then(|b| postcard::from_bytes(&b).ok())
             .unwrap_or_default();
         let poses = Poses::ouvrir(path.with_file_name(POSES_FICHIER));
+        let cedes: Vec<String> = std::fs::read(path.with_file_name(CEDES_FICHIER))
+            .ok()
+            .and_then(|b| postcard::from_bytes(&b).ok())
+            .unwrap_or_default();
         let s = Self {
             path,
             mondes: f.mondes.into_iter().collect(),
             signes: f.signes.into_iter().collect(),
             a_rendre,
             poses,
+            cedes: cedes.into_iter().collect(),
             ..Default::default()
         };
         // Ce qu'on savait d'autres relais vaut pour tout ce programme.
@@ -1134,6 +1171,18 @@ impl Stockes {
         let mut v: Vec<(String, [u8; 32])> = self.tenus.iter().map(|(k, h)| (k.clone(), *h)).collect();
         v.extend(self.a_rendre.iter().cloned());
         let p = self.path.with_file_name(TENUS_FICHIER);
+        if v.is_empty() {
+            let _ = std::fs::remove_file(p);
+        } else if let Ok(b) = postcard::to_allocvec(&v) {
+            let _ = crate::accounts::write_atomic(&p, &b);
+        }
+    }
+
+    /// (v514) Les mondes laissés à un autre relais, dans leur fichier.
+    pub fn save_cedes(&self) {
+        let mut v: Vec<&String> = self.cedes.iter().collect();
+        v.sort();
+        let p = self.path.with_file_name(CEDES_FICHIER);
         if v.is_empty() {
             let _ = std::fs::remove_file(p);
         } else if let Ok(b) = postcard::to_allocvec(&v) {
@@ -1999,6 +2048,28 @@ mod tests {
         let mut avec = baux.clone();
         avec.push((b(2, 990, now + 3), racine));
         assert_eq!(bail_gagnant(&avec, &c, now).unwrap().relay, [2; 32]);
+    }
+
+    /// (v514) Un bail court (trois minutes) ; celui d'un relais pas encore à jour (dix minutes)
+    /// compte toujours, jusqu'à `BAIL_ACCEPTE_S` ; au-delà, il est daté de trop loin.
+    #[test]
+    fn a_lease_from_a_relay_not_yet_updated_still_counts() {
+        const { assert!(BAIL_REFAIT_S * 3 <= BAIL_S && BAIL_ACCEPTE_S >= 2 * BAIL_S) };
+        let racine = [10; 32];
+        let c = Confiance { home: [2; 32], racine, cles: [([3; 32], [11; 32])].into_iter().collect() };
+        let b = |until: u64| Bail {
+            home: [2; 32],
+            world: "foxy/ile".into(),
+            relay: [3; 32],
+            node: [3; 32],
+            since: 950,
+            until,
+            version: 1,
+            rendu: false,
+        };
+        let now = 1000;
+        assert!(bail_gagnant(&[(b(now + BAIL_ACCEPTE_S), [11; 32])], &c, now).is_some());
+        assert!(bail_gagnant(&[(b(now + BAIL_ACCEPTE_S + 1), [11; 32])], &c, now).is_none());
     }
 
     /// Un bail perdu (ni rendu ni refait) bloque tant qu'aucune version ne le couvre : une de
