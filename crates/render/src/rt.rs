@@ -13,8 +13,14 @@ pub const RT_NO_SHADOW: u16 = 1 << 12;
 
 use crate::textures::BlockTextures;
 
-/// Taille de la grille (blocs) : 128 × 64 × 128 autour du joueur.
-pub const VOX: [u32; 3] = [128, 64, 128];
+/// Taille de la grille (blocs) : 128 × 96 × 128 autour du joueur. (v488) 96 de haut (64
+/// avant) : « rends les ombres mieux à 16 blocs de plus vers le bas et le haut » (Viendax,
+/// 12 décembre). Au-dessus de sa scène, l'enseigne à une trentaine de blocs plus haut que
+/// lui entrait dans la grille ou en sortait selon sa hauteur à lui (la grille suit la caméra
+/// par pas de 8 blocs) : son ombre apparaissait et disparaissait. Les shaders ont la même
+/// taille en dur (`VOX` de world.wgsl et de shadow_bake.wgsl, essai
+/// `the_shaders_know_the_size_of_the_grid`) ; les autres la lisent sur la texture.
+pub const VOX: [u32; 3] = [128, 96, 128];
 /// Nombre maximal d'identifiants de blocs dans la palette.
 const PALETTE: u32 = 4096;
 /// Largeur de la texture palette : couleurs (`id`) puis formes (`PALETTE + id`).
@@ -540,6 +546,34 @@ mod tests {
         for p in plants {
             assert!(traced(p), "{}", p.key);
             assert_eq!(shape_texel(p)[3] & 3, 3, "{}", p.key);
+        }
+    }
+
+    #[test]
+    fn the_shaders_know_the_size_of_the_grid() {
+        // (v488) Les deux shaders qui ont la taille de la grille en dur ont celle de `VOX`,
+        // 16 blocs de plus qu'avant vers le bas et vers le haut.
+        assert_eq!(VOX, [128, 96, 128]);
+        let line = format!(
+            "const VOX: vec3<i32> = vec3<i32>({}, {}, {});",
+            VOX[0], VOX[1], VOX[2]
+        );
+        for (name, src) in [
+            ("world.wgsl", include_str!("shaders/world.wgsl")),
+            ("shadow_bake.wgsl", include_str!("shaders/shadow_bake.wgsl")),
+        ] {
+            assert_eq!(src.matches(&line).count(), 1, "{name}");
+            assert_eq!(src.matches("const VOX").count(), 1, "{name}");
+        }
+        // Les autres lisent la taille sur la texture.
+        for (name, src) in [
+            (
+                "dynlights_glass.wgsl",
+                include_str!("shaders/dynlights_glass.wgsl"),
+            ),
+            ("volumetric.wgsl", include_str!("shaders/volumetric.wgsl")),
+        ] {
+            assert!(!src.contains("const VOX"), "{name}");
         }
     }
 }

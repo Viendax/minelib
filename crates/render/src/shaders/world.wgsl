@@ -1420,7 +1420,7 @@ fn fs_outline_mv() -> MvOut {
 
 // ---------------------------------------------------------------- raytracing (reflets)
 
-const VOX: vec3<i32> = vec3<i32>(128, 64, 128);
+const VOX: vec3<i32> = vec3<i32>(128, 96, 128);
 
 /// Case de la grille : bits 0..11 = bloc (0 = vide), bits 12..15 = lumière du ciel
 /// (0..15) ; 0xFFFF = hors de la grille.

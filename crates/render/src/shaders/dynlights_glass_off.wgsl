@@ -11,3 +11,9 @@ fn dl_glass_exact(o: vec3<f32>, q: vec3<f32>, t_start: f32, t_stop: f32, own: bo
 fn dl_block_edge(L: DynLight, fr: DlFrame, p: vec3<f32>, n: vec3<f32>, dir: vec3<f32>, range: f32) -> f32 {
     return -1.0;
 }
+
+/// (v488) Sans la grille de blocs : la carte d'ombre seule (voir `dl_contact` de
+/// dynlights_glass.wgsl).
+fn dl_contact(L: DynLight, p: vec3<f32>, n: vec3<f32>, lift: f32) -> f32 {
+    return 1.0;
+}

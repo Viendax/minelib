@@ -455,3 +455,135 @@ fn dl_block_edge(L: DynLight, fr: DlFrame, p: vec3<f32>, n: vec3<f32>, dir: vec3
     }
     return dl_block_exact(lp, q, zmin * range - 1.5, zmax * range + 1.5, L.tint.y > 0.5);
 }
+
+/// (v488) Le plus long trajet suivi par `dl_contact` (blocs).
+const DL_CONTACT_MAX: f32 = 3.0;
+
+/// (v488) Ombre de contact : ce que la carte d'ombre ne voit pas. « On dirait que l'ombre se
+/// superpose mal sur les couches de neige, elle glitch comme quand deux textures sont l'une
+/// par-dessus l'autre » ; « ça peut arriver aussi avec les tapis » (Viendax, 12 décembre).
+/// Pour ne pas s'ombrer elle-même, une face est comparée à la carte depuis un plan décollé
+/// d'elle (`lift` : un centième de bloc et 1,2 texel de la carte, voir `dl_shadow`) : tout ce
+/// qui arrête la lumière sous ce plan échappe à la carte. Un mur le dépasse, ses texels
+/// voisins le trahissent et le bord est suivi dans la grille (`dl_block_edge`). Un tapis, une
+/// couche de neige, une marche basse restent dessous : leur ombre n'était faite que là où un
+/// texel voisin la laissait deviner (un trait, des points, selon la place des texels : ils
+/// changeaient à chaque pas de la lumière ou de la caméra), le reste restait éclairé. Ici, la
+/// fin du trajet de la lumière (ce qui passe sous le plan décollé, et un texel de marge :
+/// deux fois `lift` au-dessus de la face, `DL_CONTACT_MAX` blocs au plus) est suivie case par
+/// case dans la grille de blocs, jusqu'au point éclairé `p` (normale `n`). 0 : un bloc
+/// l'arrête ; 1 : elle passe (ou la grille s'arrête : la carte a décidé). Cubes pleins et
+/// boîtes des blocs non pleins (tapis, couches, dalles, escaliers, clôtures, trous de leur
+/// texture compris) ; les plantes et le feuillage restent à la carte, comme avant.
+fn dl_contact(L: DynLight, p: vec3<f32>, n: vec3<f32>, lift: f32) -> f32 {
+    let o = L.pos_range.xyz;
+    let q = p + n * 0.02;
+    let to = q - o;
+    let max_t = length(to);
+    if max_t < 1e-4 {
+        return 1.0;
+    }
+    // Un plan décollé de deux centièmes de bloc au plus (un faisceau serré, de près) : rien de
+    // plus bas à voir, même avec la marge (le bloc le plus mince fait un seizième : un tapis),
+    // la carte a tout vu.
+    if lift <= 0.02 {
+        return 1.0;
+    }
+    let d = to / max_t;
+    // Jusqu'au point lui-même au plus (il est déjà décollé de sa face).
+    let t_end = max_t - 1e-3;
+    let span = min(2.0 * lift / max(-dot(n, d), 0.05), DL_CONTACT_MAX);
+    let t0 = max(t_end - span, 0.0);
+    let own = L.tint.y > 0.5;
+    let start = vec3<i32>(floor(o));
+    var cell = vec3<i32>(floor(o + d * t0));
+    let step = vec3<i32>(sign(d));
+    let flat = abs(d) < vec3<f32>(1e-6);
+    let inv = 1.0 / max(abs(d), vec3<f32>(1e-6));
+    var t_max = (select(vec3<f32>(cell), vec3<f32>(cell) + 1.0, d > vec3<f32>(0.0)) - o) * sign(d) * inv;
+    t_max = select(t_max, vec3<f32>(1e9), flat);
+    // La première case depuis son entrée (avant `t0`) : ses boîtes comptent en entier (tout
+    // ce qui arrête la lumière avant le point lui fait de l'ombre).
+    let te = select(t_max - inv, vec3<f32>(-1e9), flat);
+    var t = max(max(te.x, max(te.y, te.z)), 0.0);
+    for (var i = 0; i < 10; i++) {
+        if i > 0 {
+            if t_max.x < t_max.y && t_max.x < t_max.z {
+                t = t_max.x;
+                cell.x += step.x;
+                t_max.x += inv.x;
+            } else if t_max.y < t_max.z {
+                t = t_max.y;
+                cell.y += step.y;
+                t_max.y += inv.y;
+            } else {
+                t = t_max.z;
+                cell.z += step.z;
+                t_max.z += inv.z;
+            }
+        }
+        if t > t_end {
+            break;
+        }
+        let raw = dg_voxel(cell);
+        if raw == 0xffffu {
+            return 1.0;
+        }
+        let id = raw & 4095u;
+        if id == 0u || (own && all(cell == start)) {
+            continue;
+        }
+        let pal = textureLoad(palette, i32(id), 0);
+        // Verre, torche, poutre de scène : comme `dl_block_exact`.
+        if ((pal.w >> 11u) & 1u) == 1u || ((pal.w >> 8u) & 7u) != 0u || ((pal.w >> 12u) & 1u) == 1u {
+            continue;
+        }
+        let shp = textureLoad(palette, i32(id) + 4096, 0);
+        let kind = shp.w & 3u;
+        // Plante, cube à trous (feuillage) : la carte seule.
+        if kind == 3u || (kind == 0u && ((shp.w >> 4u) & 1u) != 0u) {
+            continue;
+        }
+        if kind == 0u {
+            return 0.0;
+        }
+        var sh = vec2<f32>(-1.0, 0.0);
+        if kind == 1u {
+            // Ses boîtes (une ou deux), sans le détour par les bras d'un poteau : le cas de
+            // presque toutes les cases (couches, tapis, dalles, escaliers).
+            let lo = o - vec3<f32>(cell);
+            let b0 = shp.x | ((shp.y & 255u) << 16u);
+            let b1 = (shp.y >> 8u) | (shp.z << 8u);
+            let h0 = dg_box_hit(lo, d, dg_box_lo(b0), dg_box_hi(b0));
+            if h0.y >= 0.0 && h0.x >= t - 1e-3 {
+                sh = vec2<f32>(h0.x, h0.z);
+            }
+            if b1 != 0u {
+                let h1 = dg_box_hit(lo, d, dg_box_lo(b1), dg_box_hi(b1));
+                if h1.y >= 0.0 && h1.x >= t - 1e-3 && (sh.x < 0.0 || h1.x < sh.x) {
+                    sh = vec2<f32>(h1.x, h1.z);
+                }
+            }
+        } else {
+            sh = dg_shape_hit(o, d, cell, shp, t);
+        }
+        if sh.x < 0.0 || sh.x > t_end {
+            continue;
+        }
+        // Trous de la texture (rail, échelle, barreaux) : la lumière passe.
+        let hp = o + d * sh.x;
+        var uv = vec2<f32>(hp.x, hp.z);
+        var layer = select(pal.z, pal.x, step.y < 0);
+        if i32(sh.y) == 0 {
+            uv = vec2<f32>(hp.z, -hp.y);
+            layer = pal.y;
+        } else if i32(sh.y) == 2 {
+            uv = vec2<f32>(hp.x, -hp.y);
+            layer = pal.y;
+        }
+        if textureSampleLevel(blocks, block_sampler, fract(uv), i32(layer), 0.0).a >= 0.5 {
+            return 0.0;
+        }
+    }
+    return 1.0;
+}

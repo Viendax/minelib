@@ -35,6 +35,18 @@
 /// Rien quand la vidéo est en pause, finie ou absente (un seul « 0,0,0 » pour le dire). La
 /// piste suivie est refaite quand la vidéo change (une autre vidéo dans le même lecteur). Pas
 /// sur la page du lecteur (la vidéo y est dans un cadre).
+/// (v488) « En solo aussi, les moteurs des lyres devraient fonctionner à tous les coups ; là,
+/// elles étaient fixes » (Viendax, 12 décembre) : le 11 à 11 h 40, passé à une deuxième vidéo
+/// dans la même page, plus un niveau n'est arrivé au jeu de toute la suite, sans que rien ne
+/// dise pourquoi. Trois choses ici. La piste suivie est la plus récente des pistes vivantes (une
+/// vidéo qui remplace l'autre dans la même balise ajoute la sienne ; celle d'avant peut rester
+/// « vivante » et muette, et c'est elle qui était prise). L'écoute est reprise à neuf
+/// (`captureStream` redemandé) quand la vidéo joue depuis 2 s sans piste de son ou sans que
+/// rien ne soit entendu, puis toutes les 2 s tant que ça dure ; après une erreur, 2 s plus
+/// tard. Et une ligne au journal du navigateur, une fois par chose (`__minelib_diag__son de la
+/// page : …`) : « écoute sa vidéo », « pas de piste de son », « son en attente (état) »,
+/// « rien entendu en 2 s de lecture : écoute reprise », « écoute impossible : erreur ». Côté
+/// jeu, les lyres n'attendent plus ce son pour bouger (`machines::Ear::mute`).
 /// (v443) Les niveaux vont de −80 à −10 dB (de −100 à −30 avant, le réglage de départ d'un
 /// analyseur : une basse forte y plafonnait à 255, ses coups n'en sortaient plus et l'oreille
 /// des machines n'entendait plus de temps fort, voir `machines::Ear`). Même nombre d'unités par
@@ -148,20 +160,26 @@ o.a=!!dmS.adIsPlaying;o.e=dmFin||!!dmS.playerIsReplayScreen;o.i=dmS.videoId&&/^[
 o.d=dmS.videoDuration>0?Math.round(dmS.videoDuration*1000)/1000:-1;o.t=Math.round((o.t+(o.p?0:(Date.now()-dmQ)/1000))*1000)/1000;}
 const st=JSON.stringify(o);
 if(st!==s){s=st;o.n=Date.now();dit('__minelib_state__'+JSON.stringify(o));}},500);
-let AC=null,AN=null,AV=null,AT=null,ST=null,AB=null,AS=0;const tait=()=>{if(AS){AS=0;dit('__minelib_son__0,0,0');}};
+let AC=null,AN=null,AV=null,AT=null,ST=null,AB=null,AS=0,AZ=0,AP=0,AE=0,AQ=null;const tait=()=>{if(AS){AS=0;dit('__minelib_son__0,0,0');}};
+const sdits=new Set();const snote=m=>{if(sdits.has(m))return;sdits.add(m);dit('__minelib_diag__son de la page : '+m);};
 setInterval(()=>{if(!window.__mlb_son||Date.now()-window.__mlb_son>2500||window.__mlb_lecteur){tait();return;}
 const mp=document.getElementById(SH()?'shorts-player':'movie_player');
 const v=(mp&&mp.querySelector('video'))||document.querySelector('video');
-if(!v||v.paused||v.ended||v.readyState<3||!v.captureStream){tait();return;}
-try{if(v!==AV){AV=v;ST=v.captureStream();AT=null;}
-const tr=ST.getAudioTracks().find(t=>t.readyState==='live');if(!tr){tait();return;}
+if(!v||v.paused||v.ended||v.readyState<3||!v.captureStream){AZ=0;tait();return;}
+const n=Date.now();if(n-AE<2000){tait();return;}
+try{if(v!==AV||AP){AV=v;AP=0;AZ=0;ST=v.captureStream();AT=null;}
+const ps=ST.getAudioTracks().filter(t=>t.readyState==='live');const tr=ps[ps.length-1];
+if(!tr){snote('pas de piste de son');if(!AZ)AZ=n;else if(n-AZ>2000)AP=1;tait();return;}
 if(tr!==AT){if(!AC)AC=new (window.AudioContext||window.webkitAudioContext)();
+if(AQ)try{AQ.disconnect();}catch(e){}
 AN=AC.createAnalyser();AN.fftSize=1024;AN.smoothingTimeConstant=0.35;AN.minDecibels=-80;AN.maxDecibels=-10;
-AC.createMediaStreamSource(new MediaStream([tr])).connect(AN);AB=new Uint8Array(AN.frequencyBinCount);AT=tr;}
-if(AC.state==='suspended')AC.resume();
+AQ=AC.createMediaStreamSource(new MediaStream([tr]));AQ.connect(AN);AB=new Uint8Array(AN.frequencyBinCount);AT=tr;snote('écoute sa vidéo');}
+if(AC.state!=='running'){snote('son en attente ('+AC.state+')');const r=AC.resume();if(r&&r.catch)r.catch(()=>{});}
 AN.getByteFrequencyData(AB);const hz=AC.sampleRate/AN.fftSize;
 const moy=(a,b)=>{const i0=Math.max(1,Math.round(a/hz)),i1=Math.min(AB.length-1,Math.round(b/hz));let x=0;for(let i=i0;i<=i1;i++)x+=AB[i];return Math.round(x/Math.max(1,i1-i0+1));};
-AS=1;dit('__minelib_son__'+moy(40,150)+','+moy(300,2000)+','+moy(4000,12000));}catch(e){tait();}},40);})();"#;
+const sg=moy(40,150),sm=moy(300,2000),sa=moy(4000,12000);
+if(sg+sm+sa>0)AZ=0;else if(!AZ)AZ=n;else if(n-AZ>2000){AP=1;snote('rien entendu en 2 s de lecture : écoute reprise');}
+AS=1;dit('__minelib_son__'+sg+','+sm+','+sa);}catch(e){AE=n;AP=1;snote('écoute impossible : '+((e&&e.name)||'erreur'));tait();}},40);})();"#;
 
 /// (v457) Dans le cadre du lecteur de Vimeo (`player.vimeo.com`) ou de Dailymotion (un hôte de
 /// `dailymotion.com`), et seulement là : tant que la page du dessus le demande (`{__mlb_son:1}`,
@@ -557,6 +575,103 @@ console.log(JSON.stringify({{vr:etat.vr,avant,pings,relaye,journal,apres:[sons()
             v["apres"],
             serde_json::json!([2, 3]),
             "plus de demande du jeu, plus rien : {v}"
+        );
+    }
+
+    /// (v488) « En solo aussi, les moteurs des lyres devraient fonctionner à tous les coups » :
+    /// dans une fausse page de YouTube (Node, s'il est là), `PAGE_JS` écoute la vidéo qui joue ;
+    /// une autre vidéo dans la même balise (sa piste s'ajoute, celle d'avant reste « vivante »
+    /// et muette) : c'est la nouvelle qui est suivie, sans un seul niveau nul ; une écoute qui ne
+    /// rend plus que des zéros alors que la vidéo joue : reprise à neuf au bout de 2 s
+    /// (`captureStream` redemandé), et le son revient ; sans piste de son : un seul « 0,0,0 »,
+    /// et reprise toutes les 2 s ; une erreur : pas d'autre essai avant 2 s. Au journal du
+    /// navigateur, une ligne par chose.
+    #[test]
+    fn la_page_de_youtube_reprend_son_ecoute_quand_elle_n_entend_plus_rien() {
+        let page = format!(
+            r#"
+global.window=global;window.top=window;
+const posted=[];window.chrome={{webview:{{postMessage:s=>posted.push(s)}}}};
+global.location={{hostname:'www.youtube.com',pathname:'/watch',href:'https://www.youtube.com/watch?v=qqlHmu2ZNIs',origin:'https://www.youtube.com',replace:()=>{{}}}};
+global.history={{length:1,back(){{}}}};
+global.sessionStorage={{getItem:()=>null,setItem:()=>{{}}}};
+global.innerWidth=1280;global.innerHeight=720;
+window.addEventListener=()=>{{}};
+const intervals=[];global.setInterval=(f,ms)=>{{intervals.push([f,ms]);}};global.setTimeout=()=>0;
+let now=5000;Date.now=()=>now;
+let captures=0,flux=null,erreur=null;
+const piste=()=>({{readyState:'live',muette:false}});
+const video={{paused:false,ended:false,readyState:4,currentTime:1,duration:200,getBoundingClientRect:()=>({{left:0,top:0,right:1280,bottom:720,width:1280,height:720}}),
+captureStream:()=>{{captures++;if(erreur)throw erreur;const f=flux;return {{getAudioTracks:()=>f}};}}}};
+const lecteur={{querySelector:s=>s==='video'?video:null,classList:{{contains:()=>false}}}};
+global.document={{addEventListener(){{}},activeElement:null,querySelector:s=>s==='video'?video:null,querySelectorAll:()=>[],
+getElementById:i=>i==='movie_player'?lecteur:null,fullscreenElement:null,elementFromPoint:()=>null}};
+global.MediaStream=function(t){{this.t=t;}};
+global.AudioContext=function(){{this.state='running';this.sampleRate=48000;this.resume=()=>Promise.resolve();
+this.createAnalyser=()=>({{frequencyBinCount:512,source:null,getByteFrequencyData(a){{const m=!this.source||this.source.muette;for(let i=0;i<a.length;i++)a[i]=m?0:(i<4?200:(i<43?100:50));}}}});
+this.createMediaStreamSource=ms=>({{connect(an){{an.source=ms.t[0];}},disconnect(){{}}}});}};
+{script}
+const sons=()=>posted.filter(s=>s.startsWith('__minelib_son__'));
+const tick=()=>{{now+=40;window.__mlb_son=now;intervals.filter(x=>x[1]===40).forEach(x=>x[0]());}};
+const pendant=ms=>{{const n0=sons().length;for(let t=0;t<ms;t+=40)tick();return sons().slice(n0);}};
+// 1. Elle écoute.
+const p1=piste();flux=[p1];const ecoute=pendant(400);
+// 2. Une autre vidéo dans la même balise : sa piste s'ajoute, l'ancienne reste « vivante », muette.
+const p2=piste();p1.muette=true;flux.push(p2);const suivante=pendant(400);const c2=captures;
+// 3. L'écoute ne rend plus que des zéros, la vidéo joue toujours : reprise au bout de 2 s.
+p2.muette=true;const p3=piste();const avant=pendant(2000);const c3=captures;flux=[p3];const apres=pendant(400);const c4=captures;
+// 4. Plus de piste de son : un seul 0,0,0 ; reprise toutes les 2 s.
+p3.readyState='ended';flux=[];const sans=pendant(4400);const c5=captures;
+// 5. Une erreur : pas d'autre essai avant 2 s.
+erreur={{name:'SecurityError'}};const c6=captures;const refus=pendant(3000);const c7=captures;
+console.log(JSON.stringify({{ecoute,suivante,c2,avant:[avant.length,avant.filter(x=>x!=='__minelib_son__0,0,0').length],c3,apres,c4,
+sans,c5,refus,essais:c7-c6,journal:posted.filter(s=>s.startsWith('__minelib_diag__'))}}));
+"#,
+            script = PAGE_JS,
+        );
+        let Some(sortie) = node(&page, "son_page") else {
+            eprintln!("Node absent : essai sauté");
+            return;
+        };
+        let v: serde_json::Value = serde_json::from_str(&sortie).unwrap();
+        let fort = "__minelib_son__200,99,50";
+        let tous = |k: &str, n: usize| {
+            let a = v[k].as_array().unwrap();
+            assert_eq!(a.len(), n, "{k} : {v}");
+            assert!(a.iter().all(|x| x == fort), "{k} : {v}");
+        };
+        // 25 niveaux par seconde ; la piste de la vidéo suivante, sans un seul zéro ; une seule
+        // écoute demandée jusque-là.
+        tous("ecoute", 10);
+        tous("suivante", 10);
+        assert_eq!(v["c2"].as_u64(), Some(1), "{v}");
+        // Deux secondes de zéros (ils sont dits : la vidéo joue), puis l'écoute reprise à neuf.
+        assert_eq!(v["avant"], serde_json::json!([50, 0]), "{v}");
+        assert_eq!(v["c3"].as_u64(), Some(1), "{v}");
+        let apres = v["apres"].as_array().unwrap();
+        assert_eq!(apres.len(), 10, "{v}");
+        assert!(apres[2..].iter().all(|x| x == fort), "le son revient : {v}");
+        assert_eq!(v["c4"].as_u64(), Some(2), "{v}");
+        // Sans piste : un seul « 0,0,0 », et deux reprises en 4,4 s.
+        assert_eq!(
+            v["sans"],
+            serde_json::json!(["__minelib_son__0,0,0"]),
+            "{v}"
+        );
+        assert_eq!(v["c5"].as_u64(), Some(4), "{v}");
+        // Une erreur : un essai, puis plus rien pendant 2 s.
+        assert_eq!(v["refus"], serde_json::json!([]), "{v}");
+        assert_eq!(v["essais"].as_u64(), Some(1), "{v}");
+        let ligne = |m: &str| format!("__minelib_diag__son de la page : {m}");
+        assert_eq!(
+            v["journal"],
+            serde_json::json!([
+                ligne("écoute sa vidéo"),
+                ligne("rien entendu en 2 s de lecture : écoute reprise"),
+                ligne("pas de piste de son"),
+                ligne("écoute impossible : SecurityError"),
+            ]),
+            "{v}"
         );
     }
 

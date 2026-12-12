@@ -66,7 +66,8 @@ pub use flames::Flame;
 pub use latency::{LowLatencyKind, Marker};
 pub use lights::{
     bounding_sphere, shadow_layout, DynKind, DynLight, DynSettings, DynState, DynStats, GoboImage,
-    VoxelBricks, GOBO_SIZE, MAX_DYN_LIGHTS, MAX_GOBOS, SHADOW_QUALITY, SHADOW_QUALITY_NAMES,
+    LightPanel, VoxelBricks, GOBO_SIZE, MAX_DYN_LIGHTS, MAX_GOBOS, MAX_PANELS, SHADOW_QUALITY,
+    SHADOW_QUALITY_NAMES,
 };
 /// (v420) Cache disque des shaders compilés pour DirectX 12 (le jeu le configure au lancement).
 pub use minelib_shadercache as shadercache;
@@ -2570,6 +2571,15 @@ impl Renderer {
     pub fn set_voxels(&mut self, origin: [i32; 3], ids: &[u16], bricks: VoxelBricks) {
         self.voxels.upload(&self.queue, origin, ids);
         self.dyn_gpu.on_voxels(bricks);
+    }
+
+    /// (v488) Les écrans vidéo qui arrêtent la lumière des lumières à ombres (au plus
+    /// `MAX_PANELS` : donner les plus proches de la caméra d'abord), voir `LightPanel`.
+    pub fn set_light_panels(&mut self, panels: &[LightPanel]) {
+        if self.dyn_gpu.set_panels(panels) {
+            // L'image change partout où ils faisaient ou font de l'ombre.
+            self.changed_all = true;
+        }
     }
 
     /// Lumières dynamiques (éditeur de lumières) de la prochaine image, et leurs réglages.

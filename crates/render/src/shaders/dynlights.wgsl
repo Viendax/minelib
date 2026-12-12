@@ -70,6 +70,11 @@ struct DynHeader {
     box_z: array<vec4<f32>, 64>,
     // Sphère de chaque boîte (centre, rayon), élargie de quelques centièmes : premier tri.
     box_s: array<vec4<f32>, 64>,
+    // (v488) Écrans vidéo qui arrêtent la lumière : milieu (w = 1 : il y en a un ; 0 : la liste
+    // s'arrête là), demi-largeur et demi-hauteur (w = 1 / carré de leur longueur).
+    panel_c: array<vec4<f32>, 8>,
+    panel_r: array<vec4<f32>, 8>,
+    panel_u: array<vec4<f32>, 8>,
 };
 
 @group(0) @binding(7) var<uniform> dh: DynHeader;
@@ -489,7 +494,8 @@ fn dl_tent_edge(L: DynLight, v: f32) -> f32 {
 /// faux pour un apport trop faible pour que la pénombre se voie (un seul échantillon).
 /// Les points du disque de Vogel (rayon √((k + ½) / n), angle k × angle d'or + rotation)
 /// sont obtenus en tournant le précédent : ni sinus ni cosinus par échantillon.
-fn dl_shadow(L: DynLight, fr: DlFrame, p: vec3<f32>, n: vec3<f32>, noise: f32, soft: bool, d0: f32) -> f32 {
+/// (v488) `contact` : la fin du trajet est aussi suivie dans la grille de blocs (`dl_contact`).
+fn dl_shadow(L: DynLight, fr: DlFrame, p: vec3<f32>, n: vec3<f32>, noise: f32, soft: bool, d0: f32, contact: bool) -> f32 {
     let range = max(L.pos_range.w, 0.01);
     let lp = L.pos_range.xyz;
     // Taille d'un texel de la carte à cette distance (blocs).
@@ -518,13 +524,18 @@ fn dl_shadow(L: DynLight, fr: DlFrame, p: vec3<f32>, n: vec3<f32>, noise: f32, s
         // autour des bloqueurs que voit la carte (`dl_block_edge`, éclairage différé) : le bord
         // a la forme exacte des blocs, comme la tache du verre, lissé par l'anticrénelage.
         // Ailleurs (loin de tout bord, ou hors de la grille), la carte seule.
+        var vis = dl_tent_edge(L, v);
         if v > 0.0 && v < 1.0 {
             let e = dl_block_edge(L, fr, p, n, dir, range);
             if e >= 0.0 {
-                return e;
+                vis = e;
             }
         }
-        return dl_tent_edge(L, v);
+        // (v488) Ce que la carte ne voit pas, tout près de la face (`dl_contact`).
+        if contact && vis > 0.0 {
+            vis *= dl_contact(L, p, n, 0.01 + 1.2 * texel);
+        }
+        return vis;
     }
     // Repère autour de la direction centrale (échantillons en angle autour d'elle).
     let up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(dir.y) > 0.9);
@@ -551,6 +562,10 @@ fn dl_shadow(L: DynLight, fr: DlFrame, p: vec3<f32>, n: vec3<f32>, noise: f32, s
         cnt += select(0.0, 1.0, blocked);
     }
     if cnt < 0.5 {
+        // (v488) Rien vu par la carte : reste ce qu'elle ne voit pas, tout près de la face.
+        if contact {
+            return dl_contact(L, p, n, 0.01 + 1.2 * texel);
+        }
         return 1.0;
     }
     let db = max(sum / cnt * range, 0.05);
@@ -576,6 +591,38 @@ fn dl_shadow(L: DynLight, fr: DlFrame, p: vec3<f32>, n: vec3<f32>, noise: f32, s
         vis += select(1.0, c, s.z > 0.5);
     }
     return vis / 12.0;
+}
+
+/// (v488) « La lumière des projecteurs ne doit pas passer à travers la télé » : un écran vidéo
+/// (un rectangle, pas un bloc : la grille de blocs ne le voit pas) entre la lumière `o` et le
+/// point éclairé `q` ? 0 : oui, il l'arrête ; 1 : non. Sa carte d'ombre le voit aussi
+/// (`panel_stop` de shadow_bake.wgsl) ; ici, le bord de son ombre est exact, et elle n'attend
+/// pas la carte.
+fn dl_panels(o: vec3<f32>, q: vec3<f32>) -> f32 {
+    let seg = q - o;
+    for (var i = 0; i < 8; i++) {
+        let c = dh.panel_c[i];
+        if c.w < 0.5 {
+            break;
+        }
+        let r = dh.panel_r[i];
+        let u = dh.panel_u[i];
+        let nrm = cross(r.xyz, u.xyz);
+        let den = dot(seg, nrm);
+        if abs(den) < 1e-9 {
+            continue;
+        }
+        // Place sur le trajet (0 : la lumière, 1 : le point) où il traverse son plan.
+        let t = dot(c.xyz - o, nrm) / den;
+        if t <= 1e-4 || t >= 0.9999 {
+            continue;
+        }
+        let h = o + seg * t - c.xyz;
+        if abs(dot(h, r.xyz)) * r.w <= 1.0 && abs(dot(h, u.xyz)) * u.w <= 1.0 {
+            return 0.0;
+        }
+    }
+    return 1.0;
 }
 
 /// Ombre d'un joueur (boîtes à portée de la lumière) sur le trajet `p` → lumière : 1 si
@@ -758,7 +805,11 @@ fn dl_one(
             // (v380) Une lumière du jeu qui n'apporte ici qu'une petite part (`DL_MINOR`).
             let small = L.tint.w > 0.5 && att * ndl * (L.color.r + L.color.g + L.color.b) < minor;
             if shadows_on && L.shadow.x > 0.5 {
-                att *= dl_shadow(L, fr, p, n, noise, att * L.color.w > 0.003 && !small, d);
+                att *= dl_shadow(L, fr, p, n, noise, att * L.color.w > 0.003 && !small, d, !entity);
+                // (v488) Un écran vidéo sur le trajet.
+                if att > 0.0 {
+                    att *= dl_panels(L.pos_range.xyz, p + n * 0.02);
+                }
             }
             if boxes_on && att > 0.0 && (L.boxes.x | L.boxes.y) != 0u {
                 att *= 1.0 - dl_box_shadow(L, p + n * 0.02, entity, l, d);

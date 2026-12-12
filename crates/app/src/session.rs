@@ -2139,6 +2139,14 @@ impl Session {
             laps: self.laps(),
         };
         save::save_world(&dir, &data, &self.world)?;
+        // (v488) « Quand je télécharge une carte par Échap, les lumières (touche L) aussi
+        // doivent être importées » (Viendax, 12 décembre) : la copie n'avait que les blocs
+        // (ses copies des 11 et 12 décembre : ni `lumieres.json` ni `screens.txt`, les lumières
+        // à refaire et la télé à reposer avant d'y essayer ses machines). Les lumières de
+        // l'éditeur telles qu'elles sont, à leur place ; et les écrans vidéo posés (leur
+        // place seulement : ce qu'ils jouaient reste à qui le jouait).
+        self.lights.save_copy(&dir)?;
+        crate::screen::save(&dir, &self.screens, self.world.origin_blocks());
         Ok(dir)
     }
 
@@ -6847,7 +6855,7 @@ impl Session {
         renderer.set_lights(&lights);
     }
 
-    /// Raytracing : grille de blocs autour du joueur (128 × 64 × 128), refaite quand il
+    /// Raytracing : grille de blocs autour du joueur (128 × 96 × 128), refaite quand il
     /// s'est déplacé de 8 blocs ou qu'un bloc a changé (au plus 4 fois par seconde).
     fn update_voxels(&mut self, renderer: &mut Renderer, dt: f32) {
         use minelib_render::rt::VOX;
@@ -15430,7 +15438,8 @@ impl Session {
                     test: false,
                     // (v451) Cet écran n'a jamais rien fait entendre : sa page ne sait pas
                     // écouter sa vidéo (l'angle des lyres bat alors au tempo tranquille).
-                    deaf: ears.get(&id).is_none_or(|e| e.0.deaf()),
+                    // (v488) Ou elle ne l'écoute plus (plus rien depuis quelques secondes).
+                    deaf: ears.get(&id).is_none_or(|e| e.0.deaf() || e.0.mute()),
                 },
                 None => Default::default(),
             };
@@ -15457,9 +15466,11 @@ impl Session {
         let ambient = |p: Vec3| sky_light(world, p, daylight);
         // (v401) Les rayons des lyres : s'ils sont dessinés (le réglage général des lumières).
         self.machines.rays = self.lights.settings.render.volumetric && self.lights.rays_on;
-        // (v443) Réglage vidéo « Rayons de lumière » coupé : pas de traits non plus (lasers,
-        // lyres sans rayons).
+        // (v443) Réglage vidéo « Rayons de lumière » coupé : pas de traits non plus (lyres sans
+        // rayons ; (v488) les rayons des lasers restent).
         self.machines.no_beams = !self.lights.rays_on;
+        // (v488) Les écrans vidéo arrêtent leurs rayons comme leur lumière.
+        self.machines.panels = light_panels(&self.shown, cam);
         self.machines.update(world, cam, dt, clock, &heard, &ambient, lights);
     }
 
@@ -16598,6 +16609,9 @@ impl Session {
             })
             .collect();
         renderer.set_screens(&screens);
+        // (v488) « La lumière des projecteurs ne doit pas passer à travers la télé » : les
+        // écrans vidéo arrêtent la lumière des lumières à ombres.
+        renderer.set_light_panels(&light_panels(&self.shown, cam));
         {
             // (v426) Au journal : le temps du processeur pour les images de la vidéo (copiées
             // pour la carte à chaque nouvelle image).
@@ -17804,6 +17818,9 @@ pub struct Walk {
     /// (v189) Sa pose à l'image d'avant (anticrénelage temporel : voir `PlayerInstance`).
     prev: crate::player_model::Prev,
     last: Vec3,
+    /// (v488) Son regard (lacet, tangage) et son accroupissement à l'image d'avant (`None` : il
+    /// vient d'apparaître).
+    last_look: Option<[f32; 3]>,
     speed: f32,
     /// (v303) Le reste de son allure (`player_model::Pose`) : en l'air, la direction de son
     /// déplacement par rapport à son regard, sa course.
@@ -17833,15 +17850,24 @@ impl Walk {
     }
 
     /// `airborne` : il saute ou tombe (pas en vol).
+    ///
+    /// (v488) « Une rémanence quand un autre joueur tourne sur lui-même sans bouger » (Viendax,
+    /// 12 décembre) : sa pose d'avant gardait bien sa place d'avant, mais prenait son regard et
+    /// son accroupissement d'aujourd'hui. Pour l'anticrénelage, un joueur qui tournait sur
+    /// place n'avait donc pas bougé : il reprenait à chaque pixel l'image d'avant, là où son
+    /// corps n'était déjà plus (une traînée derrière ses bras et ses épaules). Sa pose d'avant
+    /// est maintenant celle de l'image d'avant en entier.
     pub fn update(&mut self, pos: Vec3, yaw: f32, pitch: f32, crouch: f32, airborne: bool, dt: f32) {
         let d = pos - self.last;
+        let [prev_yaw, prev_pitch, prev_crouch] = self.last_look.unwrap_or([yaw, pitch, crouch]);
+        self.last_look = Some([yaw, pitch, crouch]);
         self.prev = crate::player_model::Prev {
             feet: self.last,
-            yaw,
-            pitch,
+            yaw: prev_yaw,
+            pitch: prev_pitch,
             walk: self.phase,
             swing: self.amp,
-            crouch,
+            crouch: prev_crouch,
             air: self.air,
             dir: self.dir,
             run: self.run,
@@ -18277,6 +18303,20 @@ pub fn collect_lights(world: &World, eye: Vec3) -> Vec<minelib_render::PointLigh
     out.sort_by(|a, b| d(a).total_cmp(&d(b)));
     out.truncate(MAX_LIGHTS);
     out
+}
+
+/// (v488) Les écrans vidéo qui arrêtent la lumière : ceux de `shown`, les plus proches de la
+/// caméra `cam` d'abord, `minelib_render::MAX_PANELS` au plus (un monde en a 64 au plus ; ceux
+/// d'une scène se comptent sur les doigts).
+fn light_panels(
+    shown: &[(crate::screen::Placed, Option<String>)],
+    cam: Vec3,
+) -> Vec<minelib_render::LightPanel> {
+    let mut v: Vec<minelib_render::LightPanel> = shown.iter().map(|s| s.0.light_panel()).collect();
+    let far = |p: &minelib_render::LightPanel| Vec3::from(p.center).distance_squared(cam);
+    v.sort_by(|a, b| far(a).total_cmp(&far(b)));
+    v.truncate(minelib_render::MAX_PANELS);
+    v
 }
 
 /// Plan de faces de miroir : axe, coordonnée, côté visible, étendue sur les deux autres axes.
@@ -19279,6 +19319,42 @@ mod far_origin_tests {
             let local = a - (o.x as f64) * CHUNK_SIZE as f64;
             assert!(local.abs() <= ORIGIN_STEP / 2.0, "{a} : {local}");
         }
+    }
+}
+
+#[cfg(test)]
+mod walk_tests {
+    use super::*;
+
+    /// (v488) « Une rémanence quand un autre joueur tourne sur lui-même sans bouger » : la pose
+    /// d'avant d'un autre joueur est celle de l'image d'avant en entier — sa place, et aussi son
+    /// regard et son accroupissement (avant : ceux d'aujourd'hui, comme s'il n'avait pas
+    /// tourné). Quand il vient d'apparaître : celle d'aujourd'hui.
+    #[test]
+    fn a_player_turning_in_place_has_the_look_of_the_frame_before() {
+        let dt = 1.0 / 60.0;
+        let pos = Vec3::new(3.0, 64.0, -2.0);
+        let mut w = Walk::new(pos);
+        w.update(pos, 0.5, 0.1, 0.0, false, dt);
+        assert_eq!(
+            (w.prev.feet, w.prev.yaw, w.prev.pitch, w.prev.crouch),
+            (pos, 0.5, 0.1, 0.0)
+        );
+        // Il tourne sur place, baisse les yeux, s'accroupit.
+        w.update(pos, 0.9, -0.2, 1.0, false, dt);
+        assert_eq!(
+            (w.prev.feet, w.prev.yaw, w.prev.pitch, w.prev.crouch),
+            (pos, 0.5, 0.1, 0.0)
+        );
+        // Puis avance d'un pas en tournant encore.
+        w.update(pos + Vec3::X * 0.1, 1.3, -0.2, 1.0, false, dt);
+        assert_eq!(
+            (w.prev.feet, w.prev.yaw, w.prev.pitch, w.prev.crouch),
+            (pos, 0.9, -0.2, 1.0)
+        );
+        // Sa pose d'avant va telle quelle à la carte (`player_model::instance`).
+        let model = include_str!("player_model.rs");
+        assert!(model.contains("prev_yaw: prev.yaw,") && model.contains("prev_pitch: prev.pitch,"));
     }
 }
 

@@ -10,7 +10,7 @@
 //!   en avant (pas de G-buffer) ; l'écran est découpé en 32 × 18 tuiles et chaque tuile ne
 //!   parcourt que les lumières qui peuvent la toucher ;
 //! - **ombres** : le monde est fait de blocs, déjà rangés dans la grille du raytracing
-//!   (128 × 64 × 128 autour de la caméra). La carte d'ombre de chaque lumière (une case
+//!   (128 × 96 × 128 autour de la caméra). La carte d'ombre de chaque lumière (une case
 //!   d'un atlas pour un projecteur, six pour une lumière ponctuelle) est **calculée en
 //!   lançant un rayon par texel dans cette grille** (`shadow_bake.wgsl`) : formes exactes des
 //!   dalles, escaliers, clôtures, trous du feuillage. Elle est gardée tant que rien ne
@@ -862,6 +862,86 @@ pub(crate) struct GpuLight {
     tint: [f32; 4],
 }
 
+/// (v488) Au plus tant d'écrans vidéo arrêtent la lumière : les plus proches de la caméra.
+pub const MAX_PANELS: usize = 8;
+
+/// (v488) Un rectangle qui arrête la lumière des lumières à ombres, sans être dans la grille de
+/// blocs : un écran vidéo. « La lumière des projecteurs ne doit pas passer à travers la télé »
+/// (Viendax, 12 décembre) : un écran n'est pas un bloc, les cartes d'ombre (faites dans la
+/// grille de blocs) ne le voyaient pas. Chaque texel d'une carte s'arrête maintenant aussi au
+/// premier écran sur son trajet (`panel_stop` de shadow_bake.wgsl : les rayons dans l'air et
+/// tout ce qui lit la carte), et chaque point éclairé cherche les écrans entre sa lumière et
+/// lui (`dl_panels` de dynlights.wgsl : le bord exact de leur ombre, sans attendre la carte).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct LightPanel {
+    /// Son milieu.
+    pub center: [f32; 3],
+    /// Du milieu au milieu de son bord droit, et au milieu de son bord haut.
+    pub half_right: [f32; 3],
+    pub half_up: [f32; 3],
+}
+
+impl LightPanel {
+    /// Distance où le rayon parti de `from` vers `dir` (unitaire) traverse le rectangle
+    /// (`None` : il passe à côté, ou lui tourne le dos). Le même calcul que les shaders.
+    pub fn hit(&self, from: Vec3, dir: Vec3) -> Option<f32> {
+        let (c, r, u) = (
+            Vec3::from(self.center),
+            Vec3::from(self.half_right),
+            Vec3::from(self.half_up),
+        );
+        let n = r.cross(u);
+        let den = dir.dot(n);
+        if den.abs() < 1e-9 {
+            return None;
+        }
+        let t = (c - from).dot(n) / den;
+        if t <= 1e-4 {
+            return None;
+        }
+        let h = from + dir * t - c;
+        let inside = h.dot(r).abs() <= r.length_squared() && h.dot(u).abs() <= u.length_squared();
+        inside.then_some(t)
+    }
+
+    /// Boîte (monde, blocs entiers) qui le contient.
+    fn bounds(&self) -> ([i32; 3], [i32; 3]) {
+        let mut lo = [0; 3];
+        let mut hi = [0; 3];
+        for a in 0..3 {
+            let e = self.half_right[a].abs() + self.half_up[a].abs();
+            lo[a] = (self.center[a] - e).floor() as i32;
+            hi[a] = (self.center[a] + e).ceil() as i32;
+        }
+        (lo, hi)
+    }
+
+    /// Ses trois lignes pour les shaders : milieu (w = 1 : il y en a un), demi-largeur et
+    /// demi-hauteur (w = 1 / carré de leur longueur).
+    fn rows(&self) -> [[f32; 4]; 3] {
+        let inv = |v: [f32; 3]| 1.0 / Vec3::from(v).length_squared().max(1e-6);
+        let (c, r, u) = (self.center, self.half_right, self.half_up);
+        [
+            [c[0], c[1], c[2], 1.0],
+            [r[0], r[1], r[2], inv(r)],
+            [u[0], u[1], u[2], inv(u)],
+        ]
+    }
+}
+
+/// (v488) Les lignes de `panels` pour un tampon (`GpuHeader`, `BakeUniform`) : milieux,
+/// demi-largeurs, demi-hauteurs ; le reste à zéro (w = 0 : la liste s'arrête là).
+fn panel_rows(panels: &[LightPanel]) -> [[[f32; 4]; MAX_PANELS]; 3] {
+    let mut out = [[[0.0; 4]; MAX_PANELS]; 3];
+    for (k, p) in panels.iter().take(MAX_PANELS).enumerate() {
+        let rows = p.rows();
+        for (line, row) in out.iter_mut().zip(rows) {
+            line[k] = row;
+        }
+    }
+    out
+}
+
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub(crate) struct GpuHeader {
@@ -878,6 +958,10 @@ pub(crate) struct GpuHeader {
     box_z: [[f32; 4]; MAX_BOXES],
     /// Sphère (centre, rayon) de chaque boîte, élargie : premier tri dans le shader.
     box_s: [[f32; 4]; MAX_BOXES],
+    /// (v488) Écrans vidéo qui arrêtent la lumière (`panel_rows`).
+    panel_c: [[f32; 4]; MAX_PANELS],
+    panel_r: [[f32; 4]; MAX_PANELS],
+    panel_u: [[f32; 4]; MAX_PANELS],
 }
 
 #[repr(C)]
@@ -893,6 +977,10 @@ struct BakeJob {
 #[derive(Copy, Clone, Pod, Zeroable, Default)]
 struct BakeUniform {
     origin: [i32; 4],
+    /// (v488) Écrans vidéo qui arrêtent la lumière (`panel_rows`).
+    panel_c: [[f32; 4]; MAX_PANELS],
+    panel_r: [[f32; 4]; MAX_PANELS],
+    panel_u: [[f32; 4]; MAX_PANELS],
 }
 
 // Drapeaux de `vl_c.w` (voir dynlights.wgsl).
@@ -2253,6 +2341,8 @@ pub(crate) struct DynGpu {
     settings: DynSettings,
     cache: ShadowCache,
     bricks: HashMap<[i32; 3], u64>,
+    /// (v488) Écrans vidéo qui arrêtent la lumière (`set_panels`).
+    panels: Vec<LightPanel>,
     frame: u64,
     pub stats: DynStats,
     /// Les liaisons du monde sont à refaire (atlas ou gobos recréés).
@@ -3588,6 +3678,7 @@ impl DynGpu {
             settings: DynSettings::default(),
             cache: ShadowCache::default(),
             bricks: HashMap::new(),
+            panels: Vec::new(),
             frame: 0,
             stats: DynStats::default(),
             rebind: false,
@@ -3853,6 +3944,25 @@ impl DynGpu {
     pub fn wants_voxels(&self) -> bool {
         // Les murs arrêtent toujours la lumière (cartes calculées dans la grille).
         !self.lights.is_empty()
+    }
+
+    /// (v488) Les écrans vidéo qui arrêtent la lumière (au plus `MAX_PANELS`, les premiers
+    /// gardés). Changés (un écran posé, retiré, un autre plus proche) : les cartes des lumières
+    /// qui touchent ceux d'avant ou ceux de maintenant sont à refaire. Vrai s'ils ont changé.
+    pub fn set_panels(&mut self, panels: &[LightPanel]) -> bool {
+        let panels = &panels[..panels.len().min(MAX_PANELS)];
+        if self.panels == panels {
+            return false;
+        }
+        let boxes: Vec<_> = self
+            .panels
+            .iter()
+            .chain(panels)
+            .map(LightPanel::bounds)
+            .collect();
+        self.cache.invalidate(&boxes);
+        self.panels = panels.to_vec();
+        true
     }
 
     /// Nouvelle grille de blocs (ses empreintes, `VoxelBricks`) : les cartes des lumières près
@@ -4233,6 +4343,7 @@ impl DynGpu {
         // Vitesses arrondies au quart : le bruit reprend sa place quand le temps repart à 0
         // (toutes les heures).
         let q4 = |v: f32| (v * 4.0).round() / 4.0;
+        let [panel_c, panel_r, panel_u] = panel_rows(&self.panels);
         let header = GpuHeader {
             counts: [self.gpu_lights.len() as u32, TILES_X, TILES_Y, WORDS],
             vl_a: [
@@ -4275,6 +4386,9 @@ impl DynGpu {
             box_y,
             box_z,
             box_s,
+            panel_c,
+            panel_r,
+            panel_u,
         };
         queue.write_buffer(&self.header, 0, bytemuck::bytes_of(&header));
         if !self.gpu_lights.is_empty() {
@@ -4296,6 +4410,9 @@ impl DynGpu {
                 0,
                 bytemuck::bytes_of(&BakeUniform {
                     origin: [o[0], o[1], o[2], 0],
+                    panel_c,
+                    panel_r,
+                    panel_u,
                 }),
             );
         }
@@ -6158,12 +6275,13 @@ mod tests {
             range: 31.7,
             ..Default::default()
         };
+        // (v488) Une grille de 96 blocs de haut (64 avant) : les mêmes cas, 32 blocs plus bas.
         let near = [-64, 68, -64];
-        let below = [-64, 0, -64];
+        let below = [-64, -32, -64];
         let (cn, cb) = (grid_cover(near, &light), grid_cover(below, &light));
         assert!(cn > 0.99 && cb < 0.01, "{cn} {cb}");
         // Un peu plus bas : elle en voit moins, mais encore le cœur.
-        let lower = grid_cover([-64, 48, -64], &light);
+        let lower = grid_cover([-64, 16, -64], &light);
         assert!(lower < cn && lower > 0.5, "{lower}");
         let mut c = ShadowCache::default();
         c.reset(32);
@@ -6359,6 +6477,113 @@ mod tests {
         assert!(src.contains(&format!("const DL_ZBINS: u32 = {Z_BINS}u;")));
         assert!(src.contains(&format!("const DL_ZBIN_SIZE: f32 = {Z_BIN_SIZE:.1};")));
         assert!(src.contains("dtiles[base + w] & dtiles[zbin + w]"));
+    }
+
+    /// (v488) « La lumière des projecteurs ne doit pas passer à travers la télé » : le rectangle
+    /// d'un écran arrête un rayon qui le traverse, de face comme de dos, pas celui qui passe à
+    /// côté ou lui tourne le dos ; ses lignes pour les shaders (milieu marqué d'un 1, demi-côtés
+    /// avec l'inverse du carré de leur longueur), huit écrans au plus, le reste à zéro ; et les
+    /// deux shaders font le même calcul sur les mêmes lignes.
+    #[test]
+    fn a_video_screen_is_a_rectangle_that_stops_light() {
+        // Un écran géant debout (32 × 18), son milieu en (10, 9, 0), face à −X.
+        let tv = LightPanel {
+            center: [10.0, 9.0, 0.0],
+            half_right: [0.0, 0.0, 16.0],
+            half_up: [0.0, 9.0, 0.0],
+        };
+        let from = Vec3::new(0.0, 5.0, 2.0);
+        assert_eq!(tv.hit(from, Vec3::X), Some(10.0));
+        assert_eq!(tv.hit(Vec3::new(25.0, 5.0, 2.0), -Vec3::X), Some(15.0));
+        assert_eq!(tv.hit(from, -Vec3::X), None, "dos à lui");
+        assert_eq!(tv.hit(from, Vec3::Y), None, "le long de lui");
+        assert_eq!(
+            tv.hit(Vec3::new(0.0, 5.0, 16.5), Vec3::X),
+            None,
+            "à côté de son bord"
+        );
+        assert_eq!(
+            tv.hit(Vec3::new(0.0, 18.5, 2.0), Vec3::X),
+            None,
+            "au-dessus"
+        );
+        assert!(
+            tv.hit(Vec3::new(0.0, 17.9, -15.9), Vec3::X).is_some(),
+            "dans son coin"
+        );
+        assert_eq!(tv.bounds(), ([10, 0, -16], [10, 18, 16]));
+        let rows = panel_rows(&[tv]);
+        assert_eq!(rows[0][0], [10.0, 9.0, 0.0, 1.0]);
+        assert_eq!(rows[1][0], [0.0, 0.0, 16.0, 1.0 / 256.0]);
+        assert_eq!(rows[2][0], [0.0, 9.0, 0.0, 1.0 / 81.0]);
+        assert_eq!(rows[0][1], [0.0; 4], "la liste s'arrête là");
+        // Au plus `MAX_PANELS`.
+        let many = vec![tv; MAX_PANELS + 3];
+        assert!(panel_rows(&many)[0].iter().all(|r| r[3] == 1.0));
+        // Les mêmes tableaux dans l'en-tête des lumières et dans celui des cartes d'ombre.
+        assert_eq!(MAX_PANELS, 8);
+        let lit = include_str!("shaders/dynlights.wgsl");
+        let bake = include_str!("shaders/shadow_bake.wgsl");
+        for src in [lit, bake] {
+            for line in [
+                "panel_c: array<vec4<f32>, 8>,",
+                "panel_r: array<vec4<f32>, 8>,",
+                "panel_u: array<vec4<f32>, 8>,",
+            ] {
+                assert_eq!(src.matches(line).count(), 1, "{line}");
+            }
+            assert!(src.contains("* r.w <= 1.0 && abs(dot(h, u.xyz)) * u.w <= 1.0"));
+        }
+        // La carte d'ombre et la carte de teinte s'arrêtent à l'écran ; chaque point éclairé le
+        // cherche, à la suite de son ombre.
+        assert_eq!(
+            bake.matches("panel_stop(j.pos_range.xyz, d, range)")
+                .count(),
+            2
+        );
+        assert!(lit.contains("att *= dl_panels(L.pos_range.xyz, p + n * 0.02);"));
+    }
+
+    /// (v488) L'ombre de contact (`dl_contact`) : l'éclairage différé (avec la grille de blocs)
+    /// suit la fin du trajet de la lumière ; les autres shaders (sans la grille) ont la carte
+    /// seule ; elle n'est demandée ni pour un joueur ni là où la lumière apporte trop peu.
+    #[test]
+    fn the_contact_shadow_is_followed_in_the_block_grid() {
+        let lit = include_str!("shaders/dynlights.wgsl");
+        let grid = include_str!("shaders/dynlights_glass.wgsl");
+        let none = include_str!("shaders/dynlights_glass_off.wgsl");
+        let sig = "fn dl_contact(L: DynLight, p: vec3<f32>, n: vec3<f32>, lift: f32) -> f32 {";
+        assert_eq!(grid.matches(sig).count(), 1);
+        assert_eq!(none.matches(sig).count(), 1);
+        assert!(none
+            .split(sig)
+            .nth(1)
+            .unwrap()
+            .trim_start()
+            .starts_with("return 1.0;"));
+        // Après la carte et le bord exact, pour ce qui reste éclairé ; et quand la recherche
+        // des ombres douces n'a rien vu.
+        assert_eq!(
+            lit.matches("dl_contact(L, p, n, 0.01 + 1.2 * texel)")
+                .count(),
+            2
+        );
+        assert!(lit.contains("if contact && vis > 0.0 {"));
+        assert!(lit.contains("att * L.color.w > 0.003 && !small, d, !entity);"));
+        // Les deux shaders complets se lisent (comme au lancement du jeu).
+        use wgpu::naga;
+        for src in [
+            with_dynlights_glass(include_str!("shaders/dyn_deferred.wgsl")),
+            with_dynlights(include_str!("shaders/volumetric.wgsl")),
+        ] {
+            let module = naga::front::wgsl::parse_str(&src).expect("WGSL");
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .expect("shader valide");
+        }
     }
 
     #[test]
@@ -6756,12 +6981,15 @@ mod tests {
             58.0,
         );
         assert!(grid_covers(o, &s));
-        // Le même, 100 blocs plus loin, ou 30 blocs plus haut : la grille ne le voit pas.
+        // Le même, 100 blocs plus loin, ou 46 blocs plus haut : la grille ne le voit pas.
+        // (v488) 30 blocs plus haut, si : elle fait 96 blocs de haut (64 avant).
         let mut far = s;
         far.pos[0] += 100.0;
         assert!(!grid_covers(o, &far));
         let mut high = s;
         high.pos[1] += 30.0;
+        assert!(grid_covers(o, &high));
+        high.pos[1] += 16.0;
         assert!(!grid_covers(o, &high));
         // Lumière plus grande que la grille : couverte quand la grille est centrée sur elle.
         let mut big = s;

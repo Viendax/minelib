@@ -143,6 +143,17 @@ impl Placed {
         h
     }
 
+    /// (v488) Le rectangle de l'écran pour les lumières : il arrête celles qui ont des ombres
+    /// (`minelib_render::LightPanel`), ses deux faces pareil.
+    pub fn light_panel(&self) -> minelib_render::LightPanel {
+        let a = self.anchor();
+        minelib_render::LightPanel {
+            center: a.center,
+            half_right: (Vec3::from(a.right) * a.size[0] * 0.5).to_array(),
+            half_up: (Vec3::from(a.up) * a.size[1] * 0.5).to_array(),
+        }
+    }
+
     /// Hitbox : coins min et max (monde). Collée à sa face, `THICK` d'épaisseur.
     pub fn hitbox(&self) -> (Vec3, Vec3) {
         let a = self.anchor();

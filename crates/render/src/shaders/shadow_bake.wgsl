@@ -4,7 +4,7 @@
 // distance du premier bloc touché (rapportée à la portée) : formes des blocs non pleins
 // (dalles, escaliers, clôtures…) et trous des textures (feuillage, verre, rails) compris.
 
-const VOX: vec3<i32> = vec3<i32>(128, 64, 128);
+const VOX: vec3<i32> = vec3<i32>(128, 96, 128);
 
 struct BakeJob {
     // xyz = position de la lumière, w = portée.
@@ -19,6 +19,11 @@ struct BakeJob {
 struct Bake {
     // xyz = coin bas de la grille de blocs (monde).
     origin: vec4<i32>,
+    // (v488) Écrans vidéo qui arrêtent la lumière : milieu (w = 1 : il y en a un ; 0 : la liste
+    // s'arrête là), demi-largeur et demi-hauteur (w = 1 / carré de leur longueur).
+    panel_c: array<vec4<f32>, 8>,
+    panel_r: array<vec4<f32>, 8>,
+    panel_u: array<vec4<f32>, 8>,
 };
 
 @group(0) @binding(0) var<storage, read> jobs: array<BakeJob>;
@@ -434,13 +439,44 @@ fn shadow_march(o: vec3<f32>, d: vec3<f32>, max_t: f32, skip_start: bool, tint: 
     return March(result, filt, first_glass, filt1, max(last_glass, first_glass));
 }
 
+/// (v488) « La lumière des projecteurs ne doit pas passer à travers la télé » : distance du
+/// premier écran vidéo (un rectangle, pas un bloc : la grille ne le voit pas) que rencontre la
+/// lumière partie de `o` vers `d`, `max_t` au plus. La marche dans la grille s'arrête là : la
+/// carte d'ombre garde le plus proche des deux, et la carte de teinte ne compte pas le verre
+/// derrière un écran.
+fn panel_stop(o: vec3<f32>, d: vec3<f32>, max_t: f32) -> f32 {
+    var best = max_t;
+    for (var i = 0; i < 8; i++) {
+        let c = bk.panel_c[i];
+        if c.w < 0.5 {
+            break;
+        }
+        let r = bk.panel_r[i];
+        let u = bk.panel_u[i];
+        let nrm = cross(r.xyz, u.xyz);
+        let den = dot(d, nrm);
+        if abs(den) < 1e-9 {
+            continue;
+        }
+        let t = dot(c.xyz - o, nrm) / den;
+        if t <= 1e-4 || t >= best {
+            continue;
+        }
+        let h = o + d * t - c.xyz;
+        if abs(dot(h, r.xyz)) * r.w <= 1.0 && abs(dot(h, u.xyz)) * u.w <= 1.0 {
+            best = t;
+        }
+    }
+    return best;
+}
+
 @fragment
 fn fs_bake(i: VOut) -> @builtin(frag_depth) f32 {
     let j = jobs[i.job];
     let ndc = vec2<f32>(i.uv.x * 2.0 - 1.0, 1.0 - i.uv.y * 2.0);
     let d = normalize(j.fwd.xyz + (j.right.xyz * ndc.x + j.up.xyz * ndc.y) * j.fwd.w);
     let range = max(j.pos_range.w, 0.01);
-    let m = shadow_march(j.pos_range.xyz, d, range, j.right.w > 0.5, false);
+    let m = shadow_march(j.pos_range.xyz, d, panel_stop(j.pos_range.xyz, d, range), j.right.w > 0.5, false);
     return clamp(m.t / range, 0.0, 1.0);
 }
 
@@ -455,7 +491,7 @@ fn fs_tint(i: VOut) -> @location(0) vec4<u32> {
     let ndc = vec2<f32>(i.uv.x * 2.0 - 1.0, 1.0 - i.uv.y * 2.0);
     let d = normalize(j.fwd.xyz + (j.right.xyz * ndc.x + j.up.xyz * ndc.y) * j.fwd.w);
     let range = max(j.pos_range.w, 0.01);
-    let m = shadow_march(j.pos_range.xyz, d, range, j.right.w > 0.5, true);
+    let m = shadow_march(j.pos_range.xyz, d, panel_stop(j.pos_range.xyz, d, range), j.right.w > 0.5, true);
     if m.glass > 1e8 {
         return vec4<u32>(0u);
     }

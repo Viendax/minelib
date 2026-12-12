@@ -287,6 +287,8 @@ pub struct Ear {
     silent: f32,
     /// (v451) Un niveau non nul est arrivé un jour (`deaf`).
     heard: bool,
+    /// (v488) Secondes depuis le dernier niveau non nul (`mute`).
+    quiet: f32,
 }
 
 impl Default for Ear {
@@ -304,6 +306,7 @@ impl Default for Ear {
             age: 10.0,
             silent: 10.0,
             heard: false,
+            quiet: 0.0,
         }
     }
 }
@@ -318,6 +321,9 @@ impl Ear {
     /// (v443) Un temps fort attendu qui n'arrive pas est compté quand même, en retard de cette
     /// part du temps (un temps et quart après le précédent) ; les suivants, pile à leur heure.
     const LATE: f32 = 1.25;
+    /// (v488) Plus rien d'entendu depuis tant de secondes alors que la vidéo joue : la page
+    /// n'écoute plus (`mute`).
+    pub const MUTE_S: f32 = 4.0;
 
     /// Un niveau vient d'arriver (`dt` : secondes depuis le précédent).
     pub fn hear(&mut self, bands: [u8; 3], dt: f32) {
@@ -331,6 +337,7 @@ impl Ear {
         }
         self.silent = 0.0;
         self.heard = true;
+        self.quiet = 0.0;
         for ((band, hi), level) in bands.iter().zip(&mut self.hi).zip(&mut self.level) {
             let x = f32::from(*band);
             *hi = x.max(*hi - Self::SINK * dt);
@@ -391,6 +398,7 @@ impl Ear {
     pub fn tick(&mut self, dt: f32) {
         self.since_beat += dt;
         self.age += dt;
+        self.quiet += dt;
         let period = 60.0 / self.bpm;
         let wait = if self.free {
             period
@@ -415,6 +423,19 @@ impl Ear {
     /// sa vidéo (`Heard::deaf`).
     pub fn deaf(&self) -> bool {
         !self.heard
+    }
+
+    /// (v488) « En solo aussi, les moteurs des lyres devraient fonctionner à tous les coups ; là,
+    /// elles étaient fixes » (Viendax, 12 décembre ; sa capture du 11 à 11 h 41 : dans la copie
+    /// solo de son monde, la vidéo jouait, et depuis qu'il était passé à une deuxième vidéo dans
+    /// la même page, plus un niveau de son n'arrivait : dix lyres à 1°, immobiles, pendant des
+    /// minutes). Cette oreille a entendu un jour, et plus rien depuis `MUTE_S` secondes (aucun
+    /// niveau de la page, ou rien que des zéros). Tant que la vidéo de son écran joue, ce n'est
+    /// plus un silence de la musique : sa page n'écoute plus (`Heard::deaf`), les lyres
+    /// reprennent au tempo tranquille au lieu de rester fermées et immobiles. Le premier niveau
+    /// non nul les remet sur le son.
+    pub fn mute(&self) -> bool {
+        self.heard && self.quiet > Self::MUTE_S
     }
 
     /// Ce qu'on entend maintenant ; `None` : rien (plus de niveaux depuis une demi-seconde,
@@ -2121,6 +2142,7 @@ pub struct Heard {
     /// `edge/scripts.rs` ; ou une page dont l'analyseur ne reçoit rien). L'angle des lyres suit
     /// le son d'office : sans cela il resterait à 1° pour toujours devant un tel écran. Il bat
     /// alors au tempo tranquille, comme en test et comme le reste de la machine.
+    /// (v488) Ou elle n'entend plus rien depuis `Ear::MUTE_S` secondes (`Ear::mute`).
     pub deaf: bool,
 }
 
@@ -2166,8 +2188,14 @@ pub struct Rig {
     pub rays: bool,
     /// (v443) Réglage vidéo « Rayons de lumière » coupé : aucun trait non plus (ni les rayons
     /// des lasers, ni le trait d'une lyre sans rayons) ; leurs taches, leur lumière et leurs
-    /// boules restent.
+    /// boules restent. (v488) Les rayons des lasers restent aussi : « je ne vois pas les rayons
+    /// laser sur la carte intégrée au processeur, je devrais les voir » (Viendax, 12 décembre ;
+    /// il y avait coupé ce réglage) — le rayon d'un laser est le laser lui-même, pas un rayon
+    /// de lumière dans l'air.
     pub no_beams: bool,
+    /// (v488) Les écrans vidéo autour de la caméra : le rayon d'un laser et le trait d'une lyre
+    /// s'y arrêtent, comme leur lumière (`minelib_render::LightPanel`).
+    pub panels: Vec<minelib_render::LightPanel>,
     pub show: Show,
 }
 
@@ -2242,6 +2270,15 @@ fn stops_light(id: BlockId) -> bool {
 fn ray_len(world: &World, from: Vec3, dir: Vec3, reach: f32) -> f32 {
     minelib_world::raycast::raycast_with(world, from.to_array(), dir.to_array(), reach, stops_light)
         .map_or(reach, |h| h.distance.clamp(0.0, reach))
+}
+
+/// (v488) La longueur `len` d'un rayon parti de `from` vers `dir`, arrêté au premier écran vidéo
+/// qu'il rencontre avant (`panels`).
+fn panel_len(panels: &[minelib_render::LightPanel], from: Vec3, dir: Vec3, len: f32) -> f32 {
+    panels
+        .iter()
+        .filter_map(|p| p.hit(from, dir))
+        .fold(len, f32::min)
 }
 
 /// (v443) La même longueur que `ray_len`, pour les longs rayons des lasers (`LASER_REACH`, à
@@ -2495,7 +2532,8 @@ impl Rig {
                     let dir = head.transform_vector3(Vec3::Y).normalize_or_zero();
                     // (v401) Le trait d'avant (sans rayons) : jusqu'au premier bloc plein, à sa
                     // portée au plus.
-                    let len = ray_len(world, from, dir, ll.range);
+                    let len =
+                        panel_len(&self.panels, from, dir, ray_len(world, from, dir, ll.range));
                     let c = lin(color);
                     // (v401) Ses rayons, comme ceux d'un projecteur (sa lumière, plus bas) ; le
                     // trait d'avant quand ils ne sont pas dessinés : rayons coupés (sur sa page
@@ -2568,15 +2606,22 @@ impl Rig {
                     let seen = 1.0 - smoothstep(LASER_DIM_FROM, SEEN_FAR, far);
                     for (r, (d, k, force)) in laser_rays(f.machine, turn, &sound, seed).into_iter().enumerate() {
                         let dir = body.transform_vector3(d).normalize_or_zero();
-                        let len = long_ray_len(world, from, dir, LASER_REACH);
+                        // (v488) Arrêté par un écran vidéo comme par un bloc.
+                        let len = panel_len(
+                            &self.panels,
+                            from,
+                            dir,
+                            long_ray_len(world, from, dir, LASER_REACH),
+                        );
                         let c = lin(pal.colors[k % pal.count.max(1)]);
                         let hit = from + dir * len;
                         // (v412) Léger, comme de la lumière dans la fumée, d'égale force jusqu'au
                         // point touché. (v443) Jusqu'à `LASER_FADE_FROM` ; plus loin, il s'efface
                         // peu à peu (un deuxième trait, dans le prolongement du premier), jusqu'à
                         // rien au bout de sa portée : on ne voit pas où il finit.
+                        // (v488) Réglage « Rayons de lumière » coupé : ses rayons restent (`no_beams`).
                         let light = LASER_LIGHT * force * power * seen;
-                        if !self.no_beams && light > 0.0 {
+                        if light > 0.0 {
                             let near = len.min(LASER_FADE_FROM);
                             let turn_at = from + dir * near;
                             self.show
@@ -4805,14 +4850,22 @@ mod tests {
             true,
         );
         assert!(rig.show.beams.is_empty());
-        // (v443) Réglage vidéo « Rayons de lumière » coupé : plus aucun trait ; ses taches (la
-        // lumière sur ce qu'il touche) restent.
+        // (v443) Réglage vidéo « Rayons de lumière » coupé : ses taches (la lumière sur ce qu'il
+        // touche) restent. (v488) Ses rayons aussi (« je ne vois pas les rayons laser sur la
+        // carte intégrée, je devrais les voir ») : les mêmes traits, réglage coupé ou non.
         let near = Vec3::new(4.5, 12.0, 0.0);
         let mut rig = Rig {
             found: vec![found(MachineKind::Laser, 1, 0, 0)],
             ..Default::default()
         };
         let mut spots = (0, 0);
+        let beams = |rig: &Rig| {
+            rig.show
+                .beams
+                .iter()
+                .filter(|b| b.a[3] == minelib_render::BOLT_BEAM)
+                .count()
+        };
         for i in 0..90 {
             rig.no_beams = false;
             rig.update(
@@ -4824,19 +4877,12 @@ mod tests {
                 &day,
                 true,
             );
-            assert!(rig
-                .show
-                .beams
-                .iter()
-                .any(|b| b.a[3] == minelib_render::BOLT_BEAM));
+            let with = beams(&rig);
+            assert!(with > 0);
             spots.0 += rig.show.lights.len();
             rig.no_beams = true;
             rig.update(&w, near, 0.0, 3.0 + i as f64 / 30.0, &seen, &day, true);
-            assert!(!rig
-                .show
-                .beams
-                .iter()
-                .any(|b| b.a[3] == minelib_render::BOLT_BEAM));
+            assert_eq!(beams(&rig), with, "ses rayons restent");
             spots.1 += rig.show.lights.len();
         }
         assert!(spots.0 > 0 && spots.0 == spots.1, "{spots:?}");
@@ -5553,6 +5599,111 @@ mod tests {
             ear.hear([0; 3], 0.04);
         }
         assert!(!ear.deaf() && ear.sound().is_none());
+        // (v488) « En solo aussi, les moteurs des lyres devraient fonctionner à tous les coups » :
+        // une oreille qui a entendu, puis plus rien pendant `Ear::MUTE_S` secondes, est muette
+        // (rien que des zéros, comme ici, ou plus aucun niveau) : sa page n'écoute plus. Le
+        // premier niveau non nul la remet sur le son.
+        let mut ear = Ear::default();
+        ear.hear([120, 80, 40], 0.04);
+        for k in 0..((Ear::MUTE_S / 0.04) as usize - 1) {
+            ear.hear([0; 3], 0.04);
+            ear.tick(0.04);
+            assert!(!ear.mute(), "silence de {} s", (k + 1) as f32 * 0.04);
+        }
+        for _ in 0..3 {
+            ear.hear([0; 3], 0.04);
+            ear.tick(0.04);
+        }
+        assert!(ear.mute() && !ear.deaf(), "rien que des zéros");
+        ear.hear([90, 60, 30], 0.04);
+        assert!(!ear.mute() && ear.sound().is_some());
+        for _ in 0..((Ear::MUTE_S * 60.0) as usize + 2) {
+            ear.tick(1.0 / 60.0);
+        }
+        assert!(ear.mute(), "plus aucun niveau de la page");
+        // Jamais rien entendu : sourde, pas muette.
+        let mut never = Ear::default();
+        for _ in 0..600 {
+            never.tick(1.0 / 60.0);
+        }
+        assert!(never.deaf() && !never.mute());
+        // Le jeu le dit aux machines (`Heard::deaf`).
+        assert!(include_str!("session.rs").contains("is_none_or(|e| e.0.deaf() || e.0.mute())"));
+        // Une lyre dont l'écran joue sans plus rien faire entendre reprend au tempo tranquille :
+        // son faisceau se rouvre et sa tête bouge de nouveau.
+        let head0 = rig.heads[&f.pos];
+        let (mut low, mut high, mut moved) = (f32::MAX, 0.0f32, 0.0f32);
+        for k in 0..600 {
+            rig.update(
+                &w,
+                cam,
+                1.0 / 60.0,
+                17.0 + k as f64 / 60.0,
+                &deaf,
+                &day,
+                true,
+            );
+            if k >= 120 {
+                let a = rig.show.lights[0].outer_deg;
+                (low, high) = (low.min(a), high.max(a));
+                let h = rig.heads[&f.pos];
+                moved = moved.max((h.0 - head0.0).abs() + (h.1 - head0.1).abs());
+            }
+        }
+        assert!(low < 3.0 && high > 28.0, "muette : de {low}° à {high}°");
+        assert!(moved > 0.05, "sa tête bouge : {moved}");
+    }
+
+    /// (v488) « La lumière des projecteurs ne doit pas passer à travers la télé » : le rayon d'un
+    /// laser et le trait d'une lyre s'arrêtent au premier écran vidéo sur leur chemin, de face
+    /// comme de dos ; à côté de l'écran, derrière eux ou plus loin que leur portée, rien ne
+    /// change.
+    #[test]
+    fn a_video_screen_stops_the_beams_of_the_machines() {
+        // Un écran géant debout (32 × 18), son milieu en (10, 9, 0), face à −X.
+        let tv = minelib_render::LightPanel {
+            center: [10.0, 9.0, 0.0],
+            half_right: [0.0, 0.0, 16.0],
+            half_up: [0.0, 9.0, 0.0],
+        };
+        let from = Vec3::new(0.0, 5.0, 2.0);
+        let len = |dir: Vec3, reach: f32| panel_len(&[tv], from, dir.normalize(), reach);
+        assert!((len(Vec3::X, 40.0) - 10.0).abs() < 1e-4);
+        // De dos (parti de l'autre côté).
+        let back = panel_len(&[tv], Vec3::new(25.0, 5.0, 2.0), -Vec3::X, 40.0);
+        assert!((back - 15.0).abs() < 1e-4, "{back}");
+        // En biais : plus loin.
+        let d = Vec3::new(1.0, 0.2, 0.5);
+        let t = len(d, 40.0);
+        // À côté (au-dessus de son bord haut), dos à lui, portée plus courte : la longueur
+        // d'avant.
+        assert_eq!(len(Vec3::new(1.0, 2.0, 0.0), 40.0), 40.0);
+        assert_eq!(len(-Vec3::X, 40.0), 40.0);
+        assert_eq!(len(Vec3::X, 6.0), 6.0);
+        // Deux écrans : le premier rencontré.
+        let near = minelib_render::LightPanel {
+            center: [4.0, 5.0, 2.0],
+            half_right: [0.0, 0.0, 2.0],
+            half_up: [0.0, 1.125, 0.0],
+        };
+        assert!((panel_len(&[tv, near], from, Vec3::X, 40.0) - 4.0).abs() < 1e-4);
+        // Sans écran : rien ne change.
+        assert_eq!(panel_len(&[], from, Vec3::X, 40.0), 40.0);
+        // Les lasers et le trait des lyres y passent, et le réglage « Rayons de lumière » coupé
+        // ne cache plus les rayons des lasers.
+        let src = include_str!("machines.rs");
+        let game = &src[..src.find("\nmod tests {").unwrap()];
+        let flat: String = game.split_whitespace().collect();
+        assert_eq!(
+            flat.matches("=panel_len(&self.panels,from,dir,").count(),
+            2,
+            "le trait d'une lyre, le rayon d'un laser"
+        );
+        assert!(!game.contains("if !self.no_beams && light > 0.0"));
+        assert!(
+            (t - 11.36).abs() < 0.05 && ((from + d.normalize() * t).x - 10.0).abs() < 1e-3,
+            "{t}"
+        );
     }
 
     /// (v451) Le journal dit ce que font les lyres dont l'angle suit le son : une première ligne

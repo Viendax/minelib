@@ -2306,7 +2306,7 @@ impl Editor {
                     }
                 }
                 p.note(
-                    "Les ombres des blocs sont calculées dans la grille autour de la caméra (64 blocs de haut).",
+                    "Les ombres des blocs sont calculées dans la grille autour de la caméra (96 blocs de haut).",
                     DIM,
                 );
             }

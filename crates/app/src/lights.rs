@@ -64,6 +64,11 @@ pub const LOADED_MAX: usize = 192;
 /// (v224) Une lumière est chargée si son chunk l'est et si sa portée arrive à moins de cette
 /// distance (blocs) de la caméra (plus loin, ni elle ni ses rayons ne se voient).
 pub const LOADED_DIST: f32 = 192.0;
+/// (v488) Le relevé des lumières chargées est refait au moins toutes les tant de secondes : une
+/// lumière dont le chunk n'était pas encore chargé au relevé (le monde qui arrive, une
+/// téléportation) restait éteinte tant que la caméra n'avait pas bougé de 4 blocs — vu en
+/// essai : un projecteur à 37 blocs d'une caméra immobile ne s'allumait jamais.
+const LOADED_EVERY: f32 = 0.5;
 
 /// (v251) Rayon le plus grand de la boule de lumière (blocs).
 pub const BALL_MAX: f32 = 3.0;
@@ -1703,7 +1708,7 @@ pub struct Lights {
     /// (v443) Réglage vidéo « Rayons de lumière » : coupé, plus aucun rayon dans l'air (rayons
     /// volumétriques, traits des machines de soirée) ; la lumière sur les surfaces, les ombres
     /// et les boules de lumière restent (voir `Session::update_machines` et l'envoi des
-    /// lumières au rendu).
+    /// lumières au rendu). (v488) Les rayons des lasers restent aussi (`machines::Rig::no_beams`).
     pub rays_on: bool,
     /// (v224) Lumières placées chargées (indices dans `scene`, dans son ordre) : proches de
     /// la caméra, dans des chunks chargés (voir `refresh_loaded`). Elles seules sont
@@ -1713,6 +1718,9 @@ pub struct Lights {
     /// est refait au suivant, et chaque fois que la caméra a assez bougé.
     pub scene_gen: u64,
     loaded_at: Option<(u64, Vec3)>,
+    /// (v488) Secondes avant de refaire le relevé des lumières chargées même sans que rien n'ait
+    /// bougé (`LOADED_EVERY`).
+    loaded_in: f32,
     /// (v380) Lumières posées, chargées et allumées, une fois réunies celles d'une même pile
     /// (`fuse_stacked`) : combien, et les cases de l'atlas des ombres qu'elles prennent
     /// (refait avec `loaded`).
@@ -1776,6 +1784,7 @@ impl Lights {
             loaded: Vec::new(),
             scene_gen: 0,
             loaded_at: None,
+            loaded_in: 0.0,
             placed_stacks: 0,
             placed_tiles: 0,
             origin: [0.0; 3],
@@ -1884,20 +1893,30 @@ impl Lights {
         self.save_in = 1.0;
     }
 
+    /// (v309) Les lumières de la scène à leur place absolue (celle du fichier).
+    fn scene_abs(&self) -> Vec<PlacedLight> {
+        self.scene
+            .iter()
+            .map(|l| {
+                let mut l = l.clone();
+                l.position = self.abs_of(l.position);
+                l
+            })
+            .collect()
+    }
+
+    /// (v488) Les lumières du monde telles qu'elles sont maintenant, écrites dans un autre
+    /// dossier `dir` : la copie d'une carte (« Télécharger la carte ») les emporte.
+    pub fn save_copy(&self, dir: &Path) -> std::io::Result<()> {
+        save_scene(dir, &self.scene_abs())
+    }
+
     /// Enregistre tout de suite ce qui a changé.
     pub fn save_now(&mut self) {
         if self.scene_dirty {
             self.scene_dirty = false;
             // (v309) À leur place absolue.
-            let abs: Vec<PlacedLight> = self
-                .scene
-                .iter()
-                .map(|l| {
-                    let mut l = l.clone();
-                    l.position = self.abs_of(l.position);
-                    l
-                })
-                .collect();
+            let abs = self.scene_abs();
             if let Err(e) = save_scene(&self.dir, &abs) {
                 log::warn!("lumières non enregistrées : {e}");
             }
@@ -1919,7 +1938,13 @@ impl Lights {
                 self.save_now();
             }
         }
-        self.refresh_loaded(world, cam, false);
+        // (v488) Au moins deux fois par seconde : les chunks arrivés depuis (`LOADED_EVERY`).
+        self.loaded_in -= dt;
+        let due = self.loaded_in <= 0.0;
+        if due {
+            self.loaded_in = LOADED_EVERY;
+        }
+        self.refresh_loaded(world, cam, due);
         if self.auto_on() && active {
             self.auto_timer -= dt;
             if self.auto_timer <= 0.0 {
@@ -2361,6 +2386,97 @@ mod tests {
         l.update(0.1, &w, cam, true);
         assert_eq!(l.frame_lights().len(), 2);
         assert!(l.is_loaded(l.scene.len() - 1), "la lumière seule est chargée");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// (v488) Une lumière dont le chunk arrive après le premier relevé s'allume sans que la
+    /// caméra ait à bouger : le relevé des lumières chargées est refait deux fois par seconde
+    /// (`LOADED_EVERY`). Avant, il n'était refait qu'après 4 blocs de déplacement : un
+    /// projecteur posé dans un chunk encore absent à l'arrivée restait éteint tant qu'on ne
+    /// bougeait pas.
+    #[test]
+    fn a_light_whose_chunk_arrives_later_turns_on_without_moving() {
+        use minelib_world::ChunkPos;
+        let root = std::env::temp_dir().join(format!("minelib-releve-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut w = World::new(0);
+        w.ensure_chunk(ChunkPos { x: 0, z: 0 });
+        let cam = Vec3::new(0.5, 120.5, 0.5);
+        let mut l = Lights::load(&root, &root);
+        l.scene.push(PlacedLight {
+            kind: Kind::Spot,
+            position: [40.5, 121.0, 3.0],
+            range: 20.0,
+            ..Default::default()
+        });
+        l.touch_scene();
+        l.update(0.1, &w, cam, true);
+        assert_eq!(l.loaded().count(), 0, "son chunk n'est pas là");
+        // Son chunk arrive ; la caméra ne bouge pas.
+        w.ensure_chunk(ChunkPos { x: 2, z: 0 });
+        l.update(0.1, &w, cam, true);
+        assert_eq!(l.loaded().count(), 0, "pas encore l'heure du relevé");
+        for _ in 0..5 {
+            l.update(0.1, &w, cam, true);
+        }
+        assert_eq!(l.loaded().count(), 1, "relevé refait en une demi-seconde");
+        assert_eq!(l.frame_lights().len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// (v488) « Quand je télécharge une carte par Échap, les lumières (touche L) aussi doivent
+    /// être importées » : `save_copy` écrit les lumières de la partie dans le dossier de la
+    /// copie, à leur place absolue (la partie compte depuis son origine), sans toucher à
+    /// celles du monde ; relues de la copie, ce sont les mêmes. `Session::download_copy`
+    /// l'appelle, et recopie les écrans vidéo.
+    #[test]
+    fn the_copy_of_a_map_takes_its_lights() {
+        let root = std::env::temp_dir().join(format!("minelib-copie-lum-{}", std::process::id()));
+        let (here, copy) = (root.join("monde"), root.join("copie"));
+        std::fs::create_dir_all(&here).unwrap();
+        std::fs::create_dir_all(&copy).unwrap();
+        let mut l = Lights::load(&root, &here);
+        l.set_origin([1024, 0, -2048]);
+        let p = PlacedLight {
+            kind: Kind::Spot,
+            name: "Projecteur 4".into(),
+            position: [-173.8, 213.3, -78.7],
+            range: 39.5,
+            angle: 115.0,
+            ..Default::default()
+        };
+        l.scene.push(p.clone());
+        l.scene.push(PlacedLight {
+            name: "Lumière 1".into(),
+            on: false,
+            ..Default::default()
+        });
+        l.save_copy(&copy).unwrap();
+        assert!(
+            !here.join(SCENE_FILE).exists(),
+            "le monde lui-même n'est pas touché"
+        );
+        let back = load_scene(&copy);
+        assert_eq!(back.len(), 2);
+        assert_eq!(
+            (back[0].name.as_str(), back[0].range, back[0].angle),
+            ("Projecteur 4", 39.5, 115.0)
+        );
+        // À sa place absolue : celle de la partie, plus son origine.
+        assert_eq!(back[0].position, [-173.8 + 1024.0, 213.3, -78.7 - 2048.0]);
+        assert!(!back[1].on, "éteinte, mais là");
+        // Sans lumière : pas de fichier.
+        let empty = root.join("vide");
+        std::fs::create_dir_all(&empty).unwrap();
+        Lights::load(&root, &here).save_copy(&empty).unwrap();
+        assert!(!empty.join(SCENE_FILE).exists());
+        let session = include_str!("session.rs");
+        let body = &session[session.find("pub fn download_copy(").unwrap()..];
+        let body = &body[..body.find("\n    }\n").unwrap()];
+        assert!(body.contains("self.lights.save_copy(&dir)?"));
+        assert!(
+            body.contains("crate::screen::save(&dir, &self.screens, self.world.origin_blocks())")
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
