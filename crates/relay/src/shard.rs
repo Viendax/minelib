@@ -1064,6 +1064,7 @@ fn handle(req: Request, state: &Mutex<State>, id: u64) -> Option<Response> {
                 name,
                 pose,
                 close: false,
+                star: false,
             });
             let relays = st.peers.len() + 1;
             for m in st.build.nearby(from, chunk, relays) {
@@ -1188,6 +1189,7 @@ fn handle(req: Request, state: &Mutex<State>, id: u64) -> Option<Response> {
                 name,
                 pose,
                 close: true,
+                star: false,
             });
             let s = &mut *st;
             let conns = &s.conns;
@@ -1215,6 +1217,7 @@ fn handle(req: Request, state: &Mutex<State>, id: u64) -> Option<Response> {
                 name,
                 pose,
                 close: false,
+                star: false,
             });
             // (v275) Jusqu'à 256 par seconde quand elle part à peu de joueurs ; 66 comme
             // avant sinon, et toujours quand la région a plusieurs relais (une foule :

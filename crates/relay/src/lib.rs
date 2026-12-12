@@ -225,12 +225,19 @@ impl Handle {
     /// l'hôte d'une partie servie par ce PC s'en sert pour régler d'avance la cadence de ses
     /// invités. À appeler une fois par seconde.
     pub fn iroh_players(&self) -> IrohPlayers {
+        self.iroh_players_limit().0
+    }
+
+    /// (v497) Le même relevé, avec la limite du serveur relais de ce PC apprise en jouant
+    /// (`IrohLimit` ; rien : personne par ce chemin). L'hôte d'une partie partage ça, plus une
+    /// limite écrite dans le jeu.
+    pub fn iroh_players_limit(&self) -> (IrohPlayers, Option<IrohLimit>) {
         let loads = minelib_p2p::iroh_load();
         if loads.iter().all(|l| l.nodes.is_empty()) {
-            return (0.0, Vec::new());
+            return ((0.0, Vec::new()), None);
         }
         let st = self.state.lock().unwrap();
-        players_of(&loads, || st.conns.values())
+        players_limit_of(&loads, || st.conns.values())
     }
 
     /// (Essais) La version du jeu à partir de laquelle une partie FPS entre dans la file
@@ -1915,11 +1922,26 @@ pub type IrohPlayers = (f64, Vec<(String, f64)>);
 /// grand nombre). Rend son total, et la part de chaque joueur (pseudo en minuscules). Un
 /// nœud ne compte qu'une fois pour un pseudo (ses connexions passent toutes par le même
 /// lien) ; les connexions de garant, ou sans compte, ne désignent personne.
+#[cfg(test)]
 fn players_of<'a, I: Iterator<Item = &'a Conn>>(
     loads: &[minelib_p2p::IrohLoad],
     conns: impl Fn() -> I,
 ) -> IrohPlayers {
+    players_limit_of(loads, conns).0
+}
+
+/// (v497) La limite du serveur relais par où ce PC joint ses joueurs, apprise en jouant
+/// (`minelib_p2p::IrohLoad`) : le nœud d'ici qui les sert, ce qu'il peut y envoyer en ce
+/// moment (octets par seconde), et la limite elle-même.
+pub type IrohLimit = ([u8; 32], f64, f64);
+
+/// (v497) `players_of`, et la limite du nœud retenu.
+fn players_limit_of<'a, I: Iterator<Item = &'a Conn>>(
+    loads: &[minelib_p2p::IrohLoad],
+    conns: impl Fn() -> I,
+) -> (IrohPlayers, Option<IrohLimit>) {
     let mut best: IrohPlayers = (0.0, Vec::new());
+    let mut limit = None;
     for l in loads {
         let mut players: Vec<(String, f64)> = Vec::new();
         let mut seen: Vec<(String, [u8; 32])> = Vec::new();
@@ -1942,9 +1964,10 @@ fn players_of<'a, I: Iterator<Item = &'a Conn>>(
         }
         if players.len() > best.1.len() {
             best = (l.total, players);
+            limit = Some((l.local, l.usable, l.limit));
         }
     }
-    best
+    (best, limit)
 }
 
 /// Relais de secours d'un monde, vu du relais du monde : l'hôte qui le tient (connexion
@@ -2519,6 +2542,8 @@ pub fn start(cfg: Config) -> Result<Handle> {
     // ouverts alors n'existent plus.
     let _ = std::fs::remove_dir_all(cfg.dir.join("zones"));
     let maps = maps::Store::open(cfg.dir.join("maps"))?;
+    // (v497) Ce que chaque serveur relais laisse passer, appris au lancement d'avant.
+    rythme::recall(&cfg.dir);
     let listener =
         TcpListener::bind(&cfg.bind).with_context(|| format!("écoute sur {}", cfg.bind))?;
     let addr = listener.local_addr()?;
@@ -3182,9 +3207,31 @@ fn worlds_report(st: &State) {
     }
 }
 
+/// (v497) Les joueurs de la partie FPS d'un monde (son hôte et ceux qui y sont entrés), redits
+/// à ses zones : leurs positions vont à tous ceux qui regardent, au rythme de la partie, et
+/// ceux qui regardent se voient bien moins souvent entre eux (`zones::Build::set_stars`).
+/// Aucun quand la partie est fermée. À appeler quand la partie ou ses joueurs changent.
+fn sync_stars(st: &mut State, room_id: u64) {
+    let Some(r) = st.rooms.get_mut(&room_id) else {
+        return;
+    };
+    let stars: Vec<u64> = match &r.fps_match {
+        Some(m) => std::iter::once(m.host)
+            .chain(m.members.iter().copied())
+            .collect(),
+        None => Vec::new(),
+    };
+    r.build.set_stars(stars);
+}
+
 /// (v243) Le joueur `id` quitte la partie FPS du serveur de construction `room_id` (il part, ou
 /// change de mode de jeu) : son hôte le sait ; si c'est lui, elle se ferme pour tous.
 fn match_left(st: &mut State, room_id: u64, id: u64) {
+    match_left_do(st, room_id, id);
+    sync_stars(st, room_id);
+}
+
+fn match_left_do(st: &mut State, room_id: u64, id: u64) {
     let Some(r) = st.rooms.get_mut(&room_id) else {
         return;
     };
@@ -3232,6 +3279,20 @@ fn match_left(st: &mut State, room_id: u64, id: u64) {
 /// (v243) `SERVER_MATCH` : ouvrir (OP), fermer (son hôte ou un OP), y entrer, en sortir, ou
 /// savoir si elle est ouverte. Rend le texte de la réponse, ou le refus.
 fn build_match(
+    st: &mut State,
+    rid: u64,
+    id: u64,
+    pseudo: &str,
+    what: &str,
+    op: bool,
+) -> Result<String, String> {
+    let done = build_match_do(st, rid, id, pseudo, what, op);
+    // (v497) Ses joueurs, pour ceux qui la regardent.
+    sync_stars(st, rid);
+    done
+}
+
+fn build_match_do(
     st: &mut State,
     rid: u64,
     id: u64,
@@ -13758,19 +13819,37 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
                 // Vers chaque voisin, elle part regroupée avec celles des autres (voir
                 // `transport::push_pose`) ; périssable : chez un joueur dont la connexion
                 // ne suit pas, la position suivante la remplace.
+                // (v497) Une partie FPS est menée dans ce monde : un de ses joueurs est vu de
+                // tous ceux qui sont à portée, à chaque fois, au rythme de la partie ; celui
+                // qui la regarde n'a plus qu'une position sur huit transmise (`zones::STAR_HZ`).
+                let star = room.build.is_star(id);
                 let pose = Arc::new(transport::PoseOf {
                     id,
                     name: pseudo.to_string(),
                     pose,
                     close: false,
+                    star,
                 });
-                // (v275) Jusqu'à 256 par seconde quand elle part à peu de joueurs, 66 comme
-                // avant sinon (`zones::POS_FEW`).
-                let near = room.build.nearby(id, chunk, 1);
-                if !room.build.pos_fits(id, near.len()) {
-                    st.health.pos_dropped += 1;
-                    return None;
-                }
+                let near = if star {
+                    let all = room.build.audience(id, chunk);
+                    // (Ceux qui regardent sont très nombreux : une position sur tant.)
+                    if room.build.star_due(id, all.len()) {
+                        all
+                    } else {
+                        Vec::new()
+                    }
+                } else if room.build.watching(chunk) && !room.build.watcher_due(id) {
+                    Vec::new()
+                } else {
+                    // (v275) Jusqu'à 256 par seconde quand elle part à peu de joueurs, 66
+                    // comme avant sinon (`zones::POS_FEW`).
+                    let near = room.build.nearby(id, chunk, 1);
+                    if !room.build.pos_fits(id, near.len()) {
+                        st.health.pos_dropped += 1;
+                        return None;
+                    }
+                    near
+                };
                 for m in near {
                     if let Some(c) = st.conns.get(&m) {
                         transport::push_pose(&c.tx, &pose);
@@ -13805,11 +13884,18 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
                 st.health.pos_dropped += 1;
                 return None;
             }
+            // (v497) Une partie FPS est menée dans ce monde : ses joueurs sont déjà vus de
+            // tous à chaque position, et ceux qui la regardent se voient bien moins souvent
+            // entre eux : ni les uns ni les autres n'ont de positions rapprochées.
+            if room.build.is_star(id) || room.build.watching(chunk) {
+                return None;
+            }
             let pose = Arc::new(transport::PoseOf {
                 id,
                 name: pseudo.to_string(),
                 pose,
                 close: true,
+                star: false,
             });
             for m in room.build.closest(id, chunk, |_| true) {
                 if let Some(c) = st.conns.get(&m) {
@@ -25255,6 +25341,190 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// (v497) « On doit pouvoir avoir une foule de gens qui regarde un match FPS dans un
+    /// monde ; les spectateurs du match doivent voir les joueurs au débit maximal possible et
+    /// les spectateurs beaucoup plus bas. Pareil pour les joueurs FPS en cours de partie »
+    /// (Viendax, 12 décembre 2026). Un monde, une partie FPS (son hôte et Eve), 34 joueurs
+    /// qui regardent au même endroit (plus que les 32 voisins par le rang). Eve envoie sa
+    /// position 128 fois en une seconde : **chacun** des 34 la voit au rythme de la partie
+    /// (avant : 50 paquets par seconde au mieux, et les derniers par le rang une position
+    /// sur quatre) ; l'hôte de la partie ne la reçoit pas par là (il la voit par la partie).
+    /// Un de ceux qui regardent envoie 80 positions : les autres, et Eve, n'en reçoivent
+    /// qu'une sur huit. La partie fermée, il est de nouveau un voisin comme les autres.
+    #[test]
+    fn a_crowd_watching_a_build_match_sees_its_players_at_the_pace_of_the_match() {
+        let dir = std::env::temp_dir().join(format!("minelib-regarde-{}", rand::random::<u32>()));
+        ONE_FPS_PER_MACHINE.store(false, std::sync::atomic::Ordering::Relaxed);
+        let h = start(Config {
+            dir: dir.clone(),
+            bind: "127.0.0.1:0".into(),
+            pow_bits: 4,
+            name: "essai".into(),
+        })
+        .unwrap();
+        let addr = h.addr.to_string();
+        let login = |pseudo: &str| {
+            let c = Client::spawn(addr.clone(), Some(h.public));
+            c.send(Cmd::Register {
+                pseudo: pseudo.into(),
+                password: "motdepasse".into(),
+            });
+            let link = match wait(&c, |e| matches!(e, Event::Link(_))) {
+                Event::Link(l) => l,
+                _ => unreachable!(),
+            };
+            wait(&c, |e| matches!(e, Event::LoggedIn { .. }));
+            (c, link)
+        };
+        let act = |c: &Client, what: &str| {
+            c.send(Cmd::ServerAdmin {
+                action: proto::SERVER_MATCH,
+                pseudo: String::new(),
+                reason: what.into(),
+            });
+        };
+        let chunk = [3, -2];
+        let (createur, clink) = login("Createur");
+        createur.send(Cmd::Host {
+            kind: 1,
+            name: "Monde".into(),
+            map: "monde".into(),
+            map_sig: [6; 32],
+            max_players: 0,
+            seed: 0,
+            terrain: 0,
+        });
+        let room = match wait(&createur, |e| matches!(e, Event::Hosted(_))) {
+            Event::Hosted(r) => r,
+            _ => unreachable!(),
+        };
+        transport::push(&clink, &Request::Position { chunk });
+        let (eve, elink) = login("Eve");
+        eve.send(Cmd::Join(room));
+        wait(&eve, |e| matches!(e, Event::Joined { .. }));
+        transport::push(&elink, &Request::Position { chunk });
+        let watchers: Vec<(Client, _)> = (0..34)
+            .map(|i| {
+                let (c, link) = login(&format!("Regarde{i}"));
+                c.send(Cmd::Join(room));
+                wait(&c, |e| matches!(e, Event::Joined { .. }));
+                transport::push(&link, &Request::Position { chunk });
+                (c, link)
+            })
+            .collect();
+        // La partie : le créateur l'ouvre, Eve y entre.
+        act(&createur, "open 0 0");
+        wait(&eve, |e| matches!(e, Event::BuildMatch { open: true, .. }));
+        act(&eve, "join");
+        wait(&createur, |e| matches!(e, Event::MatchPeer { joined: true, .. }));
+        // Une position : Eve autour de x = 100, celui qui regarde autour de x = 200.
+        let pose = |x: f64| {
+            game::encode(&game::BuildMsg::Player {
+                pseudo: String::new(),
+                pos: [x, 70.0, -30.5],
+                yaw: 0.0,
+                pitch: 0.0,
+                crouch: 0.0,
+                speed: 0.0,
+                ping: 0,
+                held: 0,
+            })
+        };
+        // Les positions reçues par un joueur depuis la dernière fois : celles d'Eve, celles
+        // de celui qui regarde.
+        let got = |c: &Client| -> (usize, usize) {
+            let (mut eves, mut others) = (0, 0);
+            while let Some(e) = c.poll() {
+                if let Event::FromZone { data, .. } = e {
+                    if let Some(game::BuildMsg::Poses(p)) = game::decode::<game::BuildMsg>(&data) {
+                        for (_, _, pose) in minelib_net::poses::unpack_poses(&p).unwrap_or_default() {
+                            let x = pose.pos[0];
+                            if (99.0..102.0).contains(&x) {
+                                eves += 1;
+                            } else if (199.0..202.0).contains(&x) {
+                                others += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            (eves, others)
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        for (c, _) in &watchers {
+            got(c);
+        }
+        got(&createur);
+        // Eve joue : 128 positions en une seconde.
+        let t = Instant::now();
+        for n in 0..128u32 {
+            let due = Duration::from_micros(7812 * u64::from(n));
+            if let Some(wait) = due.checked_sub(t.elapsed()) {
+                std::thread::sleep(wait);
+            }
+            transport::push(
+                &elink,
+                &Request::Nearby {
+                    chunk,
+                    data: pose(100.0 + f64::from(n) / 128.0),
+                },
+            );
+        }
+        std::thread::sleep(Duration::from_millis(400));
+        let seen: Vec<usize> = watchers.iter().map(|(c, _)| got(c).0).collect();
+        // Chacun des 34, au rythme de la partie (mesuré ici : 110 à 113 sur 128, une machine
+        // d'essai chargée en regroupe quelques-unes ; avant : 66 au plus, et 32 pour les
+        // derniers par le rang).
+        eprintln!("ESSAI positions d'Eve reçues par chacun : {seen:?}");
+        assert!(seen.iter().all(|n| *n >= 90), "{seen:?}");
+        assert_eq!(got(&createur).0, 0, "l'hôte de la partie la voit par la partie");
+        // Un de ceux qui regardent bouge : 80 positions. Une sur huit est transmise.
+        let t = Instant::now();
+        for n in 0..80u32 {
+            let due = Duration::from_millis(10 * u64::from(n));
+            if let Some(wait) = due.checked_sub(t.elapsed()) {
+                std::thread::sleep(wait);
+            }
+            transport::push(
+                &watchers[0].1,
+                &Request::Nearby {
+                    chunk,
+                    data: pose(200.0 + f64::from(n) / 80.0),
+                },
+            );
+        }
+        std::thread::sleep(Duration::from_millis(400));
+        let seen: Vec<usize> = watchers[1..].iter().map(|(c, _)| got(c).1).collect();
+        eprintln!("ESSAI positions de celui qui regarde reçues par les autres : {seen:?}");
+        assert!(seen.iter().all(|n| *n <= 10), "{seen:?}");
+        assert!(seen.iter().filter(|n| **n >= 5).count() >= 20, "{seen:?}");
+        let by_eve = got(&eve).1;
+        assert!(by_eve <= 10, "une joueuse de la partie le voit aussi peu : {by_eve}");
+        // La partie fermée : il est de nouveau un voisin comme les autres.
+        act(&createur, "close");
+        wait(&eve, |e| matches!(e, Event::BuildMatch { open: false, .. }));
+        let t = Instant::now();
+        for n in 0..80u32 {
+            let due = Duration::from_millis(10 * u64::from(n));
+            if let Some(wait) = due.checked_sub(t.elapsed()) {
+                std::thread::sleep(wait);
+            }
+            transport::push(
+                &watchers[0].1,
+                &Request::Nearby {
+                    chunk,
+                    data: pose(200.0 + f64::from(n) / 80.0),
+                },
+            );
+        }
+        std::thread::sleep(Duration::from_millis(400));
+        let seen: Vec<usize> = watchers[1..].iter().map(|(c, _)| got(c).1).collect();
+        eprintln!("ESSAI la partie fermée, ses positions reçues par les autres : {seen:?}");
+        assert!(seen.iter().filter(|n| **n >= 20).count() >= 20, "{seen:?}");
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn only_ops_set_the_weather_and_throw_lightning_for_everyone() {
         use proto::{WEATHER_CLEAR, WEATHER_NATURAL, WEATHER_RAIN, WEATHER_STORM};
@@ -27722,6 +27992,8 @@ mod tests {
                     .map(|i| (node(*i), each))
                     .chain([(node(20), 30_000.0)])
                     .collect(),
+                limit: minelib_p2p::IROH_LIMIT,
+                usable: minelib_p2p::IROH_USABLE,
             };
             let pace = |st: &State, id: u64| st.conns[&id].pace.load(Ordering::Relaxed);
             rythme::apply(st, &[load(&[1, 2, 3, 4, 5, 6, 7], 9000.0)], true);
@@ -30306,6 +30578,8 @@ mod tests {
             local: [local; 32],
             total,
             nodes: nodes.iter().map(|(n, r)| ([*n; 32], *r)).collect(),
+            limit: minelib_p2p::IROH_LIMIT,
+            usable: minelib_p2p::IROH_USABLE,
         };
         let loads = [
             // Un autre nœud de ce programme (le jeu chez un autre relais) : pas celui-ci.

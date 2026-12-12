@@ -241,6 +241,13 @@ pub(crate) fn world_relay_plans() -> bool {
     WORLD_RELAY_LEVEL.load(std::sync::atomic::Ordering::Relaxed) >= proto::POSES_PLANNED_LEVEL
 }
 
+/// (v497) Le relais du monde fait voir les joueurs de sa partie FPS à tous ceux qui la
+/// regardent, au rythme de la partie (`proto::MATCH_WATCH_LEVEL`) : un joueur de la partie lui
+/// envoie sa position 128 fois par seconde.
+pub(crate) fn world_relay_watches() -> bool {
+    WORLD_RELAY_LEVEL.load(std::sync::atomic::Ordering::Relaxed) >= proto::MATCH_WATCH_LEVEL
+}
+
 /// Aller-retour avec le relais du monde (ms), mesuré par le fil réseau du jeu (`Event::Rtt`,
 /// toutes les deux secondes) : rien du temps d'une image n'y entre. 0 : pas encore mesuré.
 static WORLD_RTT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1895,6 +1902,8 @@ pub struct Accounts {
     iroh: Option<minelib_relay::IrohPlayers>,
     iroh_at: Option<std::time::Instant>,
     iroh_stamp: u32,
+    /// (v497) Avec la limite du serveur relais de ce PC, apprise en jouant (`iroh_limit`).
+    iroh_limit: Option<minelib_relay::IrohLimit>,
     /// (v478) Rejoindre un monde ouvert sur le PC d'un ami (Viendax, 7 décembre : « j'aurais dû
     /// rejoindre le monde directement »). `going` : le relais d'un autre PC où le jeu passe,
     /// tant que le compte n'y est pas connecté ; `away` : celui où il l'est (ses jetons
@@ -2073,6 +2082,7 @@ impl Accounts {
             iroh: None,
             iroh_at: None,
             iroh_stamp: 0,
+            iroh_limit: None,
             link_auto: false,
             idle: false,
             link_moved: false,
@@ -4927,6 +4937,7 @@ impl Accounts {
     /// (`NetGame::set_iroh_load`). Sinon : rien à savoir.
     fn tend_iroh(&mut self, now: std::time::Instant) {
         if self.idle || !self.on_own_relay() {
+            self.iroh_limit = None;
             if self.iroh.take().is_some() {
                 self.iroh_stamp = self.iroh_stamp.wrapping_add(1);
             }
@@ -4939,8 +4950,17 @@ impl Accounts {
             return;
         }
         self.iroh_at = Some(now);
-        self.iroh = self.relay_handle().map(|h| h.iroh_players());
+        // (v497) Avec la limite du serveur relais de ce PC, apprise en jouant.
+        let read = self.relay_handle().map(|h| h.iroh_players_limit());
+        self.iroh_limit = read.as_ref().and_then(|r| r.1);
+        self.iroh = read.map(|r| r.0);
         self.iroh_stamp = self.iroh_stamp.wrapping_add(1);
+    }
+
+    /// (v497) La limite du serveur relais de ce PC à la dernière mesure (`tend_iroh`) : le
+    /// nœud d'ici qui sert ses joueurs, ce qu'il peut envoyer, la limite.
+    pub fn iroh_limit(&self) -> Option<minelib_relay::IrohLimit> {
+        self.iroh.as_ref().and(self.iroh_limit)
     }
 
     /// (v452) La dernière mesure (`tend_iroh`), et son numéro (il change à chaque mesure).

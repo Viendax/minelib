@@ -303,6 +303,13 @@ pub struct Build {
     /// modifications à remettre, provinces).
     bots: HashMap<u64, [i32; 2]>,
     bots_by_chunk: HashMap<[i32; 2], Vec<u64>>,
+    /// (v497) Les joueurs de la partie FPS menée dans ce monde (`set_stars`) ; les positions
+    /// que chacun d'eux a envoyées (pour n'en transmettre qu'une sur tant quand ceux qui
+    /// regardent sont très nombreux, `star_due`) ; et celles de chacun de ceux qui regardent
+    /// (une sur `WATCHER_EVERY`, `watcher_due`).
+    stars: std::collections::HashSet<u64>,
+    star_count: HashMap<u64, u32>,
+    watcher_count: HashMap<u64, u32>,
 }
 
 /// Le monde fermé, ses zones endormies partent avec lui.
@@ -364,6 +371,40 @@ pub const POS_MID_HZ: f32 = 140.0;
 const POS_MID_BURST: f32 = 16.0;
 /// (v285) Voisins qui reçoivent les positions rapprochées d'un joueur (`closest`).
 pub const POS_CLOSE_TO: usize = 3;
+
+/// (v497) « On doit pouvoir avoir une foule de gens qui regarde un match FPS dans un monde ;
+/// les spectateurs du match doivent voir les joueurs au débit maximal possible et les
+/// spectateurs beaucoup plus bas. Pareil pour les joueurs FPS en cours de partie » (Viendax,
+/// 12 décembre 2026).
+///
+/// Avant, un joueur de la partie FPS d'un monde était, pour ceux qui la regardent, un voisin
+/// comme un autre : dans une foule, chacun envoie sa position dix fois par seconde, et elle
+/// ne va qu'aux 32 plus proches par le rang (une sur 4 jusqu'à 128, une sur 16 au-delà). Un
+/// spectateur voyait les joueurs du match dix fois par seconde au mieux, souvent deux ou
+/// trois, autant que n'importe quel autre spectateur.
+///
+/// Maintenant, dans un monde où une partie FPS est ouverte (le relais du monde connaît ses
+/// joueurs) :
+/// - **un joueur de la partie** envoie sa position au relais du monde 128 fois par seconde
+///   (`STAR_HZ`), quelle que soit la foule ; elle va à **tous** ceux qui sont à portée
+///   (`audience` : 12 chunks, `FANOUT` au plus), à chaque fois, et part vers chacun au rythme
+///   de la partie (`transport::STAR_LINGER`) ; pas aux autres joueurs de la partie (ils se
+///   voient par la partie elle-même, à sa cadence) ;
+/// - quand ceux qui regardent sont très nombreux, une position sur `k` seulement est
+///   transmise, la même pour tous (`star_due`) : le relais ne dépose jamais plus de
+///   `STAR_PUSHES` positions par seconde pour une partie (à 10 joueurs : 128 par seconde
+///   jusqu'à 78 spectateurs, 64 jusqu'à 156, 43 jusqu'à 234, 32 jusqu'à 312, 10 à 1000) ;
+/// - **celui qui regarde** (à portée d'un joueur de la partie, sans en être) n'a plus qu'une
+///   de ses positions sur `WATCHER_EVERY` transmise aux autres (`watcher_due`), et aucune
+///   position rapprochée : les spectateurs se voient beaucoup moins souvent entre eux, et
+///   les joueurs de la partie les voient beaucoup moins souvent aussi.
+pub const STAR_HZ: u32 = 128;
+pub const STAR_PUSHES: u32 = 100_000;
+pub const WATCHER_EVERY: u32 = 8;
+/// (v497) Joueurs d'une partie au plus pour ces règles (au-delà, les suivants sont des
+/// voisins comme les autres) : une partie FPS d'un monde en compte dix, vingt avec des
+/// remplaçants.
+pub const STARS_MAX: usize = 32;
 
 /// Une modification du monde est poussée tout de suite à ce nombre de joueurs au plus ;
 /// au-delà (foule), chacun la reçoit avec sa prochaine position, compactée. Le travail par
@@ -786,6 +827,87 @@ impl Build {
         out
     }
 
+    /// (v497) Les joueurs de la partie FPS menée dans ce monde (leur numéro sur ce relais ;
+    /// aucun : pas de partie). `STARS_MAX` au plus.
+    pub fn set_stars(&mut self, ids: impl IntoIterator<Item = u64>) {
+        self.stars = ids.into_iter().take(STARS_MAX).collect();
+        let stars = &self.stars;
+        self.star_count.retain(|id, _| stars.contains(id));
+        if stars.is_empty() {
+            self.watcher_count.clear();
+        }
+    }
+
+    /// (v497) Ce joueur est-il de la partie FPS de ce monde ?
+    pub fn is_star(&self, id: u64) -> bool {
+        self.stars.contains(&id)
+    }
+
+    /// (v497) Ce chunk est-il à portée d'un joueur de la partie FPS de ce monde (`NEAR`) ?
+    /// Qui s'y trouve sans être de la partie la regarde.
+    pub fn watching(&self, chunk: [i32; 2]) -> bool {
+        self.stars
+            .iter()
+            .filter_map(|s| self.positions.get(s))
+            .any(|c| near(*c, chunk))
+    }
+
+    /// (v497) À qui va la position d'un joueur de la partie : à tous ceux qui sont à portée
+    /// (`NEAR` chunks), les plus proches d'abord, `FANOUT` au plus ; pas aux autres joueurs
+    /// de la partie, ni aux PNJ connectés.
+    pub fn audience(&mut self, id: u64, chunk: [i32; 2]) -> Vec<u64> {
+        self.reindex();
+        let mut out = Vec::new();
+        for d in 0..=NEAR {
+            for dx in -d..=d {
+                for dz in -d..=d {
+                    if dx.abs().max(dz.abs()) != d {
+                        continue;
+                    }
+                    let Some(members) = self.by_chunk.get(&step(chunk, dx, dz)) else {
+                        continue;
+                    };
+                    let stars = &self.stars;
+                    out.extend(
+                        members
+                            .iter()
+                            .copied()
+                            .filter(|m| *m != id && !stars.contains(m))
+                            .take(FANOUT - out.len()),
+                    );
+                    if out.len() >= FANOUT {
+                        return out;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// (v497) Cette position d'un joueur de la partie, qui irait à `audience` joueurs, est-elle
+    /// transmise ? Une sur `k`, pour que le relais ne dépose jamais plus de `STAR_PUSHES`
+    /// positions par seconde pour la partie (`k` = 1 tant que joueurs × 128 × audience tient
+    /// dedans).
+    pub fn star_due(&mut self, id: u64, audience: usize) -> bool {
+        let stars = self.stars.len().max(1) as u64;
+        let k = (stars * u64::from(STAR_HZ) * audience as u64).div_ceil(u64::from(STAR_PUSHES));
+        let n = self.star_count.entry(id).or_insert(0);
+        *n = n.wrapping_add(1);
+        k <= 1 || u64::from(*n) % k == 0
+    }
+
+    /// (v497) Cette position de quelqu'un qui regarde la partie est-elle transmise ? Une sur
+    /// `WATCHER_EVERY`.
+    pub fn watcher_due(&mut self, id: u64) -> bool {
+        if self.watcher_count.len() > 4 * (self.positions.len() + 1024) {
+            let here = &self.positions;
+            self.watcher_count.retain(|id, _| here.contains_key(id));
+        }
+        let n = self.watcher_count.entry(id).or_insert(0);
+        *n = n.wrapping_add(1);
+        *n % WATCHER_EVERY == 1
+    }
+
     /// (v285) Les `POS_CLOSE_TO` voisins les plus proches du joueur `id`, parmi ceux que
     /// `local` retient (ceux que ce relais sert) : d'abord ceux qui le suivent dans son
     /// chunk, puis les chunks autour (2 au plus). Comme pour `nearby`, ce sont toujours les
@@ -1185,6 +1307,9 @@ impl Build {
         self.pos_tokens.remove(&id);
         self.wide_tokens.remove(&id);
         self.mid_tokens.remove(&id);
+        self.stars.remove(&id);
+        self.star_count.remove(&id);
+        self.watcher_count.remove(&id);
     }
 }
 
@@ -1927,6 +2052,53 @@ mod tests {
         }
         let l = b.listeners([-h, 7], 0);
         assert!(l.contains(&1) && l.contains(&2) && !l.contains(&3), "{l:?}");
+    }
+
+    /// (v497) Une partie FPS dans un monde, regardée par une foule : la position d'un de ses
+    /// joueurs va à tous ceux qui sont à portée (pas aux 32 plus proches par le rang), sauf
+    /// aux autres joueurs de la partie ; quand ils sont très nombreux, une position sur tant,
+    /// pour ne jamais déposer plus de `STAR_PUSHES` positions par seconde ; ceux qui
+    /// regardent n'ont qu'une position sur huit transmise ; la partie fermée, ou un joueur
+    /// parti, tout redevient comme avant.
+    #[test]
+    fn the_players_of_a_match_are_seen_by_everyone_who_watches() {
+        let mut b = Build::default();
+        // 300 joueurs au même endroit, dont les deux de la partie (1 et 2) ; un spectateur à
+        // 11 chunks, un joueur à 37 chunks.
+        for id in 1..=300u64 {
+            b.moved(id, [3, 3], &|_| true);
+        }
+        b.moved(900, [14, 3], &|_| true);
+        b.moved(901, [40, 3], &|_| true);
+        assert!(!b.watching([3, 3]), "pas de partie : personne ne regarde");
+        b.set_stars([1, 2]);
+        assert!(b.is_star(1) && b.is_star(2) && !b.is_star(3));
+        assert!(b.watching([3, 3]) && b.watching([14, 3]) && !b.watching([40, 3]));
+        // Tous ceux qui sont à portée, pas l'autre joueur de la partie, pas celui qui est loin.
+        let all = b.audience(1, [3, 3]);
+        assert_eq!(all.len(), 299);
+        assert!(!all.contains(&1) && !all.contains(&2) && all.contains(&900) && !all.contains(&901));
+        // (Un voisin comme un autre n'irait qu'aux 32 plus proches par le rang.)
+        assert_eq!(b.nearby(3, [3, 3], 1).len(), FANOUT_FULL);
+        // 2 joueurs × 128 × 299 spectateurs : sous `STAR_PUSHES`, chaque position part.
+        assert!((0..256).all(|_| b.star_due(1, all.len())));
+        // 1000 spectateurs : 256 000 par seconde, donc une position sur trois.
+        assert_eq!((0..300).filter(|_| b.star_due(2, 1000)).count(), 100);
+        // Dix joueurs, 2000 spectateurs : une sur 26 (5 par seconde).
+        b.set_stars(1..=10);
+        assert_eq!((0..2600).filter(|_| b.star_due(3, 2000)).count(), 100);
+        assert_eq!(b.audience(1, [3, 3]).len(), 291);
+        // Celui qui regarde : une position sur huit.
+        assert_eq!((0..80).filter(|_| b.watcher_due(50)).count(), 10);
+        // Jamais plus de `STARS_MAX` joueurs.
+        b.set_stars(1..=200);
+        assert_eq!((1..=300u64).filter(|id| b.is_star(*id)).count(), STARS_MAX);
+        // Un joueur de la partie s'en va : oublié. La partie fermée : plus personne ne regarde.
+        b.set_stars([1, 2]);
+        b.left(1);
+        assert!(!b.is_star(1) && b.is_star(2));
+        b.set_stars([]);
+        assert!(!b.watching([3, 3]) && b.audience(2, [3, 3]).len() == 299);
     }
 
     #[test]

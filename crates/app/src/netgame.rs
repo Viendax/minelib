@@ -1970,6 +1970,10 @@ pub struct Host {
     iroh_load: Option<minelib_relay::IrohPlayers>,
     iroh_members: Vec<u64>,
     iroh_said: Vec<u8>,
+    /// (v497) Ce que le serveur relais de ce PC lui laisse passer, appris en jouant
+    /// (`set_iroh_limit` : le nœud d'ici, ce qu'il peut envoyer, la limite) ; rien : la
+    /// limite connue des serveurs de l'équipe d'iroh.
+    iroh_limit: Option<minelib_relay::IrohLimit>,
     /// (v475) Les invités qui comprennent les cadences par paliers de 16
     /// (`ToHost::Cadences`), la dernière cadence dite à chacun, et celle de chaque invité
     /// prêt à ce pas (`tell_cadences`).
@@ -2485,6 +2489,7 @@ impl NetGame {
             iroh: minelib_p2p::IrohPlan::default(),
             iroh_stamp: 0,
             iroh_load: None,
+            iroh_limit: None,
             iroh_members: Vec::new(),
             iroh_said: Vec::new(),
             fine: HashSet::new(),
@@ -3172,6 +3177,15 @@ impl NetGame {
     /// chaque image : un invité qui entre entre deux mesures a sa cadence tout de suite (il
     /// est déjà dans la dernière mesure : il était connecté au relais avant d'entrer). Voir
     /// `Host::plan_iroh`.
+    /// (v497) Ce que le serveur relais de ce PC lui laisse passer, appris en jouant
+    /// (`minelib_relay::Handle::iroh_players_limit`) : le plan le partage, plus une limite
+    /// écrite dans le jeu. À dire avant `set_iroh_load`.
+    pub fn set_iroh_limit(&mut self, limit: Option<minelib_relay::IrohLimit>) {
+        if let NetGame::Host(h) = self {
+            h.iroh_limit = limit;
+        }
+    }
+
     pub fn set_iroh_load(&mut self, stamp: u32, load: Option<&minelib_relay::IrohPlayers>) {
         if let NetGame::Host(h) = self {
             if h.iroh_stamp != stamp {
@@ -3930,6 +3944,7 @@ impl NetGame {
             iroh: minelib_p2p::IrohPlan::default(),
             iroh_stamp: 0,
             iroh_load: None,
+            iroh_limit: None,
             iroh_members: Vec::new(),
             iroh_said: Vec::new(),
             fine: HashSet::new(),
@@ -5928,7 +5943,22 @@ impl Host {
             self.iroh_said.clear();
             return;
         }
+        // (v497) Ce que le serveur relais laisse passer à ce PC, appris en jouant ; et si
+        // quelqu'un reste sous ce qu'il demande faute de place, sa limite peut être sondée
+        // plus haut.
+        let limit = match self.iroh_limit {
+            Some((_, usable, limit)) => {
+                self.iroh.set_usable(usable);
+                limit
+            }
+            None => minelib_p2p::IROH_LIMIT,
+        };
         self.iroh.step(total, &guests, measured);
+        if measured && self.iroh.wants_more() {
+            if let Some((local, _, _)) = self.iroh_limit {
+                minelib_p2p::iroh_want(local);
+            }
+        }
         // (v475) Les cadences, des plus rapides aux plus lentes, en mises à jour par seconde.
         let mut said: Vec<u8> = guests
             .iter()
@@ -5948,15 +5978,19 @@ impl Host {
                 .map(|(k, n)| format!("{} ×{n}", 16 * u32::from(*k)))
                 .collect();
             self.iroh_said = said;
+            let limit = if limit >= minelib_p2p::IROH_UNKNOWN {
+                "aucune limite connue".to_string()
+            } else {
+                format!("limite apprise {:.0} Ko/s", limit / 1000.0)
+            };
             log::info!(
-                "réseau (FPS) : serveurs relais d'iroh — {} invité(s) par ce chemin, en mises à \
-                 jour par seconde : {} (ce PC y envoie {:.0} Ko/s en tout, dont {:.0} hors de \
-                 leurs liens ; limite {:.0} Ko/s)",
+                "réseau (FPS) : serveur relais — {} invité(s) par ce chemin, en mises à jour \
+                 par seconde : {} (ce PC y envoie {:.0} Ko/s en tout, dont {:.0} hors de leurs \
+                 liens ; {limit})",
                 guests.len(),
                 line.join(", "),
                 total / 1000.0,
                 self.iroh.other() / 1000.0,
-                minelib_p2p::IROH_LIMIT / 1000.0,
             );
         }
     }
@@ -10885,6 +10919,58 @@ mod tests {
         // de plan, seulement ce que chacun demande.
         h.set_iroh_load(stamp + 1, None);
         assert_eq!(tiers(&mut h, 10), vec![16, 16, 4, 16, 16, 16, 16, 16, 16, 16]);
+    }
+
+    /// (v497) « Peu importe le relais utilisé, le jeu doit s'adapter automatiquement à la
+    /// limite du relais et faire le même exercice » : l'hôte partage ce que le serveur relais
+    /// de ce PC lui laisse passer, appris en jouant (`set_iroh_limit`), plus une limite écrite
+    /// dans le jeu. Les mêmes neuf invités : avec un serveur qui laisse passer 60 Ko/s, le
+    /// total tient sous cette limite-là ; sans limite connue, tout le monde à 256.
+    #[test]
+    fn the_host_shares_the_limit_learned_for_its_relay() {
+        let run = |limit: Option<f64>| -> (Vec<u8>, f64) {
+            let (htx, _hrx) = std::sync::mpsc::channel();
+            let mut h = NetGame::host(htx, "Hote".into(), FpsMap::default(), [0; 32], Vec3::ZERO);
+            for p in 1..=9u64 {
+                h.peer_joined(p, format!("Invite{p}"));
+                let hh = host(&mut h);
+                hh.peers.get_mut(&p).unwrap().ready = true;
+                // (Des jeux à jour : les paliers de 16.)
+                hh.fine.insert(p);
+            }
+            let measure = |h: &mut NetGame, first: bool| -> (f64, Vec<(String, f64)>) {
+                let v: Vec<(String, f64)> = (1..=9u64)
+                    .map(|p| {
+                        let k = f64::from(host(h).cadence_of(p));
+                        (format!("invite{p}"), if first { 100.0 } else { 16.0 * 50.0 * k + 1000.0 })
+                    })
+                    .collect();
+                (v.iter().map(|x| x.1).sum::<f64>(), v)
+            };
+            let told = limit.map(|l| ([7u8; 32], minelib_p2p::iroh_usable_of(l), l));
+            let mut total = 0.0;
+            for stamp in 1..=40u32 {
+                let m = measure(&mut h, stamp == 1);
+                total = m.0;
+                h.set_iroh_limit(told);
+                h.set_iroh_load(stamp, Some(&m));
+            }
+            ((1..=9u64).map(|p| host(&mut h).cadence_of(p)).collect(), total)
+        };
+        // Rien de dit : la limite connue des serveurs de l'équipe d'iroh (tout tient à 256 :
+        // 9 × 13,8 Ko/s = 124 > 115 ; presque tous à 256).
+        let (known, total) = run(None);
+        assert!(total <= minelib_p2p::IROH_USABLE + 2500.0, "{total}");
+        assert!(known.iter().all(|k| *k >= 12), "{known:?}");
+        // 60 Ko/s : la même part pour chacun, plus petite, sous cette limite-là.
+        let (low, total) = run(Some(60_000.0));
+        let usable = minelib_p2p::iroh_usable_of(60_000.0);
+        assert!(total <= usable + 2500.0 && total > usable - 4000.0, "{total} {low:?}");
+        let (lo, hi) = (*low.iter().min().unwrap(), *low.iter().max().unwrap());
+        assert!(hi - lo <= 1 && hi < 8, "{low:?}");
+        // Un serveur à nous, sans limite connue : tous à 256.
+        let (free, _) = run(Some(minelib_p2p::IROH_UNKNOWN));
+        assert_eq!(free, vec![16; 9]);
     }
 
     /// (v475) Le tick variable : des invités qui comprennent les paliers de 16

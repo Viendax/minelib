@@ -593,6 +593,8 @@ pub fn link_open(addr: &str) -> bool {
 /// ce qu'il peut y envoyer sans y arriver (la limite moins une marge).
 pub const IROH_LIMIT: f64 = debit::LIMIT;
 pub const IROH_USABLE: f64 = debit::USABLE;
+/// (v497) La limite d'un serveur relais dont on ne sait rien encore (un des nôtres) : aucune.
+pub const IROH_UNKNOWN: f64 = debit::UNKNOWN;
 
 /// (v452) Les connexions iroh de ce programme (tunnels ouverts ou reçus, cartes), suivies
 /// pour savoir ce qu'elles envoient vraiment par les serveurs relais d'iroh.
@@ -600,6 +602,7 @@ type SentWatch = debit::Sent<iroh::endpoint::WeakConnectionHandle, iroh::endpoin
 static SENT: std::sync::Mutex<SentWatch> = std::sync::Mutex::new(debit::Sent::new());
 
 pub use debit::Load as IrohLoad;
+pub use debit::{usable_of as iroh_usable_of, Learner as IrohLearner, Seen as IrohSeen};
 pub use debit::{Plan as IrohPlan, PlanGuest as IrohGuest};
 /// (v475) Les cadences des mises à jour d'une partie FPS (`k` tous les 16 pas, de 1 à 16 :
 /// `debit::FULL`), leurs paliers et les pas où elles partent.
@@ -624,23 +627,98 @@ pub(crate) fn watch_sent(local: [u8; 32], node: [u8; 32], conn: &iroh::endpoint:
 /// envoyés par ces serveurs d'après iroh lui-même (accusés de réception et entretien
 /// compris), plus les 34 octets que le serveur compte en plus par paquet. Relevé à la
 /// demande, deux fois par seconde au plus : à appeler régulièrement (une fois par seconde).
+///
+/// (v497) Par un serveur relais quel qu'il soit, ceux de l'équipe d'iroh comme les nôtres
+/// (`relais_iroh.txt`) : chacun a sa limite, apprise en jouant (`IrohLoad::limit`,
+/// `IrohLoad::usable` ; `debit::Learner`).
 pub fn iroh_load() -> Vec<IrohLoad> {
-    SENT.lock().unwrap().rates(std::time::Instant::now(), |weak| {
-        let conn = weak.upgrade()?;
-        if conn.close_reason().is_some() {
-            return None;
-        }
-        let paths = conn.paths();
-        let counted = paths
-            .iter()
-            .filter(|p| iroh_server(p.remote_addr()))
-            .map(|p| {
-                let sent = p.stats().udp_tx;
-                (p.id(), sent.bytes, sent.datagrams)
+    let (loads, news) = {
+        let mut sent = SENT.lock().unwrap();
+        let loads = sent.rates(std::time::Instant::now(), |weak| {
+            let conn = weak.upgrade()?;
+            if conn.close_reason().is_some() {
+                return None;
+            }
+            let paths = conn.paths();
+            let counted = paths
+                .iter()
+                .filter(|p| relay_server(p.remote_addr()).is_some())
+                .map(|p| {
+                    let sent = p.stats().udp_tx;
+                    (p.id(), sent.bytes, sent.datagrams)
+                })
+                .collect();
+            // Le chemin choisi : par un serveur relais ? Lequel, et son retard.
+            let chosen = match paths.iter().find(|p| p.is_selected()) {
+                Some(p) => relay_server(p.remote_addr()).map(|r| (r, Some(p.stats().rtt))),
+                None if !paths.is_empty() => {
+                    let all: Vec<_> = paths.iter().map(|p| relay_server(p.remote_addr())).collect();
+                    all.iter()
+                        .all(Option::is_some)
+                        .then(|| all[0].map(|r| (r, None)))
+                        .flatten()
+                }
+                None => None,
+            };
+            Some(debit::Link {
+                paths: counted,
+                on: chosen.is_some(),
+                rtt: chosen.and_then(|c| c.1),
+                relay: chosen.map_or(0, |c| c.0 .0),
+                n0: chosen.is_none_or(|c| c.0 .1),
             })
-            .collect();
-        Some((counted, on_iroh_servers(&conn)))
-    })
+        });
+        (loads, sent.take_news())
+    };
+    for (key, before, limit, how, seen) in news {
+        let said = |l: f64| {
+            if l >= debit::UNKNOWN {
+                "aucune limite connue".to_string()
+            } else {
+                format!("{:.0} Ko/s", l / 1000.0)
+            }
+        };
+        log::info!(
+            "réseau : serveur relais {key:016x} — ce qu'il laisse passer à ce PC : {} (avant : \
+             {} ; {how} : {:.0} Ko/s partaient par {} lien(s), dont {} en retard, {:.0} ms de \
+             retard en moyenne)",
+            said(limit),
+            said(before),
+            seen.total / 1000.0,
+            seen.links,
+            seen.late.max(seen.soft),
+            seen.excess * 1000.0,
+        );
+    }
+    loads
+}
+
+/// (v497) Un plan du nœud d'ici `local` (`IrohLoad::local`) prendrait plus s'il y en avait
+/// (`IrohPlan::wants_more`) : la limite de son serveur relais sera sondée plus haut, en
+/// douceur, quand ce sera le moment. À redire à chaque mesure.
+pub fn iroh_want(local: [u8; 32]) {
+    SENT.lock().unwrap().want(local, std::time::Instant::now());
+}
+
+/// (v497) Ce qui est appris de chaque serveur relais, à garder d'un lancement à l'autre :
+/// l'empreinte de son adresse (jamais l'adresse), sa limite (octets par seconde), l'attente
+/// entre deux sondes (secondes).
+pub fn iroh_learned() -> Vec<(u64, f64, u32)> {
+    SENT.lock().unwrap().learned()
+}
+
+/// (v497) Ce qui était appris au lancement d'avant (`iroh_learned`).
+pub fn iroh_recall(known: &[(u64, f64, u32)]) {
+    SENT.lock().unwrap().recall(known);
+}
+
+/// (v497) Cette adresse est-elle un serveur relais ? Son empreinte (`debit::relay_key`), et
+/// s'il est de l'équipe d'iroh (pas l'un des nôtres : sa limite est connue).
+fn relay_server(a: &iroh::TransportAddr) -> Option<(u64, bool)> {
+    match a {
+        iroh::TransportAddr::Relay(u) => Some((debit::relay_key(u.as_str()), iroh_server(a))),
+        _ => None,
+    }
 }
 
 /// (v341) Le tunnel de ce jeu vers le nœud `remote` passe-t-il en ce moment par TURN (le
@@ -2910,8 +2988,26 @@ mod tests {
         };
         let n = var("MINELIB_ESSAI_INVITES", 9, 1, 9);
         let size = var("MINELIB_ESSAI_OCTETS", 62, 12, 1200);
-        let secs = var("MINELIB_ESSAI_SECONDES", 20, 6, 30) as u32;
+        let secs = var("MINELIB_ESSAI_SECONDES", 20, 6, 45) as u32;
         let extra = var("MINELIB_ESSAI_AUTRE", 0, 0, 60_000) as u32;
+        // (v497) `MINELIB_ESSAI_LIMITE` : la limite supposée du serveur relais au départ
+        // (octets par seconde), à vérifier tout de suite ; sans la variable : celle que le jeu
+        // connaît (123 Ko/s pour les serveurs de l'équipe d'iroh, pas de sonde avant dix
+        // minutes).
+        let supposed = var("MINELIB_ESSAI_LIMITE", 0, 0, 2_000_000);
+        // (`MINELIB_ESSAI_ATTENTE` : mesures avant la première sonde, 0 sans la variable.)
+        let wait = var("MINELIB_ESSAI_ATTENTE", 0, 0, 600) as u32;
+        SENT.lock()
+            .unwrap()
+            .suppose((supposed > 0).then_some((supposed as f64, wait)));
+        eprintln!(
+            "RESEAU limite du serveur relais au départ : {}",
+            if supposed > 0 {
+                format!("supposée {:.0} Ko/s, à vérifier", supposed as f64 / 1000.0)
+            } else {
+                "celle que le jeu connaît".to_string()
+            }
+        );
         // (v465) `MINELIB_ESSAI_ACCUSES=avant` : les accusés de réception d'avant. (v485)
         // `=v465` : ceux de la v465.
         let accuses = std::env::var("MINELIB_ESSAI_ACCUSES").unwrap_or_default();
@@ -3227,7 +3323,7 @@ mod tests {
             })
             .collect();
         // Chaque seconde, comme le jeu : le vrai compte, puis le plan.
-        let mut seen: Vec<(Vec<u32>, f64, f64)> = Vec::new();
+        let mut seen: Vec<(Vec<u32>, f64, f64, f64, f64, Option<debit::Seen>)> = Vec::new();
         // (v485) Ce que l'hôte envoie, paquet par paquet (depuis la deuxième seconde).
         let mut sent0 = None;
         for s in 0..secs {
@@ -3259,17 +3355,24 @@ mod tests {
                 })
                 .collect();
             let before = tiers(&every);
+            // (v497) Comme le jeu : ce que le serveur laisse passer, appris ; et si quelqu'un
+            // a moins que ce qu'il demande, sa limite peut être sondée plus haut.
+            plan.set_usable(l.usable);
             plan.step(l.total, &measured, true);
+            if plan.wants_more() {
+                iroh_want(remote);
+            }
             for (i, e) in every.iter().enumerate() {
                 e.store(cadence(&plan, i), Ordering::Relaxed);
             }
-            seen.push((before, l.total, plan.other()));
+            let view = SENT.lock().unwrap().last_seen(remote);
+            seen.push((before, l.total, plan.other(), l.limit, l.usable, view));
         }
         let mut late: Vec<(u32, Duration)> = Vec::new();
         for r in runs {
             late.extend(r.join().unwrap());
         }
-        for (s, (tiers, total, other)) in seen.iter().enumerate() {
+        for (s, (tiers, total, other, limit, usable, view)) in seen.iter().enumerate() {
             let s = s as u32;
             let mut v: Vec<Duration> = late
                 .iter()
@@ -3278,12 +3381,28 @@ mod tests {
                 .collect();
             v.sort();
             let at = |q: f64| v.get(((v.len() as f64 - 1.0) * q) as usize).copied().unwrap_or_default();
+            // (v497) Ce que l'apprentissage a vu : liens jugés, franchement en retard, un peu
+            // ou franchement, leur retard moyen (l'aller-retour de QUIC au-dessus du plus
+            // court vu), et si le plan en voulait plus.
+            let view = view.map_or_else(String::new, |m| {
+                format!(
+                    " ; liens {} dont {} en retard ({} un peu), +{:.0} ms{}",
+                    m.links,
+                    m.late,
+                    m.soft,
+                    m.excess * 1000.0,
+                    if m.wanted { ", en veut plus" } else { "" }
+                )
+            });
             eprintln!(
                 "RESEAU seconde {s} : cadences {tiers:?} ; l'hôte envoie {:.1} Ko/s par les \
-                 serveurs d'iroh (dont {:.1} d'autre chose) ; {} mises à jour reçues, retard \
-                 médian {:?}, 95 % sous {:?}, pire {:?}",
+                 serveurs d'iroh (dont {:.1} d'autre chose) ; limite crue {:.1}, à envoyer au \
+                 plus {:.1}{view} ; {} mises à jour reçues, retard médian {:?}, 95 % sous {:?}, \
+                 pire {:?}",
                 total / 1000.0,
                 other / 1000.0,
+                limit / 1000.0,
+                usable / 1000.0,
                 v.len(),
                 at(0.5),
                 at(0.95),

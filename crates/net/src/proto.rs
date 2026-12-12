@@ -122,10 +122,12 @@ pub const PROTOCOL: u32 = 75;
 /// (`COMMON_QUEUE_LEVEL`) ; (v449) 449, il ouvre une liaison directe entre son propriétaire
 /// et un ami quand les deux l'ont acceptée (`DIRECT_FRIENDS_LEVEL`) ; (v486) 486, il règle
 /// lui-même combien de paquets de positions il envoie à chacun de ses joueurs joints par les
-/// serveurs relais d'iroh (`POSES_PLANNED_LEVEL`). Un relais qui
+/// serveurs relais d'iroh (`POSES_PLANNED_LEVEL`) ; (v497) 497, il fait voir les joueurs de
+/// la partie FPS d'un monde, au rythme de la partie, à tous ceux qui la regardent
+/// (`MATCH_WATCH_LEVEL`). Un relais qui
 /// ne dit rien est d'avant. (Un seuil, pas un numéro de version : les versions 371 à 377 sont
 /// parues sans ce niveau, et leurs relais disent 352.)
-pub const RELAY_LEVEL: u32 = 486;
+pub const RELAY_LEVEL: u32 = 497;
 /// Relais qui tient un dépôt (`minelib_net::depot`) : il garde les objets scellés des comptes
 /// (dernier skin, sauvegarde de secours, droit de certifier) et va les poser pour eux chez
 /// des gardiens du dehors. Il lit aussi les actes du propriétaire (`Request::Owner`) et les
@@ -172,6 +174,12 @@ pub const DIRECT_FRIENDS_SINCE: u32 = 449;
 /// au moins quand ça tient, jusqu'à 256). Avec un relais de ce niveau, un jeu dont le lien
 /// vers lui passe par ces serveurs ne bride plus ses positions à 60 par seconde.
 pub const POSES_PLANNED_LEVEL: u32 = 486;
+/// (v497) Relais qui, dans un monde où une partie FPS est ouverte, remet la position de
+/// chacun de ses joueurs à tous ceux qui sont à portée, à chaque fois, au rythme de la partie,
+/// et n'y transmet plus qu'une position sur huit de ceux qui la regardent
+/// (`minelib_relay::zones::STAR_HZ`). Avec un relais de ce niveau, un joueur de la partie lui
+/// envoie sa position 128 fois par seconde, quelle que soit la foule autour.
+pub const MATCH_WATCH_LEVEL: u32 = 497;
 /// (v446) Au plus tant de joueurs signalés dans `Request::Avoids` et `Request::VisitorProve`.
 pub const AVOIDS_MAX: usize = 200;
 

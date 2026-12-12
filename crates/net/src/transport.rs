@@ -50,6 +50,15 @@ const CELL_LINGER: Duration = Duration::from_millis(20);
 /// région ou d'une province, voir `pos_every` dans crates/app/src/buildnet.rs), restent
 /// regroupés en une cinquantaine de paquets par seconde.
 const FAST_LINGER: Duration = Duration::from_millis(3);
+/// (v497) « On doit pouvoir avoir une foule de gens qui regarde un match FPS dans un monde ;
+/// les spectateurs du match doivent voir les joueurs au débit maximal possible » (Viendax,
+/// 12 décembre 2026). Vers un joueur qui regarde une partie FPS menée dans son monde, un
+/// paquet qui porte la position d'un joueur de cette partie n'attend que ce temps après le
+/// précédent : 128 paquets par seconde au plus, chacun avec la dernière position de tous les
+/// joueurs de la partie (ils envoient la leur 128 fois par seconde). Pas `FAST_LINGER` : à dix
+/// joueurs, leurs positions arrivent en continu, et il partirait 333 paquets par seconde pour
+/// la même chose.
+pub const STAR_LINGER: Duration = Duration::from_micros(7812);
 /// En-têtes d'un paquet sur le fil (QUIC, chiffrement, IP et UDP), estimés comme dans
 /// `minelib_p2p::debit`.
 #[cfg(test)]
@@ -90,6 +99,10 @@ pub struct PoseOf {
     /// (v285) Position rapprochée (`Request::NearbyClose`) : elle part au plus tard
     /// `FAST_LINGER` après le dernier paquet, même dans une foule.
     pub close: bool,
+    /// (v497) Position d'un joueur d'une partie FPS menée dans un monde, pour ceux qui la
+    /// regardent : elle part au plus tard `STAR_LINGER` après le dernier paquet, même dans une
+    /// foule (les autres positions en attente partent avec elle).
+    pub star: bool,
 }
 
 /// Ce qui arrive sur un canal : message chiffré reçu du réseau, message (en clair) déposé
@@ -207,6 +220,10 @@ impl Grouper {
                     let soon = (self.cells_sent + FAST_LINGER.max(floor)).max(now);
                     self.cells_due = self.cells_due.min(soon);
                 }
+                if self.poses.values().any(|(p, _)| p.star) {
+                    let soon = (self.cells_sent + STAR_LINGER.max(floor)).max(now);
+                    self.cells_due = self.cells_due.min(soon);
+                }
             }
         }
     }
@@ -258,7 +275,15 @@ impl Grouper {
             let soon = (self.cells_sent + FAST_LINGER.max(self.floor)).max(Instant::now());
             self.cells_due = self.cells_due.min(soon);
         }
-        self.count(p.id);
+        // (v497) Un joueur de la partie qu'on regarde : au rythme de la partie.
+        if p.star {
+            let soon = (self.cells_sent + STAR_LINGER.max(self.floor)).max(Instant::now());
+            self.cells_due = self.cells_due.min(soon);
+        }
+        // (Un joueur de la partie ne compte pas parmi les voisins rapides : il a son rythme.)
+        if !p.star {
+            self.count(p.id);
+        }
         self.poses.insert(p.id, (p, at));
         self.poses.len() >= crate::poses::POSES_MAX
     }
@@ -272,7 +297,9 @@ impl Grouper {
             match more() {
                 Some(Inbound::Cell(c)) => self.cells.push(c),
                 Some(Inbound::Pose(p, at)) => {
-                    self.count(p.id);
+                    if !p.star {
+                        self.count(p.id);
+                    }
                     self.poses.insert(p.id, (p, at));
                 }
                 Some(m) => {
@@ -681,6 +708,64 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
 
+    /// (v497) Vers celui qui regarde une partie FPS menée dans son monde : la position d'un
+    /// joueur de la partie part au rythme de la partie (un paquet tous les 1/128 s au plus),
+    /// même au milieu d'une foule où les autres positions attendent 20 ms ; pas plus vite
+    /// (dix joueurs ne font pas 333 paquets par seconde) ; jamais avant le plancher de la
+    /// connexion ; et les joueurs de la partie ne comptent pas parmi les « voisins rapides ».
+    #[test]
+    fn the_players_of_a_watched_match_leave_at_the_pace_of_the_match() {
+        let pose = |id: u64, star: bool| {
+            std::sync::Arc::new(PoseOf {
+                id,
+                name: "Essai".into(),
+                pose: crate::poses::Pose {
+                    pos: [1.0, 64.0, 2.0],
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    crouch: 0.0,
+                    speed: 0.0,
+                    ping: None,
+                    held: 0,
+                },
+                close: false,
+                star,
+            })
+        };
+        let mut g = Grouper::new();
+        // Un premier paquet part (une foule : 30 voisins).
+        for id in 1..=30 {
+            g.add_pose(pose(id, false), Instant::now());
+        }
+        g.pack(|| None);
+        assert!(g.next_ready().is_some());
+        let sent = g.cells_sent;
+        // Un voisin de la foule : 20 ms après le paquet d'avant.
+        g.add_pose(pose(1, false), Instant::now());
+        assert!(g.due().unwrap() >= sent + Duration::from_millis(19));
+        // Un joueur de la partie : 1/128 s après le paquet d'avant, pas 3 ms.
+        g.add_pose(pose(100, true), Instant::now());
+        let due = g.due().unwrap();
+        assert!(due <= sent + STAR_LINGER.max(sent.elapsed()) + Duration::from_millis(2), "au rythme de la partie");
+        assert!(due >= sent + STAR_LINGER, "pas plus vite que la partie");
+        // Dix joueurs de la partie à 128 positions par seconde pendant une seconde et demie
+        // (comptés en positions, pas à l'horloge) : l'attente des autres reste celle d'une
+        // foule (ils ne font pas de ce joueur quelqu'un qui a « peu de voisins rapides »).
+        for _ in 0..192 {
+            for id in 100..110 {
+                g.add_pose(pose(id, true), Instant::now());
+            }
+        }
+        g.few_at = Instant::now() - Duration::from_secs(1);
+        g.pack(|| None);
+        assert_eq!(g.linger, CELL_LINGER);
+        // Le plancher de la connexion passe avant.
+        g.set_floor(Duration::from_millis(30));
+        let t = Instant::now();
+        g.add_pose(pose(100, true), t);
+        assert!(g.due().unwrap() >= g.cells_sent + Duration::from_millis(29));
+    }
+
     /// (v486) Le plancher d'une connexion : aucun paquet de positions ou de blocs ne part avant
     /// lui après le précédent, pas même pour une position rapprochée ; sans plancher, l'attente
     /// d'avant revient.
@@ -700,6 +785,7 @@ mod tests {
                     held: 0,
                 },
                 close,
+                star: false,
             })
         };
         let mut g = Grouper::new();
@@ -837,6 +923,7 @@ mod tests {
                             id,
                             name: format!("Joueur{id}"),
                             close: false,
+                            star: false,
                             pose: Pose {
                                 pos: [id as f64, 64.0, step as f64],
                                 yaw: 1.0,
@@ -916,6 +1003,7 @@ mod tests {
                             id,
                             name: format!("Joueur{id}"),
                             close: false,
+                            star: false,
                             pose: Pose {
                                 pos: [id as f64, 64.0, step as f64],
                                 yaw: 1.0,

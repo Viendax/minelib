@@ -17,12 +17,21 @@
 //! paquet emporte la dernière position de chacun de ses voisins : à 128 paquets par seconde,
 //! il voit chacun d'eux 128 fois par seconde. Les joueurs des parties FPS n'en sont pas
 //! (l'hôte de la partie a son plan), ni ceux qui viennent par un autre chemin.
+//!
+//! (v497) « Peu importe le relais utilisé, le jeu doit s'adapter automatiquement à la limite
+//! du relais et faire le même exercice » (Viendax, 12 décembre 2026) : le plan partage ce que
+//! le serveur relais de ce PC laisse passer, appris en jouant (`minelib_p2p::IrohLoad::usable`),
+//! plus une limite écrite dans le jeu ; un serveur relais à nous compte comme les autres. Et
+//! une foule : quand 16 paquets par seconde à chacun ne tiennent pas (le plan ne descendait
+//! pas plus bas : au-delà d'une centaine de joueurs par ces serveurs, leur limite était
+//! dépassée et tout le monde prenait du retard), tous sont espacés du même facteur, réglé
+//! chaque seconde sur ce qui part vraiment (`Rythme::stretch`).
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use minelib_p2p::{IrohGuest, IrohLoad, IrohPlan, CADENCE_FULL};
+use minelib_p2p::{IrohGuest, IrohLoad, IrohPlan, CADENCE_FULL, CADENCE_SLOWEST};
 
 use crate::State;
 
@@ -44,6 +53,18 @@ pub(crate) struct Rythme {
     /// ce que ce relais envoyait par ces serveurs à la dernière mesure.
     said: Vec<u8>,
     total: f64,
+    /// (v497) Foule : par combien l'attente de ceux qui sont à la cadence la plus lente (16
+    /// paquets par seconde) est multipliée pour que tout tienne (0 ou 1 : pas étirée) ; celui
+    /// dit au journal la dernière fois ; la limite du serveur relais à la dernière mesure, et
+    /// le nœud d'ici qui sert ces joueurs.
+    stretch: f64,
+    said_stretch: f64,
+    limit: f64,
+    local: Option<[u8; 32]>,
+    /// (v497) Ce qui est appris des serveurs relais, tel que gardé dans le fichier la
+    /// dernière fois (`keep`), et quand on y a regardé.
+    kept: Vec<(u64, f64, u32)>,
+    kept_at: Option<Instant>,
     /// (Essais) Le même plancher pour tous les joueurs d'un monde, sans plan
     /// (`Handle::force_pace`).
     pub(crate) forced: Option<u32>,
@@ -52,6 +73,95 @@ pub(crate) struct Rythme {
 /// Le plancher d'attente d'une cadence `k` (`16 k` paquets par seconde), en microsecondes.
 pub(crate) fn pace_of(k: u8) -> u32 {
     1_000_000 / (16 * u32::from(k.clamp(1, CADENCE_FULL)))
+}
+
+/// (v497) Une foule n'est jamais espacée de plus que ça (un paquet toutes les 4 secondes).
+const STRETCH_MAX: f64 = 64.0;
+
+/// (v497) Ce qui est appris de chaque serveur relais (`minelib_p2p::iroh_learned`), gardé d'un
+/// lancement à l'autre dans le dossier du relais : une ligne par serveur, l'empreinte de son
+/// adresse (jamais l'adresse), sa limite en octets par seconde, l'attente entre deux sondes
+/// en secondes. Relu au lancement (`recall`), récrit quand ça change (`keep`, toutes les
+/// 30 secondes au plus).
+const LEARNED_FILE: &str = "serveurs_relais.txt";
+const LEARNED_EVERY: Duration = Duration::from_secs(30);
+
+/// (v497) Les lignes du fichier.
+pub(crate) fn learned_lines(known: &[(u64, f64, u32)]) -> String {
+    let mut out = String::from(
+        "# Ce que chaque serveur relais laisse passer à ce PC, appris en jouant (empreinte de \
+         son adresse, octets par seconde, secondes entre deux sondes). Récrit par le jeu.\n",
+    );
+    for (key, limit, wait) in known {
+        out.push_str(&format!("{key:016x} {limit:.0} {wait}\n"));
+    }
+    out
+}
+
+/// (v497) Ce que disent ces lignes (une ligne illisible est ignorée).
+pub(crate) fn learned_of(text: &str) -> Vec<(u64, f64, u32)> {
+    text.lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            let key = u64::from_str_radix(w.next()?, 16).ok()?;
+            let limit: f64 = w.next()?.parse().ok()?;
+            let wait: u32 = w.next()?.parse().ok()?;
+            (limit.is_finite() && limit > 0.0).then_some((key, limit, wait))
+        })
+        .collect()
+}
+
+/// (v497) Au lancement du relais : ce qui était appris au lancement d'avant.
+pub(crate) fn recall(dir: &std::path::Path) {
+    if let Ok(text) = std::fs::read_to_string(dir.join(LEARNED_FILE)) {
+        let known = learned_of(&text);
+        if !known.is_empty() {
+            minelib_p2p::iroh_recall(&known);
+        }
+    }
+}
+
+/// (v497) Ce qui est appris a-t-il assez changé pour être récrit (un serveur de plus, une
+/// limite à plus de 2 % de celle gardée) ?
+fn learned_moved(saved: &[(u64, f64, u32)], now: &[(u64, f64, u32)]) -> bool {
+    now.iter().any(|(k, limit, wait)| {
+        match saved.iter().find(|s| s.0 == *k) {
+            Some((_, l, w)) => (limit - l).abs() > 0.02 * l || wait != w,
+            None => true,
+        }
+    })
+}
+
+/// (v497) Toutes les 30 secondes au plus : ce qui est appris est récrit s'il a changé (ce
+/// que le fichier disait d'autres serveurs est gardé).
+fn keep(st: &mut State, now: Instant) {
+    if st
+        .rythme
+        .kept_at
+        .is_some_and(|t| now.duration_since(t) < LEARNED_EVERY)
+    {
+        return;
+    }
+    st.rythme.kept_at = Some(now);
+    let learned = minelib_p2p::iroh_learned();
+    if learned.is_empty() || !learned_moved(&st.rythme.kept, &learned) {
+        return;
+    }
+    let path = st.cfg.dir.join(LEARNED_FILE);
+    let mut all = learned.clone();
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        for old in learned_of(&text) {
+            if !all.iter().any(|a| a.0 == old.0) {
+                all.push(old);
+            }
+        }
+    }
+    all.truncate(64);
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, learned_lines(&all)).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+        st.rythme.kept = learned;
+    }
 }
 
 impl Rythme {
@@ -76,8 +186,15 @@ impl Rythme {
             .map(|(_, l)| l);
         let mut guests: Vec<IrohGuest> = Vec::new();
         let mut total = 0.0;
+        // (v497) Ce que leurs liens ont vraiment coûté ; pour le plan, un lien étiré compte
+        // pour ce qu'il coûterait à 16 paquets par seconde (le plan ne connaît pas plus lent).
+        let stretch = self.stretch.max(1.0);
+        let mut real = 0.0;
         if let Some(l) = load {
             total = l.total;
+            self.plan.set_usable(l.usable);
+            self.limit = l.limit;
+            self.local = Some(l.local);
             for (_, node) in build {
                 let Some(rate) = l.nodes.iter().find(|(x, _)| x == node).map(|(_, r)| *r) else {
                     continue;
@@ -90,11 +207,13 @@ impl Rythme {
                 if guests.iter().any(|g| g.id == id) {
                     continue;
                 }
+                let served = self.plan.cadence(id);
+                real += rate;
                 guests.push(IrohGuest {
                     id,
-                    rate,
+                    rate: if served == CADENCE_SLOWEST { rate * stretch } else { rate },
                     asked: CADENCE_FULL,
-                    served: self.plan.cadence(id),
+                    served,
                     fine: true,
                     light: true,
                 });
@@ -106,19 +225,62 @@ impl Rythme {
         if measured {
             self.total = total;
         }
-        let changed = if guests.is_empty() {
+        let mut changed = if guests.is_empty() {
             self.plan.clear();
+            self.stretch = 0.0;
+            self.local = None;
             had
         } else if measured || arrived {
-            self.plan.step(total, &guests, measured)
+            let counted: f64 = guests.iter().map(|g| g.rate).sum();
+            self.plan.step(total - real + counted, &guests, measured)
         } else {
             false
         };
+        // (v497) Foule : tous à 16 paquets par seconde et ça ne tient pas : tous espacés du
+        // même facteur, réglé sur ce qui est vraiment parti ; dès que le plan relève
+        // quelqu'un, il n'y a plus à étirer (son compte tient déjà).
+        if measured && !guests.is_empty() {
+            let slowest = guests
+                .iter()
+                .all(|g| self.plan.cadence(g.id) == CADENCE_SLOWEST);
+            let avail = (self.plan.usable() - self.plan.other()).max(1000.0);
+            let was = self.stretch.max(1.0);
+            self.stretch = if !slowest || real <= 0.0 {
+                0.0
+            } else if real > avail {
+                (was * real / avail).min(STRETCH_MAX)
+            } else if was > 1.0 && real < 0.9 * avail {
+                // (Il y a de la place : moins espacés, d'un cinquième au plus par mesure.)
+                (was * (real / (0.95 * avail)).max(0.8)).max(1.0)
+            } else {
+                was
+            };
+            let now = self.stretch.max(1.0);
+            if (now - self.said_stretch.max(1.0)).abs() > 0.1 * self.said_stretch.max(1.0) {
+                changed = true;
+            }
+        }
+        // (v497) Quelqu'un a moins que 256 faute de place : la limite du serveur relais peut
+        // être sondée plus haut.
+        if measured && (self.plan.wants_more() || self.stretch > 1.0) {
+            if let Some(local) = self.local {
+                minelib_p2p::iroh_want(local);
+            }
+        }
+        let stretch = self.stretch.max(1.0);
         let paces = build
             .iter()
             .map(|(conn, node)| {
                 let pace = match self.ids.get(node) {
-                    Some(id) if self.plan.knows(*id) => pace_of(self.plan.cadence(*id)),
+                    Some(id) if self.plan.knows(*id) => {
+                        let k = self.plan.cadence(*id);
+                        let pace = pace_of(k);
+                        if k == CADENCE_SLOWEST {
+                            (f64::from(pace) * stretch) as u32
+                        } else {
+                            pace
+                        }
+                    }
                     _ => 0,
                 };
                 (*conn, pace)
@@ -132,8 +294,11 @@ impl Rythme {
     fn news(&mut self) -> Option<Vec<u8>> {
         let mut now: Vec<u8> = self.ids.values().map(|id| self.plan.cadence(*id)).collect();
         now.sort_unstable_by(|a, b| b.cmp(a));
-        (now != self.said).then(|| {
+        let stretch = self.stretch.max(1.0);
+        let stretched = (stretch - self.said_stretch.max(1.0)).abs() > 0.1 * self.said_stretch.max(1.0);
+        (now != self.said || stretched).then(|| {
             self.said = now.clone();
+            self.said_stretch = stretch;
             now
         })
     }
@@ -144,6 +309,7 @@ impl Rythme {
 /// monde (celles des autres n'en ont pas).
 pub(crate) fn upkeep(st: &mut State) {
     let now = Instant::now();
+    keep(st, now);
     let measured = st
         .rythme
         .measured
@@ -221,19 +387,31 @@ pub(crate) fn apply(st: &mut State, loads: &[IrohLoad], measured: bool) {
             _ => groups.push((*k, 1)),
         }
     }
+    // (v497) Une foule étirée : ceux à 16 paquets par seconde en ont moins.
+    let stretch = st.rythme.stretch.max(1.0);
     let line: Vec<String> = groups
         .iter()
-        .map(|(k, n)| format!("{} ×{n}", 16 * u32::from(*k)))
+        .map(|(k, n)| {
+            if *k == CADENCE_SLOWEST && stretch > 1.0 {
+                format!("{:.1} ×{n}", 16.0 / stretch)
+            } else {
+                format!("{} ×{n}", 16 * u32::from(*k))
+            }
+        })
         .collect();
+    let limit = if st.rythme.limit >= minelib_p2p::IROH_UNKNOWN {
+        "aucune limite connue".to_string()
+    } else {
+        format!("limite apprise {:.0} Ko/s", st.rythme.limit / 1000.0)
+    };
     log::info!(
-        "réseau (construction) : serveurs relais d'iroh — {} joueur(s) d'un monde par ce chemin, \
-         en paquets de positions par seconde au plus : {} (ce relais y envoie {:.0} Ko/s en \
-         tout, dont {:.0} hors de leurs liens ; limite {:.0} Ko/s)",
+        "réseau (construction) : serveur relais — {} joueur(s) d'un monde par ce chemin, en \
+         paquets de positions par seconde au plus : {} (ce relais y envoie {:.0} Ko/s en tout, \
+         dont {:.0} hors de leurs liens ; {limit})",
         said.len(),
         line.join(", "),
         st.rythme.total / 1000.0,
         st.rythme.plan.other() / 1000.0,
-        minelib_p2p::IROH_LIMIT / 1000.0,
     );
 }
 
@@ -256,6 +434,8 @@ mod tests {
             local: [0; 32],
             total: rates.iter().map(|r| r.1).sum::<f64>() + other,
             nodes: rates.iter().map(|(i, r)| (node(*i), *r)).collect(),
+            limit: minelib_p2p::IROH_LIMIT,
+            usable: minelib_p2p::IROH_USABLE,
         };
         let pace =
             |paces: &[(u64, u32)], c: u64| paces.iter().find(|p| p.0 == c).map_or(0, |p| p.1);
@@ -305,5 +485,148 @@ mod tests {
         let (paces, changed) = r.step(&[load(&[], 0.0)], &build, true);
         assert!(changed);
         assert!(paces.iter().all(|p| p.1 == 0), "{paces:?}");
+    }
+
+    /// (v497) « Peu importe le relais utilisé, le jeu doit s'adapter automatiquement à la
+    /// limite du relais et faire le même exercice » : le plan partage ce que le serveur relais
+    /// laisse passer, appris (`IrohLoad::usable`), pas une limite écrite dans le jeu. Avec un
+    /// serveur qui laisse passer moitié moins, les mêmes huit joueurs ont la même part, plus
+    /// petite, et le total tient sous cette limite-là ; avec un serveur sans limite connue,
+    /// tout le monde à 256.
+    #[test]
+    fn the_pace_follows_the_limit_learned_for_the_relay() {
+        let node = |i: u8| [i; 32];
+        let build: Vec<(u64, [u8; 32])> = (1..=8u8).map(|i| (u64::from(i), node(i))).collect();
+        let cost = |k: u8| 16.0 * 70.0 * f64::from(k) + 300.0;
+        let run = |limit: f64| -> (Vec<u8>, f64) {
+            let usable = minelib_p2p::iroh_usable_of(limit);
+            let mut r = Rythme::default();
+            let load = |r: &Rythme, first: bool| {
+                let rates: Vec<(u8, f64)> = (1..=8u8)
+                    .map(|i| {
+                        let k = r.ids.get(&node(i)).map_or(CADENCE_FULL, |id| r.plan.cadence(*id));
+                        (i, if first { 0.0 } else { cost(k) })
+                    })
+                    .collect();
+                IrohLoad {
+                    local: [0; 32],
+                    total: rates.iter().map(|x| x.1).sum::<f64>() + 2000.0,
+                    nodes: rates.iter().map(|(i, x)| (node(*i), *x)).collect(),
+                    limit,
+                    usable,
+                }
+            };
+            let l = load(&r, true);
+            r.step(&[l], &build, true);
+            let mut total = 0.0;
+            for _ in 0..60 {
+                let l = load(&r, false);
+                total = l.total;
+                r.step(&[l], &build, true);
+            }
+            ((1..=8u8).map(|i| r.plan.cadence(r.ids[&node(i)])).collect(), total)
+        };
+        // La limite connue des serveurs de l'équipe d'iroh : comme avant.
+        let (ks, total) = run(minelib_p2p::IROH_LIMIT);
+        assert!(ks.iter().all(|k| *k > 8 && *k < CADENCE_FULL), "{ks:?}");
+        assert!(total <= minelib_p2p::IROH_USABLE + 2500.0, "{total}");
+        // Un serveur qui laisse passer 60 Ko/s : 128 ne tient plus pour huit (8 × 9,3 Ko/s) ;
+        // tous à la même cadence, à un palier près, sous sa limite.
+        let (low, total) = run(60_000.0);
+        let (lo, hi) = (*low.iter().min().unwrap(), *low.iter().max().unwrap());
+        assert!(hi < 8 && hi - lo <= 1 && lo >= 4, "{low:?}");
+        let usable = minelib_p2p::iroh_usable_of(60_000.0);
+        assert!(total <= usable + 2500.0 && total > usable - 6000.0, "{total} {low:?}");
+        // Un serveur à nous, sans limite connue : tout le monde à 256.
+        let (free, _) = run(minelib_p2p::IROH_UNKNOWN);
+        assert_eq!(free, vec![CADENCE_FULL; 8]);
+    }
+
+    /// (v497) Une foule par un serveur relais : 150 joueurs d'un monde. À 16 paquets par
+    /// seconde chacun (le plus lent que le plan connaisse), il partirait 213 Ko/s pour 115 :
+    /// avant, la limite était dépassée et tout le monde prenait du retard. Maintenant tous
+    /// sont espacés du même facteur, réglé sur ce qui part vraiment, et le total tient ;
+    /// quand la foule s'en va, ceux qui restent retrouvent leur cadence.
+    #[test]
+    fn a_crowd_through_a_relay_is_spaced_out_until_it_fits() {
+        let node = |i: u16| {
+            let mut n = [0u8; 32];
+            n[..2].copy_from_slice(&i.to_le_bytes());
+            n[31] = 1;
+            n
+        };
+        let crowd = |n: u16| -> Vec<(u64, [u8; 32])> { (1..=n).map(|i| (u64::from(i), node(i))).collect() };
+        let mut r = Rythme::default();
+        // Ce que coûte un lien : 70 octets par paquet, et 300 octets par seconde qui ne
+        // dépendent pas du rythme. `paces` : le plancher de chacun (microsecondes).
+        let load = |paces: &[(u64, u32)], n: u16| {
+            let rates: Vec<([u8; 32], f64)> = (1..=n)
+                .map(|i| {
+                    let pace = paces.iter().find(|p| p.0 == u64::from(i)).map_or(0, |p| p.1);
+                    let per_s = if pace == 0 { 256.0 } else { 1_000_000.0 / f64::from(pace) };
+                    (node(i), 70.0 * per_s + 300.0)
+                })
+                .collect();
+            IrohLoad {
+                local: [0; 32],
+                total: rates.iter().map(|x| x.1).sum::<f64>() + 2000.0,
+                nodes: rates,
+                limit: minelib_p2p::IROH_LIMIT,
+                usable: minelib_p2p::IROH_USABLE,
+            }
+        };
+        let build = crowd(150);
+        let arriving = IrohLoad {
+            local: [0; 32],
+            total: 2000.0,
+            nodes: (1..=150).map(|i| (node(i), 0.0)).collect(),
+            limit: minelib_p2p::IROH_LIMIT,
+            usable: minelib_p2p::IROH_USABLE,
+        };
+        let (mut paces, _) = r.step(&[arriving], &build, true);
+        let mut totals = Vec::new();
+        for _ in 0..30 {
+            let l = load(&paces, 150);
+            totals.push(l.total);
+            paces = r.step(&[l], &build, true).0;
+        }
+        // Tous au même plancher, plus long que celui de 16 paquets par seconde.
+        let pace = paces[0].1;
+        assert!(paces.iter().all(|p| p.1 == pace), "le même pour tous");
+        assert!(pace > pace_of(1) && r.stretch > 1.5, "{pace} {}", r.stretch);
+        // Le total tient, et la place est prise.
+        let last = *totals.last().unwrap();
+        assert!(
+            last <= minelib_p2p::IROH_USABLE + 1000.0 && last > 0.85 * minelib_p2p::IROH_USABLE,
+            "{last} ({totals:?})"
+        );
+        // (Dès la quatrième mesure, plus jamais au-dessus de la limite elle-même.)
+        assert!(totals[4..].iter().all(|t| *t < minelib_p2p::IROH_LIMIT), "{totals:?}");
+        // La foule s'en va, il en reste huit : plus d'étirement, et ils remontent.
+        let build = crowd(8);
+        for _ in 0..40 {
+            let l = load(&paces, 8);
+            paces = r.step(&[l], &build, true).0;
+        }
+        assert!(r.stretch <= 1.0, "{}", r.stretch);
+        assert!(paces.iter().all(|p| p.1 > 0 && p.1 < pace_of(8)), "{paces:?}");
+    }
+
+    /// (v497) Ce qui est appris des serveurs relais se garde en lignes de texte : l'empreinte
+    /// de l'adresse (jamais l'adresse), la limite, l'attente entre deux sondes ; une ligne
+    /// illisible est ignorée ; ce n'est récrit que si ça a changé de plus de 2 %.
+    #[test]
+    fn what_is_learned_about_relays_is_kept_as_lines() {
+        let known = vec![(0x8dc2_b015_d78a_b66du64, 98_400.0, 240u32), (7, 300_000.0, 60)];
+        let text = learned_lines(&known);
+        assert!(text.starts_with('#') && text.contains("8dc2b015d78ab66d 98400 240"), "{text}");
+        assert!(!text.contains("http"), "{text}");
+        assert_eq!(learned_of(&text), known);
+        assert_eq!(learned_of("# rien\nzz 1 2\n10 -5 3\n0a 64000 120\n"), vec![(10, 64_000.0, 120)]);
+        assert!(!learned_moved(&known, &known));
+        assert!(!learned_moved(&known, &[(7, 303_000.0, 60)]));
+        assert!(learned_moved(&known, &[(7, 320_000.0, 60)]));
+        assert!(learned_moved(&known, &[(7, 300_000.0, 120)]));
+        assert!(learned_moved(&known, &[(9, 100_000.0, 60)]));
     }
 }

@@ -3640,10 +3640,14 @@ impl Session {
             };
             drop(dz_3252);
             let build_scope = perf::detail("jeu : dont construction en ligne");
+            // (v497) Dans la partie FPS menée dans ce monde : notre position part au relais du
+            // monde au rythme de la partie, pour ceux qui la regardent.
+            let star = self.in_build_match();
             if let Some(b) = &mut self.build {
                 if self.world.journal.is_none() {
                     self.world.journal = Some(Vec::new());
                 }
+                b.set_star(star);
                 b.held = held;
                 // (v241) La Foudre de Zeus sur soi sans la tenir : les autres la voient dans
                 // notre dos.

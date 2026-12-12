@@ -143,6 +143,23 @@ pub(crate) fn pos_every(others: usize, slow: bool) -> f32 {
     1.0 / hz
 }
 
+/// (v497) « Les spectateurs du match doivent voir les joueurs au débit maximal possible »
+/// (Viendax, 12 décembre 2026) : un joueur de la partie FPS menée dans un monde envoie sa
+/// position au relais du monde 128 fois par seconde (la cadence de base de la partie), quelle
+/// que soit la foule autour : le relais la remet à tous ceux qui regardent
+/// (`minelib_relay::zones::STAR_HZ`). `every` : l'intervalle qu'il aurait sans ça
+/// (`pos_every` : 256 par seconde avec peu de voisins, 10 dans une foule). Seulement avec un
+/// relais du monde qui le sait (`relay_watches` : `proto::MATCH_WATCH_LEVEL` ; un relais
+/// d'avant jetterait ces positions au-delà de 66 par seconde), et pas quand notre lien vers
+/// lui est bridé (`slow`).
+pub(crate) fn star_every(every: f32, star: bool, relay_watches: bool, slow: bool) -> f32 {
+    if star && relay_watches && !slow {
+        every.min(POS_NEAR_EVERY)
+    } else {
+        every
+    }
+}
+
 pub use minelib_net::game::BuildMsg;
 
 /// Une modification non confirmée par le relais du monde depuis ce temps est annulée
@@ -332,6 +349,12 @@ pub struct BuildNet {
     /// tout de suite quand la partie en change (`set_origin`).
     origin: [i32; 3],
     pos_timer: f32,
+    /// (v497) On joue la partie FPS menée dans ce monde (`set_star`) : notre position part au
+    /// relais du monde 128 fois par seconde, quelle que soit la foule, pour ceux qui regardent
+    /// (`star_every`). Le temps avant la prochaine quand elle part à côté des autres (la
+    /// région a son relais : les positions ordinaires vont à lui).
+    star: bool,
+    star_timer: f32,
     /// (v285) Prochaine position rapprochée (foule), et si le lien vers le relais qui
     /// reçoit nos positions est lent (hôte joint par les serveurs relais d'iroh), revu
     /// une fois par seconde.
@@ -833,6 +856,8 @@ impl BuildNet {
             chunk: None,
             origin: [0; 3],
             pos_timer: 0.0,
+            star: false,
+            star_timer: 0.0,
             close_timer: 0.0,
             slow_link: (0.0, false),
             turn_link: false,
@@ -1542,6 +1567,13 @@ impl BuildNet {
     /// Envoie au relais de la région de `chunk` (ou au relais du monde).
     /// Position : au relais de la région si l'on y est servi ; sinon (v139) au relais de sa
     /// province, entré ; sinon au relais du monde.
+    /// (v497) On joue (ou plus) la partie FPS menée dans ce monde : dit par le jeu à chaque
+    /// image (`Session::in_build_match`). Notre position part alors au relais du monde au
+    /// rythme de la partie, pour ceux qui la regardent (`star_every`).
+    pub fn set_star(&mut self, on: bool) {
+        self.star = on;
+    }
+
     fn send_at(&self, chunk: [i32; 2], req: Request) {
         if let Some(l) = self.shards.link(proto::region_of(chunk)) {
             transport::push(l, &req);
@@ -2663,6 +2695,15 @@ impl BuildNet {
             } else {
                 pos_every(self.others.len(), slow).max(fastest)
             };
+            // (v497) Joueur de la partie FPS de ce monde, et nos positions vont au relais du
+            // monde : 128 par seconde au moins, pour ceux qui regardent.
+            let to_world = self.shards.link(proto::region_of(chunk)).is_none()
+                && self.province_link(chunk).is_none();
+            let every = if to_world {
+                star_every(every, self.star, crate::account::world_relay_watches(), slow).max(fastest)
+            } else {
+                every
+            };
             self.pos_timer = (self.pos_timer + every).max(0.0);
             self.close_timer = (self.close_timer + fastest).max(0.0);
             sent = true;
@@ -2705,13 +2746,48 @@ impl BuildNet {
                 }
             }
         }
+        // (v497) Joueur de la partie FPS de ce monde, dans une région qui a son relais (nos
+        // positions ordinaires vont à lui, au rythme d'une foule) : en plus, notre position
+        // au relais du monde, 128 fois par seconde, pour ceux qui regardent (c'est lui qui
+        // connaît la partie et ses joueurs).
+        self.star_timer -= dt;
+        let star_aside = self.star
+            && !self.hidden
+            && crate::account::world_relay_watches()
+            && !(crate::account::world_link_slow() && !crate::account::world_relay_plans())
+            && (self.shards.link(proto::region_of(chunk)).is_some()
+                || self.province_link(chunk).is_some());
+        if star_aside && self.star_timer <= 0.0 {
+            let every = POS_NEAR_EVERY.max(pos_fastest(crate::account::world_link_turn()));
+            self.star_timer = (self.star_timer + every).max(0.0);
+            self.net[0] += 1;
+            let msg = BuildMsg::Player {
+                pseudo: String::new(),
+                pos: at,
+                yaw: look.0,
+                pitch: look.1,
+                crouch,
+                speed,
+                ping: self.ping,
+                held: minelib_net::poses::Held::pack(self.held, self.back),
+            };
+            self.send(Request::Nearby {
+                chunk,
+                data: game::encode(&msg),
+            });
+        } else if !star_aside {
+            self.star_timer = 0.0;
+        }
         // (v285) Foule : entre deux positions pour tous, une position rapprochée par image
         // (256 par seconde au plus), que le relais ne remet qu'aux voisins les plus proches.
+        // (v497) Pas un joueur de la partie FPS du monde : tous le voient déjà à chaque
+        // position.
         if !sent
             && self.close_timer <= 0.0
             && !self.hidden
             && !self.slow_link.1
             && !self.direct_all
+            && !(self.star && crate::account::world_relay_watches())
             && self.others.len() > POS_CLOSE
         {
             self.close_timer = (self.close_timer + fastest).max(0.0);
@@ -3513,6 +3589,28 @@ mod tests {
     use super::*;
     use minelib_net::client::{Client, Cmd, Event};
     use std::time::{Duration, Instant};
+
+    /// (v497) Un joueur de la partie FPS menée dans un monde envoie sa position au relais du
+    /// monde 128 fois par seconde au moins, quelle que soit la foule (pour ceux qui la
+    /// regardent) ; pas moins vite s'il en envoyait déjà plus (peu de voisins : 256) ; comme
+    /// avant s'il n'est pas de la partie, avec un relais du monde d'avant, ou quand son lien
+    /// vers ce relais est bridé.
+    #[test]
+    fn a_player_of_the_match_sends_his_position_at_the_pace_of_the_match() {
+        let hz = |others: usize, star: bool, watches: bool, slow: bool| {
+            (1.0 / star_every(pos_every(others, slow), star, watches, slow)).round() as u32
+        };
+        // Dans une foule de 200 : 10 par seconde ; de la partie : 128.
+        assert_eq!(hz(200, false, true, false), 10);
+        assert_eq!(hz(200, true, true, false), 128);
+        assert_eq!(hz(40, true, true, false), 128);
+        // Peu de voisins : 256, de la partie ou non.
+        assert_eq!(hz(3, true, true, false), 256);
+        assert_eq!(hz(3, false, true, false), 256);
+        // Un relais d'avant ; un lien bridé : comme avant.
+        assert_eq!(hz(200, true, false, false), 10);
+        assert_eq!(hz(200, true, true, true), hz(200, false, true, true));
+    }
 
     /// (v275) 256 positions par seconde avec peu de voisins (8 au plus ; 3 jusqu'à la v352),
     /// 128 jusqu'à 16 ; au-delà et seul, comme avant (60 au plus, puis de moins en moins

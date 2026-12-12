@@ -4658,6 +4658,9 @@ impl Game {
             n.set_direct_guests(self.accounts.direct_guests());
             // (v452) La vraie limite des serveurs relais d'iroh : ce que ce PC envoie par eux,
             // et à qui (rien si la partie n'est pas servie par ce PC).
+            // (v497) Et ce que ce serveur relais laisse passer à ce PC, appris en jouant
+            // (avant la mesure : c'est elle qui refait le plan).
+            n.set_iroh_limit(self.accounts.iroh_limit());
             let (stamp, load) = self.accounts.iroh_load();
             n.set_iroh_load(stamp, load);
         }

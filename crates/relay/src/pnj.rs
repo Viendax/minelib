@@ -410,6 +410,7 @@ fn diffuse(
         name,
         pose,
         close,
+        star: false,
     });
     for m in to {
         if is_bot(m) {
