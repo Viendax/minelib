@@ -204,6 +204,9 @@ pub struct Place {
     pub rect: (i32, i32, i32, i32),
     /// Agrandie (réduite : elle se rouvrira agrandie).
     pub max: bool,
+    /// (v507) En plein écran : le jeu relancé la rouvre agrandie sur cet écran, sans la main ;
+    /// le plein écran revient quand elle prend la main (`focus_pending`).
+    pub full: bool,
     /// La fenêtre visible juste au-dessus d'elle (Windows : son numéro ; 0 : aucune) : le jeu
     /// relancé se glisse dessous, donc derrière les mêmes fenêtres.
     pub above: isize,
@@ -213,10 +216,11 @@ pub struct Place {
 #[cfg(any(windows, test))]
 fn background_value(place: &Place) -> String {
     let (l, t, r, b) = place.rect;
+    // (v507) La taille : 0, 1 agrandie, 2 en plein écran.
     format!(
         "{};{l},{t},{r},{b};{};{}",
         if place.visible { "visible" } else { "reduite" },
-        u8::from(place.max),
+        if place.full { 2 } else { u8::from(place.max) },
         place.above
     )
 }
@@ -241,9 +245,11 @@ fn parse_background(v: &str) -> Option<Place> {
     if rr <= l || b <= t {
         return None;
     }
-    let max = match it.next()? {
-        "1" => true,
-        "0" => false,
+    let (max, full) = match it.next()? {
+        "0" => (false, false),
+        "1" => (true, false),
+        // (v507) En plein écran.
+        "2" => (false, true),
         _ => return None,
     };
     let above = it.next()?.parse::<isize>().ok()?;
@@ -254,8 +260,35 @@ fn parse_background(v: &str) -> Option<Place> {
         visible,
         rect: (l, t, rr, b),
         max,
+        full,
         above,
     })
+}
+
+/// (v507) Relancé sans la main (`Start`), la fenêtre ne l'a pas encore eue : le jeu attend pour
+/// passer en plein écran. winit active la fenêtre en y passant (« les fenêtres en plein écran
+/// doivent avoir la main pour passer devant la barre des tâches ») : elle prendrait la main, ou
+/// son bouton clignoterait dans la barre des tâches. « Si tu joues en plein écran, une relance
+/// faite pendant que tu es ailleurs peut encore prendre la main au passage en plein écran » —
+/// « bah règle » (Viendax, 12 décembre, 20 h 50).
+static FOCUS_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// (v507) Voir `FOCUS_PENDING`.
+pub fn focus_pending() -> bool {
+    FOCUS_PENDING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// (v507) Un rectangle de taille `size` (au plus celle de `screen`), au centre de `screen`
+/// (gauche, haut, droite, bas).
+#[cfg(any(windows, test))]
+fn centered(screen: (i32, i32, i32, i32), size: (i32, i32)) -> (i32, i32, i32, i32) {
+    let (l, t, r, b) = screen;
+    let (w, h) = (
+        size.0.clamp(1, (r - l).max(1)),
+        size.1.clamp(1, (b - t).max(1)),
+    );
+    let (x, y) = (l + (r - l - w) / 2, t + (b - t - h) / 2);
+    (x, y, x + w, y + h)
 }
 
 /// (v503) Ce que le jeu relancé doit savoir de cette fenêtre (`BACKGROUND_ENV`) : rien si elle a
@@ -1058,6 +1091,12 @@ pub fn run<G: GameLoop>(title: &str, game: G) -> anyhow::Result<()> {
     #[cfg(not(target_os = "android"))]
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
+    // (v507) Relancé sans la main : pas de plein écran avant qu'elle l'ait (`FOCUS_PENDING`).
+    let start = take_start();
+    FOCUS_PENDING.store(
+        start != Start::Focused,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let mut app = App {
         title: title.to_owned(),
         game,
@@ -1072,7 +1111,7 @@ pub fn run<G: GameLoop>(title: &str, game: G) -> anyhow::Result<()> {
         pads: Pads::new(),
         keyboard_shown: false,
         paused: false,
-        start: take_start(),
+        start,
         #[cfg(windows)]
         transitions_off: false,
     };
@@ -1556,6 +1595,8 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
                 log::info!("fenêtre : au premier plan");
                 self.input.focused = true;
                 WINDOW_FOCUSED.store(true, std::sync::atomic::Ordering::Relaxed);
+                // (v507) Elle a la main : le plein écran peut revenir.
+                FOCUS_PENDING.store(false, std::sync::atomic::Ordering::Relaxed);
                 // (v503) Les animations de la fenêtre, coupées pour la remettre agrandie.
                 #[cfg(windows)]
                 if std::mem::take(&mut self.transitions_off) {
@@ -2104,11 +2145,12 @@ mod win_place {
         DWMWA_TRANSITIONS_FORCEDISABLED,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowPlacement, IsIconic, IsWindow,
-        IsWindowVisible, IsZoomed, SendMessageW, SetWindowPlacement, SetWindowPos, ShowWindow,
-        GWL_EXSTYLE, GW_HWNDPREV, HWND_TOP, SC_MINIMIZE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_SHOWWINDOW, SW_HIDE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, WINDOWPLACEMENT,
-        WINDOWPLACEMENT_FLAGS, WM_SYSCOMMAND, WPF_RESTORETOMAXIMIZED, WS_EX_TOPMOST,
+        GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowPlacement, GetWindowRect,
+        IsIconic, IsWindow, IsWindowVisible, IsZoomed, SendMessageW, SetWindowPlacement,
+        SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, HWND_TOP, SC_MINIMIZE,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWMINNOACTIVE,
+        SW_SHOWNOACTIVATE, WINDOWPLACEMENT, WINDOWPLACEMENT_FLAGS, WM_SYSCOMMAND,
+        WPF_RESTORETOMAXIMIZED, WS_CAPTION, WS_EX_TOPMOST,
     };
     use winit::window::Window;
 
@@ -2194,6 +2236,9 @@ mod win_place {
         let iconic = unsafe { IsIconic(hwnd) }.as_bool();
         let visible = unsafe { IsWindowVisible(hwnd) }.as_bool() && !iconic;
         let r = wp.rcNormalPosition;
+        // (v507) En plein écran, la fenêtre du jeu n'a plus de barre de titre (winit) ; son
+        // rectangle est alors celui de l'écran.
+        let full = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32 & WS_CAPTION.0 == 0;
         Some(Place {
             visible,
             rect: (r.left, r.top, r.right, r.bottom),
@@ -2202,8 +2247,31 @@ mod win_place {
             } else {
                 unsafe { IsZoomed(hwnd) }.as_bool()
             },
+            full,
             above: if visible { above(hwnd) } else { 0 },
         })
+    }
+
+    /// (v507) La place, avec le rectangle que la fenêtre a pris (`hidden`) : en plein écran, sa
+    /// taille au centre de l'écran, pas l'écran.
+    fn own_rect(hwnd: HWND, place: &Place) -> Place {
+        if !place.full {
+            return *place;
+        }
+        let mut wp = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        match unsafe { GetWindowPlacement(hwnd, &mut wp) } {
+            Ok(()) => {
+                let r = wp.rcNormalPosition;
+                Place {
+                    rect: (r.left, r.top, r.right, r.bottom),
+                    ..*place
+                }
+            }
+            Err(_) => *place,
+        }
     }
 
     fn placement(place: &Place, show: u32, flags: WINDOWPLACEMENT_FLAGS) -> WINDOWPLACEMENT {
@@ -2228,7 +2296,19 @@ mod win_place {
         let Some(hwnd) = hwnd_of(w) else {
             return;
         };
-        let wp = placement(place, SW_HIDE.0 as u32, WINDOWPLACEMENT_FLAGS(0));
+        // (v507) En plein écran, son rectangle était l'écran : la fenêtre garde sa taille, au
+        // centre de cet écran (rouverte agrandie, puis en plein écran quand elle a la main).
+        let place = if place.full {
+            let mut own = RECT::default();
+            let _ = unsafe { GetWindowRect(hwnd, &mut own) };
+            Place {
+                rect: super::centered(place.rect, (own.right - own.left, own.bottom - own.top)),
+                ..*place
+            }
+        } else {
+            *place
+        };
+        let wp = placement(&place, SW_HIDE.0 as u32, WINDOWPLACEMENT_FLAGS(0));
         for _ in 0..2 {
             let _ = unsafe { SetWindowPlacement(hwnd, &wp) };
         }
@@ -2285,12 +2365,12 @@ mod win_place {
             );
             // Réduite sans prendre la main, à sa place (rouverte agrandie si elle l'était) ;
             // puis winit le sait (comme `show_minimized_without_focus`).
-            let flags = if place.max {
+            let flags = if place.max || place.full {
                 WPF_RESTORETOMAXIMIZED
             } else {
                 WINDOWPLACEMENT_FLAGS(0)
             };
-            let wp = placement(place, SW_SHOWMINNOACTIVE.0 as u32, flags);
+            let wp = placement(&own_rect(hwnd, place), SW_SHOWMINNOACTIVE.0 as u32, flags);
             let iconic =
                 unsafe { SetWindowPlacement(hwnd, &wp).is_ok() && IsIconic(hwnd).as_bool() };
             if iconic {
@@ -2305,14 +2385,24 @@ mod win_place {
         };
         log::info!(
             "fenêtre : relancé sans la main, remise à sa place, derrière les mêmes fenêtres{}",
-            if place.max { " (agrandie)" } else { "" }
+            if place.full {
+                " (agrandie ; en plein écran quand elle aura la main)"
+            } else if place.max {
+                " (agrandie)"
+            } else {
+                ""
+            }
         );
-        if place.max {
+        if place.max || place.full {
             // Agrandie sans prendre la main (Windows n'a pas de commande pour ça) : réduite
             // d'abord, sans la main, puis rouverte agrandie par « afficher sans activer », qui
             // ne change pas non plus sa place parmi les fenêtres ; animations coupées.
             transitions(w, false);
-            let wp = placement(place, SW_SHOWMINNOACTIVE.0 as u32, WPF_RESTORETOMAXIMIZED);
+            let wp = placement(
+                &own_rect(hwnd, place),
+                SW_SHOWMINNOACTIVE.0 as u32,
+                WPF_RESTORETOMAXIMIZED,
+            );
             unsafe {
                 let _ = SetWindowPlacement(hwnd, &wp);
                 let _ = SetWindowPos(
@@ -2965,6 +3055,7 @@ mod tests {
             visible: true,
             rect: (-1500, 40, -200, 800),
             max: false,
+            full: false,
             above: 0x3a_09c4,
         };
         let v = super::background_value(&place);
@@ -2986,7 +3077,7 @@ mod tests {
             "visible",
             "visible;1,2,3;0;0",
             "visible;10,10,5,20;0;0",
-            "visible;0,0,10,10;2;0",
+            "visible;0,0,10,10;3;0",
             "devant;0,0,10,10;0;0",
             "visible;0,0,10,10;0;0;encore",
         ] {
@@ -2995,6 +3086,23 @@ mod tests {
         std::env::set_var(super::BACKGROUND_ENV, &v);
         assert_eq!(super::take_start(), super::Start::Placed(place));
         assert!(std::env::var_os(super::BACKGROUND_ENV).is_none());
+        // (v507) En plein écran : « 2 » ; rouverte agrandie, de sa taille au centre de l'écran.
+        let plein = super::Place {
+            rect: (-1920, 0, 0, 1080),
+            full: true,
+            ..place
+        };
+        let v = super::background_value(&plein);
+        assert_eq!(v, "visible;-1920,0,0,1080;2;3803588");
+        assert_eq!(super::parse_background(&v), Some(plein));
+        assert_eq!(
+            super::centered((-1920, 0, 0, 1080), (1280, 720)),
+            (-1600, 180, -320, 900)
+        );
+        assert_eq!(
+            super::centered((0, 0, 800, 600), (1280, 720)),
+            (0, 0, 800, 600)
+        );
         // Sous Windows : jamais une commande qui active la fenêtre ; la fenêtre du dessus vérifiée.
         let src = include_str!("lib.rs");
         let m = &src[src.find("mod win_place {").unwrap()..];
@@ -3020,6 +3128,24 @@ mod tests {
                 < created.find("self.game.on_ready(window.clone());").unwrap()
         );
         assert!(src.contains("&& !matches!(self.start, Start::Placed(_))"));
+        // (v507) « Bah règle » : pas de plein écran avant que la fenêtre relancée sans la main
+        // l'ait (winit active la fenêtre en y passant) ; en plein écran, rouverte agrandie.
+        let start = &src[src.find("    let start = take_start();").unwrap()..];
+        let start = &start[..start.find("let mut app = App {").unwrap()];
+        assert!(
+            start.contains("FOCUS_PENDING.store(") && start.contains("start != Start::Focused,")
+        );
+        let focused = &src[src.find("WindowEvent::Focused(true) => {").unwrap()..];
+        let focused = &focused[..focused.find("WindowEvent::Focused(false)").unwrap()];
+        assert!(focused.contains("FOCUS_PENDING.store(false"));
+        assert!(show.contains("if place.max || place.full {"));
+        assert!(m.contains("GetWindowLongW(hwnd, GWL_STYLE) } as u32 & WS_CAPTION.0 == 0"));
+        let game = include_str!("../../app/src/main.rs");
+        let full = &game[game
+            .find("if self.applied_fullscreen != Some(self.options.fullscreen)")
+            .unwrap()..];
+        let full = &full[..full.find("window.set_fullscreen(").unwrap()];
+        assert!(full.contains("&& !minelib_platform::focus_pending()"));
     }
 
     /// (v501) « Elle démarre puis elle se minimise : tu peux pas la démarrer directement

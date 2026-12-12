@@ -8341,7 +8341,13 @@ impl GameLoop for Game {
                 self.applied_fullscreen = None; // replacer le plein écran sur le bon écran
             }
         }
-        if self.applied_fullscreen != Some(self.options.fullscreen) {
+        // (v507) Relancé sans la main (une mise à jour, ↻, pendant que le joueur était
+        // ailleurs) : pas de plein écran avant que la fenêtre ait la main
+        // (`minelib_platform::focus_pending`) ; winit active la fenêtre en y passant. Elle est
+        // rouverte agrandie en attendant.
+        if self.applied_fullscreen != Some(self.options.fullscreen)
+            && !minelib_platform::focus_pending()
+        {
             let monitor = self.direct_display.1.as_ref().and_then(|n| {
                 window
                     .available_monitors()
