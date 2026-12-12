@@ -394,7 +394,12 @@ pub fn build(d: &DebugInfo) -> Overlay {
         )));
     }
 
-    Overlay { left, right }
+    Overlay {
+        left,
+        right,
+        // (v491) Rien sous l'encoche ni les coins arrondis d'un téléphone.
+        bords: minelib_platform::safe_insets(),
+    }
 }
 
 #[cfg(test)]

@@ -2310,14 +2310,27 @@ impl Fps {
 
     /// Vie, munitions, solde ; menu d'achat s'il est ouvert.
     /// `debug` : écran F3 affiché (il passe par-dessus le solde, qui n'est pas dessiné).
-    pub fn hud(&self, ui: &mut Ui, size: (f32, f32), cursor: Option<(f32, f32)>, debug: bool) {
+    /// (v491) `doigt` : les commandes tactiles sont en service (l'équipement est la barre du
+    /// bas, dont on touche les cases) ; sa valeur : la hauteur prise en haut à gauche par la
+    /// minimap, que le jeu y range au doigt (l'argent passe dessous).
+    pub fn hud(
+        &self,
+        ui: &mut Ui,
+        size: (f32, f32),
+        cursor: Option<(f32, f32)>,
+        debug: bool,
+        doigt: Option<f32>,
+    ) {
         let s = (size.1 / 360.0).floor().max(1.0);
         let col = |c: [u8; 3], a: f32| {
             let l = |v: u8| (v as f32 / 255.0).powf(2.2);
             [l(c[0]), l(c[1]), l(c[2]), a]
         };
+        // (v491) Rien sous l'encoche, les coins arrondis ni le trait du bas d'un téléphone :
+        // tout ce qui est aux bords se range dans les bords sûrs (zéro sur PC).
+        let [bl, bt, br, bb] = minelib_platform::safe_insets();
         // Vie : en bas à gauche, « 100 » et une barre.
-        let (x, y) = (8.0 * s, size.1 - 22.0 * s);
+        let (x, y) = (bl + 8.0 * s, size.1 - bb - 22.0 * s);
         ui.rect(
             x - 2.0 * s,
             y - 2.0 * s,
@@ -2358,14 +2371,14 @@ impl Fps {
         if let Some(t) = held {
             let w = Ui::text_width(&t, s * 1.5);
             ui.rect(
-                size.0 - w - 12.0 * s,
+                size.0 - br - w - 12.0 * s,
                 y - 2.0 * s,
                 w + 8.0 * s,
                 18.0 * s,
                 [0.0, 0.0, 0.0, 0.45],
             );
             ui.text(
-                size.0 - w - 8.0 * s,
+                size.0 - br - w - 8.0 * s,
                 y,
                 s * 1.5,
                 col([235, 235, 225], 1.0),
@@ -2374,7 +2387,12 @@ impl Fps {
         }
         // Équipement porté, en petit en bas à droite (comme CS) : modèles 3D, celui en main
         // en surbrillance, numéro de l'emplacement ; grenades sur une même ligne.
-        self.draw_loadout(ui, size, s, y - 6.0 * s, &col);
+        // (v491) Au doigt : une barre en bas, dont on touche les cases (`loadout_bar`).
+        if doigt.is_some() {
+            self.draw_loadout_bar(ui, size, &col);
+        } else {
+            self.draw_loadout(ui, size, s, y - 6.0 * s, &col);
+        }
         // Munitions : en bas à droite.
         if let Some(g) = self.active() {
             let d = &WEAPONS[g.def];
@@ -2385,7 +2403,7 @@ impl Fps {
             };
             let w = Ui::text_width(&t, s * 1.5);
             ui.rect(
-                size.0 - w - 12.0 * s,
+                size.0 - br - w - 12.0 * s,
                 y - 2.0 * s,
                 w + 8.0 * s,
                 18.0 * s,
@@ -2396,7 +2414,7 @@ impl Fps {
             } else {
                 [235, 235, 225]
             };
-            ui.text(size.0 - w - 8.0 * s, y, s * 1.5, col(c, 1.0), t);
+            ui.text(size.0 - br - w - 8.0 * s, y, s * 1.5, col(c, 1.0), t);
         }
         self.draw_crosshair(ui, size, s);
         // R8 : armement du chien, petits points qui s'allument autour du viseur.
@@ -2425,8 +2443,8 @@ impl Fps {
         // Solde : en haut à gauche (sous l'écran F3 quand il est ouvert).
         if !debug {
             ui.text(
-                8.0 * s,
-                8.0 * s,
+                bl + 8.0 * s,
+                bt + 8.0 * s + doigt.unwrap_or(0.0),
                 s * 1.5,
                 col([120, 220, 120], 1.0),
                 format!("{} $", self.online.map_or(self.money, |o| o.money)),
@@ -2449,7 +2467,13 @@ impl Fps {
                 t += "Kit";
             }
             if !t.is_empty() {
-                ui.text(8.0 * s, size.1 - 32.0 * s, s, col([150, 190, 235], 1.0), t);
+                ui.text(
+                    bl + 8.0 * s,
+                    size.1 - bb - 32.0 * s,
+                    s,
+                    col([150, 190, 235], 1.0),
+                    t,
+                );
             }
         }
         // Viseur de fusil d'assaut (AUG, SG 553) : cercle assombri autour, point rouge.
@@ -2506,17 +2530,11 @@ impl Fps {
         }
     }
 
-    fn draw_loadout(
-        &self,
-        ui: &mut Ui,
-        size: (f32, f32),
-        s: f32,
-        bottom: f32,
-        col: &dyn Fn([u8; 3], f32) -> [f32; 4],
-    ) {
-        let (w, h) = (104.0 * s, 25.0 * s);
-        let gap = 2.0 * s;
-        let x = size.0 - w - 8.0 * s;
+    /// (v491) L'équipement porté, rangée par rangée (1 : arme principale, 2 : secondaire, 3 :
+    /// couteau, 4 : les grenades, 5 : la bombe), chacun avec son modèle : pour la liste de
+    /// droite (`draw_loadout`) et pour la barre des armes des commandes tactiles
+    /// (`loadout_bar`).
+    fn loadout_rows(&self) -> Vec<(String, Vec<LoadoutIcon>)> {
         let mut rows: Vec<(String, Vec<LoadoutIcon>)> = Vec::new();
         if let Some(g) = self.primary {
             rows.push((
@@ -2561,6 +2579,121 @@ impl Fps {
                 .collect();
             rows.push(("5".into(), vec![(Sel::Bomb, bomb)]));
         }
+        rows
+    }
+
+    /// (v491) Au doigt, l'équipement est une barre en bas de l'écran, comme la barre d'objets
+    /// de la construction : une case par arme et par grenade, qu'on touche pour la prendre
+    /// (« tout doit fonctionner comme sur PC » : les touches 1 à 5). Ses cases : ce qu'elles
+    /// portent et leur rectangle (x, y, côté, côté), à droite de la vie, dans les bords sûrs.
+    /// `dp` : pixels par dp (des cases de 7 mm).
+    fn loadout_bar(&self, size: (f32, f32), dp: f32) -> Vec<(Sel, [f32; 4])> {
+        let s = (size.1 / 360.0).floor().max(1.0);
+        let b = minelib_platform::safe_insets();
+        let (case, gap) = (44.0 * dp, 4.0 * dp);
+        let x = b[0] + 8.0 * s + 88.0 * s + 12.0 * dp;
+        let y = size.1 - b[3] - case - 6.0 * dp;
+        // (L'ordre de `loadout`, qui est celui de `loadout_rows`.)
+        self.loadout()
+            .into_iter()
+            .enumerate()
+            .map(|(i, sel)| (sel, [x + i as f32 * (case + gap), y, case, case]))
+            .collect()
+    }
+
+    /// (v491) Les cases de la barre des armes et l'action de chacune, pour les commandes
+    /// tactiles (`tactile::Zone`).
+    pub fn loadout_zones(&self, size: (f32, f32)) -> Vec<([f32; 4], crate::keys::Action)> {
+        use crate::keys::Action;
+        self.loadout_bar(size, minelib_platform::density())
+            .into_iter()
+            .map(|(sel, r)| {
+                let a = match sel {
+                    Sel::Primary => Action::FpsPrimary,
+                    Sel::Secondary => Action::FpsSecondary,
+                    Sel::Knife => Action::FpsKnife,
+                    Sel::Bomb => Action::FpsBomb,
+                    Sel::Nade(Nade::He) => Action::FpsHe,
+                    Sel::Nade(Nade::Flash) => Action::FpsFlash,
+                    Sel::Nade(Nade::Smoke) => Action::FpsSmoke,
+                    Sel::Nade(Nade::Decoy) => Action::FpsDecoy,
+                    Sel::Nade(Nade::Molotov) => Action::FpsMolotov,
+                };
+                (r, a)
+            })
+            .collect()
+    }
+
+    /// (v491) Dessine la barre des armes des commandes tactiles (`loadout_bar`).
+    fn draw_loadout_bar(
+        &self,
+        ui: &mut Ui,
+        size: (f32, f32),
+        col: &dyn Fn([u8; 3], f32) -> [f32; 4],
+    ) {
+        let dp = minelib_platform::density();
+        let ts = (dp * 0.8).floor().max(1.0);
+        let cases = self.loadout_bar(size, dp);
+        let icones = self.loadout_rows().into_iter().flat_map(|(num, items)| {
+            items
+                .into_iter()
+                .map(move |(sel, tris)| (sel, num.clone(), tris))
+        });
+        for ((sel, num, tris), (_, [x, y, w, h])) in icones.zip(cases) {
+            let active = sel == self.sel;
+            ui.rect(x, y, w, h, [0.0, 0.0, 0.0, if active { 0.6 } else { 0.32 }]);
+            if active {
+                ui.rect(x, y, w, 2.0 * dp, col([235, 200, 90], 1.0));
+            }
+            let mut v = icon_3d(&tris, x + w * 0.5, y + h * 0.56, w * 0.86, h * 0.62);
+            if !active {
+                dim(&mut v, 0.5);
+            }
+            ui.model(v);
+            let tc = if active {
+                [240, 240, 230]
+            } else {
+                [160, 160, 155]
+            };
+            ui.text(x + 3.0 * dp, y + 3.0 * dp, ts, col(tc, 1.0), num);
+            if let Sel::Nade(n) = sel {
+                let count = self.nades[n.index()];
+                if count > 1 {
+                    let t = format!("x{count}");
+                    let tw = Ui::text_width(&t, ts);
+                    ui.text(
+                        x + w - tw - 3.0 * dp,
+                        y + h - 8.0 * ts - 3.0 * dp,
+                        ts,
+                        col(n.hud_color(), 1.0),
+                        t,
+                    );
+                } else {
+                    ui.rect(
+                        x + w * 0.25,
+                        y + h - 4.0 * dp,
+                        w * 0.5,
+                        2.0 * dp,
+                        col(n.hud_color(), 0.9),
+                    );
+                }
+            }
+        }
+    }
+
+    fn draw_loadout(
+        &self,
+        ui: &mut Ui,
+        size: (f32, f32),
+        s: f32,
+        bottom: f32,
+        col: &dyn Fn([u8; 3], f32) -> [f32; 4],
+    ) {
+        let (w, h) = (104.0 * s, 25.0 * s);
+        let gap = 2.0 * s;
+        // (v491 : dans le bord sûr de droite de l'écran.)
+        let x = size.0 - minelib_platform::safe_insets()[2] - w - 8.0 * s;
+        let rows = self.loadout_rows();
         let mut y = bottom - rows.len() as f32 * (h + gap);
         for (num, items) in rows {
             let active = items.iter().any(|(sel, _)| *sel == self.sel);
@@ -3363,6 +3496,45 @@ pub(crate) fn raycast_view(
 mod tests {
     use super::*;
     use minelib_world::{BlockId, ChunkPos};
+
+    /// (v491) Au doigt, l'équipement est une barre dont on touche les cases : une par chose
+    /// portée, dans l'ordre des modèles dessinés, côte à côte sans se recouvrir, dans l'écran ;
+    /// chacune a l'action de ce qu'elle porte (une grenade précise, pas « les grenades »).
+    #[test]
+    fn la_barre_des_armes_au_doigt_suit_l_equipement() {
+        use crate::keys::Action;
+        let mut f = Fps::new();
+        let size = (2400.0, 1080.0);
+        f.nades[Nade::Flash.index()] = 2;
+        f.nades[Nade::Smoke.index()] = 1;
+        let z = f.loadout_zones(size);
+        let portes = f.loadout();
+        assert_eq!(z.len(), portes.len());
+        // Le même ordre que les modèles de `loadout_rows` (ce qui est dessiné dans la case).
+        let dessines: Vec<Sel> = f
+            .loadout_rows()
+            .into_iter()
+            .flat_map(|(_, items)| items.into_iter().map(|i| i.0))
+            .collect();
+        assert_eq!(dessines, portes);
+        let actions: Vec<Action> = z.iter().map(|c| c.1).collect();
+        assert!(actions.contains(&Action::FpsKnife));
+        assert!(actions.contains(&Action::FpsFlash) && actions.contains(&Action::FpsSmoke));
+        assert!(!actions.contains(&Action::FpsHe) && !actions.contains(&Action::FpsBomb));
+        let flash = actions.iter().position(|a| *a == Action::FpsFlash).unwrap();
+        let smoke = actions.iter().position(|a| *a == Action::FpsSmoke).unwrap();
+        assert!(flash < smoke, "dans l'ordre des grenades");
+        for (i, (r, _)) in z.iter().enumerate() {
+            assert!(r[0] >= 0.0 && r[0] + r[2] <= size.0 && r[1] + r[3] <= size.1);
+            assert!(
+                r[2] > 0.0 && (r[2] - r[3]).abs() < 1e-3,
+                "des cases carrées"
+            );
+            if let Some((suivant, _)) = z.get(i + 1) {
+                assert!(r[0] + r[2] <= suivant[0], "deux cases se recouvrent");
+            }
+        }
+    }
 
     #[test]
     fn fall_damage_curve() {

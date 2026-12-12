@@ -8787,11 +8787,17 @@ impl Session {
         self.touch_aim = None;
         self.touch_live = false;
         self.touch_close = false;
-        // (Essais : dessinées sans écran tactile, voir `MINELIB_TACTILE`.)
-        let essai = std::env::var_os("MINELIB_TACTILE").is_some();
-        if essai {
+        // (v491) Les actions sans touche des doigts de l'image d'avant ne valent plus.
+        self.keys.set_direct(&[], &[]);
+        // (Essais : dessinées sans écran tactile, voir `MINELIB_TACTILE` ; « plus » : avec le
+        // menu « … » ouvert.)
+        let essai = std::env::var_os("MINELIB_TACTILE");
+        if essai.as_deref().is_some_and(|v| v == "plus") {
+            self.tactile.montre_plus();
+        } else if essai.is_some() {
             self.tactile.montre();
         }
+        let essai = essai.is_some();
         if input.fingers.is_empty() && !self.tactile.visible() {
             return None;
         }
@@ -8849,14 +8855,27 @@ impl Session {
             self.touch_aim = sortie.tape.or(sortie.appui);
         }
         self.touch_live = true;
-        Some(crate::tactile::Tactile::entrees(
-            &sortie, input, &self.keys, fps,
-        ))
+        // (v491) Les actions des doigts : par les touches réglées (dans les entrées rendues),
+        // et directement pour celles qui n'ont pas de touche (une grenade précise, l'arme
+        // suivante).
+        let (tenues, pressees) = sortie.actions(fps);
+        let entrees = crate::tactile::Tactile::entrees(&sortie, input, &self.keys, fps);
+        self.keys.set_direct(&tenues, &pressees);
+        Some(entrees)
     }
 
     /// (v490) Ce que les commandes tactiles doivent savoir de la partie à cette image.
     fn touch_frame(&self, size: (f32, f32)) -> crate::tactile::Cadre {
         let fps = self.game.mode == GameMode::Fps;
+        // (v491) FPS : un vote attend notre voix : les boutons oui et non, sous son panneau
+        // (à gauche, à 35 % de la hauteur, 50 unités de haut : voir `draw_net`).
+        let vote = self
+            .net
+            .as_ref()
+            .filter(|_| fps)
+            .and_then(|n| n.hud().vote)
+            .filter(|v| v.can_vote)
+            .map(|_| size.1 * 0.35 + 50.0 * (size.1 / 360.0).floor().max(1.0));
         crate::tactile::Cadre {
             size,
             bords: minelib_platform::safe_insets(),
@@ -8865,7 +8884,44 @@ impl Session {
             achat: fps && self.fps.can_buy_now(),
             vol: self.player.flying,
             barre: (!fps && !self.hud_off()).then(|| Inventory::hotbar_rect(size)),
+            vote,
+            // (v491) FPS : la barre des armes se touche.
+            zones: if fps {
+                self.fps
+                    .loadout_zones(size)
+                    .into_iter()
+                    .map(|(rect, action)| crate::tactile::Zone { rect, action })
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            utiliser: fps && self.use_offered(),
+            discret: self.hud_off(),
         }
+    }
+
+    /// (v491) FPS en ligne : y a-t-il quelque chose à « utiliser » ici ? (Ce que le jeu écrit
+    /// au milieu de l'écran : une arme au sol à portée, la bombe à désamorcer, la pose ou le
+    /// désamorçage en cours, un bot regardé dont on peut prendre la place.) Le bouton
+    /// « utiliser » des commandes tactiles s'allume.
+    fn use_offered(&self) -> bool {
+        use minelib_net::game::{bomb, CT};
+        let Some(n) = &self.net else { return false };
+        if let Some(name) = &self.spectating {
+            return n.is_bot(name);
+        }
+        if self.net_dead {
+            return false;
+        }
+        let hud = n.hud();
+        let feet = self.player.pos;
+        hud.progress > 0.0
+            || (hud.team == CT
+                && hud.bomb == bomb::PLANTED
+                && (Vec3::from(hud.bomb_pos) - feet).length() < 1.8)
+            || n.ground()
+                .into_iter()
+                .any(|g| (Vec3::from(g.pos) - feet).length() < 1.6)
     }
 
     /// (v490) Fait `f` comme si le joueur regardait là où vise le doigt (`touch_aim`) : tout ce
@@ -13817,8 +13873,13 @@ impl Session {
                 ui.text(x - tw / 2.0, y, s, [1.0, 0.3, 0.25, 1.0], t);
             }
         }
+        // (v491) Rien sous l'encoche ni les coins arrondis d'un téléphone : ce qui est aux bords
+        // se range dans les bords sûrs (zéro sur PC). Au doigt (`doigt`), les aides ne nomment
+        // pas de touche, et le haut à droite est aux boutons : la minimap passe à gauche.
+        let [bl, bt, br, _] = minelib_platform::safe_insets();
+        let doigt = self.touch_live;
         // Haut de l'écran : score, temps, joueurs en vie.
-        let (cx, top) = (size.0 / 2.0, 4.0 * s);
+        let (cx, top) = (size.0 / 2.0, bt + 4.0 * s);
         let time = hud.time.ceil() as u32;
         let clock = format!("{}:{:02}", time / 60, time % 60);
         let (mid, mid_col) = match hud.phase {
@@ -13975,10 +14036,18 @@ impl Session {
             }
         );
         if hud.carrying {
-            line += "   Tu as la bombe : 5 pour la prendre, tir ou E maintenu sur un site, G pour la lâcher";
+            line += if doigt {
+                "   Tu as la bombe : touche-la en bas, puis tiens « tirer » sur un site"
+            } else {
+                "   Tu as la bombe : 5 pour la prendre, tir ou E maintenu sur un site, G pour la lâcher"
+            };
         }
         if hud.can_buy && hud.phase != phase::WARMUP {
-            line += "   Achats ouverts (B)";
+            line += if doigt {
+                "   Achats ouverts"
+            } else {
+                "   Achats ouverts (B)"
+            };
         }
         ui.text(
             cx - Ui::text_width(&line, s) / 2.0,
@@ -14009,7 +14078,9 @@ impl Session {
                 v.need,
                 v.left.ceil() as u32
             );
-            let keys = if v.can_vote {
+            let keys = if v.can_vote && doigt {
+                "Réponds avec les deux boutons dessous".to_string()
+            } else if v.can_vote {
                 format!(
                     "{} : oui   {} : non",
                     self.keys
@@ -14028,7 +14099,7 @@ impl Session {
                 .map(|l| Ui::text_width(l, s))
                 .fold(0.0, f32::max)
                 + 10.0 * s;
-            let (x, y) = (6.0 * s, size.1 * 0.35);
+            let (x, y) = (bl + 6.0 * s, size.1 * 0.35);
             ui.rect(x, y, w, 50.0 * s, [0.0, 0.0, 0.0, 0.6]);
             for (i, l) in lines.into_iter().enumerate() {
                 let col = if i == 0 {
@@ -14041,7 +14112,11 @@ impl Session {
         }
         // (v474) La caméra de haut : ce que fait la souris.
         if self.overhead_cam().is_some() {
-            let t = "Caméra au-dessus de la bombe : la souris la fait tourner autour";
+            let t = if doigt {
+                "Caméra au-dessus de la bombe : glisse le doigt pour tourner autour"
+            } else {
+                "Caméra au-dessus de la bombe : la souris la fait tourner autour"
+            };
             ui.text(
                 cx - Ui::text_width(t, s) / 2.0,
                 size.1 * 0.8,
@@ -14053,12 +14128,16 @@ impl Session {
         // Mort : qui on suit.
         if let Some(name) = &self.spectating {
             // (v209) Partie solo : on peut prendre la place du bot regardé.
-            let take = if n.is_bot(name) {
-                ", E : prendre sa place"
+            let t = if doigt {
+                format!("Tu regardes {name} (tirer : suivant, lunette : précédent)")
             } else {
-                ""
+                let take = if n.is_bot(name) {
+                    ", E : prendre sa place"
+                } else {
+                    ""
+                };
+                format!("Tu regardes {name} (clic : suivant, clic droit : précédent{take})")
             };
-            let t = format!("Tu regardes {name} (clic : suivant, clic droit : précédent{take})");
             ui.text(
                 cx - Ui::text_width(&t, s) / 2.0,
                 size.1 * 0.8,
@@ -14066,6 +14145,9 @@ impl Session {
                 [1.0, 1.0, 1.0, 1.0],
                 t,
             );
+            if doigt && n.is_bot(name) {
+                use_hint(ui, cx, size.1 * 0.8 + 12.0 * s, s, "Prendre sa place");
+            }
         }
         // Arme au sol à portée.
         if self.spectating.is_none() && !self.net_dead {
@@ -14081,14 +14163,18 @@ impl Session {
                         .get(g.weapon as usize)
                         .map_or("?", |w| w.name),
                 };
-                let t = format!("E : ramasser {name}");
-                ui.text(
-                    cx - Ui::text_width(&t, s) / 2.0,
-                    size.1 * 0.66,
-                    s,
-                    [1.0, 1.0, 1.0, 1.0],
-                    t,
-                );
+                if doigt {
+                    use_hint(ui, cx, size.1 * 0.66, s, &format!("Ramasser {name}"));
+                } else {
+                    let t = format!("E : ramasser {name}");
+                    ui.text(
+                        cx - Ui::text_width(&t, s) / 2.0,
+                        size.1 * 0.66,
+                        s,
+                        [1.0, 1.0, 1.0, 1.0],
+                        t,
+                    );
+                }
             }
         }
         // Barre de pose / désamorçage.
@@ -14117,19 +14203,29 @@ impl Session {
             && hud.bomb == bomb::PLANTED
             && (Vec3::from(hud.bomb_pos) - self.player.pos).length() < 1.8
         {
-            let t = "Maintiens E pour désamorcer";
-            ui.text(
-                cx - Ui::text_width(t, s) / 2.0,
-                size.1 * 0.62,
-                s,
-                [1.0, 1.0, 1.0, 1.0],
-                t,
-            );
+            if doigt {
+                use_hint(ui, cx, size.1 * 0.62, s, "Reste appuyé pour désamorcer");
+            } else {
+                let t = "Maintiens E pour désamorcer";
+                ui.text(
+                    cx - Ui::text_width(t, s) / 2.0,
+                    size.1 * 0.62,
+                    s,
+                    [1.0, 1.0, 1.0, 1.0],
+                    t,
+                );
+            }
         }
         // Minimap en haut à droite (règles de CS : coéquipiers toujours, adversaires
         // repérés seulement, bombe connue de son équipe).
-        let radar_size = (72.0 * s).min(size.1 * 0.3);
-        let radar_x = size.0 - radar_size - 6.0 * s;
+        // (v491) Au doigt : en haut à gauche (le haut à droite est aux boutons, comme dans les
+        // jeux de tir sur téléphone) ; l'argent passe dessous (voir `Fps::hud`).
+        let radar_size = radar_size(size, s);
+        let radar_x = if doigt {
+            bl + 6.0 * s
+        } else {
+            size.0 - br - radar_size - 6.0 * s
+        };
         {
             use minelib_net::game::FLAG_BOMB;
             // (v209) Celui qui porte la bombe : un logo de bombe à sa couleur au lieu du
@@ -14173,7 +14269,7 @@ impl Session {
             self.radar.draw(
                 ui,
                 radar_x,
-                6.0 * s,
+                bt + 6.0 * s,
                 radar_size,
                 s,
                 (self.player.pos, self.radar_look(), my_color),
@@ -14185,7 +14281,13 @@ impl Session {
         }
         // Fil des éliminations, en haut à droite (sous la minimap), comme dans CS : tueur,
         // arme, marques (aveuglé, tir en tête, à travers un mur, à travers une fumée), mort.
-        let mut fy = 6.0 * s + radar_size + 6.0 * s;
+        // (v491) Au doigt : sous le score, à gauche des boutons du haut.
+        let (feed_right, mut fy) = if doigt {
+            let coin = crate::tactile::coin_des_boutons(&self.touch_frame(size));
+            (coin[0] - 6.0 * s, top + 38.0 * s)
+        } else {
+            (size.0 - br - 6.0 * s, bt + 6.0 * s + radar_size + 6.0 * s)
+        };
         for (k, age) in &self.feed {
             let alpha = (6.0 - age).clamp(0.0, 1.0);
             let fade = |c: [f32; 4]| [c[0], c[1], c[2], c[3] * alpha];
@@ -14216,7 +14318,7 @@ impl Session {
                 + gap
                 + marks.len() as f32 * (icon + gap)
                 + vw;
-            let mut x = size.0 - 6.0 * s - total;
+            let mut x = feed_right - total;
             ui.rect(
                 x - 3.0 * s,
                 fy - 2.0 * s,
@@ -14708,11 +14810,13 @@ impl Session {
             None if held => ([0.6, 0.6, 0.6, 1.0], Some("Hors ligne")),
             _ => return,
         };
-        let x = 8.0 * s;
+        // (v491) Dans les bords sûrs de l'écran.
+        let [bl, _, _, bb] = minelib_platform::safe_insets();
+        let x = bl + 8.0 * s;
         let y = if self.game.mode == GameMode::Fps {
-            size.1 - 42.0 * s
+            size.1 - bb - 42.0 * s
         } else {
-            size.1 - 20.0 * s
+            size.1 - bb - 20.0 * s
         };
         let w = note.map_or(0.0, |t| Ui::text_width(t, s) + 4.0 * s);
         ui.rect(
@@ -14747,11 +14851,22 @@ impl Session {
     fn draw_voice(&self, ui: &mut Ui, size: (f32, f32), input: &Input, s: f32) {
         self.draw_talk_icon(ui, size, input, s);
         let Some(v) = &self.voice else { return };
-        // Qui parle, en haut à gauche (soi : le haut-parleur en bas à gauche).
-        let mut y = 40.0 * s;
+        // Qui parle, en haut à gauche (soi : le haut-parleur en bas à gauche). (v491) Dans les
+        // bords sûrs ; au doigt, en FPS en ligne : sous la minimap et l'argent, rangés là.
+        let [bl, bt, ..] = minelib_platform::safe_insets();
+        let mut y = bt + 40.0 * s;
+        if self.touch_live && self.game.mode == GameMode::Fps && self.net.is_some() {
+            y = bt + 6.0 * s + radar_size(size, s) + 24.0 * s;
+        }
         for id in v.speaking.keys() {
             let (name, _) = self.speaker(*id);
-            ui.text(8.0 * s, y, s, [0.6, 1.0, 0.6, 1.0], format!("> {name}"));
+            ui.text(
+                bl + 8.0 * s,
+                y,
+                s,
+                [0.6, 1.0, 0.6, 1.0],
+                format!("> {name}"),
+            );
             y += 11.0 * s;
         }
         let tab = !self.chat.open && input.held(KeyCode::Tab);
@@ -15212,6 +15327,13 @@ impl Session {
             if self.inventory.open && self.game.mode.has_inventory() {
                 self.inventory.draw(ui, size, input.cursor);
             }
+            // (v491) Au doigt : le bouton « … » reste, à peine visible, pour remettre
+            // l'interface (au clavier : F1 de nouveau).
+            if self.touch_live {
+                self.tactile.dessine(ui, &self.touch_frame(size));
+            } else if self.touch_close {
+                crate::tactile::dessine_fermer(ui, &self.touch_frame(size));
+            }
             return;
         }
         self.draw_net(ui, size, input, s);
@@ -15248,10 +15370,19 @@ impl Session {
                 self.fps.screen_fx(ui, size, self.player.eye());
                 if !self.light_editor.open {
                     // (v209) Spectateur : l'écran du joueur regardé, comme si c'était soi.
+                    // (v491) Au doigt : l'équipement est la barre du bas, et la minimap (en
+                    // ligne) passe en haut à gauche, l'argent dessous.
+                    let doigt = self.touch_live.then(|| {
+                        if self.net.is_some() {
+                            6.0 * s + radar_size(size, s)
+                        } else {
+                            0.0
+                        }
+                    });
                     if self.spectating.is_some() {
-                        self.spec_fps.hud(ui, size, None, debug);
+                        self.spec_fps.hud(ui, size, None, debug, doigt);
                     } else {
-                        self.fps.hud(ui, size, input.cursor, debug);
+                        self.fps.hud(ui, size, input.cursor, debug, doigt);
                     }
                 }
             }
@@ -19072,6 +19203,28 @@ fn draw_icon(ui: &mut Ui, x: f32, y: f32, s: f32, icon: &[&str; 7], color: [f32;
             }
         }
     }
+}
+
+/// (v491) Le côté de la minimap du FPS, en pixels (`s` : l'échelle de l'interface).
+fn radar_size(size: (f32, f32), s: f32) -> f32 {
+    (72.0 * s).min(size.1 * 0.3)
+}
+
+/// (v491) Au doigt, une aide « utiliser » au milieu de l'écran (ramasser, désamorcer, prendre
+/// la place d'un bot) : le dessin du bouton « utiliser » des commandes tactiles (la main), puis
+/// ce qu'il fait ; pas le nom d'une touche.
+fn use_hint(ui: &mut Ui, cx: f32, y: f32, s: f32, quoi: &str) {
+    let r = 6.0 * s;
+    let tw = Ui::text_width(quoi, s);
+    let x = cx - (tw + 2.0 * r + 3.0 * s) / 2.0;
+    crate::tactile::pictogramme(
+        ui,
+        crate::tactile::Bouton::Utiliser,
+        (x + r, y + 4.0 * s),
+        r * 1.6,
+        [1.0, 0.85, 0.35, 1.0],
+    );
+    ui.text(x + 2.0 * r + 3.0 * s, y, s, [1.0, 1.0, 1.0, 1.0], quoi);
 }
 
 /// Couleur d'une équipe (CT bleu, T orangé).

@@ -531,6 +531,12 @@ pub struct Bindings {
     /// (v251) Touche ignorée jusqu'à ce qu'elle soit relâchée : le C de Ctrl+C qui vient de
     /// copier une capture ne zoome pas (ni n'ouvre la radio en FPS).
     pub muted_key: Option<KeyCode>,
+    /// (v491) Actions tenues, et pressées, à cette image sans passer par une touche : les
+    /// commandes tactiles (et bientôt la manette). Une action sans touche réglée (grenade
+    /// précise, arme suivante) se commande ainsi quand même. Reposées à chaque image
+    /// (`set_direct`).
+    direct_held: Vec<Action>,
+    direct_pressed: Vec<Action>,
 }
 
 impl Default for Bindings {
@@ -539,6 +545,8 @@ impl Default for Bindings {
             keys: Action::ALL.map(|a| a.default_bind()),
             mouse_muted: false,
             muted_key: None,
+            direct_held: Vec::new(),
+            direct_pressed: Vec::new(),
             walk_toggle: false,
             duck_toggle: false,
         }
@@ -581,15 +589,40 @@ impl Bindings {
     }
 
     pub fn held(&self, input: &Input, a: Action) -> bool {
-        self.get(a)
-            .filter(|k| !self.muted(*k))
-            .is_some_and(|k| k.held(input))
+        self.direct_held.contains(&a)
+            || self
+                .get(a)
+                .filter(|k| !self.muted(*k))
+                .is_some_and(|k| k.held(input))
     }
 
     pub fn pressed(&self, input: &Input, a: Action) -> bool {
-        self.get(a)
-            .filter(|k| !self.muted(*k))
-            .is_some_and(|k| k.pressed(input))
+        self.direct_pressed.contains(&a)
+            || self
+                .get(a)
+                .filter(|k| !self.muted(*k))
+                .is_some_and(|k| k.pressed(input))
+    }
+
+    /// (v491) Les actions tenues et pressées à cette image sans touche (commandes tactiles,
+    /// manette) : remplacent celles de l'image d'avant. Une action pressée est aussi tenue.
+    pub fn set_direct(&mut self, held: &[Action], pressed: &[Action]) {
+        self.direct_held.clear();
+        self.direct_held.extend_from_slice(held);
+        for a in pressed {
+            if !self.direct_held.contains(a) {
+                self.direct_held.push(*a);
+            }
+        }
+        self.direct_pressed.clear();
+        self.direct_pressed.extend_from_slice(pressed);
+    }
+
+    /// (v491) Prend les actions sans touche de `autre` (celles de la partie, pour les réglages
+    /// du jeu lus hors d'elle : la capture d'écran).
+    pub fn copy_direct(&mut self, autre: &Bindings) {
+        self.direct_held.clone_from(&autre.direct_held);
+        self.direct_pressed.clone_from(&autre.direct_pressed);
     }
 
     /// Ignorée pour l'instant (`mouse_muted`, `muted_key`).

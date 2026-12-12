@@ -46,6 +46,9 @@ impl Line {
 pub struct Overlay {
     pub left: Vec<Line>,
     pub right: Vec<Line>,
+    /// (v491) Les bords de l'écran où rien n'est écrit (gauche, haut, droite, bas, en pixels) :
+    /// l'encoche et les coins arrondis d'un téléphone. Zéro sur PC.
+    pub bords: [f32; 4],
 }
 
 /// (v356) Une colonne du F3 ne passe pas à la ligne sous tant de caractères de large.
@@ -860,7 +863,8 @@ impl OverlayRenderer {
             // côte, les colonnes passent à la ligne (celle qui tient garde sa largeur, l'autre
             // prend le reste ; sinon la moitié chacune). Seulement dans une fenêtre trop étroite
             // même pour ça, la droite passe sous la gauche.
-            let avail = w - 3.0 * margin;
+            let [bl, bt, br, _] = overlay.bords;
+            let avail = w - bl - br - 3.0 * margin;
             let (lw, rw) = (col_w(&overlay.left), col_w(&overlay.right));
             let (lmax, rmax) = if lw + rw <= avail {
                 (lw, rw)
@@ -892,11 +896,11 @@ impl OverlayRenderer {
                     }
                     let text_w = line.text.chars().count() as f32 * glyph;
                     let x = if right {
-                        w - margin - text_w - pad
+                        w - br - margin - text_w - pad
                     } else {
-                        margin + pad
+                        bl + margin + pad
                     };
-                    let y = margin + (i + first_row) as f32 * line_h;
+                    let y = bt + margin + (i + first_row) as f32 * line_h;
                     b.solid(x - pad, y, x + text_w + pad, y + line_h, bg);
                     b.text(x, y + scale, scale, line.color, &line.text, true);
                 }

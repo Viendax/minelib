@@ -58,6 +58,7 @@
 //!                               (gauche, haut, droite, bas : encoche, coins, trait d'accueil ;
 //!                               un iPhone 13 couché : 141,0,141,63) (essais des interfaces)
 //!   MINELIB_TACTILE=1           (v490) les commandes tactiles dessinées sans écran tactile
+//!                               (v491 : `plus`, avec le menu « … » ouvert)
 //!                               (essais : captures des joysticks et des boutons)
 //!   MINELIB_DENSITE=<px par dp> (v490) finesse d'écran d'un téléphone donnée à un PC (2.625 :
 //!                               un téléphone de 1 080 pixels de haut) (essais : la taille des
@@ -7593,6 +7594,12 @@ impl GameLoop for Game {
             .as_mut()
             .and_then(|s| s.touch_inputs(input, sizef, dt, interface));
         let input: &Input = tactile.as_ref().unwrap_or(input);
+        // (v491) Les actions des doigts sans touche réglée valent aussi pour ce que le jeu lit
+        // hors de la partie (la capture d'écran).
+        match &self.session {
+            Some(s) => self.keys.copy_direct(&s.keys),
+            None => self.keys.set_direct(&[], &[]),
+        }
         // (v490) « Aucun affichage important […] au niveau d'où se trouvent les encoches caméra
         // […] qu'on ne se retrouve jamais avec un bouton inatteignable ou du texte impossible à
         // lire » (Viendax, 12 décembre) : sur téléphone, tous les menus se dessinent dans les

@@ -1,32 +1,38 @@
-//! (v490) Les commandes tactiles en jeu (téléphone, tablette), telles que Viendax les a
-//! demandées le 12 décembre : « il manque 2 joysticks visuels transparents ; voir comment
-//! mettre en place le jump et le sneak de la manière la plus intuitive possible pour le
+//! (v490) Les commandes tactiles en jeu (téléphone, tablette, écran tactile de PC), telles que
+//! Viendax les a demandées le 12 décembre : « il manque 2 joysticks visuels transparents ; voir
+//! comment mettre en place le jump et le sneak de la manière la plus intuitive possible pour le
 //! joueur ; un bouton pause, celui du tchat, un bouton info (F3), un bouton pour changer de
 //! caméra (F5 en build, sinon pas de bouton pour ça), un bouton menu d'achat en FPS quand on
 //! peut acheter » ; et, en construction : « si on touche nettement un endroit où on peut poser
 //! un bloc, pose le bloc ; si on appuie un peu nettement puis qu'on reste sur la hitbox du
 //! bloc, ça commence à casser ; si je reste appuyé, ça commence directement à casser le bloc
-//! suivant sans attendre ».
+//! suivant sans attendre ». (v491) Et : « la compatibilité manette et tactile doit être la même
+//! et être dispo aussi sur PC », « les appareils mobiles ne doivent pas être laissés pour
+//! compte » : tout ce qu'on fait au clavier se fait au doigt, FPS compris (tirer, lunette,
+//! recharger, armes, scores, votes, micro), et un menu « … » tient les actions rares.
 //!
 //! La plateforme donne les doigts tels quels (`Input::fingers`) ; ce module en fait ce que le
-//! jeu lit déjà : des touches tenues (celles réglées dans les commandes), la rotation de la vue,
-//! les clics « utiliser » et « attaquer », et l'endroit de l'écran visé par le doigt (le bloc
-//! posé ou cassé est celui qu'on touche, pas celui du centre de l'écran). Rien d'autre ne
-//! change dans le jeu : une manette ou un clavier branchés au téléphone continuent de jouer
-//! comme sur PC.
+//! jeu lit déjà : des actions tenues ou pressées (`keys::Action`, par les touches réglées et,
+//! pour celles qui n'en ont pas, directement : `Bindings::set_direct`), la rotation de la vue,
+//! et l'endroit de l'écran visé par le doigt (le bloc posé ou cassé est celui qu'on touche, pas
+//! celui du centre de l'écran). Rien d'autre ne change dans le jeu : une manette ou un clavier
+//! branchés au téléphone continuent de jouer comme sur PC.
 //!
 //! Les gestes :
-//! - moitié gauche : le joystick apparaît sous le pouce, là où il se pose ;
+//! - moitié gauche : le joystick apparaît sous le pouce, là où il se pose ; poussé loin en
+//!   avant, on court (construction) ; à peine poussé, on marche sans bruit (FPS) ;
 //! - moitié droite, glisser : tourner la vue ;
-//! - moitié droite, une tape nette (brève, sans glisser) : poser ou utiliser à l'endroit
-//!   touché (en FPS : tirer) ;
-//! - moitié droite, rester appuyé sans glisser : casser le bloc touché, puis le suivant tant
-//!   que le doigt reste posé ; le doigt peut alors se promener sur les blocs à casser sans que
-//!   la vue tourne (en FPS : tirer tant que le doigt reste) ;
+//! - construction, moitié droite, une tape nette (brève, sans glisser) : poser ou utiliser à
+//!   l'endroit touché ; rester appuyé sans glisser : casser le bloc touché, puis le suivant
+//!   tant que le doigt reste posé (il peut se promener sur les blocs sans que la vue tourne) ;
+//! - FPS : le bouton « tirer » (glisser dessus vise en tirant), la lunette, recharger, changer
+//!   d'arme, « utiliser » (la main : ramasser, désamorcer, une porte) ; la barre des armes en
+//!   bas se touche comme la barre d'objets ;
 //! - « sauter » : tenu, on saute ; deux tapes, on vole (comme deux fois Espace) ; en vol, on
 //!   monte ;
 //! - « s'accroupir » : une tape accroupit, une tape relève (un pouce ne peut pas rester dessus
-//!   en bougeant et en regardant) ; en vol, tenu, on descend.
+//!   en bougeant et en regardant) ; en vol, tenu, on descend ;
+//! - le micro : une tape l'ouvre, une tape le ferme (on ne tient pas un bouton en visant).
 //!
 //! Les tailles sont en « dp » (1/160 de pouce, la mesure d'Android ; le point d'un iPhone vaut
 //! presque autant) : un bouton fait la même taille sous le pouce sur tous les écrans (voir le
@@ -40,18 +46,28 @@ use minelib_render::Ui;
 const TAPE_S: f32 = 0.28;
 /// … sans avoir glissé de plus de tant de dp (un doigt posé tremble de quelques pixels).
 const TAPE_DP: f32 = 12.0;
-/// Rester appuyé tant de secondes sans glisser : on casse (ou on tire sans arrêt).
+/// Rester appuyé tant de secondes sans glisser : on casse.
 const APPUI_S: f32 = 0.28;
 /// Rayon du joystick (dp) : le pouce poussé jusque-là avance à fond.
 const MANCHE_DP: f32 = 56.0;
 /// En deçà de cette part du rayon, le joystick ne commande rien.
 const MANCHE_MORT: f32 = 0.22;
-/// Rayon des deux gros boutons (sauter, s'accroupir) et des petits (pause, tchat, infos,
-/// caméra, sac), en dp. 30 dp de rayon : 9,5 mm de large.
+/// (v491) Construction : le pouce poussé en avant au-delà de tant de fois le rayon : on court.
+const COURSE: f32 = 1.45;
+/// (v491) FPS : le joystick poussé de moins que cette part : on marche (sans bruit).
+const MARCHE_LENTE: f32 = 0.6;
+/// Rayon des gros boutons (sauter, s'accroupir), du bouton « tirer », des moyens (lunette,
+/// achat) et des petits (pause, tchat, infos…), en dp. 30 dp de rayon : 9,5 mm de large.
 const GROS_DP: f32 = 30.0;
+const TIR_DP: f32 = 38.0;
+const MOYEN_DP: f32 = 26.0;
 const PETIT_DP: f32 = 22.0;
 /// Écart entre deux boutons, et marge aux bords sûrs de l'écran (dp).
 const ECART_DP: f32 = 12.0;
+/// (v491) Le menu « … » : largeur et hauteur d'une ligne, écart entre deux (dp).
+const LIGNE_L_DP: f32 = 190.0;
+const LIGNE_H_DP: f32 = 44.0;
+const LIGNE_ECART_DP: f32 = 4.0;
 
 /// Les boutons à l'écran.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -67,10 +83,40 @@ pub enum Bouton {
     Achat,
     /// L'inventaire : en construction.
     Sac,
+    /// (v491) FPS : tirer (tenu ; glisser dessus vise).
+    Tir,
+    /// (v491) FPS : la lunette, le zoom de l'arme.
+    Lunette,
+    /// (v491) FPS : recharger.
+    Recharge,
+    /// (v491) FPS : la dernière arme (comme la touche A / Q).
+    Arme,
+    /// (v491) FPS : utiliser (la main : ramasser une arme, désamorcer en restant dessus, ouvrir
+    /// une porte, prendre la place d'un bot).
+    Utiliser,
+    /// (v491) Le micro : une tape l'ouvre, une tape le ferme.
+    Micro,
+    /// (v491) FPS : les scores, tant que le doigt reste (comme Tab).
+    Scores,
+    /// (v491) FPS : signaler à l'équipe ce qu'on regarde.
+    Ping,
+    /// (v491) FPS : les deux boutons d'un vote, tant qu'on peut voter.
+    Oui,
+    Non,
+    /// (v491) Le menu « … » des actions rares.
+    Plus,
+}
+
+/// (v491) Un endroit de l'interface du jeu qui se touche (la barre des armes du FPS) : son
+/// rectangle (x, y, largeur, hauteur, en pixels) et l'action pressée.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Zone {
+    pub rect: [f32; 4],
+    pub action: Action,
 }
 
 /// Ce que le jeu dit aux commandes à chaque image.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Cadre {
     /// Taille de l'écran (pixels).
     pub size: (f32, f32),
@@ -86,6 +132,17 @@ pub struct Cadre {
     pub vol: bool,
     /// Construction : la barre d'objets à l'écran (x, y, largeur d'une case, nombre de cases).
     pub barre: Option<(f32, f32, f32, usize)>,
+    /// (v491) FPS : un vote attend notre voix ; la hauteur (pixels) sous son panneau, à
+    /// gauche : les boutons oui et non s'y posent.
+    pub vote: Option<f32>,
+    /// (v491) Ce qui se touche dans l'interface du jeu (les armes du FPS).
+    pub zones: Vec<Zone>,
+    /// (v491) FPS : il y a quelque chose à utiliser ici (une arme au sol, la bombe à
+    /// désamorcer, un bot dont on peut prendre la place) : le bouton « utiliser » s'allume.
+    pub utiliser: bool,
+    /// (v491) L'interface est masquée (F1 au clavier) : rien ne se dessine, sauf le bouton
+    /// « … », à peine visible, pour pouvoir la remettre ; les gestes continuent.
+    pub discret: bool,
 }
 
 /// Ce que les doigts demandent pour cette image.
@@ -95,9 +152,9 @@ pub struct Sortie {
     pub marche: (f32, f32),
     /// Rotation de la vue (pixels de glissé, comme ceux d'une souris).
     pub vue: (f32, f32),
-    /// Une tape nette, ici (pixels) : poser ou utiliser à cet endroit (FPS : un tir).
+    /// Une tape nette, ici (pixels) : poser ou utiliser à cet endroit.
     pub tape: Option<(f32, f32)>,
-    /// Le doigt reste appuyé ici : casser à cet endroit (FPS : tirer sans arrêt).
+    /// Le doigt reste appuyé ici : casser à cet endroit.
     pub appui: Option<(f32, f32)>,
     /// Première image de cet appui.
     pub appui_debut: bool,
@@ -111,6 +168,12 @@ pub struct Sortie {
     pub boutons: Vec<Bouton>,
     /// Case de la barre d'objets touchée.
     pub case: Option<usize>,
+    /// (v491) Les autres actions tenues à cette image (tirer, lunette, micro, courir, zoom…)
+    /// et pressées à cette image (recharger, changer d'arme, voter, une arme touchée…).
+    pub tenues: Vec<Action>,
+    pub pressees: Vec<Action>,
+    /// (v491) La liste des joueurs ou les scores tenus (comme Tab).
+    pub tab: bool,
 }
 
 /// Le pouce de droite, depuis qu'il s'est posé.
@@ -130,8 +193,19 @@ enum Etat {
     Indecis,
     /// Il a glissé : il tourne la vue.
     Regarde,
-    /// Il est resté sans glisser : il casse (FPS : il tire).
+    /// Il est resté sans glisser : il casse.
     Appuie,
+}
+
+/// (v491) Une ligne du menu « … ».
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ligne {
+    /// Une action pressée une fois ; le menu se referme.
+    Une(Action),
+    /// Le zoom : une tape le met, une tape l'enlève.
+    Zoom,
+    /// La liste des joueurs (Tab) : une tape la montre, une tape la cache.
+    Joueurs,
 }
 
 /// Les commandes tactiles d'une partie.
@@ -140,10 +214,16 @@ pub struct Tactile {
     /// Le pouce du joystick : doigt, où il s'est posé, où il est.
     manche: Option<(u64, (f32, f32), (f32, f32))>,
     pouce: Option<Pouce>,
-    /// Doigts posés sur un bouton.
-    tenus: Vec<(u64, Bouton)>,
+    /// Doigts posés sur un bouton, et où ils sont (un doigt sur « tirer » vise en glissant).
+    tenus: Vec<(u64, Bouton, (f32, f32))>,
     /// Accroupi (bascule).
     accroupi: bool,
+    /// (v491) Le micro ouvert, le zoom mis, la liste des joueurs montrée (bascules).
+    micro: bool,
+    zoom: bool,
+    joueurs: bool,
+    /// (v491) Le menu « … » est ouvert.
+    plus: bool,
     /// Un doigt a déjà touché l'écran : les commandes se dessinent.
     vu: bool,
 }
@@ -159,24 +239,37 @@ impl Tactile {
         self.vu = true;
     }
 
+    /// Essais (`MINELIB_TACTILE=plus`) : le menu « … » ouvert.
+    pub fn montre_plus(&mut self) {
+        self.vu = true;
+        self.plus = true;
+    }
+
     /// Un doigt est-il posé (joystick, vue, bouton) ?
     pub fn tenu(&self) -> bool {
         self.manche.is_some() || self.pouce.is_some() || !self.tenus.is_empty()
     }
 
     /// Le joueur joue autrement (clavier, souris, manette) : les commandes ne se dessinent
-    /// plus, jusqu'au prochain doigt posé.
+    /// plus, jusqu'au prochain doigt posé ; les bascules tombent.
     pub fn cache(&mut self) {
         self.vu = false;
         self.accroupi = false;
+        self.micro = false;
+        self.zoom = false;
+        self.joueurs = false;
+        self.plus = false;
     }
 
-    /// Plus aucun doigt ne commande (un menu s'ouvre, la partie est quittée) ; la bascule
-    /// « accroupi » est gardée.
+    /// Plus aucun doigt ne commande (un menu s'ouvre, la partie est quittée) ; les bascules
+    /// « accroupi » et « micro » sont gardées, le menu « … » se referme.
     pub fn lache(&mut self) {
         self.manche = None;
         self.pouce = None;
         self.tenus.clear();
+        self.plus = false;
+        self.zoom = false;
+        self.joueurs = false;
     }
 
     /// Les doigts de cette image (`doigts` : dans l'ordre où ils sont arrivés) deviennent ce
@@ -189,9 +282,21 @@ impl Tactile {
             match d.phase {
                 FingerPhase::Down => {
                     self.vu = true;
+                    // Le menu « … » ouvert prend le doigt : une ligne touchée fait son action,
+                    // un doigt ailleurs le referme (sans rien faire d'autre).
+                    if self.plus {
+                        match ligne_sous(c, d.pos) {
+                            Some(Ligne::Une(a)) => s.pressees.push(a),
+                            Some(Ligne::Zoom) => self.zoom = !self.zoom,
+                            Some(Ligne::Joueurs) => self.joueurs = !self.joueurs,
+                            None => {}
+                        }
+                        self.plus = false;
+                        continue;
+                    }
                     if let Some(b) = bouton_sous(&boutons, d.pos, c.dp) {
                         self.tenus.retain(|t| t.0 != d.id);
-                        self.tenus.push((d.id, b));
+                        self.tenus.push((d.id, b, d.pos));
                         match b {
                             Bouton::Saut => s.saut_presse = true,
                             Bouton::Accroupi => {
@@ -200,8 +305,21 @@ impl Tactile {
                                 }
                                 s.accroupi_presse = c.vol || self.accroupi;
                             }
+                            Bouton::Tir => s.pressees.push(Action::FpsFire),
+                            Bouton::Lunette => s.pressees.push(Action::FpsScope),
+                            Bouton::Recharge => s.pressees.push(Action::FpsReload),
+                            Bouton::Arme => s.pressees.push(Action::FpsLastWeapon),
+                            Bouton::Utiliser => s.pressees.push(Action::FpsUse),
+                            Bouton::Ping => s.pressees.push(Action::FpsPing),
+                            Bouton::Oui => s.pressees.push(Action::FpsVoteYes),
+                            Bouton::Non => s.pressees.push(Action::FpsVoteNo),
+                            Bouton::Micro => self.micro = !self.micro,
+                            Bouton::Plus => self.plus = true,
+                            Bouton::Scores => {}
                             autre => s.boutons.push(autre),
                         }
+                    } else if let Some(z) = c.zones.iter().find(|z| dans_rect(z.rect, d.pos)) {
+                        s.pressees.push(z.action);
                     } else if let Some(i) = case_sous(c, d.pos) {
                         s.case = Some(i);
                     } else if d.pos.0 < c.size.0 / 2.0 {
@@ -223,6 +341,14 @@ impl Tactile {
                         if m.0 == d.id {
                             m.2 = d.pos;
                         }
+                    }
+                    // Un doigt posé sur « tirer » ou la lunette vise en glissant.
+                    if let Some(t) = self.tenus.iter_mut().find(|t| t.0 == d.id) {
+                        if matches!(t.1, Bouton::Tir | Bouton::Lunette) {
+                            s.vue.0 += d.pos.0 - t.2 .0;
+                            s.vue.1 += d.pos.1 - t.2 .1;
+                        }
+                        t.2 = d.pos;
                     }
                     if let Some(p) = &mut self.pouce {
                         if p.id == d.id {
@@ -253,9 +379,11 @@ impl Tactile {
                     }
                     if let Some(p) = self.pouce {
                         if p.id == d.id {
+                            // (En FPS, une tape dans le monde ne fait rien : on tire au bouton.)
                             if d.phase == FingerPhase::Up
                                 && p.etat == Etat::Indecis
                                 && p.age <= TAPE_S
+                                && !c.fps
                             {
                                 s.tape = Some(p.depart);
                             }
@@ -265,19 +393,36 @@ impl Tactile {
                 }
             }
         }
-        // Le temps passe pour le pouce posé : resté sans glisser, il appuie.
+        // Le temps passe pour le pouce posé : resté sans glisser, il appuie (construction) ; en
+        // FPS, il regarde (un doigt qui se pose pour viser ne tire pas).
         if let Some(p) = &mut self.pouce {
             p.age += dt;
             if p.etat == Etat::Indecis && p.age >= APPUI_S {
-                p.etat = Etat::Appuie;
-                s.appui_debut = true;
+                if c.fps {
+                    p.etat = Etat::Regarde;
+                } else {
+                    p.etat = Etat::Appuie;
+                    s.appui_debut = true;
+                }
             }
             if p.etat == Etat::Appuie {
                 s.appui = Some(p.pos);
             }
         }
         if let Some((_, o, p)) = self.manche {
-            s.marche = manche(p.0 - o.0, p.1 - o.1, MANCHE_DP * c.dp);
+            let r = MANCHE_DP * c.dp;
+            let (dx, dy) = (p.0 - o.0, p.1 - o.1);
+            s.marche = manche(dx, dy, r);
+            let l = dx.hypot(dy);
+            if c.fps {
+                // À peine poussé : on marche sans bruit.
+                if l >= r * MANCHE_MORT && l < r * MARCHE_LENTE {
+                    s.tenues.push(Action::FpsWalk);
+                }
+            } else if l > r * COURSE && -dy > l * 0.7 {
+                // Poussé loin, vers l'avant : on court.
+                s.tenues.push(Action::Sprint);
+            }
         }
         let tenu = |b: Bouton| self.tenus.iter().any(|t| t.1 == b);
         s.saut = tenu(Bouton::Saut) || s.saut_presse;
@@ -288,76 +433,46 @@ impl Tactile {
         } else {
             s.accroupi = self.accroupi;
         }
+        if tenu(Bouton::Tir) || s.pressees.contains(&Action::FpsFire) {
+            s.tenues.push(Action::FpsFire);
+        }
+        if tenu(Bouton::Lunette) {
+            s.tenues.push(Action::FpsScope);
+        }
+        if tenu(Bouton::Utiliser) {
+            s.tenues.push(Action::FpsUse);
+        }
+        if self.micro {
+            s.tenues.push(if c.fps {
+                Action::FpsVoice
+            } else {
+                Action::Talk
+            });
+        }
+        if self.zoom && !c.fps {
+            s.tenues.push(Action::Zoom);
+        }
+        s.tab = tenu(Bouton::Scores) || (self.joueurs && !c.fps);
         s
     }
 
     /// Les entrées du jeu pour cette image : celles de `input` (clavier, souris, manette),
-    /// plus ce que demandent les doigts, par les touches réglées dans les commandes.
+    /// plus ce que demandent les doigts, par les touches réglées dans les commandes. (Les
+    /// actions sans touche réglée passent par `Sortie::actions` et `Bindings::set_direct`.)
     pub fn entrees(s: &Sortie, input: &Input, keys: &Bindings, fps: bool) -> Input {
         let mut i = input.clone();
-        let mut tenir = |a: Action, presse: bool| match keys.get(a) {
-            Some(Bind::Key(k)) => i.hold(k, presse),
-            Some(Bind::Mouse(b)) => i.hold_mouse(b, presse),
-            None => {}
-        };
-        let (avant, arriere, gauche, droite, saut, bas, feu) = if fps {
-            (
-                Action::FpsForward,
-                Action::FpsBack,
-                Action::FpsLeft,
-                Action::FpsRight,
-                Action::FpsJump,
-                Action::FpsDuck,
-                Action::FpsFire,
-            )
-        } else {
-            (
-                Action::Forward,
-                Action::Back,
-                Action::Left,
-                Action::Right,
-                Action::Jump,
-                Action::Sneak,
-                Action::Attack,
-            )
-        };
-        // Le joystick : chaque côté poussé de plus de 38 % tient sa touche (huit directions).
-        let (x, y) = s.marche;
-        for (a, v) in [(avant, y), (arriere, -y), (droite, x), (gauche, -x)] {
-            if v > 0.38 {
-                tenir(a, false);
-            }
+        let (tenues, pressees) = s.actions(fps);
+        for a in tenues {
+            press(&mut i, keys, a, false);
         }
-        if s.saut {
-            tenir(saut, s.saut_presse);
+        for a in pressees {
+            press(&mut i, keys, a, true);
         }
-        if s.accroupi {
-            tenir(bas, s.accroupi_presse);
+        if s.boutons.contains(&Bouton::Pause) {
+            i.hold(KeyCode::Escape, true);
         }
-        // L'appui casse (ou tire) ; la tape pose ou utilise (FPS : un tir).
-        if s.appui.is_some() {
-            tenir(feu, s.appui_debut);
-        }
-        if s.tape.is_some() {
-            tenir(if fps { feu } else { Action::Use }, true);
-        }
-        for b in &s.boutons {
-            match b {
-                Bouton::Pause => i.hold(KeyCode::Escape, true),
-                Bouton::Tchat => {
-                    let a = if fps { Action::FpsChat } else { Action::Chat };
-                    match keys.get(a) {
-                        Some(Bind::Key(k)) => i.hold(k, true),
-                        Some(Bind::Mouse(m)) => i.hold_mouse(m, true),
-                        None => {}
-                    }
-                }
-                Bouton::Infos => press(&mut i, keys, Action::Debug),
-                Bouton::Camera => press(&mut i, keys, Action::Perspective),
-                Bouton::Achat => press(&mut i, keys, Action::FpsBuy),
-                Bouton::Sac => press(&mut i, keys, Action::Inventory),
-                Bouton::Saut | Bouton::Accroupi => {}
-            }
+        if s.tab {
+            i.hold(KeyCode::Tab, false);
         }
         i.mouse_delta.0 += s.vue.0 as f64;
         i.mouse_delta.1 += s.vue.1 as f64;
@@ -365,12 +480,23 @@ impl Tactile {
     }
 
     /// Dessine les commandes : les deux joysticks (là où sont les pouces, ou à leur place de
-    /// repos), et les boutons. Transparents : le jeu se voit à travers.
+    /// repos), les boutons, et le menu « … » s'il est ouvert. Transparents : le jeu se voit à
+    /// travers.
     pub fn dessine(&self, ui: &mut Ui, c: &Cadre) {
         if !self.vu {
             return;
         }
         let dp = c.dp;
+        if c.discret {
+            // L'interface est masquée : seulement le bouton « … », à peine visible (et son
+            // menu, s'il est ouvert).
+            if let Some((b, centre, rayon)) = boutons(c).into_iter().find(|b| b.0 == Bouton::Plus) {
+                anneau(ui, centre, rayon, 2.0 * dp, [1.0, 1.0, 1.0, 0.14]);
+                icone(ui, b, centre, rayon, [1.0, 1.0, 1.0, 0.22], dp);
+            }
+            self.dessine_menu(ui, c);
+            return;
+        }
         let r = MANCHE_DP * dp;
         let (x0, y1) = (c.bords[0], c.size.1 - c.bords[3]);
         // Le joystick de gauche : sous le pouce, sinon à sa place de repos.
@@ -392,8 +518,13 @@ impl Tactile {
         disque(ui, bout, 24.0 * dp, [1.0, 1.0, 1.0, 0.32 * a]);
         // Celui de droite, le même en plus discret : il suit le pouce qui regarde (plus vif
         // quand il appuie pour casser) ; au repos, à sa place, entre le milieu de l'écran et
-        // les boutons, à la hauteur de celui de gauche.
-        let repos_droit = (c.size.0 * 0.66, repos.1);
+        // les boutons, à la hauteur de celui de gauche (en FPS, plus haut et plus au milieu :
+        // les boutons de tir sont en bas à droite).
+        let repos_droit = if c.fps {
+            (c.size.0 * 0.6, repos.1 - 80.0 * dp)
+        } else {
+            (c.size.0 * 0.66, repos.1)
+        };
         match self.pouce {
             Some(p) => {
                 let vif = if p.etat == Etat::Appuie { 0.55 } else { 0.34 };
@@ -407,27 +538,147 @@ impl Tactile {
         }
         for (b, (cx, cy), rayon) in boutons(c) {
             let tenu = self.tenus.iter().any(|t| t.1 == b)
-                || (b == Bouton::Accroupi && self.accroupi && !c.vol);
+                || (b == Bouton::Accroupi && self.accroupi && !c.vol)
+                || (b == Bouton::Micro && self.micro)
+                || (b == Bouton::Plus && self.plus)
+                || (b == Bouton::Utiliser && c.utiliser);
             let a = if tenu { 1.7 } else { 1.0 };
+            let teinte = match b {
+                Bouton::Oui => [0.35, 1.0, 0.45],
+                Bouton::Non => [1.0, 0.4, 0.35],
+                Bouton::Micro if self.micro => [0.45, 1.0, 0.5],
+                Bouton::Utiliser if c.utiliser => [1.0, 0.85, 0.35],
+                _ => [1.0, 1.0, 1.0],
+            };
             disque(ui, (cx, cy), rayon, [0.0, 0.0, 0.0, 0.22 * a]);
-            anneau(ui, (cx, cy), rayon, 2.0 * dp, [1.0, 1.0, 1.0, 0.30 * a]);
+            anneau(
+                ui,
+                (cx, cy),
+                rayon,
+                2.0 * dp,
+                [teinte[0], teinte[1], teinte[2], 0.30 * a],
+            );
             icone(
                 ui,
                 b,
                 (cx, cy),
                 rayon,
-                [1.0, 1.0, 1.0, (0.62 * a).min(1.0)],
+                [teinte[0], teinte[1], teinte[2], (0.62 * a).min(1.0)],
                 dp,
+            );
+        }
+        self.dessine_menu(ui, c);
+    }
+
+    /// (v491) Le menu « … », s'il est ouvert : ses lignes, celles qui sont en service marquées
+    /// de vert.
+    fn dessine_menu(&self, ui: &mut Ui, c: &Cadre) {
+        if !self.plus {
+            return;
+        }
+        let dp = c.dp;
+        let echelle = (dp * 1.2).floor().max(1.0);
+        for (ligne, [x, y, l, h]) in lignes(c) {
+            let actif = (ligne == Ligne::Zoom && self.zoom)
+                || (ligne == Ligne::Joueurs && self.joueurs)
+                || (ligne == Ligne::Une(Action::HideHud) && c.discret);
+            ui.rect(
+                x,
+                y,
+                l,
+                h,
+                [0.05, 0.05, 0.07, if actif { 0.95 } else { 0.88 }],
+            );
+            if actif {
+                ui.rect(x, y, 3.0 * dp, h, [0.45, 1.0, 0.5, 0.9]);
+            }
+            ui.text(
+                x + 12.0 * dp,
+                y + (h - 8.0 * echelle) / 2.0,
+                echelle,
+                [1.0, 1.0, 1.0, 0.95],
+                nom(ligne),
             );
         }
     }
 }
 
-/// Presse (pour cette image) la touche réglée pour `a`.
-fn press(i: &mut Input, keys: &Bindings, a: Action) {
+impl Sortie {
+    /// (v491) Toutes les actions que les doigts tiennent, et pressent, à cette image (en
+    /// construction, ou en FPS) : pour les touches réglées (`Tactile::entrees`) et, sans
+    /// touche, pour `Bindings::set_direct`.
+    pub fn actions(&self, fps: bool) -> (Vec<Action>, Vec<Action>) {
+        let (avant, arriere, gauche, droite, saut, bas) = if fps {
+            (
+                Action::FpsForward,
+                Action::FpsBack,
+                Action::FpsLeft,
+                Action::FpsRight,
+                Action::FpsJump,
+                Action::FpsDuck,
+            )
+        } else {
+            (
+                Action::Forward,
+                Action::Back,
+                Action::Left,
+                Action::Right,
+                Action::Jump,
+                Action::Sneak,
+            )
+        };
+        let mut tenues = self.tenues.clone();
+        let mut pressees = self.pressees.clone();
+        // Le joystick : chaque côté poussé de plus de 38 % tient sa touche (huit directions).
+        let (x, y) = self.marche;
+        for (a, v) in [(avant, y), (arriere, -y), (droite, x), (gauche, -x)] {
+            if v > 0.38 {
+                tenues.push(a);
+            }
+        }
+        if self.saut {
+            tenues.push(saut);
+        }
+        if self.saut_presse {
+            pressees.push(saut);
+        }
+        if self.accroupi {
+            tenues.push(bas);
+        }
+        if self.accroupi_presse {
+            pressees.push(bas);
+        }
+        // Construction : l'appui casse, la tape pose ou utilise.
+        if self.appui.is_some() {
+            tenues.push(Action::Attack);
+            if self.appui_debut {
+                pressees.push(Action::Attack);
+            }
+        }
+        if self.tape.is_some() {
+            pressees.push(Action::Use);
+        }
+        for b in &self.boutons {
+            let a = match b {
+                Bouton::Tchat if fps => Action::FpsChat,
+                Bouton::Tchat => Action::Chat,
+                Bouton::Infos => Action::Debug,
+                Bouton::Camera => Action::Perspective,
+                Bouton::Achat => Action::FpsBuy,
+                Bouton::Sac => Action::Inventory,
+                _ => continue,
+            };
+            pressees.push(a);
+        }
+        (tenues, pressees)
+    }
+}
+
+/// Tient (et, si `presse`, presse pour cette image) la touche réglée pour `a`.
+fn press(i: &mut Input, keys: &Bindings, a: Action, presse: bool) {
     match keys.get(a) {
-        Some(Bind::Key(k)) => i.hold(k, true),
-        Some(Bind::Mouse(m)) => i.hold_mouse(m, true),
+        Some(Bind::Key(k)) => i.hold(k, presse),
+        Some(Bind::Mouse(m)) => i.hold_mouse(m, presse),
         None => {}
     }
 }
@@ -445,48 +696,181 @@ pub fn manche(dx: f32, dy: f32, r: f32) -> (f32, f32) {
 }
 
 /// Les boutons de ce cadre : lequel, son centre, son rayon (pixels). Dans les bords sûrs ;
-/// seulement ceux qui servent (caméra en construction, achat en FPS quand on peut acheter).
+/// seulement ceux qui servent (caméra et sac en construction ; tir, lunette, recharge, arme,
+/// utiliser, scores et ping en FPS ; achat quand on peut acheter ; oui et non pendant un vote).
 pub fn boutons(c: &Cadre) -> Vec<(Bouton, (f32, f32), f32)> {
     let dp = c.dp;
-    let (gros, petit, ecart) = (GROS_DP * dp, PETIT_DP * dp, ECART_DP * dp);
+    let (gros, moyen, petit, ecart) = (GROS_DP * dp, MOYEN_DP * dp, PETIT_DP * dp, ECART_DP * dp);
+    let x0 = c.bords[0] + ecart;
     let x1 = c.size.0 - c.bords[2] - ecart;
     let y0 = c.bords[1] + ecart;
     let y1 = c.size.1 - c.bords[3] - ecart;
-    let mut v = Vec::with_capacity(8);
-    // En bas à droite, sous le pouce droit : sauter au coin, s'accroupir à sa gauche, un peu
-    // plus bas (l'arc que fait le pouce). En FPS, plus haut : les munitions sont écrites dans
-    // ce coin.
-    let y1 = if c.fps { y1 - 34.0 * dp } else { y1 };
-    let saut = (x1 - gros, y1 - gros - 34.0 * dp);
-    v.push((Bouton::Saut, saut, gros));
-    v.push((
-        Bouton::Accroupi,
-        (saut.0 - 2.0 * gros - ecart, y1 - gros),
-        gros,
-    ));
-    if c.fps && c.achat {
-        v.push((Bouton::Achat, (saut.0, saut.1 - 2.0 * gros - ecart), gros));
+    let mut v = Vec::with_capacity(16);
+    if c.fps {
+        // En bas à droite, sous le pouce droit, au-dessus des munitions (écrites dans ce coin) :
+        // s'accroupir au coin, sauter au-dessus ; tirer à leur gauche, la lunette au-dessus de
+        // tirer ; recharger et changer d'arme en bas, plus à gauche.
+        let yb = y1 - 34.0 * dp;
+        let bas = (x1 - gros, yb - gros);
+        let saut = (bas.0, bas.1 - 2.0 * gros - ecart);
+        let tir = TIR_DP * dp;
+        let feu = (bas.0 - gros - 14.0 * dp - tir, yb - 44.0 * dp);
+        v.push((Bouton::Accroupi, bas, gros));
+        v.push((Bouton::Saut, saut, gros));
+        v.push((Bouton::Tir, feu, tir));
+        v.push((
+            Bouton::Lunette,
+            (feu.0 - 14.0 * dp, feu.1 - tir - ecart - moyen),
+            moyen,
+        ));
+        let recharge = (feu.0 - tir - ecart - petit, yb - petit - 2.0 * dp);
+        v.push((Bouton::Recharge, recharge, petit));
+        v.push((
+            Bouton::Arme,
+            (recharge.0 - 2.0 * petit - ecart, recharge.1),
+            petit,
+        ));
+        // « Utiliser » (la main) : au-dessus de recharger, à gauche de la lunette.
+        v.push((
+            Bouton::Utiliser,
+            (recharge.0 - 2.0 * dp, recharge.1 - 2.0 * petit - ecart),
+            petit,
+        ));
+        if c.achat {
+            v.push((
+                Bouton::Achat,
+                (saut.0, saut.1 - gros - ecart - moyen),
+                moyen,
+            ));
+        }
+        if let Some(y) = c.vote {
+            let oui = (x0 + moyen, y + ecart + moyen);
+            v.push((Bouton::Oui, oui, moyen));
+            v.push((Bouton::Non, (oui.0 + 2.0 * moyen + ecart, oui.1), moyen));
+        }
+    } else {
+        // En bas à droite, sous le pouce droit : sauter au coin, s'accroupir à sa gauche, un
+        // peu plus bas (l'arc que fait le pouce).
+        let saut = (x1 - gros, y1 - gros - 34.0 * dp);
+        v.push((Bouton::Saut, saut, gros));
+        v.push((
+            Bouton::Accroupi,
+            (saut.0 - 2.0 * gros - ecart, y1 - gros),
+            gros,
+        ));
     }
-    // En haut à droite, de droite à gauche : pause, tchat, infos, caméra ou sac.
-    let mut x = x1 - petit;
-    let mut haut = |b: Bouton| {
-        v.push((b, (x, y0 + petit), petit));
-        x -= 2.0 * petit + ecart;
+    // En haut à droite, deux rangées, de droite à gauche (le milieu du haut de l'écran reste
+    // au jeu : le score du FPS, le message du haut) : pause, tchat, infos ; dessous : le
+    // micro, le menu « … », puis les deux du mode.
+    let (a, b) = if c.fps {
+        (Bouton::Scores, Bouton::Ping)
+    } else {
+        (Bouton::Sac, Bouton::Camera)
     };
-    haut(Bouton::Pause);
-    haut(Bouton::Tchat);
-    haut(Bouton::Infos);
-    if !c.fps {
-        haut(Bouton::Camera);
-        haut(Bouton::Sac);
+    let pas = 2.0 * petit + ecart;
+    for (rang, rangee) in [
+        &[Bouton::Pause, Bouton::Tchat, Bouton::Infos][..],
+        &[Bouton::Micro, Bouton::Plus, a, b][..],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (i, q) in rangee.iter().enumerate() {
+            v.push((
+                *q,
+                (x1 - petit - i as f32 * pas, y0 + petit + rang as f32 * pas),
+                petit,
+            ));
+        }
     }
     v
 }
 
+/// (v491) La place prise en haut à droite par les deux rangées de petits boutons (x, y,
+/// largeur, hauteur, en pixels) : le jeu range son interface à côté (le fil des éliminations
+/// du FPS).
+pub fn coin_des_boutons(c: &Cadre) -> [f32; 4] {
+    let (petit, ecart) = (PETIT_DP * c.dp, ECART_DP * c.dp);
+    let pas = 2.0 * petit + ecart;
+    let (l, h) = (4.0 * pas - ecart, 2.0 * pas - ecart);
+    [c.size.0 - c.bords[2] - ecart - l, c.bords[1] + ecart, l, h]
+}
+
+/// (v491) Le dessin d'un bouton, en petit, pour une aide écrite (« [la main] Ramasser… ») :
+/// centré en `centre`, de rayon `r` pixels.
+pub fn pictogramme(ui: &mut Ui, b: Bouton, centre: (f32, f32), r: f32, couleur: [f32; 4]) {
+    icone(ui, b, centre, r, couleur, r / PETIT_DP);
+}
+
+/// (v491) Les lignes du menu « … » : les actions rares du mode, sous les deux rangées du
+/// haut, à droite ; en colonnes, de droite à gauche, quand une seule ne tient pas dans la
+/// hauteur de l'écran.
+fn lignes(c: &Cadre) -> Vec<(Ligne, [f32; 4])> {
+    let dp = c.dp;
+    let (l, h, e) = (LIGNE_L_DP * dp, LIGNE_H_DP * dp, LIGNE_ECART_DP * dp);
+    let coin = coin_des_boutons(c);
+    let y0 = coin[1] + coin[3] + ECART_DP * dp;
+    let x1 = c.size.0 - c.bords[2] - ECART_DP * dp;
+    let quoi: &[Ligne] = if c.fps {
+        &[
+            Ligne::Une(Action::FpsDrop),
+            Ligne::Une(Action::FpsRebuy),
+            Ligne::Une(Action::FpsTeamChat),
+            Ligne::Une(Action::FpsScreenshot),
+        ]
+    } else {
+        &[
+            Ligne::Une(Action::Pick),
+            Ligne::Une(Action::Drop),
+            Ligne::Zoom,
+            Ligne::Joueurs,
+            Ligne::Une(Action::LightEditor),
+            Ligne::Une(Action::HideHud),
+            Ligne::Une(Action::Screenshot),
+        ]
+    };
+    let haut = c.size.1 - c.bords[3] - ECART_DP * dp - y0;
+    let par_colonne = (((haut + e) / (h + e)).floor() as usize).max(1);
+    quoi.iter()
+        .enumerate()
+        .map(|(i, q)| {
+            let (col, rang) = (i / par_colonne, i % par_colonne);
+            let x = x1 - l - col as f32 * (l + e);
+            (*q, [x, y0 + rang as f32 * (h + e), l, h])
+        })
+        .collect()
+}
+
+/// (v491) Ce qu'écrit une ligne du menu « … ».
+fn nom(l: Ligne) -> &'static str {
+    match l {
+        Ligne::Une(Action::FpsScreenshot) => "Capture d'écran",
+        Ligne::Une(a) => a.label(),
+        Ligne::Zoom => "Zoom",
+        Ligne::Joueurs => "Liste des joueurs",
+    }
+}
+
+/// (v491) La ligne du menu « … » sous le doigt.
+fn ligne_sous(c: &Cadre, pos: (f32, f32)) -> Option<Ligne> {
+    lignes(c)
+        .into_iter()
+        .find(|l| dans_rect(l.1, pos))
+        .map(|l| l.0)
+}
+
+fn dans(centre: (f32, f32), r: f32, pos: (f32, f32)) -> bool {
+    (pos.0 - centre.0).hypot(pos.1 - centre.1) <= r
+}
+
+fn dans_rect(r: [f32; 4], pos: (f32, f32)) -> bool {
+    pos.0 >= r[0] && pos.0 < r[0] + r[2] && pos.1 >= r[1] && pos.1 < r[1] + r[3]
+}
+
 /// (v490) Le bouton ✕ qui ferme ce qui est ouvert par-dessus le jeu (inventaire, coffre, tchat,
-/// menu d'achat) : au clavier c'est E ou Échap, au doigt il n'y avait
-/// rien, et le bouton « sac » enfermait le joueur dans l'inventaire. À la place du bouton
-/// pause (en haut à droite, dans les bords sûrs) : son centre et son rayon, en pixels.
+/// menu d'achat) : au clavier c'est E ou Échap, au doigt il n'y avait rien, et le bouton
+/// « sac » enfermait le joueur dans l'inventaire. À la place du bouton pause (en haut à
+/// droite, dans les bords sûrs) : son centre et son rayon, en pixels.
 pub fn fermer(c: &Cadre) -> ((f32, f32), f32) {
     let (petit, ecart) = (PETIT_DP * c.dp, ECART_DP * c.dp);
     let x1 = c.size.0 - c.bords[2] - ecart;
@@ -497,7 +881,7 @@ pub fn fermer(c: &Cadre) -> ((f32, f32), f32) {
 /// (v490) Le doigt (ou le clic) `pos` est-il sur le bouton ✕ ?
 pub fn sur_fermer(c: &Cadre, pos: (f32, f32)) -> bool {
     let (centre, r) = fermer(c);
-    (pos.0 - centre.0).hypot(pos.1 - centre.1) <= r + 6.0 * c.dp
+    dans(centre, r + 6.0 * c.dp, pos)
 }
 
 /// (v490) Dessine le bouton ✕ (voir `fermer`).
@@ -506,23 +890,12 @@ pub fn dessine_fermer(ui: &mut Ui, c: &Cadre) {
     let dp = c.dp;
     disque(ui, centre, r, [0.0, 0.0, 0.0, 0.45]);
     anneau(ui, centre, r, 2.0 * dp, [1.0, 1.0, 1.0, 0.55]);
-    let (u, t) = (r * 0.36, (2.6 * dp).max(1.5));
-    let blanc = [1.0, 1.0, 1.0, 0.9];
-    ui.line(
-        centre.0 - u,
-        centre.1 - u,
-        centre.0 + u,
-        centre.1 + u,
-        t,
-        blanc,
-    );
-    ui.line(
-        centre.0 - u,
-        centre.1 + u,
-        centre.0 + u,
-        centre.1 - u,
-        t,
-        blanc,
+    croix(
+        ui,
+        centre,
+        r * 0.36,
+        (2.6 * dp).max(1.5),
+        [1.0, 1.0, 1.0, 0.9],
     );
 }
 
@@ -530,7 +903,7 @@ pub fn dessine_fermer(ui: &mut Ui, c: &Cadre) {
 fn bouton_sous(boutons: &[(Bouton, (f32, f32), f32)], pos: (f32, f32), dp: f32) -> Option<Bouton> {
     boutons
         .iter()
-        .find(|(_, c, r)| (pos.0 - c.0).hypot(pos.1 - c.1) <= r + 6.0 * dp)
+        .find(|(_, c, r)| dans(*c, r + 6.0 * dp, pos))
         .map(|b| b.0)
 }
 
@@ -579,6 +952,12 @@ fn anneau(ui: &mut Ui, c: (f32, f32), r: f32, e: f32, couleur: [f32; 4]) {
         }
         y += h;
     }
+}
+
+/// Une croix de demi-largeur `u`.
+fn croix(ui: &mut Ui, c: (f32, f32), u: f32, t: f32, couleur: [f32; 4]) {
+    ui.line(c.0 - u, c.1 - u, c.0 + u, c.1 + u, t, couleur);
+    ui.line(c.0 - u, c.1 + u, c.0 + u, c.1 - u, t, couleur);
 }
 
 /// Le dessin d'un bouton, fait de traits et de rectangles (pas de texte à lire, pas d'image
@@ -633,7 +1012,7 @@ fn icone(ui: &mut Ui, b: Bouton, c: (f32, f32), r: f32, couleur: [f32; 4], dp: f
             let o = h * 0.22;
             ui.rect(c.0 - o, y + h / 2.0 - o, 2.0 * o, 2.0 * o, couleur);
         }
-        // Un panier : le « $ » des jeux de tir, en traits.
+        // Le « $ » des jeux de tir, en traits.
         Bouton::Achat => {
             let (l, h) = (u * 1.5, u * 1.7);
             let (x, y) = (c.0 - l / 2.0, c.1 - h / 2.0);
@@ -653,6 +1032,141 @@ fn icone(ui: &mut Ui, b: Bouton, c: (f32, f32), r: f32, couleur: [f32; 4], dp: f
                     let y = c.1 + (j as f32 - 1.0) * (p + u * 0.24) - p / 2.0;
                     ui.rect(x, y, p, p, couleur);
                 }
+            }
+        }
+        // Une cible : un rond, un point.
+        Bouton::Tir => {
+            anneau(ui, c, u * 1.15, t * 0.9, couleur);
+            disque(ui, c, u * 0.34, couleur);
+        }
+        // Une lunette : un rond et son réticule.
+        Bouton::Lunette => {
+            anneau(ui, c, u * 1.1, t * 0.8, couleur);
+            ui.rect(c.0 - u * 1.1, c.1 - t * 0.35, u * 2.2, t * 0.7, couleur);
+            ui.rect(c.0 - t * 0.35, c.1 - u * 1.1, t * 0.7, u * 2.2, couleur);
+        }
+        // Recharger : une cartouche (son étui, sa balle) et une flèche qui remonte.
+        Bouton::Recharge => {
+            let (l, h) = (u * 0.7, u * 1.5);
+            ui.rect(c.0 - u * 0.75, c.1 - h * 0.3, l, h * 0.8, couleur);
+            ui.rect(
+                c.0 - u * 0.75 + l * 0.2,
+                c.1 - h * 0.5,
+                l * 0.6,
+                h * 0.2,
+                couleur,
+            );
+            ui.rect(c.0 + u * 0.45 - t / 2.0, c.1 - h * 0.3, t, h * 0.8, couleur);
+            ui.line(
+                c.0 + u * 0.05,
+                c.1 - h * 0.1,
+                c.0 + u * 0.45,
+                c.1 - h * 0.5,
+                t,
+                couleur,
+            );
+            ui.line(
+                c.0 + u * 0.45,
+                c.1 - h * 0.5,
+                c.0 + u * 0.85,
+                c.1 - h * 0.1,
+                t,
+                couleur,
+            );
+        }
+        // Changer d'arme : deux flèches, l'une vers la droite, l'autre vers la gauche.
+        Bouton::Arme => {
+            for (y, sens) in [(-u * 0.4, 1.0f32), (u * 0.4, -1.0)] {
+                ui.rect(c.0 - u * 0.8, c.1 + y - t / 2.0, u * 1.6, t, couleur);
+                let p = c.0 + sens * u * 0.8;
+                ui.line(
+                    p,
+                    c.1 + y,
+                    p - sens * u * 0.45,
+                    c.1 + y - u * 0.35,
+                    t,
+                    couleur,
+                );
+                ui.line(
+                    p,
+                    c.1 + y,
+                    p - sens * u * 0.45,
+                    c.1 + y + u * 0.35,
+                    t,
+                    couleur,
+                );
+            }
+        }
+        // Utiliser : une main ouverte (la paume, quatre doigts, le pouce).
+        Bouton::Utiliser => {
+            let x = c.0 - u * 0.62;
+            let y = c.1 - u * 0.05;
+            ui.rect(x, y, u * 1.0, u * 0.95, couleur);
+            for (i, haut) in [0.7f32, 0.95, 0.9, 0.65].into_iter().enumerate() {
+                ui.rect(
+                    x + i as f32 * u * 0.265,
+                    y - haut * u,
+                    u * 0.205,
+                    haut * u + 1.0,
+                    couleur,
+                );
+            }
+            ui.line(
+                x + u * 0.95,
+                y + u * 0.55,
+                x + u * 1.4,
+                y + u * 0.05,
+                u * 0.26,
+                couleur,
+            );
+        }
+        // Un micro : la capsule, son arceau, son pied.
+        Bouton::Micro => {
+            let (l, h) = (u * 0.6, u * 1.1);
+            ui.rect(c.0 - l / 2.0, c.1 - u * 0.95, l, h, couleur);
+            ui.rect(c.0 - u * 0.62, c.1 - u * 0.2, t * 0.7, u * 0.5, couleur);
+            ui.rect(
+                c.0 + u * 0.62 - t * 0.7,
+                c.1 - u * 0.2,
+                t * 0.7,
+                u * 0.5,
+                couleur,
+            );
+            ui.rect(c.0 - u * 0.62, c.1 + u * 0.3, u * 1.24, t * 0.7, couleur);
+            ui.rect(c.0 - t * 0.35, c.1 + u * 0.3, t * 0.7, u * 0.55, couleur);
+            ui.rect(c.0 - u * 0.4, c.1 + u * 0.85, u * 0.8, t * 0.7, couleur);
+        }
+        // Les scores : trois lignes d'un tableau.
+        Bouton::Scores => {
+            for j in -1..=1 {
+                let y = c.1 + j as f32 * u * 0.62 - t * 0.4;
+                ui.rect(c.0 - u, y, u * 0.35, t * 0.8, couleur);
+                ui.rect(c.0 - u * 0.45, y, u * 1.45, t * 0.8, couleur);
+            }
+        }
+        // Signaler : un point d'exclamation.
+        Bouton::Ping => {
+            ui.rect(c.0 - t * 0.6, c.1 - u * 0.95, t * 1.2, u * 1.2, couleur);
+            ui.rect(c.0 - t * 0.6, c.1 + u * 0.55, t * 1.2, t * 1.2, couleur);
+        }
+        // Oui : une coche.
+        Bouton::Oui => {
+            ui.line(c.0 - u * 0.8, c.1, c.0 - u * 0.2, c.1 + u * 0.6, t, couleur);
+            ui.line(
+                c.0 - u * 0.2,
+                c.1 + u * 0.6,
+                c.0 + u * 0.9,
+                c.1 - u * 0.6,
+                t,
+                couleur,
+            );
+        }
+        // Non : une croix.
+        Bouton::Non => croix(ui, c, u * 0.7, t, couleur),
+        // Le menu « … » : trois points.
+        Bouton::Plus => {
+            for i in -1..=1 {
+                disque(ui, (c.0 + i as f32 * u * 0.75, c.1), t * 0.8, couleur);
             }
         }
     }
@@ -693,6 +1207,10 @@ mod tests {
             achat: false,
             vol: false,
             barre: (!fps).then_some((930.0, 945.0, 60.0, 9)),
+            vote: None,
+            zones: Vec::new(),
+            utiliser: false,
+            discret: false,
         }
     }
 
@@ -702,6 +1220,10 @@ mod tests {
             phase,
             pos: (x, y),
         }
+    }
+
+    fn ou(c: &Cadre, q: Bouton) -> (f32, f32) {
+        boutons(c).iter().find(|x| x.0 == q).unwrap().1
     }
 
     /// « Si on touche nettement un endroit où on peut poser un bloc, pose le bloc » : une tape
@@ -796,7 +1318,8 @@ mod tests {
     }
 
     /// Le joystick de gauche apparaît où le pouce se pose ; poussé, il donne la direction ; au
-    /// centre, rien ; l'autre pouce regarde pendant ce temps.
+    /// centre, rien ; l'autre pouce regarde pendant ce temps. (v491) Poussé loin vers l'avant,
+    /// on court ; en FPS, à peine poussé, on marche sans bruit.
     #[test]
     fn le_joystick_gauche_marche_pendant_que_le_droit_regarde() {
         let c = cadre_essai(false);
@@ -809,6 +1332,10 @@ mod tests {
             "{:?}",
             s.marche
         );
+        assert!(
+            !s.tenues.contains(&Action::Sprint),
+            "au bord du rond : pas encore la course"
+        );
         let s = t.image(
             &[doigt(1, FingerPhase::Move, 500.0 + 3.0 * r, 700.0)],
             &c,
@@ -817,6 +1344,10 @@ mod tests {
         assert!(
             (s.marche.0 - 1.0).abs() < 1e-3,
             "plus loin que le bord : à fond, pas plus"
+        );
+        assert!(
+            !s.tenues.contains(&Action::Sprint),
+            "sur le côté : on ne court pas"
         );
         let s = t.image(
             &[doigt(1, FingerPhase::Move, 500.0 + r * 0.1, 700.0)],
@@ -831,9 +1362,17 @@ mod tests {
         let s = t.image(&[doigt(2, FingerPhase::Move, 1790.0, 500.0)], &c, 0.016);
         assert_eq!(s.vue, (30.0, 0.0));
         assert!(s.marche.1 > 0.99);
+        // Poussé loin vers l'avant : on court.
+        let s = t.image(
+            &[doigt(1, FingerPhase::Move, 500.0, 700.0 - 1.6 * r)],
+            &c,
+            0.016,
+        );
+        assert!(s.tenues.contains(&Action::Sprint));
         // Le pouce gauche se lève : on s'arrête.
         let s = t.image(&[doigt(1, FingerPhase::Up, 500.0, 600.0)], &c, 0.016);
         assert_eq!(s.marche, (0.0, 0.0));
+        assert!(s.tenues.is_empty());
         // Les touches : avancer tenu, par la touche réglée.
         let keys = Bindings::default();
         let s = Sortie {
@@ -850,6 +1389,18 @@ mod tests {
         };
         let i = Tactile::entrees(&s, &Input::default(), &keys, true);
         assert!(keys.held(&i, Action::FpsForward) && keys.held(&i, Action::FpsRight));
+        // FPS : à peine poussé, on marche sans bruit ; à fond, non.
+        let f = cadre_essai(true);
+        let mut t = Tactile::default();
+        t.image(&[doigt(1, FingerPhase::Down, 500.0, 700.0)], &f, 0.016);
+        let s = t.image(
+            &[doigt(1, FingerPhase::Move, 500.0, 700.0 - r * 0.45)],
+            &f,
+            0.016,
+        );
+        assert!(s.tenues.contains(&Action::FpsWalk) && s.marche.1 > 0.38);
+        let s = t.image(&[doigt(1, FingerPhase::Move, 500.0, 700.0 - r)], &f, 0.016);
+        assert!(!s.tenues.contains(&Action::FpsWalk));
     }
 
     /// Sauter : tenu tant que le doigt est dessus, pressé une fois ; s'accroupir : une tape
@@ -857,10 +1408,7 @@ mod tests {
     #[test]
     fn sauter_se_tient_et_s_accroupir_bascule() {
         let mut c = cadre_essai(false);
-        let b = boutons(&c);
-        let ou =
-            |b: &[(Bouton, (f32, f32), f32)], q: Bouton| b.iter().find(|x| x.0 == q).unwrap().1;
-        let (saut, bas) = (ou(&b, Bouton::Saut), ou(&b, Bouton::Accroupi));
+        let (saut, bas) = (ou(&c, Bouton::Saut), ou(&c, Bouton::Accroupi));
         let mut t = Tactile::default();
         let s = t.image(&[doigt(1, FingerPhase::Down, saut.0, saut.1)], &c, 0.016);
         assert!(s.saut && s.saut_presse);
@@ -916,8 +1464,9 @@ mod tests {
     }
 
     /// Les boutons demandés : pause, tchat, infos partout ; caméra (et sac) en construction
-    /// seulement ; achat en FPS seulement quand on peut acheter. Tous dans les bords sûrs,
-    /// assez grands, sans se toucher ; chacun presse la touche réglée pour lui.
+    /// seulement ; achat en FPS seulement quand on peut acheter ; (v491) ceux du FPS en FPS
+    /// seulement, oui et non pendant un vote. Tous dans les bords sûrs, assez grands, sans se
+    /// toucher ; chacun fait son action.
     #[test]
     fn les_boutons_demandes_sont_la_ou_il_faut() {
         let noms = |c: &Cadre| boutons(c).iter().map(|b| b.0).collect::<Vec<_>>();
@@ -929,6 +1478,8 @@ mod tests {
             Bouton::Pause,
             Bouton::Tchat,
             Bouton::Infos,
+            Bouton::Plus,
+            Bouton::Micro,
         ] {
             assert!(
                 noms(&build).contains(&b) && noms(&fps).contains(&b),
@@ -940,21 +1491,38 @@ mod tests {
             !noms(&fps).contains(&Bouton::Camera),
             "pas de caméra en FPS"
         );
+        for b in [
+            Bouton::Tir,
+            Bouton::Lunette,
+            Bouton::Recharge,
+            Bouton::Arme,
+            Bouton::Utiliser,
+            Bouton::Scores,
+            Bouton::Ping,
+        ] {
+            assert!(
+                noms(&fps).contains(&b) && !noms(&build).contains(&b),
+                "{b:?}"
+            );
+        }
         assert!(!noms(&fps).contains(&Bouton::Achat) && !noms(&build).contains(&Bouton::Achat));
+        assert!(!noms(&fps).contains(&Bouton::Oui) && !noms(&fps).contains(&Bouton::Non));
         fps.achat = true;
+        fps.vote = Some(1080.0 * 0.35 + 150.0);
         assert!(
             noms(&fps).contains(&Bouton::Achat),
             "achat : en FPS, quand on peut acheter"
         );
-        for c in [build, fps] {
+        assert!(noms(&fps).contains(&Bouton::Oui) && noms(&fps).contains(&Bouton::Non));
+        for c in [build.clone(), fps.clone()] {
             let b = boutons(&c);
             for (q, (x, y), r) in &b {
                 // 9 mm au moins pour les gros (160 dp par pouce), 6,5 pour les petits.
                 let mm = 2.0 * r / c.dp / 160.0 * 25.4;
-                let mini = if matches!(q, Bouton::Saut | Bouton::Accroupi | Bouton::Achat) {
-                    9.0
-                } else {
-                    6.5
+                let mini = match q {
+                    Bouton::Saut | Bouton::Accroupi | Bouton::Tir => 9.0,
+                    Bouton::Achat | Bouton::Lunette | Bouton::Oui | Bouton::Non => 8.0,
+                    _ => 6.5,
                 };
                 assert!(mm >= mini, "{q:?} : {mm:.1} mm");
                 assert!(
@@ -965,10 +1533,11 @@ mod tests {
                     y - r >= c.bords[1] && y + r <= c.size.1 - c.bords[3],
                     "{q:?} hors des bords"
                 );
-                assert!(
-                    *x > c.size.0 / 2.0,
-                    "{q:?} : à droite (la gauche est au joystick)"
-                );
+                // À droite (la gauche est au joystick), sauf les deux boutons du vote, posés
+                // sous son panneau.
+                if !matches!(q, Bouton::Oui | Bouton::Non) {
+                    assert!(*x > c.size.0 / 2.0, "{q:?} : à droite");
+                }
             }
             for (i, a) in b.iter().enumerate() {
                 for z in &b[i + 1..] {
@@ -979,7 +1548,6 @@ mod tests {
         }
         // Chaque bouton presse la touche réglée.
         let keys = Bindings::default();
-        let build = cadre_essai(false);
         let mut t = Tactile::default();
         for (q, a) in [
             (Bouton::Infos, Action::Debug),
@@ -987,7 +1555,7 @@ mod tests {
             (Bouton::Sac, Action::Inventory),
             (Bouton::Tchat, Action::Chat),
         ] {
-            let (x, y) = boutons(&build).iter().find(|b| b.0 == q).unwrap().1;
+            let (x, y) = ou(&build, q);
             let s = t.image(&[doigt(9, FingerPhase::Down, x, y)], &build, 0.016);
             assert_eq!(s.boutons, vec![q]);
             let i = Tactile::entrees(&s, &Input::default(), &keys, false);
@@ -1001,6 +1569,211 @@ mod tests {
         };
         let i = Tactile::entrees(&s, &Input::default(), &keys, true);
         assert!(i.pressed(KeyCode::Escape) && keys.pressed(&i, Action::FpsBuy));
+    }
+
+    /// (v491) Le FPS au doigt : tirer se tient (pressé une fois), et glisser dessus vise ; la
+    /// lunette, recharger, changer d'arme, signaler, voter : une pression ; les scores : tant
+    /// que le doigt reste ; une tape dans le monde ne tire pas, un doigt posé pour viser non
+    /// plus.
+    #[test]
+    fn le_fps_se_joue_au_doigt() {
+        let mut c = cadre_essai(true);
+        c.vote = Some(528.0);
+        let mut t = Tactile::default();
+        let tir = ou(&c, Bouton::Tir);
+        let s = t.image(&[doigt(1, FingerPhase::Down, tir.0, tir.1)], &c, 0.016);
+        assert!(s.pressees.contains(&Action::FpsFire) && s.tenues.contains(&Action::FpsFire));
+        let s = t.image(
+            &[doigt(1, FingerPhase::Move, tir.0 + 25.0, tir.1 - 10.0)],
+            &c,
+            0.016,
+        );
+        assert_eq!(s.vue, (25.0, -10.0), "glisser sur « tirer » vise");
+        assert!(s.tenues.contains(&Action::FpsFire) && !s.pressees.contains(&Action::FpsFire));
+        let s = t.image(
+            &[doigt(1, FingerPhase::Up, tir.0 + 25.0, tir.1 - 10.0)],
+            &c,
+            0.016,
+        );
+        assert!(!s.tenues.contains(&Action::FpsFire));
+        // Une tape très brève sur « tirer » (posé et levé dans la même image) : un coup part.
+        let s = t.image(
+            &[
+                doigt(1, FingerPhase::Down, tir.0, tir.1),
+                doigt(1, FingerPhase::Up, tir.0, tir.1),
+            ],
+            &c,
+            0.016,
+        );
+        assert!(s.pressees.contains(&Action::FpsFire) && s.tenues.contains(&Action::FpsFire));
+        assert!(t.image(&[], &c, 0.016).tenues.is_empty());
+        for (q, a) in [
+            (Bouton::Recharge, Action::FpsReload),
+            (Bouton::Arme, Action::FpsLastWeapon),
+            (Bouton::Ping, Action::FpsPing),
+            (Bouton::Oui, Action::FpsVoteYes),
+            (Bouton::Non, Action::FpsVoteNo),
+        ] {
+            let (x, y) = ou(&c, q);
+            let s = t.image(&[doigt(2, FingerPhase::Down, x, y)], &c, 0.016);
+            assert_eq!(s.pressees, vec![a], "{q:?}");
+            t.image(&[doigt(2, FingerPhase::Up, x, y)], &c, 0.016);
+        }
+        // La lunette, et « utiliser » (désamorcer se tient) : pressés, et tenus tant que le
+        // doigt reste.
+        for (q, a) in [
+            (Bouton::Lunette, Action::FpsScope),
+            (Bouton::Utiliser, Action::FpsUse),
+        ] {
+            let l = ou(&c, q);
+            let s = t.image(&[doigt(2, FingerPhase::Down, l.0, l.1)], &c, 0.016);
+            assert!(s.pressees.contains(&a) && s.tenues.contains(&a), "{q:?}");
+            let s = t.image(&[], &c, 0.5);
+            assert!(s.tenues.contains(&a) && !s.pressees.contains(&a), "{q:?}");
+            let s = t.image(&[doigt(2, FingerPhase::Up, l.0, l.1)], &c, 0.016);
+            assert!(!s.tenues.contains(&a), "{q:?}");
+        }
+        // Les scores : tenus comme Tab.
+        let sc = ou(&c, Bouton::Scores);
+        let s = t.image(&[doigt(3, FingerPhase::Down, sc.0, sc.1)], &c, 0.016);
+        assert!(s.tab);
+        let i = Tactile::entrees(&s, &Input::default(), &Bindings::default(), true);
+        assert!(i.held(KeyCode::Tab));
+        assert!(
+            !t.image(&[doigt(3, FingerPhase::Up, sc.0, sc.1)], &c, 0.016)
+                .tab
+        );
+        // Une tape dans le monde, un doigt posé longtemps : rien ne part.
+        t.image(&[doigt(4, FingerPhase::Down, 1500.0, 400.0)], &c, 0.016);
+        let s = t.image(&[doigt(4, FingerPhase::Up, 1500.0, 400.0)], &c, 0.016);
+        assert_eq!((s.tape, s.appui), (None, None));
+        t.image(&[doigt(5, FingerPhase::Down, 1500.0, 400.0)], &c, 0.016);
+        for _ in 0..40 {
+            let s = t.image(&[], &c, 0.016);
+            assert!(s.appui.is_none() && s.tenues.is_empty());
+        }
+        // Puis il glisse : il vise.
+        let s = t.image(&[doigt(5, FingerPhase::Move, 1530.0, 400.0)], &c, 0.016);
+        assert_eq!(s.vue, (30.0, 0.0));
+        // Une arme de la barre du FPS touchée : son action, même sans touche réglée.
+        c.zones = vec![Zone {
+            rect: [1000.0, 900.0, 100.0, 100.0],
+            action: Action::FpsSmoke,
+        }];
+        let s = t.image(&[doigt(6, FingerPhase::Down, 1050.0, 950.0)], &c, 0.016);
+        assert_eq!(s.pressees, vec![Action::FpsSmoke]);
+        let mut keys = Bindings::default();
+        assert!(
+            keys.get(Action::FpsSmoke).is_none(),
+            "pas de touche réglée pour la fumigène"
+        );
+        let (tenues, pressees) = s.actions(true);
+        keys.set_direct(&tenues, &pressees);
+        assert!(keys.pressed(&Input::default(), Action::FpsSmoke));
+        keys.set_direct(&[], &[]);
+        assert!(!keys.pressed(&Input::default(), Action::FpsSmoke));
+    }
+
+    /// (v491) Le micro : une tape l'ouvre (l'action « parler » est tenue), une tape le ferme.
+    /// Le menu « … » : ses lignes font leur action et le referment ; un doigt ailleurs le
+    /// referme sans rien faire ; le zoom et la liste des joueurs sont des bascules.
+    #[test]
+    fn le_micro_bascule_et_le_menu_des_actions_rares() {
+        let c = cadre_essai(false);
+        let mut t = Tactile::default();
+        let m = ou(&c, Bouton::Micro);
+        let s = t.image(&[doigt(1, FingerPhase::Down, m.0, m.1)], &c, 0.016);
+        assert!(s.tenues.contains(&Action::Talk));
+        let s = t.image(&[doigt(1, FingerPhase::Up, m.0, m.1)], &c, 0.016);
+        assert!(
+            s.tenues.contains(&Action::Talk),
+            "doigt levé : le micro reste ouvert"
+        );
+        t.image(&[doigt(1, FingerPhase::Down, m.0, m.1)], &c, 0.016);
+        let s = t.image(&[doigt(1, FingerPhase::Up, m.0, m.1)], &c, 0.016);
+        assert!(!s.tenues.contains(&Action::Talk));
+        // Le menu « … ».
+        let p = ou(&c, Bouton::Plus);
+        let ouvre = |t: &mut Tactile| {
+            t.image(&[doigt(2, FingerPhase::Down, p.0, p.1)], &c, 0.016);
+            t.image(&[doigt(2, FingerPhase::Up, p.0, p.1)], &c, 0.016);
+        };
+        let milieu = |l: Ligne| {
+            let r = lignes(&c).into_iter().find(|x| x.0 == l).unwrap().1;
+            (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0)
+        };
+        ouvre(&mut t);
+        assert!(t.plus);
+        let (x, y) = milieu(Ligne::Une(Action::Pick));
+        let s = t.image(&[doigt(3, FingerPhase::Down, x, y)], &c, 0.016);
+        assert_eq!(s.pressees, vec![Action::Pick]);
+        assert!(!t.plus, "une ligne touchée referme le menu");
+        t.image(&[doigt(3, FingerPhase::Up, x, y)], &c, 0.016);
+        // Un doigt ailleurs : refermé, et ni tape ni joystick.
+        ouvre(&mut t);
+        let s = t.image(&[doigt(4, FingerPhase::Down, 600.0, 600.0)], &c, 0.016);
+        assert!(!t.plus && t.manche.is_none() && s.pressees.is_empty());
+        t.image(&[doigt(4, FingerPhase::Up, 600.0, 600.0)], &c, 0.016);
+        // Les bascules : le zoom tenu, la liste des joueurs (Tab) tenue.
+        ouvre(&mut t);
+        let (x, y) = milieu(Ligne::Zoom);
+        t.image(&[doigt(5, FingerPhase::Down, x, y)], &c, 0.016);
+        let s = t.image(&[doigt(5, FingerPhase::Up, x, y)], &c, 0.016);
+        assert!(s.tenues.contains(&Action::Zoom));
+        ouvre(&mut t);
+        let (x, y) = milieu(Ligne::Joueurs);
+        t.image(&[doigt(6, FingerPhase::Down, x, y)], &c, 0.016);
+        let s = t.image(&[doigt(6, FingerPhase::Up, x, y)], &c, 0.016);
+        assert!(s.tab && s.tenues.contains(&Action::Zoom));
+        // Les lignes tiennent dans les bords sûrs, sous les deux rangées de boutons, sans se
+        // recouvrir, et sont assez hautes (7 mm) ; quand une colonne ne suffit pas, une
+        // seconde.
+        for (cadre, combien) in [(cadre_essai(false), 7), (cadre_essai(true), 4)] {
+            let l = lignes(&cadre);
+            assert_eq!(l.len(), combien);
+            let coin = coin_des_boutons(&cadre);
+            for (i, (_, r)) in l.iter().enumerate() {
+                assert!(r[0] >= cadre.bords[0] && r[0] + r[2] <= cadre.size.0 - cadre.bords[2]);
+                assert!(r[1] >= coin[1] + coin[3] && r[1] + r[3] <= cadre.size.1 - cadre.bords[3]);
+                assert!(r[3] / cadre.dp / 160.0 * 25.4 >= 6.9);
+                for (_, z) in &l[i + 1..] {
+                    let a_cote = r[0] + r[2] <= z[0] || z[0] + z[2] <= r[0];
+                    let dessus = r[1] + r[3] <= z[1] || z[1] + z[3] <= r[1];
+                    assert!(a_cote || dessus, "deux lignes se recouvrent");
+                }
+            }
+        }
+        // Un petit écran (un téléphone de 5 pouces) : tout tient encore.
+        let mut petit = cadre_essai(false);
+        petit.size = (1280.0, 720.0);
+        petit.dp = 2.0;
+        petit.bords = [0.0, 0.0, 0.0, 0.0];
+        for (_, r) in lignes(&petit) {
+            assert!(r[0] >= 0.0 && r[1] + r[3] <= petit.size.1);
+        }
+        // Le coin des petits boutons les contient tous.
+        for cadre in [cadre_essai(false), cadre_essai(true)] {
+            let coin = coin_des_boutons(&cadre);
+            for (q, (x, y), r) in boutons(&cadre) {
+                let haut = matches!(
+                    q,
+                    Bouton::Pause
+                        | Bouton::Tchat
+                        | Bouton::Infos
+                        | Bouton::Micro
+                        | Bouton::Plus
+                        | Bouton::Scores
+                        | Bouton::Ping
+                        | Bouton::Sac
+                        | Bouton::Camera
+                );
+                let dedans = x - r >= coin[0] - 0.5
+                    && x + r <= coin[0] + coin[2] + 0.5
+                    && y - r >= coin[1] - 0.5
+                    && y + r <= coin[1] + coin[3] + 0.5;
+                assert_eq!(haut, dedans, "{q:?}");
+            }
+        }
     }
 
     /// (v490) Le bouton ✕ : à la place du bouton pause, dans les bords sûrs ; un clic dessus
@@ -1038,7 +1811,7 @@ mod tests {
             0.016,
         );
         assert_eq!((s.case, s.tape), (None, None));
-        // En FPS : pas de barre.
+        // En FPS : pas de barre d'objets.
         let s = t.image(
             &[doigt(1, FingerPhase::Down, 1300.0, 970.0)],
             &cadre_essai(true),
@@ -1048,7 +1821,7 @@ mod tests {
     }
 
     /// La tape pose (« utiliser »), l'appui casse (« attaquer » tenu, pressé à sa première
-    /// image) ; en FPS, la tape tire un coup et l'appui tire sans arrêt.
+    /// image).
     #[test]
     fn la_tape_utilise_et_l_appui_attaque() {
         let keys = Bindings::default();
@@ -1058,8 +1831,6 @@ mod tests {
         };
         let i = Tactile::entrees(&tape, &Input::default(), &keys, false);
         assert!(keys.pressed(&i, Action::Use) && !keys.held(&i, Action::Attack));
-        let i = Tactile::entrees(&tape, &Input::default(), &keys, true);
-        assert!(keys.pressed(&i, Action::FpsFire));
         let debut = Sortie {
             appui: Some((1500.0, 400.0)),
             appui_debut: true,
