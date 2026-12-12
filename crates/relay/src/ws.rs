@@ -77,6 +77,24 @@ fn tls_config() -> Arc<rustls::ClientConfig> {
 /// Ouvre la connexion (résolution, TCP, TLS, passage en WebSocket), en `attente` au plus.
 pub fn connect(url: &str, attente: Duration) -> io::Result<Ws> {
     let fin = Instant::now() + attente;
+    // (v508) Un dépôt joint par iroh (`iroh:` et son nœud en hexadécimal, `depot_serveur`) :
+    // par un tunnel de cette machine, depuis un nœud anonyme (`minelib_p2p::depot_tunnel`) ;
+    // ni lui ni ce relais ne voient l'adresse IP de l'autre.
+    if let Some(hex) = url.strip_prefix("iroh:") {
+        let mut noeud = [0u8; 32];
+        let lu = hex.len() == 64
+            && hex.is_ascii()
+            && noeud
+                .iter_mut()
+                .enumerate()
+                .all(|(i, b)| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).map(|v| *b = v).is_ok());
+        if !lu {
+            return Err(autre("nœud de dépôt illisible"));
+        }
+        let at = minelib_p2p::depot_tunnel(noeud, attente).map_err(|e| autre(e.to_string()))?;
+        let reste = fin.saturating_duration_since(Instant::now()).max(Duration::from_millis(500));
+        return connect(&format!("ws://{at}"), reste);
+    }
     let (tls, hote, port, chemin) = decoupe(url)?;
     let adresse = (hote.as_str(), port)
         .to_socket_addrs()?

@@ -605,20 +605,67 @@ pub const POINTS: &[Point] = &[
     Point { url: "wss://nostr.woodpeckersnest.space", pays: "DE", groupe: "Contabo" },
 ];
 
+/// (v508) Le groupe d'un dépôt (`depots.txt`) commence ainsi, suivi de son nom.
+pub const GROUPE_DEPOT: &str = "dépôt ";
+
+/// (v508) Ce groupe est-il celui d'un dépôt (une machine que n'importe qui installe) ?
+pub fn est_depot(groupe: &str) -> bool {
+    groupe.starts_with(GROUPE_DEPOT)
+}
+
+/// (v508) Lit une liste de dépôts (`depots.txt`) : `<adresse> <nom> [pays]` par ligne.
+pub fn lire_depots(texte: &str) -> Vec<Point> {
+    let mut v: Vec<Point> = Vec::new();
+    for l in texte.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        let mut parts = l.split_whitespace();
+        let (Some(url), Some(nom)) = (parts.next(), parts.next()) else { continue };
+        let pays = parts.next().unwrap_or("");
+        let bon_iroh = url
+            .strip_prefix("iroh:")
+            .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+        if !(bon_iroh || url.starts_with("wss://")) || v.iter().any(|p| p.url == url) {
+            continue;
+        }
+        let garde = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+        v.push(Point {
+            url: garde(url.to_string()),
+            pays: garde(pays.chars().take(2).collect()),
+            groupe: garde(format!("{GROUPE_DEPOT}{}", nom.chars().take(40).collect::<String>())),
+        });
+    }
+    v
+}
+
+/// (v508) Les dépôts connus d'avance (`depots.txt`, compilé dans le jeu).
+pub fn depots_connus() -> &'static [Point] {
+    static D: std::sync::OnceLock<Vec<Point>> = std::sync::OnceLock::new();
+    D.get_or_init(|| lire_depots(include_str!("../../../depots.txt")))
+}
+
+/// (v508) Tous les gardiens connus d'avance : les relais Nostr publics, puis les dépôts.
+pub fn points_tous() -> Vec<Point> {
+    let mut v = POINTS.to_vec();
+    v.extend(depots_connus().iter().copied());
+    v
+}
+
 /// Choisit `k` gardiens indépendants parmi `points`, donnés du préféré au moins bon : jamais
 /// deux du même hébergeur, jamais plus de la moitié dans un même pays (les façades comptent
 /// pour un pays). S'il n'y a pas assez d'indépendants, on complète avec les suivants plutôt
-/// que de poser moins de copies.
+/// que de poser moins de copies. (v508) Jamais deux dépôts (`est_depot`) : « pas plus de
+/// confiance qu'un joueur » (Viendax, 12 décembre 2026) ; une machine que n'importe qui
+/// installe ne garde jamais seule, avec une autre du même genre, ce qu'on y pose.
 pub fn choisir<'a>(points: &[&'a Point], k: usize) -> Vec<&'a Point> {
     let mut pris: Vec<&Point> = Vec::new();
     let plafond = k.div_ceil(2).max(1);
+    let deux_depots = |pris: &Vec<&Point>, p: &Point| est_depot(p.groupe) && pris.iter().any(|q| est_depot(q.groupe));
     for p in points {
         if pris.len() >= k {
             break;
         }
         let meme_groupe = pris.iter().any(|q| q.groupe == p.groupe);
         let meme_pays = pris.iter().filter(|q| q.pays == p.pays).count();
-        if !meme_groupe && meme_pays < plafond {
+        if !meme_groupe && meme_pays < plafond && !deux_depots(&pris, p) {
             pris.push(p);
         }
     }
@@ -626,7 +673,7 @@ pub fn choisir<'a>(points: &[&'a Point], k: usize) -> Vec<&'a Point> {
         if pris.len() >= k {
             break;
         }
-        if !pris.iter().any(|q| q.url == p.url) {
+        if !pris.iter().any(|q| q.url == p.url) && !deux_depots(&pris, p) {
             pris.push(p);
         }
     }
@@ -829,6 +876,45 @@ mod tests {
         assert_eq!(deux.len(), 2);
         assert_ne!(deux[0].groupe, deux[1].groupe);
         assert_ne!(deux[0].pays, deux[1].pays);
+    }
+
+    /// (v508) La liste compilée : le dépôt du serveur de Viendax, par iroh et par sa façade
+    /// Cloudflare, compte pour une seule machine.
+    #[test]
+    fn the_compiled_depot_list_has_the_server_depot_both_ways() {
+        let urls: Vec<&str> =
+            depots_connus().iter().filter(|p| p.groupe == "dépôt countercraft").map(|p| p.url).collect();
+        assert_eq!(urls.len(), 2, "{urls:?}");
+        assert!(urls.iter().any(|u| u.starts_with("iroh:")) && urls.contains(&"wss://depot.countercraft.workers.dev"));
+    }
+
+    /// (v508) Les dépôts connus d'avance se lisent de `depots.txt` (adresse iroh ou `wss://`,
+    /// nom, pays ; le reste est ignoré) ; deux dépôts ne sont jamais choisis ensemble, même
+    /// quand ils sont devant tous les autres, ni deux adresses d'une même machine.
+    #[test]
+    fn two_depots_are_never_chosen_together() {
+        let h = "ab".repeat(32);
+        let lus = lire_depots(&format!(
+            "# rien\niroh:{h} vps FR\nwss://depot.exemple.workers.dev vps\nhttp://x autre\niroh:12 court\n\niroh:{} autre DE\n",
+            "cd".repeat(32)
+        ));
+        assert_eq!(lus.len(), 3);
+        assert_eq!((lus[0].pays, lus[0].groupe), ("FR", "dépôt vps"));
+        assert_eq!((lus[1].pays, lus[1].groupe), ("", "dépôt vps"));
+        assert!(lus.iter().all(|p| est_depot(p.groupe)));
+        assert!(depots_connus().iter().all(|p| est_depot(p.groupe)));
+        assert_eq!(points_tous().len(), POINTS.len() + depots_connus().len());
+        // Les dépôts devant : un seul est pris, puis des gardiens du dehors.
+        let mut tous: Vec<&Point> = lus.iter().collect();
+        tous.extend(POINTS.iter());
+        for k in [2, 5, 20] {
+            let pris = choisir(&tous, k);
+            assert_eq!(pris.iter().filter(|p| est_depot(p.groupe)).count(), 1, "{k}");
+            assert_eq!(pris.len(), k.min(POINTS.len() + 1));
+        }
+        // Rien que des dépôts : un seul.
+        let seuls: Vec<&Point> = lus.iter().collect();
+        assert_eq!(choisir(&seuls, 2).len(), 1);
     }
 
     #[test]

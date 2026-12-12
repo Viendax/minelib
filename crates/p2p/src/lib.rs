@@ -32,6 +32,10 @@ use sha2::{Digest, Sha256};
 
 /// Protocole annoncé dans les connexions iroh.
 pub const ALPN: &[u8] = b"minelib/relais/1";
+/// (v508) Le « dépôt » : une machine que n'importe qui installe pour garder des objets scellés
+/// du jeu (`minelib_relay::depot_serveur`), joignable seulement ainsi, par les serveurs relais
+/// d'iroh : ni son adresse IP ni celle de qui s'y connecte n'est visible de l'autre bout.
+pub const DEPOT_ALPN: &[u8] = b"minelib/depot/1";
 /// Sel de la valeur du DHT (version du format).
 const SALT: &[u8] = b"minelib/relais/v1";
 /// Un relais qui ne s'est pas réinscrit depuis ce temps est oublié.
@@ -356,6 +360,43 @@ fn transport() -> iroh::endpoint::QuicTransportConfig {
 
 pub fn own_relays_in_use() -> bool {
     OWN_IN_USE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// (v508) Le nœud anonyme d'où ce programme joint les dépôts (lancé au premier besoin), et
+/// ses tunnels ouverts, par dépôt.
+type DepotTunnels =
+    std::collections::HashMap<[u8; 32], (SocketAddr, Arc<std::sync::atomic::AtomicBool>)>;
+static DEPOT_CLIENT: Mutex<Option<(Arc<Node>, DepotTunnels)>> = Mutex::new(None);
+
+/// (v508) Une adresse de cette machine où joindre le dépôt du nœud `remote` (en TCP : il parle
+/// comme un relais Nostr, en WebSocket), par un nœud anonyme à part, lancé au premier besoin :
+/// le dépôt ne voit pas l'adresse de ce PC, ni ce PC celle du dépôt. Le même tunnel sert tant
+/// qu'il tient.
+pub fn depot_tunnel(remote: [u8; 32], wait: Duration) -> Result<SocketAddr> {
+    let node = {
+        let mut g = DEPOT_CLIENT.lock().unwrap();
+        if g.is_none() {
+            *g = Some((Arc::new(Node::start_private()?), DepotTunnels::new()));
+        }
+        let (node, tunnels) = g.as_mut().expect("lancé");
+        if let Some((at, alive)) = tunnels.get(&remote) {
+            if alive.load(std::sync::atomic::Ordering::Relaxed) {
+                return Ok(*at);
+            }
+        }
+        node.clone()
+    };
+    let (at, alive) = node.tunnel_depot_alive(remote, wait)?;
+    if let Some((_, tunnels)) = DEPOT_CLIENT.lock().unwrap().as_mut() {
+        tunnels.insert(remote, (at, alive));
+    }
+    Ok(at)
+}
+
+/// (v508, essais) Les dépôts sont joints depuis ce nœud (un nœud d'un `LocalNet`).
+#[doc(hidden)]
+pub fn set_depot_client(node: Node) {
+    *DEPOT_CLIENT.lock().unwrap() = Some((Arc::new(node), DepotTunnels::new()));
 }
 
 /// (v326) Le DHT de BitTorrent est-il permis à ce programme ? Seulement à une machine sans
@@ -903,6 +944,8 @@ pub struct Node {
     local: Arc<Mutex<Option<SocketAddr>>>,
     /// (v352) Les cartes qu'il garde et sert (`share_maps`).
     maps: Arc<OnceLock<Arc<cartes::Cartes>>>,
+    /// (v508) Le dépôt servi par ce nœud (`serve_depot`).
+    depot: Arc<Mutex<Option<SocketAddr>>>,
 }
 
 /// (v352) Toutes les connexions qui arrivent à ce nœud : celles du relais (`ALPN`) vont au
@@ -912,11 +955,13 @@ async fn accept_all(
     ep: iroh::Endpoint,
     local: Arc<Mutex<Option<SocketAddr>>>,
     maps: Arc<OnceLock<Arc<cartes::Cartes>>>,
+    depot: Arc<Mutex<Option<SocketAddr>>>,
     friends: Option<Friends>,
 ) {
     let here = *ep.id().as_bytes();
     while let Some(incoming) = ep.accept().await {
-        let (local, maps, friends) = (local.clone(), maps.clone(), friends.clone());
+        let (local, maps, depot, friends) =
+            (local.clone(), maps.clone(), depot.clone(), friends.clone());
         tokio::spawn(async move {
             let first = match incoming.remote_addr() {
                 iroh::endpoint::IncomingAddr::Ip(a) => Some(a.ip()),
@@ -940,6 +985,28 @@ async fn accept_all(
                 match maps.get().cloned() {
                     Some(c) => c.accept(conn).await,
                     None => conn.close(0u32.into(), b"pas de cartes ici"),
+                }
+                return;
+            }
+            // (v508) Le dépôt : chaque flux va au serveur du dépôt d'ici, précédé du nœud de qui
+            // s'y connecte (32 octets, celui que la connexion prouve : de quoi compter ce qu'il
+            // pose), jamais de son adresse.
+            if conn.alpn() == DEPOT_ALPN {
+                let Some(at) = *depot.lock().unwrap() else {
+                    conn.close(0u32.into(), b"pas de depot ici");
+                    return;
+                };
+                let node = *conn.remote_id().as_bytes();
+                while let Ok((send, recv)) = conn.accept_bi().await {
+                    let conn = conn.clone();
+                    tokio::spawn(async move {
+                        if let Ok(mut tcp) = tokio::net::TcpStream::connect(at).await {
+                            use tokio::io::AsyncWriteExt;
+                            if tcp.write_all(&node).await.is_ok() {
+                                pipe(tcp, send, recv, conn).await
+                            }
+                        }
+                    });
                 }
                 return;
             }
@@ -1117,6 +1184,13 @@ impl Node {
         Self::build(None, !host_direct(open_box))
     }
 
+    /// (v508) Nœud d'un « dépôt » (identité fixe `secret`, gardée par le dépôt) : anonyme, sans
+    /// transport IP, joint seulement par les serveurs relais d'iroh. Ni lui ni ceux qui s'y
+    /// connectent ne voient l'adresse de l'autre.
+    pub fn start_depot(secret: [u8; 32]) -> Result<Self> {
+        Self::build(Some(secret), true)
+    }
+
     /// (v313) Nœud du jeu lui-même (identité fixe `secret`) : anonyme lui aussi. Il n'a pas
     /// de transport IP : il ne joint les relais, et n'est joint quand il en devient un, que
     /// par des passeurs ou par les serveurs relais d'iroh. Avant, il ouvrait des liens
@@ -1173,7 +1247,7 @@ impl Node {
                     .clear_address_lookup()
                     .address_lookup(lookup.clone())
                     .transport_config(transport())
-                    .alpns(vec![ALPN.to_vec(), cartes::ALPN.to_vec()])
+                    .alpns(vec![ALPN.to_vec(), cartes::ALPN.to_vec(), DEPOT_ALPN.to_vec()])
                     .bind_addr("127.0.0.1:0")
                     .map_err(|e| anyhow!("{e}"))?
                     .bind()
@@ -1188,11 +1262,12 @@ impl Node {
             .find(|a| a.is_ipv4())
             .ok_or_else(|| anyhow!("pas d'adresse locale"))?;
         lookup.add_endpoint_info(iroh::EndpointAddr::new(ep.id()).with_ip_addr(at));
-        let (local, maps) = (Arc::default(), Arc::default());
+        let (local, maps, depot) = (Arc::default(), Arc::default(), Arc::default());
         rt.spawn(accept_all(
             ep.clone(),
             Arc::clone(&local),
             Arc::clone(&maps),
+            Arc::clone(&depot),
             friends.cloned(),
         ));
         Ok(Self {
@@ -1201,6 +1276,7 @@ impl Node {
             passeurs,
             local,
             maps,
+            depot,
         })
     }
 
@@ -1241,7 +1317,7 @@ impl Node {
                 };
                 let mut b = b
                     .transport_config(transport())
-                    .alpns(vec![ALPN.to_vec(), cartes::ALPN.to_vec()])
+                    .alpns(vec![ALPN.to_vec(), cartes::ALPN.to_vec(), DEPOT_ALPN.to_vec()])
                     .add_custom_transport(std::sync::Arc::new(passeurs.clone()));
                 if let Some(s) = secret {
                     b = b.secret_key(iroh::SecretKey::from_bytes(&s));
@@ -1254,11 +1330,12 @@ impl Node {
             })
             .map_err(|e| anyhow!("iroh : {e}"))?;
         passeurs.register(*ep.id().as_bytes());
-        let (local, maps) = (Arc::default(), Arc::default());
+        let (local, maps, depot) = (Arc::default(), Arc::default(), Arc::default());
         rt.spawn(accept_all(
             ep.clone(),
             Arc::clone(&local),
             Arc::clone(&maps),
+            Arc::clone(&depot),
             friends.cloned(),
         ));
         Ok(Self {
@@ -1267,6 +1344,7 @@ impl Node {
             passeurs,
             local,
             maps,
+            depot,
         })
     }
 
@@ -1365,6 +1443,57 @@ impl Node {
         *self.local.lock().unwrap() = Some(local);
         // (v485) Ses joueurs peuvent y prendre la voie iroh (`voie`).
         voie::serving(self.id());
+    }
+
+    /// (v508) Rend le serveur du dépôt `local` (TCP, sur cette machine) joignable par ce nœud
+    /// (`DEPOT_ALPN`) : chaque flux y arrive précédé des 32 octets du nœud de qui se connecte.
+    pub fn serve_depot(&self, local: SocketAddr) {
+        *self.depot.lock().unwrap() = Some(local);
+    }
+
+    /// (v508) Tunnel vers le dépôt du nœud `remote` (`DEPOT_ALPN`), s'il répond dans `wait` :
+    /// une adresse de cette machine où se connecter en TCP comme au dépôt lui-même (il parle
+    /// comme un relais Nostr, en WebSocket). À ouvrir depuis un nœud anonyme : le dépôt ne
+    /// voit alors pas l'adresse de qui s'y connecte (`depot_tunnel`).
+    pub fn tunnel_depot(&self, remote: [u8; 32], wait: Duration) -> Result<SocketAddr> {
+        Ok(self.tunnel_depot_alive(remote, wait)?.0)
+    }
+
+    /// (v508) Comme `tunnel_depot`, et vrai tant que le tunnel tient.
+    fn tunnel_depot_alive(
+        &self,
+        remote: [u8; 32],
+        wait: Duration,
+    ) -> Result<(SocketAddr, Arc<std::sync::atomic::AtomicBool>)> {
+        let id = iroh::EndpointId::from_bytes(&remote).map_err(|e| anyhow!("{e}"))?;
+        let addr: iroh::EndpointAddr = id.into();
+        let ep = self.ep.clone();
+        let (conn, listener) = self.rt.block_on(async move {
+            let conn = tokio::time::timeout(wait, ep.connect(addr, DEPOT_ALPN))
+                .await
+                .map_err(|_| anyhow!("le dépôt ne répond pas"))?
+                .map_err(|e| anyhow!("dépôt : {e}"))?;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            anyhow::Ok((conn, listener))
+        })?;
+        watch_sent(self.id(), remote, &conn);
+        let local = listener.local_addr()?;
+        let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let up = alive.clone();
+        self.rt.spawn(async move {
+            loop {
+                tokio::select! {
+                    a = listener.accept() => {
+                        let Ok((tcp, _)) = a else { break };
+                        let Ok((send, recv)) = conn.open_bi().await else { break };
+                        tokio::spawn(pipe(tcp, send, recv, conn.clone()));
+                    }
+                    _ = conn.closed() => break,
+                }
+            }
+            up.store(false, std::sync::atomic::Ordering::Relaxed);
+        });
+        Ok((local, alive))
     }
 
     /// (v320) Tunnel vers le nœud `remote` qui ne s'ouvre que par une route de passeurs, et

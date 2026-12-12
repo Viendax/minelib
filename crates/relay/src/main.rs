@@ -30,11 +30,64 @@
 //! (`minelib_net::netlog` : ni pseudo, ni adresse, ni nœud), comme un jeu dont le joueur l'a
 //! accepté, sans question : il n'y a pas de joueur. `--sans-journaux` : ne pas les envoyer.
 //!
+//! (v508) `--depot` : pas de relais, un « dépôt » (`minelib_relay::depot_serveur`) : une
+//! machine que n'importe qui installe pour garder des objets du jeu pour les relais, joignable
+//! par iroh seulement (nœud anonyme : ni son adresse IP ni celle des relais n'est visible de
+//! l'autre bout). Options : `--dir <dossier>` (`depot_data`) ; réglages dans `depot.txt` de ce
+//! dossier (la place, 5 Go par défaut ; une façade WebSocket facultative). Son nœud garde son
+//! identité d'un lancement à l'autre (`noeud_depot.key` dans ce dossier : à garder, et à ne pas
+//! donner) ; au démarrage, il écrit la ligne de `depots.txt` qui le nomme, et son adresse dans
+//! `noeud.txt`.
+//!
 //! (v352) Le nœud du relais sert aussi ses cartes (`minelib_p2p::cartes`, sans les copier).
 //! Un passeur garde, pour les servir, les cartes FPS que peu de machines ont, dans
 //! `--place-cartes <Mo>` (2000 par défaut ; 0 : aucune).
 
 use anyhow::Result;
+
+/// (v508) Un dépôt : son magasin et son nœud anonyme ; ne s'arrête pas.
+fn depot_main() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let dir: std::path::PathBuf = args
+        .iter()
+        .position(|a| a == "--dir")
+        .and_then(|i| args.get(i + 1))
+        .map_or_else(|| "depot_data".into(), Into::into);
+    std::fs::create_dir_all(&dir)?;
+    let depot = minelib_relay::depot_serveur::lancer(&dir)?;
+    // Identité du nœud, gardée d'un lancement à l'autre : c'est elle qu'on écrit dans
+    // `depots.txt`.
+    let key_path = dir.join("noeud_depot.key");
+    let secret: [u8; 32] = match std::fs::read(&key_path).ok().and_then(|b| b.try_into().ok()) {
+        Some(k) => k,
+        None => {
+            let k: [u8; 32] = minelib_net::transport::generate_static().0;
+            std::fs::write(&key_path, k)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+            }
+            k
+        }
+    };
+    let node = minelib_p2p::Node::start_depot(secret)?;
+    node.serve_depot(depot.iroh);
+    let id = minelib_net::crypto::hex(&node.id());
+    log::info!("dépôt : joignable par iroh, nœud {id}");
+    println!("Ligne pour depots.txt : iroh:{id} <nom> [pays]");
+    // Son adresse publique, aussi dans un fichier (pour qui l'installe, et ses scripts).
+    let _ = std::fs::write(dir.join("noeud.txt"), format!("iroh:{id}\n"));
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(3600));
+        let (pris, place, n) = depot.place();
+        log::info!(
+            "dépôt : {n} objet(s), {:.1} Mo pris sur {:.1} Go",
+            pris as f64 / 1e6,
+            place as f64 / (1u64 << 30) as f64
+        );
+    }
+}
 
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(
@@ -59,6 +112,10 @@ fn main() -> Result<()> {
     // (v320) Passeur sans joueur.
     if std::env::args().any(|a| a == "--passeur") {
         return passeur_main();
+    }
+    // (v508) Dépôt.
+    if std::env::args().any(|a| a == "--depot") {
+        return depot_main();
     }
     // (v307) `--journaux` : recevoir les journaux réseau des joueurs qui les partagent, le
     // relevé de santé et les alertes du relais, dans `journaux_reseau.txt`.

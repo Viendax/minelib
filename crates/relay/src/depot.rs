@@ -201,7 +201,8 @@ impl Store {
             jauges: HashMap::new(),
             suivis: Vec::new(),
             debit: HashMap::new(),
-            points: depot::POINTS.to_vec(),
+            // (v508) Les relais Nostr publics, et les dépôts connus d'avance (`depots.txt`).
+            points: depot::points_tous(),
             dehors: false,
             sale: false,
             effaces: Vec::new(),
@@ -368,7 +369,14 @@ impl Store {
     /// (v432) Tous les gardiens (adresses), les mieux prouvés d'abord : pour lire (une demande
     /// à chacun), sans dépendre de ceux qu'un autre relais a choisis pour poser.
     pub fn tous(&self) -> Vec<String> {
-        self.meilleurs(self.points.len())
+        let mut v = self.meilleurs(self.points.len());
+        // (v508) Pour lire : aussi les dépôts que `choisir` ne prend pas ensemble.
+        for p in &self.points {
+            if !v.iter().any(|u| u == p.url) {
+                v.push(p.url.to_string());
+            }
+        }
+        v
     }
 
     /// (v432) Les `n` gardiens les mieux prouvés (adresses), pour lire ou poser soi-même ce qui

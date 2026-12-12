@@ -1028,6 +1028,11 @@ pub fn ou_poser(
         if independant >= 1 && !g.is_empty() && pris.iter().any(|x| lieu(x).0 == g) {
             return false;
         }
+        // (v508) Jamais deux dépôts (des machines que n'importe qui installe) pour un monde :
+        // l'autre copie est chez un gardien du dehors (`depot::choisir`).
+        if minelib_net::depot::est_depot(&g) && pris.iter().any(|x| minelib_net::depot::est_depot(&lieu(x).0)) {
+            return false;
+        }
         if independant >= 2 && pris.iter().any(|x| lieu(x).1 == p) {
             return false;
         }
@@ -1597,6 +1602,27 @@ mod tests {
             ),
             u(&["a1", "b1"])
         );
+    }
+
+    /// (v508) Jamais deux dépôts (des machines que n'importe qui installe) pour un monde, même
+    /// devant tous les autres, même quand ils l'ont déjà : l'autre copie va chez un gardien du
+    /// dehors. Sans autre gardien : une seule copie, chez un dépôt.
+    #[test]
+    fn a_world_never_goes_to_two_depots() {
+        let u = |n: &[&str]| -> Vec<String> { n.iter().map(|x| x.to_string()).collect() };
+        let lieu = |x: &str| {
+            if x.starts_with('d') {
+                (format!("{}{x}", minelib_net::depot::GROUPE_DEPOT), String::new())
+            } else {
+                (x.to_string(), "FR".to_string())
+            }
+        };
+        let aucun = |_: &str| false;
+        let candidats = u(&["d1", "d2", "a1", "b1"]);
+        let pose = |deja: &[&str]| ou_poser(&candidats, &u(deja), &lieu, &aucun, false, 2, &mut |_| true);
+        assert_eq!(pose(&[]), u(&["d1", "a1"]));
+        assert_eq!(pose(&["d1", "d2"]), u(&["d1", "a1"]));
+        assert_eq!(ou_poser(&u(&["d1", "d2"]), &[], &lieu, &aucun, false, 2, &mut |_| true), u(&["d1"]));
     }
 
     /// (v493) Ce que ce relais sait posé chez un gardien n'y repart pas ; ce qui a changé, ce

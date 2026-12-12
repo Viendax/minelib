@@ -15,6 +15,8 @@ mod certifs;
 mod confiance;
 mod contacts;
 mod depot;
+/// (v508) Le « dépôt » : une machine que n'importe qui installe pour garder des objets du jeu.
+pub mod depot_serveur;
 mod gardes;
 mod guards;
 mod hardware;

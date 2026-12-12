@@ -1,0 +1,15 @@
+# Dépôts de Minelib connus d'avance (v508) : des machines qui gardent des objets du jeu
+# (`minelib-relay --depot`, `deploiement/depot-linux`), ajoutées aux gardiens du dehors (les
+# relais Nostr publics de `minelib_net::depot::POINTS`). Pas plus de confiance qu'un gardien :
+# un objet n'est jamais posé chez deux dépôts, l'autre copie est toujours chez un gardien du
+# dehors, et tout ce qu'on y lit est vérifié.
+#
+# Un dépôt par ligne : <adresse> <nom> [pays]. L'adresse : `iroh:` suivi du nœud du dépôt (64
+# caractères hexadécimaux ; le dépôt l'écrit dans son journal au démarrage), ou une adresse
+# `wss://` derrière une façade. Deux lignes du même nom sont la même machine (jamais toutes
+# les deux pour un même objet). Lignes vides et lignes « # » ignorées.
+
+# Le dépôt du serveur de Viendax (12 décembre 2026) : par iroh, et par sa façade Cloudflare
+# (Worker `depot` du compte « Minelib »). Tout ce qu'il envoie dehors sort par Cloudflare WARP.
+iroh:ab92316d4cab576187278d514511a27706a22708453ebb8998e1496fd622bf53 countercraft FR
+wss://depot.countercraft.workers.dev countercraft FR
