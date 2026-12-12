@@ -5,8 +5,10 @@
 //! Les touches sont des **touches physiques** (`KeyCode`) : `KeyW` est la touche
 //! en haut à gauche du pavé de déplacement, c'est-à-dire Z sur un clavier AZERTY.
 
+mod manette;
 pub mod passkey;
 pub mod sysmon;
+pub use manette::{Pad, PadButton, PadKind, Pads};
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -388,6 +390,9 @@ pub struct Input {
     /// poser et casser au doigt) ; les interfaces, elles, reçoivent le premier doigt comme une
     /// souris.
     pub fingers: Vec<Finger>,
+    /// (v499) La manette dont on se sert, à cette image (`None` : aucune manette branchée) :
+    /// ses sticks, ses gâchettes, ses boutons. Le jeu en fait ses actions (`minelib::manette`).
+    pub pad: Option<Pad>,
 }
 
 /// (v490) Un doigt sur l'écran tactile : lequel, ce qu'il fait, où (pixels).
@@ -551,6 +556,12 @@ impl Input {
     pub fn release_mouse(&mut self, b: Mouse) {
         self.mouse_held[b as usize] = false;
         self.mouse_released[b as usize] = true;
+    }
+
+    /// (v499) L'endroit où a commencé le clic du bouton `b` (le curseur de la manette : son
+    /// appui est gardé d'une image à l'autre par le jeu, pas par la souris).
+    pub fn set_mouse_pressed_at(&mut self, b: Mouse, at: Option<(f32, f32)>) {
+        self.press_cursor[b as usize] = at;
     }
 
     /// (v495) Le bouton `b` de la souris a été relâché pendant cette image.
@@ -946,6 +957,7 @@ pub fn run<G: GameLoop>(title: &str, game: G) -> anyhow::Result<()> {
         created: Instant::now(),
         exited: false,
         touch: TouchControls::default(),
+        pads: Pads::new(),
         keyboard_shown: false,
         paused: false,
         background: take_background_start(),
@@ -1193,6 +1205,8 @@ struct App<G: GameLoop> {
     exited: bool,
     /// (v477) Commandes tactiles (téléphone, tablette).
     touch: TouchControls,
+    /// (v499) Les manettes branchées.
+    pads: Pads,
     /// (v477) Clavier à l'écran ouvert (téléphone ; voir `want_text_input`).
     keyboard_shown: bool,
     /// (v482) iPhone : l'appli n'est plus active (centre de contrôle, appel, autre appli) :
@@ -1721,6 +1735,13 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
         let dt = (now - self.last).as_secs_f32().min(0.1);
         self.last = now;
         let Some(w) = self.window.clone() else { return };
+        // (v499) La manette dont on se sert, à cette image. Une autre fenêtre devant le jeu : la
+        // manette y est vue au repos (elle joue peut-être à autre chose).
+        let devant = self.input.focused || self.pads.is_test();
+        self.input.pad = self
+            .pads
+            .poll()
+            .map(|p| if devant { p } else { p.rest() });
         let keep_running = self.game.on_frame(&w, &self.input, dt);
         // (v484) Téléphone : le joueur ferme le clavier à l'écran (voir `keyboard_closed_after`).
         if MOBILE {

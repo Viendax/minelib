@@ -907,6 +907,30 @@ pub struct Session {
     /// (v490) Où le doigt vise à cette image (pixels), quand il pose ou casse : le bloc touché,
     /// pas celui du centre de l'écran (voir `with_touch_aim`).
     touch_aim: Option<(f32, f32)>,
+    /// (v499) La manette de la partie (`crate::manette`), si elle commande à cette image, et
+    /// ses deux gâchettes pour les écrans : la gauche (« utiliser ») clique dans la page, la
+    /// droite (« casser ») tape l'écran (pressée, tenue).
+    manette: crate::manette::Manette,
+    pad_live: bool,
+    pad_clic: (bool, bool),
+    pad_coup: (bool, bool),
+    /// (v499) La famille de la manette dont on se sert (les aides nomment ses boutons comme
+    /// ils sont écrits dessus).
+    pad_kind: minelib_platform::PadKind,
+    /// (v499) La façon de jouer choisie dans les réglages des commandes (`Options::play_style`,
+    /// donnée par `main.rs`) : automatique, ou fixée (« une option pour pouvoir désactiver que
+    /// le jeu change de mode clavier-souris / manette automatiquement »), et les réglages de la
+    /// manette : la vitesse de sa vue, haut et bas inversés.
+    pub facon: minelib_assets::PlayStyle,
+    pub pad_sensitivity: f32,
+    pub pad_invert_y: bool,
+    /// (v499) Façon de jouer fixée ailleurs qu'au doigt : secondes depuis le dernier doigt posé
+    /// sur l'écran (la croix qui ouvre le menu se montre trois secondes : sans clavier ni
+    /// manette, on ne reste pas coincé dans le jeu).
+    touch_sortie: f32,
+    /// (v499) Le doigt posé sur cette croix (elle agit au doigt levé sur elle : la règle des
+    /// boutons).
+    touch_croix: Option<u64>,
     /// (v490) Les commandes tactiles sont en service à cette image (pas d'interface ouverte) :
     /// elles se dessinent, et le contour du bloc visé n'est montré que sous le doigt.
     touch_live: bool,
@@ -1679,6 +1703,16 @@ impl Session {
             test_smoke_timer: 0.0,
             tactile: Default::default(),
             touch_aim: None,
+            manette: Default::default(),
+            pad_live: false,
+            pad_clic: (false, false),
+            pad_coup: (false, false),
+            pad_kind: Default::default(),
+            facon: Default::default(),
+            pad_sensitivity: 1.0,
+            pad_invert_y: false,
+            touch_sortie: f32::MAX,
+            touch_croix: None,
             touch_live: false,
             touch_close: false,
             test_fire_timer: 0.0,
@@ -5223,6 +5257,16 @@ impl Session {
                 clic_tenu: self.touch_tap,
                 coup: self.touch_hit,
                 coup_tenu: self.touch_hold,
+            };
+        }
+        // (v499) À la manette : la gâchette gauche (« utiliser ») clique, la droite (« casser »)
+        // tape.
+        if self.pad_live {
+            return EcranEntrees {
+                clic: self.pad_clic.0,
+                clic_tenu: self.pad_clic.1,
+                coup: self.pad_coup.0,
+                coup_tenu: self.pad_coup.1,
             };
         }
         let (coup, coup_tenu) = match self.keys.get(Action::Attack) {
@@ -9757,6 +9801,94 @@ impl Session {
         eye
     }
 
+    /// (v499) La manette : ce qu'elle demande à cette image, rendu comme des entrées ordinaires
+    /// (touches réglées tenues, vue tournée, molette de la barre d'objets), à donner à tout le
+    /// reste de l'image à la place de `input`, après les doigts (`touch_inputs`). `None` : pas
+    /// de manette dont on se sert, ou une interface ouverte (`interface` : son curseur est donné
+    /// à tous les menus par `Manette::interface`, voir `main.rs`).
+    ///
+    /// La façon de jouer fixée (`facon`) : « Manette », le clavier et la souris ne font plus
+    /// rien dans le jeu, sauf Échap et les touches de fonction ; « Clavier-souris » et
+    /// « Tactile », la manette ne fait plus rien dans le jeu, sauf son bouton Menu (Échap : on
+    /// peut toujours ouvrir le menu, où tout marche avec tout).
+    pub fn pad_inputs(&mut self, input: &Input, dt: f32, interface: bool) -> Option<Input> {
+        use minelib_assets::PlayStyle;
+        use minelib_platform::PadButton as B;
+        self.pad_live = false;
+        self.pad_clic = (false, false);
+        self.pad_coup = (false, false);
+        let facon = crate::manette::facon(self.facon, input.pad.is_some());
+        self.manette.suit(input, facon);
+        let pad = input.pad.as_ref()?;
+        if interface {
+            self.manette.lache();
+            return None;
+        }
+        if matches!(facon, PlayStyle::Keyboard | PlayStyle::Touch) {
+            return pad.pressed(B::Menu).then(|| {
+                let mut i = input.clone();
+                i.hold(KeyCode::Escape, true);
+                i
+            });
+        }
+        if !self.manette.vue() {
+            return None;
+        }
+        let fps = self.game.mode == GameMode::Fps;
+        let vote = fps
+            && self
+                .net
+                .as_ref()
+                .and_then(|n| n.hud().vote)
+                .is_some_and(|v| v.can_vote);
+        let cadre = crate::manette::Cadre {
+            fps,
+            vol: self.player.flying,
+            vote,
+        };
+        let mut sortie = self.manette.jeu(pad, &cadre, dt);
+        // Les réglages de la manette : la vitesse de sa vue, haut et bas inversés.
+        let vitesse = self.pad_sensitivity.clamp(0.2, 3.0);
+        sortie.vue.0 *= vitesse;
+        sortie.vue.1 *= if self.pad_invert_y { -vitesse } else { vitesse };
+        // Les commandes tactiles se cachent tant qu'on joue à la manette.
+        if pad.used() || facon == PlayStyle::Pad {
+            self.tactile.cache();
+        }
+        self.pad_live = true;
+        self.pad_kind = pad.kind;
+        self.pad_clic = (pad.pressed(B::LT), pad.held(B::LT));
+        self.pad_coup = (pad.pressed(B::RT), pad.held(B::RT));
+        // La vue passe par le chemin de la souris (la lunette la ralentit pareil) : en points
+        // de souris, à la sensibilité du mode.
+        let sens = if fps {
+            self.sensitivity_fps
+        } else {
+            self.sensitivity
+        };
+        let sans_clavier;
+        let base = if facon == PlayStyle::Pad {
+            sans_clavier = input.only_keys(crate::manette::touche_gardee);
+            &sans_clavier
+        } else {
+            input
+        };
+        let entrees = crate::manette::Manette::entrees(
+            &sortie,
+            base,
+            &self.keys,
+            CS_DEGREES_PER_COUNT * sens.max(0.01),
+        );
+        let (tenues, pressees) = sortie.actions();
+        self.keys.add_direct(tenues, pressees);
+        Some(entrees)
+    }
+
+    /// (v499) Joue-t-on au doigt ? (Les commandes tactiles sont montrées.)
+    pub fn au_doigt(&self) -> bool {
+        self.tactile.visible()
+    }
+
     /// (v490) Les commandes tactiles : ce que les doigts de cette image demandent, rendu
     /// comme des entrées ordinaires (touches réglées tenues, vue tournée, clics « utiliser » et
     /// « attaquer ») à donner à tout le reste de l'image à la place de `input`. `None` sans
@@ -9785,7 +9917,62 @@ impl Session {
         } else if essai.is_some() {
             self.tactile.montre();
         }
-        let essai = essai.is_some();
+        let mut essai = essai.is_some();
+        // (v499) La façon de jouer fixée dans les réglages des commandes.
+        match crate::manette::facon(self.facon, input.pad.is_some()) {
+            // « Tactile » : les commandes tactiles restent, quoi qu'on touche d'autre.
+            minelib_assets::PlayStyle::Touch => {
+                self.tactile.montre();
+                essai = true;
+            }
+            // « Clavier-souris », « Manette » : pas de commandes tactiles. Un doigt posé montre
+            // trois secondes la croix, qui vaut Échap (le menu, où tout marche avec tout) : sans
+            // clavier ni manette sous la main, on ne reste pas coincé dans le jeu.
+            minelib_assets::PlayStyle::Keyboard | minelib_assets::PlayStyle::Pad => {
+                self.tactile.cache();
+                if interface {
+                    self.touch_sortie = f32::MAX;
+                    self.touch_croix = None;
+                    return None;
+                }
+                // (Un doigt posé là où serait la croix cachée ne compte pas : elle se montre.)
+                let deja_montree = self.touch_sortie < 3.0;
+                self.touch_sortie = if input.fingers.is_empty() {
+                    (self.touch_sortie + dt).min(f32::MAX)
+                } else {
+                    0.0
+                };
+                self.touch_close = self.touch_sortie < 3.0;
+                let cadre = self.touch_frame(size);
+                let mut sur_la_croix = false;
+                for d in &input.fingers {
+                    use minelib_platform::FingerPhase as P;
+                    let dessus = crate::tactile::sur_fermer(&cadre, d.pos);
+                    match d.phase {
+                        P::Down if deja_montree && dessus => self.touch_croix = Some(d.id),
+                        P::Up if self.touch_croix == Some(d.id) => {
+                            sur_la_croix |= dessus;
+                            self.touch_croix = None;
+                        }
+                        P::Cancel if self.touch_croix == Some(d.id) => self.touch_croix = None,
+                        _ => {}
+                    }
+                }
+                if input.fingers.is_empty() {
+                    return None;
+                }
+                // Le doigt ne fait rien d'autre dans le jeu (sur un PC, Windows en fait un
+                // clic : il ne casse rien).
+                let mut i = input.clone();
+                i.drop_mouse_buttons();
+                i.fingers.clear();
+                if sur_la_croix {
+                    i.hold(KeyCode::Escape, true);
+                }
+                return Some(i);
+            }
+            minelib_assets::PlayStyle::Auto => {}
+        }
         if input.fingers.is_empty() && !self.tactile.visible() {
             return None;
         }
@@ -9865,6 +10052,15 @@ impl Session {
         // et directement pour celles qui n'ont pas de touche (une grenade précise, l'arme
         // suivante).
         let (tenues, pressees) = sortie.actions(fps);
+        // (v499) Façon de jouer fixée sur « Tactile » : le clavier et la souris ne font plus
+        // rien dans le jeu, sauf Échap et les touches de fonction.
+        let sans_clavier;
+        let input = if self.facon == minelib_assets::PlayStyle::Touch {
+            sans_clavier = input.only_keys(crate::manette::touche_gardee);
+            &sans_clavier
+        } else {
+            input
+        };
         let entrees = crate::tactile::Tactile::entrees(&sortie, input, &self.keys, fps);
         self.keys.set_direct(&tenues, &pressees);
         Some(entrees)
@@ -15062,6 +15258,10 @@ impl Session {
         // pas de touche, et le haut à droite est aux boutons : la minimap passe à gauche.
         let [bl, bt, br, _] = minelib_platform::safe_insets();
         let doigt = self.touch_live;
+        // (v499) À la manette (sa famille), les aides nomment ses boutons, comme ils sont écrits
+        // dessus.
+        let manette = self.pad_live.then_some(self.pad_kind);
+        use minelib_platform::PadButton as Bm;
         // Haut de l'écran : score, temps, joueurs en vie.
         let (cx, top) = (size.0 / 2.0, bt + 4.0 * s);
         let time = hud.time.ceil() as u32;
@@ -15227,17 +15427,24 @@ impl Session {
             }
         );
         if hud.carrying {
-            line += if doigt {
-                "   Tu as la bombe : touche-la en bas, puis tiens « tirer » sur un site"
-            } else {
-                "   Tu as la bombe : 5 pour la prendre, tir ou E maintenu sur un site, G pour la lâcher"
+            line += &match manette {
+                _ if doigt => {
+                    "   Tu as la bombe : touche-la en bas, puis tiens « tirer » sur un site".to_string()
+                }
+                Some(k) => format!(
+                    "   Tu as la bombe : {} pour la prendre, puis {} tenu sur un site",
+                    Bm::Haut.label(k),
+                    Bm::RT.label(k)
+                ),
+                None => "   Tu as la bombe : 5 pour la prendre, tir ou E maintenu sur un site, G pour la lâcher"
+                    .to_string(),
             };
         }
         if hud.can_buy && hud.phase != phase::WARMUP {
-            line += if doigt {
-                "   Achats ouverts"
-            } else {
-                "   Achats ouverts (B)"
+            line += &match manette {
+                _ if doigt => "   Achats ouverts".to_string(),
+                Some(k) => format!("   Achats ouverts ({})", Bm::Gauche.label(k)),
+                None => "   Achats ouverts (B)".to_string(),
             };
         }
         ui.text(
@@ -15271,6 +15478,8 @@ impl Session {
             );
             let keys = if v.can_vote && doigt {
                 "Réponds avec les deux boutons dessous".to_string()
+            } else if let Some(k) = manette.filter(|_| v.can_vote) {
+                format!("{} : oui   {} : non", Bm::Haut.label(k), Bm::Bas.label(k))
             } else if v.can_vote {
                 format!(
                     "{} : oui   {} : non",
@@ -15305,6 +15514,8 @@ impl Session {
         if self.overhead_cam().is_some() {
             let t = if doigt {
                 "Caméra au-dessus de la bombe : glisse le doigt pour tourner autour"
+            } else if manette.is_some() {
+                "Caméra au-dessus de la bombe : le stick droit la fait tourner autour"
             } else {
                 "Caméra au-dessus de la bombe : la souris la fait tourner autour"
             };
@@ -15321,6 +15532,17 @@ impl Session {
             // (v209) Partie solo : on peut prendre la place du bot regardé.
             let t = if doigt {
                 format!("Tu regardes {name} (tirer : suivant, lunette : précédent)")
+            } else if let Some(k) = manette {
+                let take = if n.is_bot(name) {
+                    format!(", {} tenu : prendre sa place", Bm::X.label(k))
+                } else {
+                    String::new()
+                };
+                format!(
+                    "Tu regardes {name} ({} : suivant, {} : précédent{take})",
+                    Bm::RT.label(k),
+                    Bm::LT.label(k)
+                )
             } else {
                 let take = if n.is_bot(name) {
                     ", E : prendre sa place"
@@ -15357,7 +15579,10 @@ impl Session {
                 if doigt {
                     use_hint(ui, cx, size.1 * 0.66, s, &format!("Ramasser {name}"));
                 } else {
-                    let t = format!("E : ramasser {name}");
+                    let t = match manette {
+                        Some(k) => format!("{} tenu : ramasser {name}", Bm::X.label(k)),
+                        None => format!("E : ramasser {name}"),
+                    };
                     ui.text(
                         cx - Ui::text_width(&t, s) / 2.0,
                         size.1 * 0.66,
@@ -15397,7 +15622,10 @@ impl Session {
             if doigt {
                 use_hint(ui, cx, size.1 * 0.62, s, "Reste appuyé pour désamorcer");
             } else {
-                let t = "Maintiens E pour désamorcer";
+                let t = &match manette {
+                    Some(k) => format!("Maintiens {} pour désamorcer", Bm::X.label(k)),
+                    None => "Maintiens E pour désamorcer".to_string(),
+                };
                 ui.text(
                     cx - Ui::text_width(t, s) / 2.0,
                     size.1 * 0.62,
@@ -16774,6 +17002,9 @@ impl Session {
         }
         self.draw_tele_mot(ui, size, s, false);
         self.chat.draw(ui, size);
+        // (v499) Le menu des actions rares de la manette, s'il est ouvert.
+        self.manette
+            .dessine_menu(ui, size, self.game.mode == GameMode::Fps, s, self.pad_kind);
         // (v490) Les commandes tactiles (deux joysticks transparents, boutons), par-dessus.
         if self.touch_live {
             self.tactile.dessine(ui, &self.touch_frame(size));

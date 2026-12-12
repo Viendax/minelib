@@ -62,6 +62,12 @@
 //!                               (essais : captures des joysticks et des boutons)
 //!   MINELIB_TELE=<taille 0 à 3>[,plein]  (v492) un écran vidéo posé sur le bloc qu'on regarde
 //!                               en arrivant ; « ,plein » : mis en plein écran (essais)
+//!   MINELIB_MANETTE=<xbox|ps|switch>[,<quoi>[@<s>[-<fin>]]…]  (v499) une manette de cette famille
+//!                               « branchée » sans manette ; chaque <quoi> tenu à partir de <s>
+//!                               secondes : un bouton (a, b, x, y, lb, rb, lt, rt, l3, r3, menu,
+//!                               vue, haut, bas, gauche, droite), `avance`, `regarde` (essais)
+//!   MINELIB_ECRAN=commandes[,clavier|manette|tactile][,fps][@<s>]  (v499) les réglages des
+//!                               commandes ouverts au lancement, sur cette page (essais)
 //!   MINELIB_DENSITE=<px par dp> (v490) finesse d'écran d'un téléphone donnée à un PC (2.625 :
 //!                               un téléphone de 1 080 pixels de haut) (essais : la taille des
 //!                               boutons tactiles)
@@ -144,6 +150,7 @@ mod mic;
 mod pa;
 mod mcimport;
 mod menu;
+mod manette;
 mod tactile;
 mod tele;
 // (v477) Téléphones : le lancement Android (`android_main`) et le presse-papier de secours.
@@ -691,9 +698,13 @@ struct Game {
     sens_focus: bool,
     /// Touches du jeu, et action en attente d'une nouvelle touche.
     keys: keys::Bindings,
+    /// (v499) La manette dans les menus : son curseur.
+    manette: manette::Manette,
     binding: Option<keys::Action>,
     /// Menu des touches : onglet FPS (sinon Build) et lignes défilées.
     keys_tab_fps: bool,
+    /// (v499) Réglages des commandes : l'appareil dont on montre les réglages.
+    keys_device: manette::Onglet,
     keys_scroll: usize,
     /// Barre de défilement du menu des touches tenue à la souris.
     keys_drag: bool,
@@ -754,6 +765,8 @@ struct Game {
     /// Mémoire vidéo utilisée et budget Windows, relus chaque seconde.
     vram: Option<(minelib_platform::VramMonitor, std::time::Instant, bool)>,
     auto_world: Option<String>,
+    /// (v499) Essais : l'écran à ouvrir au lancement (`MINELIB_ECRAN`).
+    auto_screen: Option<String>,
     /// Essais (`MINELIB_EN_LIGNE=1`) : monde à ouvrir en ligne dès que le compte est connecté.
     auto_online: Option<PathBuf>,
     /// (v318) Essais (`MINELIB_REJOINDRE`) : serveur de construction à rejoindre (un morceau
@@ -1072,8 +1085,10 @@ impl Game {
             sens_text: String::new(),
             sens_focus: false,
             keys,
+            manette: Default::default(),
             binding: None,
             keys_tab_fps: false,
+            keys_device: Default::default(),
             keys_scroll: 0,
             keys_drag: false,
             session: None,
@@ -1109,6 +1124,9 @@ impl Game {
             pack_request: None,
             message: None,
             auto_world: std::env::var("MINELIB_WORLD")
+                .ok()
+                .filter(|s| !s.trim().is_empty()),
+            auto_screen: std::env::var("MINELIB_ECRAN")
                 .ok()
                 .filter(|s| !s.trim().is_empty()),
             auto_online: None,
@@ -5399,7 +5417,7 @@ impl Game {
         let mut y = c.h * 0.36;
         let graphics = c.button("Paramètres graphiques", cx, y, 200.0, true);
         y += 24.0 * s;
-        let controls = c.button("Régler les touches", cx, y, 200.0, true);
+        let controls = c.button("Régler les commandes", cx, y, 200.0, true);
         y += 24.0 * s;
         let packs = c.button("Textures", cx, y, 200.0, true);
         y += 24.0 * s;
@@ -5521,6 +5539,18 @@ impl Game {
             self.screen = Screen::Sound;
         }
         if controls {
+            // (v499) L'onglet de l'appareil dont on se sert (« si ma manette est connectée, c'est
+            // le menu manette qui apparaît en premier ») ; celui du mode où l'on joue.
+            self.keys_device = manette::Onglet::premier(
+                self.options.play_style,
+                input.pad.is_some(),
+                minelib_platform::MOBILE || self.session.as_ref().is_some_and(|s| s.au_doigt()),
+            );
+            if let Some(s) = &self.session {
+                self.keys_tab_fps = s.game.mode == save::GameMode::Fps;
+                self.options.fps_keys_seen |= self.keys_tab_fps;
+            }
+            self.keys_scroll = 0;
             self.sens_text = format_sens(if self.keys_tab_fps {
                 self.options.sensitivity_fps
             } else {
@@ -6825,6 +6855,15 @@ impl Game {
     /// ou en tapant la valeur dans le champ à droite.
     fn controls_screen(&mut self, input: &Input, size: (u32, u32), over_game: bool) {
         let time = self.time;
+        // (v499) La manette branchée (sa famille, son nom), et ce dont on se sert en ce moment.
+        let pad = input.pad.as_ref().map(|p| (p.kind, p.name.clone()));
+        let en_ce_moment = if self.manette.vue() {
+            "la manette"
+        } else if minelib_platform::MOBILE || self.session.as_ref().is_some_and(|s| s.au_doigt()) {
+            "l'écran tactile"
+        } else {
+            "le clavier et la souris"
+        };
         // Sensibilité de l'onglet affiché : construction ou FPS, chacune à part.
         let fps_sens = self.keys_tab_fps;
         let mut sens = if fps_sens {
@@ -6839,31 +6878,234 @@ impl Game {
             c.background();
         }
         let s = c.s;
-        c.text_center("Régler les touches", c.h * 0.06, s * 2.0, WHITE);
+        c.text_center("Régler les commandes", c.h * 0.04, s * 2.0, WHITE);
         let cx = c.w / 2.0;
-        // Deux onglets : Build (modes de construction) et FPS (touches de CS:GO).
-        let tab_y = c.h * 0.06 + 22.0 * s;
-        let fps_tab = self.keys_tab_fps;
-        let (build_label, fps_label) = if fps_tab {
-            ("Build", "> FPS <")
-        } else {
-            ("> Build <", "FPS")
+        // (v499) La façon de jouer, tout en haut (« une option pour pouvoir désactiver que le jeu
+        // change de mode clavier-souris / manette automatiquement, peu importe le device, et
+        // qu'on puisse facilement le choisir ») : quatre boutons, celui qui vaut souligné.
+        // (Une lettre fait 8 unités de large : les boutons ont la largeur de leur nom.)
+        let y_a = c.h * 0.04 + 21.0 * s;
+        c.ui.text(cx - 250.0 * s, y_a + 6.0 * s, s, WHITE, "Façon de jouer :");
+        let style = self.options.play_style;
+        let mut x = cx - 116.0 * s;
+        for (p, w) in minelib_assets::PlayStyle::ALL
+            .into_iter()
+            .zip([100.0, 124.0, 68.0, 68.0])
+        {
+            if tab_button(&mut c, p.label(), x + w * s / 2.0, y_a, w, p == style) && p != style {
+                self.options.play_style = p;
+                // Ses réglages se montrent.
+                if let Some(o) = manette::Onglet::de(p) {
+                    self.keys_device = o;
+                    self.keys_scroll = 0;
+                    self.binding = None;
+                    self.sens_focus = false;
+                }
+            }
+            x += (w + 2.0) * s;
+        }
+        let style = self.options.play_style;
+        let dit = match style {
+            minelib_assets::PlayStyle::Auto => {
+                format!("Le jeu suit ce que tu touches. En ce moment : {en_ce_moment}.")
+            }
+            minelib_assets::PlayStyle::Keyboard => {
+                "Seuls le clavier et la souris jouent ; les menus marchent avec tout.".to_string()
+            }
+            minelib_assets::PlayStyle::Pad if pad.is_none() => {
+                "Aucune manette branchée : automatique en attendant.".to_string()
+            }
+            minelib_assets::PlayStyle::Pad => {
+                "Seule la manette joue ; les menus marchent avec tout.".to_string()
+            }
+            minelib_assets::PlayStyle::Touch => {
+                "Seul l'écran tactile joue ; les menus marchent avec tout.".to_string()
+            }
         };
-        if c.button(build_label, cx - 52.0 * s, tab_y, 100.0, true) {
+        text_fit_center(&mut c, &dit, y_a + 24.0 * s, GREY);
+        // Deux rangées d'onglets en une : à gauche l'appareil qu'on règle, à droite le mode
+        // (construction ou FPS : chacun a ses commandes).
+        let tab_y = y_a + 38.0 * s;
+        let mut x = cx - 226.0 * s;
+        for (o, w) in manette::Onglet::ALL.into_iter().zip([124.0, 68.0, 68.0]) {
+            if tab_button(
+                &mut c,
+                o.label(),
+                x + w * s / 2.0,
+                tab_y,
+                w,
+                o == self.keys_device,
+            ) && o != self.keys_device
+            {
+                self.keys_device = o;
+                self.keys_scroll = 0;
+                self.binding = None;
+                self.sens_focus = false;
+            }
+            x += (w + 2.0) * s;
+        }
+        let fps_tab = self.keys_tab_fps;
+        if tab_button(
+            &mut c,
+            "Construction",
+            cx + 126.0 * s,
+            tab_y,
+            108.0,
+            !fps_tab,
+        ) && fps_tab
+        {
             self.keys_tab_fps = false;
             self.keys_scroll = 0;
             self.binding = None;
             self.sens_text = format_sens(self.options.sensitivity);
             self.sens_focus = false;
         }
-        if c.button(fps_label, cx + 52.0 * s, tab_y, 100.0, true) {
+        if tab_button(&mut c, "FPS", cx + 204.0 * s, tab_y, 44.0, fps_tab) && !fps_tab {
             self.keys_tab_fps = true;
+            self.options.fps_keys_seen = true;
             self.keys_scroll = 0;
             self.binding = None;
             self.sens_text = format_sens(self.options.sensitivity_fps);
             self.sens_focus = false;
         }
+        // « Une pastille rouge sur les config du FPS tant qu'on ne les a pas ouvertes, pour
+        // qu'on voie bien qu'il y a deux menus. »
+        if !self.options.fps_keys_seen {
+            tactile::disque(
+                c.ui,
+                (cx + 225.0 * s, tab_y + 1.0 * s),
+                3.5 * s,
+                [0.95, 0.16, 0.14, 1.0],
+            );
+        }
         let y = tab_y + 26.0 * s;
+        // (v499) La manette et le tactile : leurs réglages, et ce que fait chaque bouton ou
+        // chaque geste dans le mode choisi.
+        if self.keys_device != manette::Onglet::Clavier {
+            let fps = self.keys_tab_fps;
+            let done_y = c.h * 0.91;
+            let mut liste: Vec<(String, &str)> = Vec::new();
+            let mut top = y;
+            // Largeur de la colonne des noms, nombre de colonnes, ligne du bas.
+            let (nom_w, colonnes);
+            let pied;
+            if self.keys_device == manette::Onglet::Manette {
+                // La vitesse de la vue (0,2 à 3) et haut-bas inversés.
+                let (lo, hi) = (0.2f32, 3.0f32);
+                let v = self.options.pad_sensitivity.clamp(lo, hi);
+                let label = format!("Vitesse de la vue : x{v:.1}");
+                if let Some(f) = c.slider(
+                    4,
+                    &mut self.slider_drag,
+                    &label,
+                    (v - lo) / (hi - lo),
+                    cx - 114.0 * s,
+                    y,
+                    212.0,
+                ) {
+                    self.options.pad_sensitivity = ((lo + f * (hi - lo)) * 10.0).round() / 10.0;
+                }
+                let inverse = format!(
+                    "Haut et bas inversés : {}",
+                    if self.options.pad_invert_y {
+                        "oui"
+                    } else {
+                        "non"
+                    }
+                );
+                if c.button(&inverse, cx + 108.0 * s, y, 228.0, true) {
+                    self.options.pad_invert_y = !self.options.pad_invert_y;
+                }
+                let (etat, couleur) = match &pad {
+                    Some((kind, name)) => (
+                        format!("Manette branchée : {name} ({})", kind.label()),
+                        WHITE,
+                    ),
+                    None if minelib_platform::MOBILE => (
+                        "Aucune manette vue (sur téléphone : dans une prochaine version)."
+                            .to_string(),
+                        GREY,
+                    ),
+                    None => (
+                        "Aucune manette branchée (Xbox, PlayStation, Switch… : USB ou Bluetooth)."
+                            .to_string(),
+                        GREY,
+                    ),
+                };
+                text_fit_center(&mut c, &etat, y + 25.0 * s, couleur);
+                top = y + 39.0 * s;
+                let kind = pad.as_ref().map_or_else(Default::default, |(k, _)| *k);
+                liste.extend(
+                    manette::commandes(fps)
+                        .iter()
+                        .map(|(q, a)| (q.nom(kind), *a)),
+                );
+                liste.push((String::new(), ""));
+                liste.push(("Dans les menus :".to_string(), ""));
+                liste.extend(
+                    manette::commandes_menus()
+                        .iter()
+                        .map(|(q, a)| (q.nom(kind), *a)),
+                );
+                nom_w = 108.0 * s;
+                colonnes = 2;
+                pied = if fps {
+                    "Stick gauche poussé à moitié : marcher sans bruit. Les boutons ne se changent pas encore."
+                } else {
+                    "Sauter deux fois : voler ; en vol, le clic du stick droit descend. Les boutons ne se changent pas encore."
+                };
+            } else {
+                liste.extend(
+                    tactile::commandes(fps)
+                        .iter()
+                        .map(|(q, a)| (q.to_string(), *a)),
+                );
+                nom_w = 140.0 * s;
+                colonnes = 1;
+                pied = if minelib_platform::MOBILE {
+                    ""
+                } else {
+                    "Sur PC : avec un écran tactile."
+                };
+            }
+            // Qui (en jaune), ce qu'il fait ; les lignes se serrent dans une fenêtre basse.
+            let rows = liste.len().div_ceil(colonnes);
+            let row_h = ((done_y - 13.0 * s - top) / rows as f32).clamp(9.0 * s, 12.0 * s);
+            let col_w = if colonnes == 2 {
+                (314.0 * s).min((c.w - 12.0 * s) / 2.0)
+            } else {
+                (520.0 * s).min(c.w - 12.0 * s)
+            };
+            let x_left = cx - col_w * colonnes as f32 / 2.0;
+            for (i, (qui, quoi)) in liste.iter().enumerate() {
+                let (col, row) = (i / rows, i % rows);
+                let x0 = x_left + col as f32 * col_w;
+                let ry = top + row as f32 * row_h;
+                if quoi.is_empty() {
+                    c.ui.text(x0, ry, s, WHITE, qui);
+                    continue;
+                }
+                c.ui.text(x0, ry, s, chat::YELLOW, &menu::fit(qui, nom_w - 4.0 * s, s));
+                c.ui.text(
+                    x0 + nom_w,
+                    ry,
+                    s,
+                    WHITE,
+                    &menu::fit(quoi, col_w - nom_w - 2.0 * s, s),
+                );
+            }
+            if !pied.is_empty() {
+                text_fit_center(&mut c, pied, done_y - 11.0 * s, GREY);
+            }
+            let done = c.button("Terminé", cx, done_y, 200.0, true);
+            if let Some(sess) = &mut self.session {
+                sess.keys = self.keys.clone();
+            }
+            if done || input.pressed(KeyCode::Escape) {
+                self.controls_done();
+            }
+            return;
+        }
         // Curseur 0,1 à 8 (plage du jeu Counter-Strike) ; le champ accepte 0,01 à 20.
         let (lo, hi) = (0.1f32, 8.0f32);
         let label = format!(
@@ -7099,17 +7341,22 @@ impl Game {
             sess.keys = self.keys.clone();
         }
         if done || (input.pressed(KeyCode::Escape) && !cancel_escape) {
-            self.slider_drag = None;
-            self.sens_focus = false;
-            self.binding = None;
-            if let Err(e) = self.options.save(&self.paths.options) {
-                log::error!("options : {e:#}");
-            }
-            if let Err(e) = self.keys.save(&self.paths.root.join("keys.txt")) {
-                log::error!("touches : {e}");
-            }
-            self.screen = Screen::Settings;
+            self.controls_done();
         }
+    }
+
+    /// Les réglages des commandes se referment : tout est enregistré.
+    fn controls_done(&mut self) {
+        self.slider_drag = None;
+        self.sens_focus = false;
+        self.binding = None;
+        if let Err(e) = self.options.save(&self.paths.options) {
+            log::error!("options : {e:#}");
+        }
+        if let Err(e) = self.keys.save(&self.paths.root.join("keys.txt")) {
+            log::error!("touches : {e}");
+        }
+        self.screen = Screen::Settings;
     }
 
     fn graphics_screen(
@@ -7851,12 +8098,73 @@ impl GameLoop for Game {
         // touches réglées, la rotation de la vue et les clics que tout le reste de l'image lit
         // (la pause par Échap, F3, le tchat, la partie). Dans une interface (menu, inventaire,
         // tchat), rien : le doigt y est la souris. Sur PC, aucun doigt : rien ne change.
+        // (v499) Essais : `MINELIB_ECRAN=commandes[,clavier|manette|tactile][,fps][@<s>]` ouvre
+        // les réglages des commandes (sur cette page, cet onglet), <s> secondes après le
+        // lancement.
+        if let Some(v) = self.auto_screen.clone() {
+            let (quoi, quand) = match v.split_once('@') {
+                Some((q, t)) => (q, t.trim().parse().unwrap_or(0.0)),
+                None => (v.as_str(), 0.0),
+            };
+            if self.time >= quand {
+                self.auto_screen = None;
+                let mut mots = quoi.split(',').map(str::trim);
+                if mots.next() == Some("commandes") {
+                    self.keys_device = manette::Onglet::premier(
+                        self.options.play_style,
+                        input.pad.is_some(),
+                        minelib_platform::MOBILE,
+                    );
+                    for m in mots {
+                        match m {
+                            "clavier" => self.keys_device = manette::Onglet::Clavier,
+                            "manette" => self.keys_device = manette::Onglet::Manette,
+                            "tactile" => self.keys_device = manette::Onglet::Tactile,
+                            "fps" => {
+                                self.keys_tab_fps = true;
+                                self.options.fps_keys_seen = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    self.sens_text = format_sens(if self.keys_tab_fps {
+                        self.options.sensitivity_fps
+                    } else {
+                        self.options.sensitivity
+                    });
+                    self.screen = Screen::Controls;
+                }
+            }
+        }
         let interface = self.ui_open();
+        // (v499) La façon de jouer choisie et les réglages de la manette, pour la partie.
+        if let Some(s) = &mut self.session {
+            s.facon = self.options.play_style;
+            s.pad_sensitivity = self.options.pad_sensitivity;
+            s.pad_invert_y = self.options.pad_invert_y;
+        }
         let tactile = self
             .session
             .as_mut()
             .and_then(|s| s.touch_inputs(input, sizef, dt, interface));
         let input: &Input = tactile.as_ref().unwrap_or(input);
+        // (v499) La manette, comme les doigts : en jeu, ses sticks et ses boutons deviennent les
+        // entrées de l'image (`Session::pad_inputs`) ; dans un menu ou une interface, son stick
+        // gauche déplace un curseur, A clique, B revient (`Manette::interface`).
+        let a_la_manette = self
+            .session
+            .as_mut()
+            .and_then(|s| s.pad_inputs(input, dt, interface));
+        let input: &Input = a_la_manette.as_ref().unwrap_or(input);
+        // (Dans les menus, tout marche avec tout, quelle que soit la façon de jouer choisie.)
+        self.manette.suit(input, minelib_assets::PlayStyle::Auto);
+        let au_curseur = if interface {
+            self.manette.interface(input, sizef, dt)
+        } else {
+            self.manette.hors_interface();
+            None
+        };
+        let input: &Input = au_curseur.as_ref().unwrap_or(input);
         // (v491) Les actions des doigts sans touche réglée valent aussi pour ce que le jeu lit
         // hors de la partie (la capture d'écran).
         match &self.session {
@@ -8244,6 +8552,11 @@ impl GameLoop for Game {
             }
             self.draw_message(size_m, dt);
             self.ui.set_safe([0.0; 4]);
+            // (v499) Le curseur de la manette, dans une interface ouverte par-dessus le jeu.
+            if interface {
+                self.manette
+                    .dessine_curseur(&mut self.ui, (sizef.1 / 360.0).floor().max(1.0));
+            }
             if let Some(s) = &self.session {
                 self.last_stats = s.render(
                     &mut renderer,
@@ -8302,6 +8615,9 @@ impl GameLoop for Game {
             }
             self.draw_message(size_m, dt);
             self.ui.set_safe([0.0; 4]);
+            // (v499) Le curseur de la manette, dans les menus.
+            self.manette
+                .dessine_curseur(&mut self.ui, (sizef.1 / 360.0).floor().max(1.0));
             renderer.render_ui(&self.ui);
         }
         // Conversion après avoir affiché au moins une image de l'écran d'attente.
@@ -8642,6 +8958,35 @@ fn open_folder(path: &std::path::Path) {
 }
 
 /// Sensibilité affichée : jusqu'à 2 décimales, sans zéros inutiles (1.25, 2, 0.8).
+/// (v499) Un onglet : un bouton, souligné de jaune quand c'est lui qui est montré (les noms
+/// gardent ainsi tous la même taille). Vrai s'il vient d'être cliqué.
+fn tab_button(c: &mut Ctx, label: &str, cx: f32, y: f32, width: f32, on: bool) -> bool {
+    let clicked = c.button(label, cx, y, width, true);
+    if on {
+        let s = c.s;
+        let w = width * s;
+        c.ui.rect(
+            cx - w / 2.0 + 3.0 * s,
+            y + 16.0 * s,
+            w - 6.0 * s,
+            2.0 * s,
+            chat::YELLOW,
+        );
+    }
+    clicked
+}
+
+/// (v499) Une ligne de texte centrée, à l'échelle de l'interface ; plus petite si elle ne tient
+/// pas dans la largeur de la fenêtre (jamais de texte qui dépasse).
+fn text_fit_center(c: &mut Ctx, text: &str, y: f32, color: [f32; 4]) {
+    let mut ts = c.s;
+    while ts > 1.0 && Ui::text_width(text, ts) > c.w - 8.0 * c.s {
+        ts -= 1.0;
+    }
+    let y = y + (c.s - ts) * 4.0;
+    c.text_center(text, y, ts, color);
+}
+
 fn format_sens(v: f32) -> String {
     let t = format!("{v:.2}");
     t.trim_end_matches('0').trim_end_matches('.').to_string()

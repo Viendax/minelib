@@ -247,6 +247,7 @@ Les mots peuvent être dans n'importe quel ordre (`/fps set ct spawn` marche aus
 - **La télé en plein écran** (v492) : devant une télé, le **clic gauche clique dans sa page**, quelles que soient tes touches (avant : le clic droit), et le clic pour casser passe au **clic droit** (réglé sur une touche du clavier, il y reste). **Taper la télé une fois la met en plein écran** : elle prend toute la fenêtre du jeu (des bandes noires là où la fenêtre n'a pas sa forme) ; **une autre fois, on en sort** ; **trois fois de suite, elle est cassée** (un mot en bas le rappelle après un coup ou deux : « Tape 3 fois pour casser »). En plein écran, la souris et le clavier sont ceux du navigateur : cliquer, glisser pour sélectionner du texte, Ctrl + C pour le copier, écrire dans les champs ; les touches de fonction (F2, F3, F11…) restent au jeu, et le micro marche encore. **Le tchat** s'y ouvre par un bouton du volet de la playlist, tout en haut (le volet sort en collant la souris au bord gauche, comme toujours), avec un bouton pour quitter le plein écran ; le tchat n'est montré qu'ouvert. **Échap reste au navigateur** (il sort du plein écran d'une vidéo de YouTube, par exemple) : on quitte le plein écran de la télé au clic droit ou par le bouton du volet, et **un dégât reçu en sort tout de suite**. Au doigt : un bouton « plein écran » apparaît quand une télé est devant soi (rester appuyé sur la télé fait pareil) ; en plein écran, une tape clique, glisser fait défiler la page, et la croix qui en sort ne se montre que quand on touche l'écran. En mode FPS, rien ne change. Vu en image sans navigateur (la mire d'un écran) ; pas encore essayé avec une vraie page, ni sur un vrai téléphone.
 - **Le FPS se joue au doigt** (v491) : boutons tirer (glisser dessus vise en tirant), lunette, recharger, dernière arme, utiliser (la main : ramasser une arme, désamorcer en restant appuyé, prendre la place d'un bot ; il s'allume quand il sert), sauter, s'accroupir, achat (quand on peut acheter) ; l'équipement est une barre en bas, on touche une arme ou une grenade pour la prendre ; scores (tant que le doigt reste), signaler, oui et non pendant un vote ; le joystick à peine poussé marche sans bruit ; une tape dans le monde ne tire plus (en v490 elle tirait : on tirait en voulant regarder). Au doigt, la minimap passe en haut à gauche (l'argent dessous), le fil des éliminations sous le score, et les aides ne nomment plus de touche. Construction et FPS : le micro (une tape l'ouvre, une tape le ferme) et un menu « … » pour ce qui sert rarement (construction : copier le bloc, lâcher l'objet, zoom, liste des joueurs, éditeur de lumières, masquer l'interface, capture d'écran ; FPS : lâcher l'arme, racheter, tchat d'équipe, capture d'écran) ; en construction, le joystick poussé loin vers l'avant fait courir. Les petits boutons du haut sont sur deux rangées : le milieu du haut de l'écran reste au jeu. L'interface du FPS (vie, argent, munitions, score, minimap, éliminations, vote, qui parle) et l'écran F3 ne passent plus sous l'encoche ni les coins arrondis. Pas encore essayé sur un vrai téléphone.
 - **Téléphones et écrans tactiles : on joue au doigt** (v490) : en construction, deux joysticks transparents (celui de gauche apparaît sous le pouce et fait marcher, glisser à droite tourne la vue) ; une tape nette pose le bloc ou utilise ce qu'on touche, là où le doigt touche ; rester appuyé casse le bloc touché, puis le suivant tant que le doigt reste (il peut se promener sur les blocs) ; boutons sauter (deux tapes : voler) et s'accroupir (une tape accroupit, une tape relève) en bas à droite ; en haut à droite : inventaire, caméra, infos (F3), tchat, pause ; toucher une case de la barre d'objets la choisit ; un bouton ✕ ferme l'inventaire, un coffre, le tchat ou le menu d'achat. En FPS : les mêmes joysticks, une tape tire, rester appuyé tire sans arrêt, et un bouton d'achat quand on peut acheter (le reste du FPS au doigt n'est pas encore fait). Les mêmes commandes marchent sur un écran tactile de PC (pas encore essayé), et se cachent dès qu'on reprend le clavier ou la souris. Rien d'important n'est plus dessiné sous l'encoche de la caméra, les coins arrondis ni le trait du bas de l'écran (menus, écrans de chargement, tchat, barre d'objets, cœurs, boutons), et un doigt posé sur ce trait ne tourne plus la vue. Le clavier à l'écran ne cache plus ce qu'on écrit (l'interface remonte). Sur Android : plein écran (les barres du système sont cachées), le clavier du téléphone écrit dans le jeu (lettres accentuées comprises), et le bouton Retour vaut Échap. **Écran de chargement** (tous les appareils) : le logo au milieu, MINELIB dessous, la barre en bas aux couleurs du logo. **Un message trop long en haut de l'écran** passe à la ligne au lieu de sortir de l'écran (tous les appareils).
+- **Manette** (v499 ; Windows et Mac, sur téléphone dans une prochaine version) : une manette Xbox, PlayStation, Switch ou autre, branchée en USB ou en Bluetooth, joue tout le jeu : construction (gâchette droite casse, gauche pose, A saute, RB et LB changent de case, Y ouvre l'inventaire) et FPS (gâchette droite tire, gauche vise, X recharge ou, tenu, utilise, RB l'arme suivante, LB les grenades), avec un menu pour les actions rares ; dans les menus, l'inventaire, le menu d'achat et une télé en plein écran, le stick gauche déplace un curseur, A clique, B revient. Les aides du jeu nomment les boutons comme ils sont écrits sur ta manette. Le jeu passe à la manette dès qu'on s'en sert, et revient au clavier, à la souris ou au doigt dès qu'on y touche ; **Régler les commandes → Façon de jouer** fixe l'un des trois pour que le jeu ne change plus tout seul. Tableau des boutons : *Commandes* plus bas.
 - **Casque Bluetooth à deux appareils** (Paramètres → Son, « Casque Bluetooth prioritaire », non par défaut ; Windows) : au lancement du jeu, et quand on le met à oui, le jeu coupe puis refait la liaison Bluetooth de sa sortie son, comme *Déconnecter* puis *Connecter* dans le panneau Son de Windows : un casque relié aussi à un téléphone repasse au son du PC, sans être redémarré. Le son des autres programmes passe 1 à 3 s par la sortie suivante ; aucun réglage de Windows n'est changé, et la suite dépend du casque.
 - **Paramètres graphiques** sur deux colonnes, qui tiennent dans toute fenêtre : dans une fenêtre étroite, boutons et curseurs rétrécissent (leur texte aussi) ; quand ils dépassent de l'écran, ils défilent (molette, ou barre à droite comme celle de l'inventaire créatif) ; la liste d'amis défile de même.
 - **Chat vocal chiffré de bout en bout** : à ton équipe en FPS, aux joueurs proches en construction. Ni le relais, ni l'hôte ne peuvent écouter. (v473) Le micro s'ouvre à part, au premier appui sur Parler : le jeu ne se fige plus le temps de l'ouvrir (un tiers de seconde ou plus avec un casque Bluetooth).
@@ -255,7 +256,7 @@ Les mots peuvent être dans n'importe quel ordre (`/fps set ct spawn` marche aus
 
 ## ⌨️ Commandes
 
-Les touches sont **physiques** (même place en AZERTY et en QWERTY) et se règlent dans **Échap → Options → Régler les touches**, avec un onglet Build et un onglet FPS. La **sensibilité de la souris** se règle séparément pour chaque mode.
+Les touches sont **physiques** (même place en AZERTY et en QWERTY) et se règlent dans **Échap → Options → Régler les commandes** (v499 : l'écran est refait). Tout en haut, la **façon de jouer** : *Automatique* (le jeu suit ce qu'on touche en dernier : clavier et souris, manette ou écran tactile), ou fixée sur l'une des trois (le jeu ne change plus tout seul, et les deux autres ne font plus rien en jeu ; les menus marchent toujours avec tout, et Échap, le bouton Menu de la manette ou la croix qui apparaît sous le doigt ouvrent toujours le menu). Dessous, une page par appareil (**Clavier-souris**, **Manette**, **Tactile** : celle de l'appareil dont on se sert s'ouvre en premier, la manette si elle est branchée) et, pour chacune, un onglet **Construction** et un onglet **FPS** (une pastille rouge reste sur « FPS » tant qu'on ne l'a pas ouvert). La **sensibilité de la souris** se règle séparément pour chaque mode ; la manette a sa vitesse de vue et « haut et bas inversés ».
 
 <details>
 <summary><b>Construction</b></summary>
@@ -288,6 +289,35 @@ Les touches sont **physiques** (même place en AZERTY et en QWERTY) et se règle
 | G | Lâcher l'arme ou la grenade | | E | Ramasser, poser, désamorcer |
 | Tab | Scores | | K (maintenu) | Parler (micro) |
 | F5 | Capture d'écran (Ctrl+C : copiée ; dans les menus et le tchat ouvert à tout moment, en jeu dans la minute) | | F1 / F2 | Voter oui / non |
+
+</details>
+
+<details>
+<summary><b>Manette</b> (v499 : Windows et Mac ; Xbox, PlayStation, Switch et les autres)</summary>
+
+Les boutons sont nommés ici comme sur une Xbox ; le jeu les écrit comme ils sont sur ta manette (A = Croix sur une PlayStation, B sur une Switch). Les boutons ne se changent pas encore.
+
+| Bouton | Construction | FPS |
+|--------|--------------|-----|
+| Stick gauche | Se déplacer | Se déplacer (poussé à moitié : marcher sans bruit) |
+| Stick droit | Regarder | Viser |
+| RT (gâchette droite) | Casser, frapper ; taper une télé | Tirer |
+| LT (gâchette gauche) | Poser, utiliser ; cliquer dans une télé | Lunette / tir secondaire |
+| A | Sauter (deux fois : voler) | Sauter |
+| B | Lâcher l'objet | S'accroupir (tenu) |
+| X | Prendre le bloc visé | Recharger ; tenu : utiliser, ramasser, désamorcer |
+| Y | Inventaire | Dernière arme |
+| LB / RB | Case d'avant / d'après | Grenades / arme suivante |
+| Stick gauche enfoncé | Courir (jusqu'à l'arrêt) | Parler (tenu) |
+| Stick droit enfoncé | S'accroupir, se relever (en vol, tenu : descendre) | Signaler un endroit |
+| Flèche haut | Changer de vue | Bombe (un vote attend : oui) |
+| Flèche bas | Menu des autres actions (zoom, liste des joueurs, infos, masquer l'interface, éditeur de lumières, capture) | Couteau (un vote attend : non) |
+| Flèche gauche | Parler (tenu) | Menu d'achat |
+| Flèche droite | Tchat | Tchat ; tenue : menu des autres actions (tchat d'équipe, lâcher l'arme, racheter, infos, capture) |
+| Menu | Pause | Pause |
+| Vue | Liste des joueurs (tenu) | Scores (tenu) |
+
+Dans les menus, l'inventaire, le menu d'achat et une télé en plein écran : le stick gauche déplace un curseur, A clique, X fait le clic droit, B (ou Menu) revient, le stick droit fait défiler.
 
 </details>
 

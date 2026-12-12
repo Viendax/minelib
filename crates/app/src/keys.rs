@@ -618,6 +618,21 @@ impl Bindings {
         self.direct_pressed.extend_from_slice(pressed);
     }
 
+    /// (v499) Ajoute des actions tenues et pressées sans touche à celles de l'image (la
+    /// manette, après les doigts : `set_direct` a déjà vidé celles de l'image d'avant).
+    pub fn add_direct(&mut self, held: &[Action], pressed: &[Action]) {
+        for a in held.iter().chain(pressed) {
+            if !self.direct_held.contains(a) {
+                self.direct_held.push(*a);
+            }
+        }
+        for a in pressed {
+            if !self.direct_pressed.contains(a) {
+                self.direct_pressed.push(*a);
+            }
+        }
+    }
+
     /// (v491) Prend les actions sans touche de `autre` (celles de la partie, pour les réglages
     /// du jeu lus hors d'elle : la capture d'écran).
     pub fn copy_direct(&mut self, autre: &Bindings) {

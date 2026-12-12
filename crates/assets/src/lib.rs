@@ -125,6 +125,53 @@ pub const IGPU_SCALE: f32 = 0.5;
 /// (v472) Les états du profil NVIDIA du jeu gardés dans `options.txt` (`Options::nvidia_profile`).
 pub const NVIDIA_PROFILE_STATES: [&str; 3] = ["ecrit", "refuse", "echec"];
 
+/// (v499) La façon de jouer choisie dans les réglages des commandes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PlayStyle {
+    /// Le jeu suit ce qu'on touche en dernier (clavier et souris, manette, écran).
+    #[default]
+    Auto,
+    Keyboard,
+    Pad,
+    Touch,
+}
+
+impl PlayStyle {
+    pub const ALL: [PlayStyle; 4] = [
+        PlayStyle::Auto,
+        PlayStyle::Keyboard,
+        PlayStyle::Pad,
+        PlayStyle::Touch,
+    ];
+
+    /// Son nom dans `options.txt`.
+    pub fn key(self) -> &'static str {
+        match self {
+            PlayStyle::Auto => "auto",
+            PlayStyle::Keyboard => "clavier",
+            PlayStyle::Pad => "manette",
+            PlayStyle::Touch => "tactile",
+        }
+    }
+
+    pub fn from_key(k: &str) -> PlayStyle {
+        PlayStyle::ALL
+            .into_iter()
+            .find(|p| p.key() == k.trim())
+            .unwrap_or_default()
+    }
+
+    /// Son nom dans les réglages.
+    pub fn label(self) -> &'static str {
+        match self {
+            PlayStyle::Auto => "Automatique",
+            PlayStyle::Keyboard => "Clavier-souris",
+            PlayStyle::Pad => "Manette",
+            PlayStyle::Touch => "Tactile",
+        }
+    }
+}
+
 /// Options persistées (`clé=valeur` par ligne).
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -174,6 +221,18 @@ pub struct Options {
     /// de Windows : plus jamais redemandé) ; `echec` (le pilote l'a refusé : pas redemandé non
     /// plus). `profil_nvidia=ecrit`.
     pub nvidia_profile: String,
+    /// (v499) La façon de jouer (« une option pour pouvoir désactiver que le jeu change de
+    /// mode clavier-souris / manette automatiquement, peu importe le device, et qu'on puisse
+    /// facilement le choisir », Viendax, 12 décembre). `facon_de_jouer=auto` : le jeu suit ce
+    /// qu'on touche en dernier ; `clavier`, `manette`, `tactile` : il y reste.
+    pub play_style: PlayStyle,
+    /// (v499) La manette : la vitesse de sa vue (0,2 à 3 ; 1 par défaut,
+    /// `manette_sensibilite`), et haut et bas inversés (`manette_inverser`).
+    pub pad_sensitivity: f32,
+    pub pad_invert_y: bool,
+    /// (v499) L'onglet FPS des réglages des touches a déjà été ouvert (sinon : une pastille
+    /// rouge dessus, « pour qu'on voie bien qu'il y a deux menus »). `touches_fps_vues=true`.
+    pub fps_keys_seen: bool,
     /// (v228) Dessiner avec la partie graphique intégrée au processeur plutôt qu'avec la carte
     /// la plus puissante (moins de chaleur et de batterie ; utile aussi quand l'écran est
     /// branché dessus). Non par défaut ; compte au prochain lancement.
@@ -308,6 +367,10 @@ impl Default for Options {
             tear_free: true,
             render_scale_igpu: IGPU_SCALE,
             nvidia_profile: String::new(),
+            play_style: PlayStyle::Auto,
+            pad_sensitivity: 1.0,
+            pad_invert_y: false,
+            fps_keys_seen: false,
             igpu: false,
             invisible: false,
             render_scale: 1.0,
@@ -383,6 +446,21 @@ impl Options {
                 .filter(|v| NVIDIA_PROFILE_STATES.contains(&v.as_str()))
             {
                 o.nvidia_profile = v.clone();
+            }
+            if let Some(v) = kv.get("facon_de_jouer") {
+                o.play_style = PlayStyle::from_key(v);
+            }
+            if let Some(v) = kv
+                .get("manette_sensibilite")
+                .and_then(|v| v.parse::<f32>().ok())
+            {
+                o.pad_sensitivity = v.clamp(0.2, 3.0);
+            }
+            if let Some(v) = kv.get("manette_inverser") {
+                o.pad_invert_y = v == "true";
+            }
+            if let Some(v) = kv.get("touches_fps_vues") {
+                o.fps_keys_seen = v == "true";
             }
             if let Some(v) = kv.get("carte_integree") {
                 o.igpu = v == "true";
@@ -536,7 +614,7 @@ impl Options {
         fs::write(
             path,
             format!(
-                "resource_pack={}\nrender_distance={}\nreflex={}\nsensitivity={}\nreflets_raytracing={}\nrender_scale={}\ncpu_sharing={}\nfullscreen={}\nvolume={}\naudio_out={}\naudio_in={}\nvolume_mic={}\nvolume_tele={}\nvolume_voice={}\nfps_max={}\nrelay={}\nrelay_key={}\npseudo={}\ngarant={}\nsensitivity_fps={}\nfps_color={}\nlanguage={}\nmute_screens_menu={}\ntorches_ponctuelles={}\ncarte_integree={}\ninvisible={}\nvolume_meteo={}\nhote_direct={}\ninvitation={}\njournal_reseau={}\nrecevoir_journaux={}\npasseur={}\nequipe_fps={}\nplace_mondes_mo={}\npartage_cartes_mo={}\npartage_cartes_ko={}\ncouper_arriere_plan={}\npalier={}\ndepot_dehors={}\nreseau_local={}\nrayons_lumiere={}\nsans_dechirure={}\ncasque_bt_prioritaire={}\nechelle_integree={}\nprofil_nvidia={}\n",
+                "resource_pack={}\nrender_distance={}\nreflex={}\nsensitivity={}\nreflets_raytracing={}\nrender_scale={}\ncpu_sharing={}\nfullscreen={}\nvolume={}\naudio_out={}\naudio_in={}\nvolume_mic={}\nvolume_tele={}\nvolume_voice={}\nfps_max={}\nrelay={}\nrelay_key={}\npseudo={}\ngarant={}\nsensitivity_fps={}\nfps_color={}\nlanguage={}\nmute_screens_menu={}\ntorches_ponctuelles={}\ncarte_integree={}\ninvisible={}\nvolume_meteo={}\nhote_direct={}\ninvitation={}\njournal_reseau={}\nrecevoir_journaux={}\npasseur={}\nequipe_fps={}\nplace_mondes_mo={}\npartage_cartes_mo={}\npartage_cartes_ko={}\ncouper_arriere_plan={}\npalier={}\ndepot_dehors={}\nreseau_local={}\nrayons_lumiere={}\nsans_dechirure={}\ncasque_bt_prioritaire={}\nechelle_integree={}\nprofil_nvidia={}\nfacon_de_jouer={}\nmanette_sensibilite={}\nmanette_inverser={}\ntouches_fps_vues={}\n",
                 self.resource_pack, self.render_distance, self.low_latency, self.sensitivity, self.raytracing, self.render_scale, if self.cpu_uniform { "uniform" } else { "reserved" }, self.fullscreen,
                 self.volume,
                 self.audio_out.replace('\n', " "),
@@ -587,6 +665,10 @@ impl Options {
                 self.bt_first,
                 self.render_scale_igpu,
                 self.nvidia_profile,
+                self.play_style.key(),
+                self.pad_sensitivity,
+                self.pad_invert_y,
+                self.fps_keys_seen,
             ),
         )?;
         Ok(())
@@ -1597,6 +1679,28 @@ mod tests {
         assert_eq!(back.render_scale_igpu, 0.75);
         assert_eq!(back.nvidia_profile, "refuse");
         assert_eq!(back.volume_weather, 0.35);
+        // (v499) La façon de jouer et la manette : « auto » par défaut, gardées ensuite.
+        assert_eq!(back.play_style, PlayStyle::Auto);
+        assert_eq!(
+            (back.pad_sensitivity, back.pad_invert_y, back.fps_keys_seen),
+            (1.0, false, false)
+        );
+        let mut o = back.clone();
+        o.play_style = PlayStyle::Pad;
+        o.pad_sensitivity = 1.6;
+        o.pad_invert_y = true;
+        o.fps_keys_seen = true;
+        o.save(&paths.options).unwrap();
+        let back = Options::load(&paths.options);
+        assert_eq!(back.play_style, PlayStyle::Pad);
+        assert_eq!(
+            (back.pad_sensitivity, back.pad_invert_y, back.fps_keys_seen),
+            (1.6, true, true)
+        );
+        for p in PlayStyle::ALL {
+            assert_eq!(PlayStyle::from_key(p.key()), p);
+        }
+        assert_eq!(PlayStyle::from_key("autre"), PlayStyle::Auto);
         // Une valeur inconnue : comme jamais fait.
         let text = fs::read_to_string(&paths.options).unwrap();
         fs::write(

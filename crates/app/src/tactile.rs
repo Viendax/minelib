@@ -891,6 +891,50 @@ fn lignes(c: &Cadre) -> Vec<(Ligne, [f32; 4])> {
         .collect()
 }
 
+/// (v499) Ce que fait chaque geste et chaque bouton, pour les réglages des commandes (qui, ce
+/// qu'il fait), en construction ou en FPS.
+pub fn commandes(fps: bool) -> &'static [(&'static str, &'static str)] {
+    if fps {
+        &[
+            ("Pouce gauche", "Se déplacer (à peine poussé : marcher)"),
+            ("Glisser à droite", "Viser"),
+            ("Bouton tirer", "Tirer (glisser dessus : viser en tirant)"),
+            ("Près du tir", "Lunette, recharger, changer d'arme"),
+            ("La main", "Utiliser, ramasser, désamorcer"),
+            ("Barre des armes", "Toucher une arme pour la prendre"),
+            ("Boutons du bas", "Sauter, s'accroupir"),
+            (
+                "En haut à droite",
+                "Pause, tchat, infos, micro, scores, ping",
+            ),
+            (
+                "Bouton « … »",
+                "Lâcher l'arme, racheter, tchat d'équipe",
+            ),
+            ("Bouton d'achat", "Quand on peut acheter"),
+        ]
+    } else {
+        &[
+            ("Pouce gauche", "Se déplacer (poussé loin : courir)"),
+            ("Glisser à droite", "Regarder"),
+            ("Une tape", "Poser, utiliser là où l'on touche"),
+            ("Rester appuyé", "Casser le bloc touché, puis le suivant"),
+            ("Bouton sauter", "Sauter (deux tapes : voler)"),
+            ("Bouton accroupi", "S'accroupir (en vol : descendre)"),
+            ("Barre d'objets", "Toucher une case pour la prendre"),
+            (
+                "En haut à droite",
+                "Pause, tchat, infos, micro, sac, caméra",
+            ),
+            (
+                "Bouton « … »",
+                "Prendre le bloc, lâcher, zoom, joueurs",
+            ),
+            ("Devant une télé", "Bouton plein écran"),
+        ]
+    }
+}
+
 /// (v491) Ce qu'écrit une ligne du menu « … ».
 fn nom(l: Ligne) -> &'static str {
     match l {
@@ -986,7 +1030,7 @@ fn case_sous(c: &Cadre, pos: (f32, f32)) -> Option<usize> {
 }
 
 /// Un disque plein, en tranches qui ne se recouvrent pas (transparence égale partout).
-fn disque(ui: &mut Ui, c: (f32, f32), r: f32, couleur: [f32; 4]) {
+pub fn disque(ui: &mut Ui, c: (f32, f32), r: f32, couleur: [f32; 4]) {
     if r < 0.5 || couleur[3] <= 0.0 {
         return;
     }
@@ -1002,7 +1046,7 @@ fn disque(ui: &mut Ui, c: (f32, f32), r: f32, couleur: [f32; 4]) {
 }
 
 /// Un anneau d'épaisseur `e`, vers l'intérieur du rayon `r`, en tranches aussi.
-fn anneau(ui: &mut Ui, c: (f32, f32), r: f32, e: f32, couleur: [f32; 4]) {
+pub fn anneau(ui: &mut Ui, c: (f32, f32), r: f32, e: f32, couleur: [f32; 4]) {
     if r < 1.0 || couleur[3] <= 0.0 {
         return;
     }
