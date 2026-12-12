@@ -45,6 +45,13 @@ pub enum Item {
     /// (v388) Micro : clic molette l'allume ou l'éteint (son voyant passe du rouge au vert) ;
     /// allumé, les haut-parleurs à portée (`pa::SPEAKER_REACH`) diffusent la voix (voir `mic`, `pa`).
     Mic,
+    /// (v498) Scie : la touche Casser taille le bloc visé en la forme qu'elle garde (son rang
+    /// dans `saw::CUTS` : escalier, dalle…) ; la touche Poser ouvre la fenêtre où la choisir.
+    /// Chaque scie a la sienne (une scie ne s'empile pas).
+    Saw(u8),
+    /// (v498) Débris d'un bloc (son bloc plein), laissés par la scie : neuf font un bloc, au
+    /// recycleur.
+    Debris(BlockId),
 }
 
 impl Item {
@@ -62,7 +69,9 @@ impl Item {
             | Item::Head(_)
             | Item::Zeus
             | Item::Egg
-            | Item::Bucket(_) => false,
+            | Item::Bucket(_)
+            | Item::Saw(_)
+            | Item::Debris(_) => false,
         }
     }
 
@@ -88,7 +97,19 @@ impl Item {
             | Item::Zeus
             | Item::Egg
             | Item::Bucket(_)
-            | Item::Mic => false,
+            | Item::Mic
+            | Item::Saw(_)
+            | Item::Debris(_) => false,
+        }
+    }
+
+    /// (v498) Objets d'une pile, au plus : une seule scie par case (chacune garde sa forme :
+    /// « si on a plusieurs scies, on peut avoir une forme sélectionnée par scie », Viendax),
+    /// `MAX_STACK` pour le reste.
+    pub fn max_stack(self) -> u32 {
+        match self {
+            Item::Saw(_) => 1,
+            _ => MAX_STACK,
         }
     }
 
@@ -112,6 +133,9 @@ impl Item {
             Item::Bucket(Some(Fluid::Water)) => 0x7_0001,
             Item::Bucket(Some(Fluid::Lava)) => 0x7_0002,
             Item::Mic => 0x8_0000,
+            // (v498) La scie et sa forme ; les débris et leur bloc.
+            Item::Saw(cut) => 0x9_0000 + u32::from(cut),
+            Item::Debris(b) => 0xA_0000 + u32::from(b.0),
         }
     }
 
@@ -138,6 +162,8 @@ impl Item {
             Item::Bucket(Some(Fluid::Water)) => "seau_eau".into(),
             Item::Bucket(Some(Fluid::Lava)) => "seau_lave".into(),
             Item::Mic => "micro".into(),
+            Item::Saw(_) => "scie".into(),
+            Item::Debris(b) => format!("debris {}", b.def().key),
         }
     }
 
@@ -163,6 +189,13 @@ impl Item {
             0x7_0001 => Some(Item::Bucket(Some(Fluid::Water))),
             0x7_0002 => Some(Item::Bucket(Some(Fluid::Lava))),
             0x8_0000 => Some(Item::Mic),
+            c @ 0x9_0000..=0x9_00FF => {
+                crate::saw::Cut::from_index((c - 0x9_0000) as u8).map(|cut| Item::Saw(cut.index()))
+            }
+            c @ 0xA_0000..=0xA_FFFF => {
+                let b = BlockId((c - 0xA_0000) as u16);
+                (crate::saw::material(b) == Some(b)).then_some(Item::Debris(b))
+            }
             0x3_0000 => Some(Item::Screen(crate::screen::NORMAL)),
             0x3_0001 => Some(Item::Screen(0)),
             0x3_0002 => Some(Item::Screen(2)),
@@ -188,6 +221,13 @@ impl Item {
             Item::Bucket(Some(Fluid::Water)) => "Seau d'eau".into(),
             Item::Bucket(Some(Fluid::Lava)) => "Seau de lave".into(),
             Item::Mic => "Micro".into(),
+            // (v498) « Dans le nom affiché de l'objet, mets entre parenthèses la forme
+            // sélectionnée » (Viendax).
+            Item::Saw(cut) => format!(
+                "Scie ({})",
+                crate::saw::Cut::from_index(cut).map_or("escalier", crate::saw::Cut::label)
+            ),
+            Item::Debris(b) => format!("Débris de {}", b.name()),
             Item::Screen(n) => crate::screen::size_name(n).into(),
             Item::Head(n) => crate::heads::skin_of(n).item_name(),
             Item::Torch(None) => "Torche".into(),
@@ -217,7 +257,9 @@ impl Item {
             | Item::Zeus
             | Item::Egg
             | Item::Bucket(_)
-            | Item::Mic => None,
+            | Item::Mic
+            | Item::Saw(_)
+            | Item::Debris(_) => None,
         }
     }
 
@@ -305,6 +347,20 @@ impl Item {
                         lines.push(("Elle blesse comme la foudre du ciel".into(), GREY));
                     }
                 }
+            }
+            Item::Saw(_) => {
+                lines.push(("Casser : taille le bloc visé en cette forme".into(), WHITE));
+                lines.push(("Poser : choisir la forme de cette scie".into(), WHITE));
+                lines.push((
+                    "Ce qu'elle enlève revient en débris (9 font un bloc)".into(),
+                    GREY,
+                ));
+            }
+            Item::Debris(_) => {
+                lines.push((
+                    "9 débris font un bloc : au recycleur (clic droit dessus)".into(),
+                    WHITE,
+                ));
             }
             Item::Egg => {
                 lines.push(("Clic droit : un Évidé sort là où tu vises".into(), WHITE));
@@ -624,8 +680,8 @@ fn place_of(key: &str, index: usize) -> (usize, SortKey) {
         | "cauldron" | "ladder" | "sign" | "wall_sign" | "flower_pot" | "skull" | "bed"
         | "jukebox" | "cake" | "glowstone" | "sea_lantern" | "end_rod" | "mirror"
         | "jack_o_lantern" | "bookshelf" | "iron_bars" => 4,
-        // (v388) Le haut-parleur, avec les blocs à fonction.
-        "speaker" => 4,
+        // (v388) Le haut-parleur, avec les blocs à fonction. (v498) Le recycleur de la scie aussi.
+        "speaker" | "recycler" => 4,
         "grass" | "dirt" | "coarse_dirt" | "podzol" | "mycelium" | "farmland" | "grass_path"
         | "sand" | "red_sand" | "gravel" | "clay" | "snow" | "snow_layer" | "ice"
         | "packed_ice" | "plant" | "vine" | "lily_pad" | "cactus" | "pumpkin" | "melon"
@@ -710,6 +766,8 @@ pub fn catalogue() -> &'static [(Item, usize)] {
         items.push((Item::Mic, 6));
         items.push((Item::Zeus, 6));
         items.push((Item::Egg, 6));
+        // (v498) La scie, avec les objets.
+        items.push((Item::Saw(0), 6));
         // (v281) Les seaux.
         items.push((Item::Bucket(None), 6));
         items.push((Item::Bucket(Some(Fluid::Water)), 6));
@@ -959,7 +1017,7 @@ impl Spread {
         let mut placed = Vec::with_capacity(self.slots.len());
         for &k in &self.slots {
             let have = slots[k].map_or(0, |s| s.count);
-            let n = each.min(MAX_STACK.saturating_sub(have)).min(left);
+            let n = each.min(item.max_stack().saturating_sub(have)).min(left);
             if n == 0 {
                 continue;
             }
@@ -1173,6 +1231,10 @@ impl Inventory {
                         Item::Egg => "oeuf evide spawn egg monstre mob gelee".contains(&q),
                         Item::Bucket(_) => "seau bucket eau lave water lava source".contains(&q),
                         Item::Mic => "micro microphone mic voix scene sono".contains(&q),
+                        Item::Saw(_) => "scie saw couper tailler escalier dalle".contains(&q),
+                        Item::Debris(b) => {
+                            ("debris ".to_string() + &fold(&b.def().key)).contains(&q)
+                        }
                     }
                 }
             })
@@ -1255,8 +1317,8 @@ impl Inventory {
             .slots
             .iter()
             .map(|s| match s {
-                None => MAX_STACK,
-                Some(st) if st.item == item => MAX_STACK.saturating_sub(st.count),
+                None => item.max_stack(),
+                Some(st) if st.item == item => item.max_stack().saturating_sub(st.count),
                 Some(_) => 0,
             })
             .sum();
@@ -1281,9 +1343,10 @@ impl Inventory {
 
     /// Ajoute des objets (piles existantes d'abord, barre puis inventaire). Renvoie le surplus.
     pub fn add(&mut self, item: Item, mut count: u32) -> u32 {
+        let max = item.max_stack();
         for slot in self.slots.iter_mut().flatten() {
-            if slot.item == item && slot.count < MAX_STACK {
-                let n = (MAX_STACK - slot.count).min(count);
+            if slot.item == item && slot.count < max {
+                let n = (max - slot.count).min(count);
                 slot.count += n;
                 count -= n;
                 if count == 0 {
@@ -1293,7 +1356,7 @@ impl Inventory {
         }
         for slot in self.slots.iter_mut() {
             if slot.is_none() {
-                let n = count.min(MAX_STACK);
+                let n = count.min(max);
                 *slot = Some(Stack { item, count: n });
                 count -= n;
                 if count == 0 {
@@ -1362,7 +1425,7 @@ impl Inventory {
         let double = !right
             && pick.is_some_and(|(j, t)| j == i && self.clock - t < DOUBLE_CLICK_S)
             && self.held.is_some_and(|h| {
-                h.count < MAX_STACK && self.slots[i].is_none_or(|s| s.item == h.item)
+                h.count < h.item.max_stack() && self.slots[i].is_none_or(|s| s.item == h.item)
             });
         if double {
             self.collect_into_held();
@@ -1395,11 +1458,11 @@ impl Inventory {
             return;
         };
         for k in collect_order() {
-            if h.count >= MAX_STACK {
+            if h.count >= h.item.max_stack() {
                 break;
             }
             if let Some(s) = self.slots[k].filter(|s| s.item == h.item) {
-                let n = s.count.min(MAX_STACK - h.count);
+                let n = s.count.min(h.item.max_stack() - h.count);
                 h.count += n;
                 self.slots[k] = (s.count > n).then_some(Stack {
                     item: s.item,
@@ -1424,7 +1487,8 @@ impl Inventory {
             return;
         }
         if let Some(j) = over {
-            let fits = self.slots[j].is_none_or(|s| s.item == sp.held.item && s.count < MAX_STACK);
+            let fits = self.slots[j]
+                .is_none_or(|s| s.item == sp.held.item && s.count < s.item.max_stack());
             // Au moins un objet par case.
             let enough = sp.held.count as usize > sp.slots.len();
             if !sp.slots.contains(&j) && fits && enough {
@@ -1506,7 +1570,7 @@ impl Inventory {
             if st.item != Item::Zeus && (self.op_allowed || !st.item.op_only()) {
                 self.held = Some(Stack {
                     item: st.item,
-                    count: MAX_STACK,
+                    count: st.item.max_stack(),
                 });
             }
         }
@@ -1576,8 +1640,8 @@ impl Inventory {
         };
         for &k in &dest {
             if let Some(t) = &mut self.slots[k] {
-                if t.item == s.item && t.count < MAX_STACK {
-                    let n = s.count.min(MAX_STACK - t.count);
+                if t.item == s.item && t.count < t.item.max_stack() {
+                    let n = s.count.min(t.item.max_stack() - t.count);
                     t.count += n;
                     s.count -= n;
                     if s.count == 0 {
@@ -1663,7 +1727,11 @@ impl Inventory {
             }
             // (v247) « Clic gauche : un seul en main, clic droit : la pile la plus grande
             // possible » (avant : l'inverse) ; Maj + clic : la pile, dans la barre.
-            let count = if right && !legend { MAX_STACK } else { 1 };
+            let count = if right && !legend {
+                item.max_stack()
+            } else {
+                1
+            };
             if shift {
                 // (Jamais par-dessus l'objet légendaire.)
                 let slot = (0..HOTBAR)
@@ -1678,7 +1746,7 @@ impl Inventory {
                 };
                 self.slots[slot] = Some(Stack {
                     item,
-                    count: if legend { 1 } else { MAX_STACK },
+                    count: if legend { 1 } else { item.max_stack() },
                 });
             } else {
                 self.held = Some(Stack { item, count });
@@ -1741,7 +1809,8 @@ impl Inventory {
                 });
             }
             (Some(h), Some(s), _) if h.item == s.item => {
-                let n = if right { 1 } else { h.count }.min(MAX_STACK - s.count);
+                let n =
+                    if right { 1 } else { h.count }.min(s.item.max_stack().saturating_sub(s.count));
                 self.slots[i] = Some(Stack {
                     item: s.item,
                     count: s.count + n,
@@ -2180,6 +2249,25 @@ fn draw_icon(ui: &mut Ui, x: f32, y: f32, slot: f32, s: f32, st: Stack) {
         ),
         // Écran vidéo : petite télé en pixels.
         Item::Screen(n) => crate::screen::icon(ui, x + slot / 2.0, y + slot / 2.0, 16.0 * s, n),
+        // (v498) Scie : image en pixels.
+        Item::Saw(_) => crate::wand::pixel_icon(
+            ui,
+            x + slot / 2.0,
+            y + slot / 2.0,
+            16.0 * s,
+            crate::saw::pixels().into_iter(),
+        ),
+        // (v498) Débris : trois petits éclats du bloc, en 3D, à sa texture.
+        Item::Debris(b) => {
+            for (dx, dy, k) in [(-3.0f32, 2.5f32, 8.0f32), (3.5, 3.0, 7.0), (0.0, -3.0, 6.5)] {
+                ui.model(crate::hand::block_icon(
+                    x + slot / 2.0 + dx * s,
+                    y + slot / 2.0 + dy * s,
+                    k * s,
+                    b,
+                ));
+            }
+        }
         // Barrières (invisibles) : un panneau « interdit », rouge (bleu : à fluides).
         Item::Block(b) if matches!(b.def().shape, minelib_world::registry::Shape::Invisible) => {
             let c = if b.def().key == "fluid_barrier" {

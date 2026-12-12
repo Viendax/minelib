@@ -159,6 +159,8 @@ mod player_model;
 mod province_host;
 mod radar;
 mod save;
+// (v498) La scie, ses formes et ses débris.
+mod saw;
 mod screen;
 mod session;
 mod skin;

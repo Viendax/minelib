@@ -708,6 +708,23 @@ fn emit_ground_item(out: &mut Vec<EntityVertex>, xf: Mat4, item: Item, light: [f
         // (v216) Foudre de Zeus. (v217) Rien de solide : c'est le vrai éclair, dessiné à part
         // (voir `Items::bolts`).
         Item::Zeus => {}
+        // (v498) Débris : trois petits éclats du bloc, à sa texture.
+        Item::Debris(_) => {
+            for (dx, dz, h) in [
+                (-0.05f32, -0.03f32, 0.09f32),
+                (0.05, 0.0, 0.07),
+                (0.0, 0.06, 0.06),
+            ] {
+                crate::player_model::emit_item(
+                    out,
+                    xf,
+                    [dx - h / 2.0, 0.0, dz - h / 2.0],
+                    [dx + h / 2.0, h, dz + h / 2.0],
+                    icon_kind(item),
+                    light,
+                );
+            }
+        }
         _ => {
             let h = BLOCK_SIZE / 2.0;
             crate::player_model::emit_item(
@@ -762,6 +779,13 @@ fn icon_kind(item: Item) -> RayBoxKind {
         Item::Bucket(_) => RayBoxKind::Flat(crate::bucket::RGB),
         // Tête à skin (au sol, elle devient une tête simple : voir `Item::code`).
         Item::Head(_) => RayBoxKind::Flat([214, 166, 132]),
+        // (v498) La scie : l'acier de sa lame ; les débris : la texture de leur bloc.
+        Item::Saw(_) => RayBoxKind::Flat(crate::saw::STEEL),
+        Item::Debris(b) => RayBoxKind::Block {
+            layer: b.def().tex[1] as u32,
+            uv: [0.0, 0.0, 1.0, 1.0],
+            glow: false,
+        },
     }
 }
 

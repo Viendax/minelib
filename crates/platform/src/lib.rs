@@ -162,6 +162,21 @@ fn ios_edges(w: &Window) {
 /// touches et en souris que dans les interfaces.
 static GAME_TOUCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// (v498) La fenêtre du jeu a-t-elle la main (au premier plan) ? « Quand le jeu se relance tout
+/// seul, s'il n'était pas en focus, ne le fais pas passer devant ; si tu ne peux pas le remettre
+/// où il était, derrière, démarre-le réduit » (Viendax, 12 décembre) : le jeu qui se relance
+/// (mise à jour, bouton ↻) le dit au nouveau par `BACKGROUND_ENV`.
+static WINDOW_FOCUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// (v498) La fenêtre du jeu a-t-elle la main (voir `WINDOW_FOCUSED`) ?
+pub fn window_focused() -> bool {
+    WINDOW_FOCUSED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// (v498) Donnée au jeu relancé quand l'ancien n'avait pas la main : sa fenêtre s'ouvre réduite,
+/// sans prendre la main ni passer devant (`App::background`).
+pub const BACKGROUND_ENV: &str = "MINELIB_ARRIERE_PLAN";
+
 /// (v490) Voir `GAME_TOUCH`.
 pub fn set_game_touch(oui: bool) {
     GAME_TOUCH.store(oui, std::sync::atomic::Ordering::Relaxed);
@@ -933,6 +948,7 @@ pub fn run<G: GameLoop>(title: &str, game: G) -> anyhow::Result<()> {
         touch: TouchControls::default(),
         keyboard_shown: false,
         paused: false,
+        background: take_background_start(),
     };
     // (Réglage du clavier laissé par un plantage : remis d'abord.)
     key_repeat::restore_leftover();
@@ -1182,6 +1198,9 @@ struct App<G: GameLoop> {
     /// (v482) iPhone : l'appli n'est plus active (centre de contrôle, appel, autre appli) :
     /// plus aucune image jusqu'à son retour (iOS refuse le travail du GPU en arrière-plan).
     paused: bool,
+    /// (v498) Relancé par un jeu qui n'avait pas la main (`BACKGROUND_ENV`) : la fenêtre
+    /// apparaît réduite, sans prendre la main.
+    background: bool,
 }
 
 impl<G: GameLoop> App<G> {
@@ -1306,7 +1325,9 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
             .unwrap_or((1280.0, 720.0));
         let attrs = Window::default_attributes()
             .with_title(self.title.clone())
-            .with_visible(false);
+            .with_visible(false)
+            // (v498) Relancé en arrière-plan : la fenêtre ne prend pas la main en apparaissant.
+            .with_active(!self.background);
         // (v484) Téléphone : la fenêtre est l'écran entier. Sur iPhone, winit prenait la taille
         // demandée telle quelle, en points : une fenêtre de 1280 × 720 points sur un écran de
         // 844 × 390 (iPhone 13), l'interface centrée dans la fenêtre, donc coupée à droite et en
@@ -1391,10 +1412,12 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
                 // il quitte le jeu et y revient.
                 log::info!("fenêtre : au premier plan");
                 self.input.focused = true;
+                WINDOW_FOCUSED.store(true, std::sync::atomic::Ordering::Relaxed);
             }
             WindowEvent::Focused(false) => {
                 log::info!("fenêtre : plus au premier plan");
                 self.input.focused = false;
+                WINDOW_FOCUSED.store(false, std::sync::atomic::Ordering::Relaxed);
                 self.input.held.clear();
                 self.input.raw_down.clear();
                 self.input.raw_released.clear();
@@ -1738,7 +1761,13 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
                 center(&w);
             }
             w.set_visible(true);
-            w.focus_window();
+            if self.background {
+                // (v498) Le jeu d'avant n'avait pas la main : réduit, sans passer devant.
+                log::info!("fenêtre : relancé en arrière-plan, ouverte réduite");
+                minimize_without_focus(&w);
+            } else {
+                w.focus_window();
+            }
             self.game.on_shown();
         }
         // Ouverture / fermeture d'une interface : libère ou recapture la souris.
@@ -1830,6 +1859,40 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
 }
 
 /// Place la fenêtre au centre de l'écran où elle s'ouvre (l'écran principal sinon).
+/// (v498) Ce jeu a-t-il été relancé par un jeu qui n'avait pas la main (`BACKGROUND_ENV`) ? La
+/// variable est lue une fois puis retirée : une relance suivante ne la donne que si elle aussi
+/// part d'un jeu sans la main.
+fn take_background_start() -> bool {
+    let on = std::env::var_os(BACKGROUND_ENV).is_some();
+    if on {
+        std::env::remove_var(BACKGROUND_ENV);
+    }
+    on
+}
+
+/// (v498) La fenêtre réduite, sans prendre la main ni passer devant (Windows :
+/// `SW_SHOWMINNOACTIVE`, puis l'état de winit mis d'accord ; ailleurs : réduite).
+fn minimize_without_focus(w: &Window) {
+    #[cfg(windows)]
+    {
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if let Ok(h) = w.window_handle() {
+            if let RawWindowHandle::Win32(h) = h.as_raw() {
+                use windows::Win32::Foundation::HWND;
+                use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWMINNOACTIVE};
+                // SAFETY: la fenêtre du jeu, vivante (on la tient).
+                unsafe {
+                    let _ = ShowWindow(
+                        HWND(h.hwnd.get() as *mut core::ffi::c_void),
+                        SW_SHOWMINNOACTIVE,
+                    );
+                }
+            }
+        }
+    }
+    w.set_minimized(true);
+}
+
 fn center(w: &Window) {
     let Some(m) = w.current_monitor().or_else(|| w.primary_monitor()) else {
         return;
@@ -2423,6 +2486,18 @@ mod key_repeat {
 
 #[cfg(test)]
 mod tests {
+
+    /// (v498) Le jeu relancé par un jeu sans la main le sait une fois (`BACKGROUND_ENV`, lue
+    /// puis retirée : ses propres relances ne la transmettent que si elles partent, elles
+    /// aussi, d'un jeu sans la main) ; sans fenêtre, il n'a pas la main.
+    #[test]
+    fn a_relaunch_from_the_background_is_known_once() {
+        std::env::set_var(super::BACKGROUND_ENV, "1");
+        assert!(super::take_background_start());
+        assert!(std::env::var_os(super::BACKGROUND_ENV).is_none());
+        assert!(!super::take_background_start());
+        assert!(!super::window_focused());
+    }
 
     /// (v250) Ctrl+V colle sans écrire « v » ; Alt Gr tape toujours « @ ».
     #[test]

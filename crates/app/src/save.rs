@@ -455,6 +455,10 @@ fn item_code(item: Item) -> String {
         Item::Torch(None) => "torch;-".into(),
         Item::Torch(Some(i)) => format!("torch;{i}"),
         Item::Head(n) => format!("head;{}", crate::heads::skin_of(n).field()),
+        // (v498) La scie et sa forme ; les débris, par la clé de leur bloc (les numéros des
+        // blocs ne bougent pas, mais la clé se lit mieux).
+        Item::Saw(cut) => format!("saw;{cut}"),
+        Item::Debris(b) => format!("debris;{}", b.def().key),
     }
 }
 
@@ -478,6 +482,11 @@ fn parse_item(kind: &str, arg: &str) -> Option<Item> {
         "head" => Some(Item::Head(crate::heads::intern(
             &crate::heads::HeadSkin::parse(arg)?,
         ))),
+        "saw" => crate::saw::Cut::from_index(arg.parse().ok()?).map(|c| Item::Saw(c.index())),
+        "debris" => {
+            let b = minelib_world::registry::registry().by_key(arg)?;
+            (crate::saw::material(b) == Some(b)).then_some(Item::Debris(b))
+        }
         _ => None,
     }
 }

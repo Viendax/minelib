@@ -70,7 +70,7 @@ pub fn clear_match_lock(root: &std::path::Path) {
 }
 
 /// Numéro de cette version (l'étiquette GitHub est `v` suivi de ce nombre).
-pub const VERSION: u32 = 497;
+pub const VERSION: u32 = 498;
 const REPO: &str = "https://api.github.com/repos/Viendax/minelib/releases";
 const EVERY: Duration = Duration::from_secs(120);
 
@@ -407,8 +407,7 @@ fn restart() -> Result<()> {
     // (v344) La nouvelle version prend la place de celle-ci : elle doit pouvoir prendre le
     // verrou du jeu (`hold_instance_lock`).
     release_instance_lock();
-    std::process::Command::new(&exe)
-        .args(args)
+    relaunch_command(&exe, args)
         .spawn()
         .context("lancement de la nouvelle version")?;
     log::info!("mise à jour installée, redémarrage");
@@ -424,7 +423,7 @@ pub fn relaunch() -> Result<()> {
     let exe = std::env::current_exe()?;
     let args: Vec<String> = std::env::args().skip(1).collect();
     release_instance_lock();
-    if let Err(e) = std::process::Command::new(&exe).args(args).spawn() {
+    if let Err(e) = relaunch_command(&exe, args).spawn() {
         // (Le verrou repris : ce jeu reste ouvert, seul sur son dossier.)
         if let Some(root) = INSTANCE_ROOT.lock().unwrap().clone() {
             hold_instance_lock(&root);
@@ -433,6 +432,22 @@ pub fn relaunch() -> Result<()> {
     }
     log::info!("redémarrage du jeu demandé par le joueur");
     std::process::exit(0);
+}
+
+/// (v498) La commande qui relance le jeu (`exe`, avec `args`) : « quand le jeu se relance tout
+/// seul, s'il n'était pas en focus, ne le fais pas passer devant ; si tu ne peux pas le remettre
+/// où il était, derrière, démarre-le réduit » (Viendax, 12 décembre) : sans la main, le jeu
+/// relancé s'ouvre réduit, sans prendre la main (`minelib_platform::BACKGROUND_ENV`).
+fn relaunch_command(exe: &Path, args: Vec<String>) -> std::process::Command {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(args);
+    if minelib_platform::window_focused() {
+        cmd.env_remove(minelib_platform::BACKGROUND_ENV);
+    } else {
+        log::info!("le jeu n'a pas la main : relancé réduit, sans passer devant");
+        cmd.env(minelib_platform::BACKGROUND_ENV, "1");
+    }
+    cmd
 }
 
 /// (v495) Le dossier du jeu dont ce jeu tient le verrou (pour le reprendre si une relance
@@ -945,6 +960,29 @@ mod tests {
         let install = &install[..install.find("\n}\n").unwrap()];
         assert!(install.trim_end().ends_with("restart()"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (v498) « Quand le jeu se relance tout seul, s'il n'était pas en focus, ne le fais pas
+    /// passer devant » : sans la main (pas de fenêtre ici), la commande de relance porte
+    /// `BACKGROUND_ENV` (le jeu relancé s'ouvre réduit), avec les arguments de celui-ci.
+    #[test]
+    fn a_game_relaunched_without_focus_opens_minimized() {
+        assert!(!minelib_platform::window_focused());
+        let cmd = relaunch_command(Path::new("minelib"), vec!["--essai".into()]);
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert!(envs.iter().any(|(k, v)| {
+            *k == std::ffi::OsStr::new(minelib_platform::BACKGROUND_ENV) && v.is_some()
+        }));
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), vec!["--essai"]);
+        let src = include_str!("update.rs");
+        for f in [
+            "fn restart() -> Result<()> {",
+            "pub fn relaunch() -> Result<()> {",
+        ] {
+            let body = &src[src.find(f).unwrap()..];
+            let body = &body[..body.find("\n}\n").unwrap()];
+            assert!(body.contains("relaunch_command(&exe, args)"), "{f}");
+        }
     }
 
     /// (v386) « Une erreur pendant la dernière mise à jour du jeu par le jeu » (Viendax, 29

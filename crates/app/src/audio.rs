@@ -864,6 +864,24 @@ pub fn bucket(fill: bool, lava: bool) {
 /// (v281) Volume du seau.
 const BUCKET_VOLUME: f32 = 0.45;
 
+/// (v498) La scie qui taille un bloc : « un bruit de scie sympa aussi, et court », « variés si
+/// possible », « de la même scie » (Viendax) : deux ou trois coups de lame (`synth::saw`),
+/// tirés à chaque fois, la même scie (son timbre ne change pas). `distance` : blocs entre la
+/// scie et nos oreilles.
+pub fn saw(distance: f32) {
+    let seed = fresh_seed();
+    let gain = SAW_VOLUME / (1.0 + (distance.max(0.0) / 8.0).powi(2));
+    synth_then(
+        move || synth::saw(seed),
+        gain,
+        2f32.powf(0.8 * jitter() / 12.0),
+        0.0,
+    );
+}
+
+/// (v498) Volume de la scie, tout près.
+const SAW_VOLUME: f32 = 0.5;
+
 /// (v269) Morsure de L'Évidé, la sienne comme la nôtre : « un bruit de morsure gélatineuse, à
 /// 40 % » ; calculée à chaque fois (`synth::squelch`) : jamais deux fois la même. `distance` :
 /// blocs entre la morsure et nos oreilles.
@@ -2095,6 +2113,66 @@ pub mod synth {
                 pop *= 0.992;
                 let crackle = svf(&mut fry, noise, 4200.0, 1.0) * pop * pop * 0.35;
                 glug + flow + clank + crackle
+            })
+            .collect();
+        finish_short(s)
+    }
+
+    /// (v498) Scie : deux ou trois coups de lame dans le bois, aller et retour (l'aller, poussé,
+    /// un peu plus fort et plus grave). Chaque coup : un frottement de dents (du bruit haché à
+    /// la cadence des dents qui passent, plus vite au milieu du coup qu'à ses bouts), qui fait
+    /// chanter la lame (deux résonances fixes : c'est toujours la même scie) sur le corps sourd
+    /// du bloc. Un tiers à une demi-seconde ; tirés de `seed` : nombre de coups, leur durée,
+    /// leur vitesse, l'écart entre eux. Jamais deux fois le même.
+    pub fn saw(seed: u32) -> (Vec<i16>, u32) {
+        let mut rng = Noise(seed.wrapping_mul(2_246_822_519) | 1);
+        let strokes = if rng.unit() < 0.6 { 2 } else { 3 };
+        // Les coups : (début, durée, vitesse des dents, force).
+        let mut plan = [(0.0f32, 0.0f32, 0.0f32, 0.0f32); 3];
+        let mut at = 0.005;
+        for (k, p) in plan.iter_mut().take(strokes).enumerate() {
+            let len = 0.11 + 0.06 * rng.unit();
+            let teeth = 150.0 + 70.0 * rng.unit();
+            let push = k % 2 == 0;
+            *p = (
+                at,
+                len,
+                if push { teeth * 0.9 } else { teeth },
+                if push { 1.0 } else { 0.8 },
+            );
+            at += len + 0.015 + 0.03 * rng.unit();
+        }
+        let secs = at + 0.04;
+        let n = (secs * RATE as f32) as usize;
+        let (mut ring1, mut ring2, mut body) =
+            ((0.0f32, 0.0f32), (0.0f32, 0.0f32), (0.0f32, 0.0f32));
+        let mut phase = 0.0f32;
+        let s = (0..n)
+            .map(|i| {
+                let t = i as f32 / RATE as f32;
+                let noise = rng.next();
+                // Le coup en cours (au plus un).
+                let mut env = 0.0f32;
+                let mut rate = 0.0f32;
+                let mut force = 0.0f32;
+                for &(start, len, teeth, f) in plan.iter().take(strokes) {
+                    if t >= start && t < start + len {
+                        let u = (t - start) / len;
+                        // Monte vite, tient, retombe : la lame part, file, s'arrête.
+                        env = (u / 0.12).min(1.0) * ((1.0 - u) / 0.2).min(1.0);
+                        // Plus vite au milieu du coup.
+                        rate = teeth * (0.55 + 0.45 * (std::f32::consts::PI * u).sin());
+                        force = f;
+                    }
+                }
+                phase = (phase + rate / RATE as f32).fract();
+                // Chaque dent qui passe : un petit choc, puis le frottement qui s'éteint.
+                let tooth = (-phase * 7.0).exp();
+                let rasp = noise * (0.35 + 0.65 * tooth) * env * force;
+                let blade = svf(&mut ring1, rasp, 2350.0, 0.06) * 0.55
+                    + svf(&mut ring2, rasp, 4100.0, 0.08) * 0.35;
+                let thud = svf(&mut body, rasp, 260.0, 0.4) * 0.6;
+                rasp * 0.25 + blade + thud
             })
             .collect();
         finish_short(s)

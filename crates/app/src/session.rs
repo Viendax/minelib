@@ -34,6 +34,8 @@ const MACHINE_PAGE_REACH: f32 = 9.0;
 const LYRE_SEND_EVERY: f32 = 0.3;
 /// (v226) Portée d'un coup à un PNJ de la foule d'essai (blocs, depuis les yeux).
 const NPC_REACH: f32 = 4.5;
+/// (v498) Clé du bloc recycleur : des débris en main, un clic droit dessus en refait des blocs.
+const RECYCLER: &str = "recycler";
 /// (v495) Entre deux coups de poing à un joueur (s) : le relais n'en publie pas plus de
 /// `game::PVP_RATE` par seconde.
 const PVP_COOLDOWN_S: f32 = 0.3;
@@ -1249,6 +1251,10 @@ pub struct Session {
     /// (v377) La page de la machine qu'on règle (son bloc) : ouverte par le bouton pour poser
     /// sur elle ; la souris est libre tant qu'elle est là.
     machine_page: Option<[i32; 3]>,
+    /// (v498) La fenêtre des formes de la scie ouverte (touche Poser, la scie en main) : la case
+    /// de l'inventaire de cette scie. Et le temps avant de redire qu'un bloc ne se taille pas.
+    saw_menu: Option<usize>,
+    saw_note: f32,
     /// (v405) Les machines en test (bouton « Tester » de leur page) : les secondes qui restent.
     /// Elles marchent avec leurs réglages, même sans vidéo ; chez ce joueur seulement.
     machine_tests: HashMap<[i32; 3], f32>,
@@ -1917,6 +1923,8 @@ impl Session {
             displays: crate::screen::Displays::new(),
             machines: Default::default(),
             machine_page: None,
+            saw_menu: None,
+            saw_note: 0.0,
             machine_tests: HashMap::new(),
             machine_list: false,
             machine_cursor: false,
@@ -3959,6 +3967,7 @@ impl Session {
             // (v377) La page d'une machine de soirée : ses clics, et la souris libre tant qu'elle
             // est ouverte (après les curseurs de volume de `update_voice` : ils ne sont pas pour
             // elle).
+            self.update_saw_menu(input, dt);
             self.update_machine_page(input);
             let held = self.held_item();
             let speed = if self.player.on_ground && !self.player.flying {
@@ -5118,7 +5127,7 @@ impl Session {
     pub fn keyboard_on_screen(&self) -> bool {
         // (v377) La page d'une machine de soirée ouverte : Échap est pour elle
         // (`screen_escape`).
-        self.machine_page.is_some() || self.typing_on_screen()
+        self.machine_page.is_some() || self.saw_menu.is_some() || self.typing_on_screen()
     }
 
     /// Le clavier est-il à la page d'un écran (on écrit dans un de ses champs de texte) ?
@@ -5339,8 +5348,9 @@ impl Session {
     /// Échap pendant qu'on écrit dans la page d'un écran : le champ de texte perd le focus
     /// et le clavier revient au jeu.
     pub fn screen_escape(&mut self) {
-        // (v377) Échap ferme d'abord la page d'une machine de soirée.
-        if self.machine_page.take().is_some() {
+        // (v377) Échap ferme d'abord la page d'une machine de soirée. (v498) Et la fenêtre de la
+        // scie.
+        if self.machine_page.take().is_some() || self.saw_menu.take().is_some() {
             return;
         }
         // (v492) La télé en plein écran : « Échap pour sortir, non : seulement un clic droit » ;
@@ -6187,6 +6197,214 @@ impl Session {
         }
     }
 
+    /// (v498) La scie taille le bloc visé `hit` en sa forme (`cut`, rang dans `saw::CUTS`) : la
+    /// pièce de ce matériau, dans le sens qu'elle aurait posée dans les mêmes conditions
+    /// (`saw_variant`) ; ce qu'elle enlève revient en débris de ce bloc (comme un `/give` ; ce
+    /// qui ne tient pas dans l'inventaire tombe à nos pieds). Un bloc sans cette forme : rien, et
+    /// on le dit (pas plus d'une fois toutes les 3 s).
+    fn saw_block(&mut self, hit: &Hit, cut: u8, sneaking: bool) {
+        let Some(cut) = crate::saw::Cut::from_index(cut) else {
+            return;
+        };
+        let Some(piece) = crate::saw::can_cut(hit.id, cut) else {
+            // Déjà taillé en cette forme (la touche encore tenue après un coup) : rien à dire.
+            let already = crate::saw::material(hit.id)
+                .and_then(|m| crate::saw::piece(m, cut))
+                .is_some_and(|p| {
+                    std::mem::discriminant(&p.def().shape)
+                        == std::mem::discriminant(
+                            &minelib_world::registry::standing_wall(hit.id).def().shape,
+                        )
+                });
+            if !already && self.saw_note <= 0.0 {
+                self.saw_note = 3.0;
+                self.chat.say(
+                    format!(
+                        "La scie ne taille pas ce bloc en {} (touche Poser : une autre forme).",
+                        cut.label()
+                    ),
+                    chat::GREY,
+                );
+            }
+            return;
+        };
+        let look = self.player.look_dir();
+        let point = self.player.eye() + look * hit.distance;
+        let Some(to) = saw_variant(hit, piece, look, point, sneaking) else {
+            return;
+        };
+        let [x, y, z] = hit.block;
+        self.dirty.extend(self.world.set(x, y, z, to));
+        self.gesture = crate::hand::Gesture::Dip;
+        crate::audio::saw(0.0);
+        let n = crate::saw::debris(hit.id, to);
+        if let (true, Some(mat)) = (n > 0, crate::saw::material(hit.id)) {
+            self.give_or_drop(Item::Debris(mat), n);
+        }
+    }
+
+    /// (v498) Donne `count` × `item` comme `/give` : dans l'inventaire ; ce qui n'y tient pas
+    /// tombe à nos pieds (« comme les /give dans notre inventaire, et s'il y en a trop ça tombe
+    /// au sol », Viendax).
+    fn give_or_drop(&mut self, item: Item, count: u32) {
+        let mut left = self.inventory.add(item, count);
+        let feet = self.player.pos;
+        while left > 0 {
+            let n = left.min(item.max_stack()).min(u32::from(u8::MAX));
+            let pile = minelib_net::items::Pile {
+                item: item.code(),
+                count: n as u8,
+            };
+            self.items.drop_item(feet + Vec3::Y, feet, pile);
+            left -= n;
+        }
+    }
+
+    /// (v498) Le recycleur : neuf débris du bloc `mat` (tenus en main) en refont un bloc ; `all` :
+    /// tous ceux qu'on tient (par neuf). Ce qui reste (moins de neuf) reste en main.
+    fn recycle(&mut self, mat: BlockId, all: bool, at: [i32; 3]) {
+        let per = crate::saw::DEBRIS_PER_BLOCK;
+        let have = self.inventory.slots[self.inventory.selected]
+            .filter(|s| s.item == Item::Debris(mat))
+            .map_or(0, |s| s.count);
+        let blocks = if all { have / per } else { (have / per).min(1) };
+        if blocks == 0 {
+            if self.saw_note <= 0.0 {
+                self.saw_note = 3.0;
+                self.chat.say(
+                    format!(
+                        "Il faut {per} débris d'un bloc pour en refaire un (tu en tiens {have})."
+                    ),
+                    chat::GREY,
+                );
+            }
+            return;
+        }
+        if let Some(st) = self.inventory.slots[self.inventory.selected].as_mut() {
+            st.count -= blocks * per;
+            if st.count == 0 {
+                self.inventory.slots[self.inventory.selected] = None;
+            }
+        }
+        self.give_or_drop(Item::Block(mat), blocks);
+        self.gesture = crate::hand::Gesture::Dip;
+        let center = Vec3::new(at[0] as f32 + 0.5, at[1] as f32 + 0.5, at[2] as f32 + 0.5);
+        crate::audio::saw(center.distance(self.player.eye()));
+    }
+
+    /// (v498) Rectangles de la fenêtre des formes de la scie (écran de `size`, échelle `s`) : son
+    /// cadre, puis un bouton par forme (`saw::CUTS`), dans l'ordre.
+    fn saw_menu_layout(size: (f32, f32), s: f32) -> ([f32; 4], Vec<[f32; 4]>) {
+        let (bw, bh, gap) = (150.0 * s, 20.0 * s, 4.0 * s);
+        let n = crate::saw::CUTS.len() as f32;
+        let (w, h) = (bw + 16.0 * s, 26.0 * s + n * (bh + gap) + 8.0 * s);
+        let (x, y) = ((size.0 - w) / 2.0, (size.1 - h) / 2.0);
+        let buttons = (0..crate::saw::CUTS.len())
+            .map(|k| [x + 8.0 * s, y + 26.0 * s + k as f32 * (bh + gap), bw, bh])
+            .collect();
+        ([x, y, w, h], buttons)
+    }
+
+    /// (v498) La fenêtre des formes de la scie : la souris est libre tant qu'elle est ouverte ;
+    /// un bouton choisit la forme de cette scie (au relâcher, sur lui : la règle des boutons du
+    /// jeu) et la referme ; un appui à côté, Échap, l'inventaire ou le tchat ouverts, ou la scie
+    /// qui n'est plus dans sa case, la referment.
+    fn update_saw_menu(&mut self, input: &Input, dt: f32) {
+        self.saw_note = (self.saw_note - dt).max(0.0);
+        let Some(slot) = self.saw_menu else {
+            return;
+        };
+        let held = self.inventory.slots[slot].map(|s| s.item);
+        if !matches!(held, Some(Item::Saw(_))) || self.inventory.open || self.chat.open {
+            self.saw_menu = None;
+            return;
+        }
+        self.cursor_free = true;
+        self.machine_cursor = true;
+        let s = (self.screen_size.1 / 360.0).floor().max(1.0);
+        let (frame, buttons) = Self::saw_menu_layout(self.screen_size, s);
+        let inside = |p: (f32, f32), r: [f32; 4]| {
+            p.0 >= r[0] && p.0 < r[0] + r[2] && p.1 >= r[1] && p.1 < r[1] + r[3]
+        };
+        if input.mouse_pressed(Mouse::Left) {
+            if input.cursor.is_some_and(|c| !inside(c, frame)) {
+                self.saw_menu = None;
+                self.machine_latch = true;
+            }
+            return;
+        }
+        if !input.mouse_released(Mouse::Left) {
+            return;
+        }
+        let (Some(c), Some(p)) = (input.cursor, input.mouse_pressed_at(Mouse::Left)) else {
+            return;
+        };
+        if let Some(k) = buttons.iter().position(|&r| inside(c, r) && inside(p, r)) {
+            if let Some(st) = self.inventory.slots[slot].as_mut() {
+                st.item = Item::Saw(crate::saw::CUTS[k].index());
+            }
+            self.saw_menu = None;
+        }
+    }
+
+    /// (v498) Dessine la fenêtre des formes de la scie (sa forme actuelle en or).
+    fn draw_saw_menu(&self, ui: &mut Ui, size: (f32, f32), cursor: Option<(f32, f32)>) {
+        let Some(slot) = self.saw_menu else {
+            return;
+        };
+        let Some(Item::Saw(current)) = self.inventory.slots[slot].map(|s| s.item) else {
+            return;
+        };
+        let s = (size.1 / 360.0).floor().max(1.0);
+        let (frame, buttons) = Self::saw_menu_layout(size, s);
+        let [x, y, w, h] = frame;
+        ui.rect(
+            x - s,
+            y - s,
+            w + 2.0 * s,
+            h + 2.0 * s,
+            [0.55, 0.58, 0.64, 0.95],
+        );
+        ui.rect(x, y, w, h, [0.07, 0.07, 0.09, 0.95]);
+        let title = "Scie : quelle forme ?";
+        let tw = Ui::text_width(title, s);
+        ui.text(
+            x + (w - tw) / 2.0,
+            y + 8.0 * s,
+            s,
+            [1.0, 1.0, 1.0, 1.0],
+            title,
+        );
+        for (k, r) in buttons.iter().enumerate() {
+            let cut = crate::saw::CUTS[k];
+            let hover = cursor.is_some_and(|c| {
+                c.0 >= r[0] && c.0 < r[0] + r[2] && c.1 >= r[1] && c.1 < r[1] + r[3]
+            });
+            let on = cut.index() == current;
+            // Les boutons du jeu (ceux des menus), la forme de cette scie écrite en or.
+            let sprite = if hover {
+                "gui/button_hover"
+            } else {
+                "gui/button"
+            };
+            ui.nine_slice(sprite, r[0], r[1], r[2], r[3], 3.0, s);
+            let label = cut.label();
+            let lw = Ui::text_width(label, s);
+            let color = if on {
+                [1.0, 0.82, 0.3, 1.0]
+            } else {
+                [0.92, 0.92, 0.92, 1.0]
+            };
+            ui.text(
+                r[0] + (r[2] - lw) / 2.0,
+                r[1] + (r[3] - 8.0 * s) / 2.0,
+                s,
+                color,
+                label,
+            );
+        }
+    }
+
     /// (v226) Nous avons trouvé le personnage caché : son petit air, et le message.
     fn say_found(&mut self) {
         crate::audio::found();
@@ -6603,6 +6821,15 @@ impl Session {
             || (keys.held(input, Action::Attack) && self.break_cooldown <= 0.0);
         let placing = keys.pressed(input, Action::Use)
             || (keys.held(input, Action::Use) && self.place_cooldown <= 0.0);
+        // (v498) La scie en main : la touche Poser ouvre la fenêtre de ses formes, qu'on vise un
+        // bloc ou non (« la touche configurée pour poser pour choisir le mode », Viendax).
+        if keys.pressed(input, Action::Use)
+            && matches!(self.inventory.selected_item(), Some(Item::Saw(_)))
+        {
+            self.saw_menu = Some(self.inventory.selected);
+            self.place_cooldown = 0.22;
+            return;
+        }
         // (v278) Depuis la caméra (elle avance accroupi).
         let hit = raycast(
             &self.world,
@@ -6926,6 +7153,17 @@ impl Session {
         } else {
             false
         };
+        // (v498) La scie : la même casse (le même temps, les mêmes gestes), mais le bloc est
+        // taillé en la forme de la scie au lieu de partir (« la touche configurée pour casser
+        // pour scier », Viendax).
+        if breaking && breakable {
+            if let Some(Item::Saw(cut)) = self.held_item() {
+                let sneaking = keys.held(input, Action::Sneak);
+                self.saw_block(&hit, cut, sneaking);
+                self.break_cooldown = 0.22;
+                return;
+            }
+        }
         // (v358) Une pile de tapis : seule la couche visée part (celles du dessus descendent
         // d'une couche), et rend son tapis en survie.
         if breaking && breakable {
@@ -7000,6 +7238,16 @@ impl Session {
         }
 
         if placing {
+            // (v498) Des débris en main sur le recycleur : neuf d'un bloc en refont un (Maj : tous
+            // ceux qu'on tient).
+            if hit.id.def().key == RECYCLER {
+                if let Some(Item::Debris(mat)) = self.held_item() {
+                    let all = keys.held(input, Action::Sneak);
+                    self.recycle(mat, all, hit.block);
+                    self.place_cooldown = 0.22;
+                    return;
+                }
+            }
             // Tête : au sol tournée vers soi (16 directions, comme Minecraft), ou contre le
             // mur visé ; pas au plafond. Son skin est gardé avec elle.
             if let Some(skin) = self.inventory.selected_item().and_then(Item::head_skin) {
@@ -9247,6 +9495,10 @@ impl Session {
                 // (v388) Le micro, voyant vert allumé, rouge éteint.
                 Some(Item::Mic) => Some(Held::Mic(self.mic_on)),
                 Some(Item::Zeus) => Some(Held::Zeus),
+                // (v498) La scie : son image (déjà prise plus haut par `Sprite::of`) ; des
+                // débris : trois éclats du bloc, comme à la première personne.
+                Some(Item::Saw(_)) => Some(Held::Sprite(crate::player_model::Sprite::Saw)),
+                Some(Item::Debris(b)) => Some(Held::Debris(b)),
                 // Tête tenue (vue en 3e personne) : comme le bloc « tête ».
                 Some(Item::Head(_)) => {
                     Some(Held::Block(minelib_world::registry::skull_block(false, 0)))
@@ -14417,6 +14669,13 @@ impl Session {
                             self.chat.say("Foudre de Zeus donnée.", chat::YELLOW);
                         }
                     }
+                    // (v498) La scie (une par case : elles ne s'empilent pas) ; ce qui ne tient pas
+                    // tombe à nos pieds.
+                    _ if matches!(want.as_str(), "scie" | "saw") => {
+                        self.give_or_drop(Item::Saw(0), count.min(9));
+                        self.chat
+                            .say(format!("{} scie(s) donnée(s).", count.min(9)), chat::YELLOW);
+                    }
                     // (v281) Seaux : vide, d'eau, de lave.
                     _ if bucket_named(&want).is_some() => {
                         let content = bucket_named(&want).flatten();
@@ -15696,6 +15955,10 @@ impl Session {
     fn update_machine_page(&mut self, input: &Input) {
         let held = input.mouse_held(Mouse::Left) || input.mouse_held(Mouse::Right);
         let Some(at) = self.machine_page else {
+            // (v498) La fenêtre de la scie ouverte : la souris reste à elle.
+            if self.saw_menu.is_some() {
+                return;
+            }
             // Refermée : la souris est reprise ; le clic qui l'a refermée, encore tenu, ne
             // casse ni ne pose rien (`clics_pour_tab`).
             if std::mem::take(&mut self.machine_cursor) {
@@ -16498,6 +16761,8 @@ impl Session {
             ui.rect(x - 3.0 * s, y - 2.0 * s, tw + 6.0 * s, 12.0 * s, [0.0, 0.0, 0.0, 0.45 * a]);
             ui.text(x, y, s, [1.0, 1.0, 1.0, a], t.clone());
         }
+        // (v498) La fenêtre des formes de la scie.
+        self.draw_saw_menu(ui, size, input.cursor);
         // (v377) La page de la machine de soirée qu'on règle.
         if let Some((at, m)) = self.machine_page.and_then(|at| {
             minelib_world::registry::machine_of(self.world.get(at[0], at[1], at[2])).map(|m| (at, m))
@@ -17753,6 +18018,7 @@ impl Session {
             Some(
                 h @ (Held::Flashlight(_)
                 | Held::Block(_)
+                | Held::Debris(_)
                 | Held::Torch(_)
                 | Held::Wand(_)
                 | Held::Sprite(_)
@@ -18716,8 +18982,16 @@ fn slab_placement(
     if there.is_targetable() {
         return Some((p, there)); // case occupée : rien ne change
     }
-    let side = if sneaking {
-        match hit.normal {
+    let side = slab_side(hit.normal, point, sneaking);
+    Some((p, slab_of(mat, side).unwrap_or(item)))
+}
+
+/// (v498) Le côté d'une dalle posée contre la face de normale `normal` (`point` : point visé ;
+/// `sneaking` : Maj tenue), sorti de `slab_placement` : la scie (`Session::saw_variant`) en
+/// prend le même (« le bloc scié apparaît dans le même sens que celui pour poser », Viendax).
+fn slab_side(normal: [i32; 3], point: Vec3, sneaking: bool) -> u8 {
+    if sneaking {
+        match normal {
             // Contre un mur : collée à la face visée (le mur est du côté −normale).
             [1, 0, 0] => 1,
             [-1, 0, 0] => 0,
@@ -18733,14 +19007,13 @@ fn slab_placement(
             }
         }
     } else {
-        match hit.normal {
+        match normal {
             [0, 1, 0] => 3,
             [0, -1, 0] => 2,
             _ if point.y - point.y.floor() > 0.5 => 2,
             _ => 3,
         }
-    };
-    Some((p, slab_of(mat, side).unwrap_or(item)))
+    }
 }
 
 /// Escalier à poser : la marche haute du côté où l'on regarde (le bas vers soi), à
@@ -18838,6 +19111,32 @@ fn machine_item(id: BlockId, keep: bool) -> BlockId {
         }),
         None => id,
     }
+}
+
+/// (v498) Le sens du bloc scié : celui qu'aurait la pièce `piece` posée dans les mêmes
+/// conditions (la face visée de `hit`, l'endroit visé `point`, le regard `look`, Maj tenue),
+/// par les mêmes fonctions que la pose (`stairs_placement`, `slab_side`, `wall_placement`) :
+/// « le bloc scié apparaît dans le même sens que celui pour poser, par rapport aux mêmes
+/// conditions exactes (sneak, visée…) ; si ce qui est fait quand on pose un bloc change, cette
+/// fonctionnalité est affectée aussi » (Viendax). Voir `claude/regles-de-pose-et-scie.md`.
+/// Clôtures et vitres : telles qu'on les pose (elles se relient toutes seules).
+fn saw_variant(
+    hit: &Hit,
+    piece: BlockId,
+    look: Vec3,
+    point: Vec3,
+    sneaking: bool,
+) -> Option<BlockId> {
+    if let Some(id) = stairs_placement(hit, piece, look, point) {
+        return Some(id);
+    }
+    if let Some((mat, _)) = slab_parts(piece) {
+        return slab_of(mat, slab_side(hit.normal, point, sneaking)).or(Some(piece));
+    }
+    if let Some(id) = wall_placement(piece, hit.normal, look, sneaking, false) {
+        return Some(id);
+    }
+    Some(piece)
 }
 
 fn stairs_placement(hit: &Hit, item: BlockId, look: Vec3, point: Vec3) -> Option<BlockId> {
@@ -21608,6 +21907,66 @@ mod stairs_tests {
         .unwrap();
         assert_eq!(key(id), "stairs:planks_oak:3:bottom");
         assert!(stairs_placement(&hit([0, 1, 0]), BlockId::STONE, Vec3::X, Vec3::ZERO).is_none());
+    }
+
+    /// (v498) Le bloc scié prend le sens qu'aurait sa pièce posée dans les mêmes conditions :
+    /// escaliers (regard, plafond, moitié haute d'un mur), dalles (dessus, plafond, mur, Maj :
+    /// debout contre la face), murets (Maj : couchés dans l'axe de la face) : les mêmes que la
+    /// pose (`stairs_placement`, `slab_placement`, `wall_placement`).
+    #[test]
+    fn a_sawn_block_turns_like_the_same_piece_placed() {
+        let reg = minelib_world::registry::registry();
+        let key = |k: &str| reg.by_key(k).unwrap_or_else(|| panic!("{k}"));
+        let world = World::new(0);
+        let hits = [
+            [0, 1, 0],
+            [0, -1, 0],
+            [1, 0, 0],
+            [-1, 0, 0],
+            [0, 0, 1],
+            [0, 0, -1],
+        ];
+        let looks = [
+            Vec3::new(0.3, -0.6, -1.0),
+            Vec3::new(1.0, 0.2, 0.1),
+            Vec3::new(-0.4, 0.5, 0.8),
+        ];
+        let points = [Vec3::new(4.2, 10.8, 4.7), Vec3::new(4.9, 10.3, 4.1)];
+        let stairs = key("stairs:stone:0:bottom");
+        let slab = key("slab:stone:bottom");
+        let wall = key("wall_cobblestone");
+        for n in hits {
+            let hit = Hit {
+                block: [4, 10, 4],
+                normal: n,
+                id: key("stone"),
+                distance: 3.0,
+            };
+            for look in looks {
+                for point in points {
+                    for sneaking in [false, true] {
+                        assert_eq!(
+                            saw_variant(&hit, stairs, look, point, sneaking),
+                            stairs_placement(&hit, stairs, look, point),
+                            "escalier {n:?} {look:?} {point:?}"
+                        );
+                        let placed =
+                            slab_placement(&world, &hit, slab, point, sneaking).map(|p| p.1);
+                        assert_eq!(
+                            saw_variant(&hit, slab, look, point, sneaking),
+                            placed,
+                            "dalle {n:?} {point:?} Maj {sneaking}"
+                        );
+                        let walled = wall_placement(wall, n, look, sneaking, false);
+                        assert_eq!(
+                            saw_variant(&hit, wall, look, point, sneaking),
+                            walled,
+                            "muret {n:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// (v387) Une machine suit l'écran le plus proche à 32 blocs (v388) dont la vidéo joue :

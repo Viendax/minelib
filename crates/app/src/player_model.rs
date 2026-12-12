@@ -897,7 +897,18 @@ pub enum Held {
     /// tenue : en F5 comme à la première personne, la même image (avant, en F5, une plaque
     /// d'une seule couleur ; un bloc noir pour les barrières, rien à la première personne).
     Sprite(Sprite),
+    /// (v498) Des débris d'un bloc (la scie) : trois petits éclats du bloc, tenus comme lui,
+    /// les mêmes qu'à la première personne (`hand::item_mesh`, `DEBRIS_CHIPS`).
+    Debris(BlockId),
 }
+
+/// (v498) Les trois éclats des débris d'un bloc, dans son cube (seizièmes) : les mêmes en main
+/// à la première personne (`hand::item_mesh`) et en F5 (`held_parts`).
+pub const DEBRIS_CHIPS: [([u8; 3], [u8; 3]); 3] = [
+    ([1, 0, 2], [8, 7, 9]),
+    ([8, 0, 2], [13, 5, 7]),
+    ([4, 0, 9], [9, 5, 14]),
+];
 
 /// (v495) Les objets plats tenus dessinés pixel par pixel (`Held::Sprite`) : « corrige la vue
 /// à la première personne et F5 pour le bloc barrière et la barrière à liquides, et la vue F5
@@ -912,6 +923,8 @@ pub enum Sprite {
     Egg,
     /// Le seau, et ce qu'il contient.
     Bucket(Option<minelib_world::registry::Fluid>),
+    /// (v498) La scie.
+    Saw,
 }
 
 impl Sprite {
@@ -922,6 +935,7 @@ impl Sprite {
             Sprite::Barrier { fluid } => crate::wand::barrier_pixels(fluid),
             Sprite::Egg => crate::evide::egg_pixels().collect(),
             Sprite::Bucket(c) => crate::bucket::pixels(c).collect(),
+            Sprite::Saw => crate::saw::pixels(),
         }
     }
 
@@ -932,6 +946,7 @@ impl Sprite {
             Item::Wand => Some(Sprite::Wand),
             Item::Egg => Some(Sprite::Egg),
             Item::Bucket(c) => Some(Sprite::Bucket(c)),
+            Item::Saw(_) => Some(Sprite::Saw),
             Item::Block(b) => match b.def().key.as_str() {
                 "barrier" => Some(Sprite::Barrier { fluid: false }),
                 "fluid_barrier" => Some(Sprite::Barrier { fluid: true }),
@@ -956,9 +971,9 @@ fn aims(pose: &Pose) -> bool {
 fn aims_right(pose: &Pose) -> Option<f32> {
     match pose.held {
         Some(Held::Flashlight(_)) => Some(0.0),
-        Some(Held::Block(_) | Held::Wand(_) | Held::Torch(_) | Held::Sprite(_)) => {
-            Some(ITEM_AIM_DROP)
-        }
+        Some(
+            Held::Block(_) | Held::Debris(_) | Held::Wand(_) | Held::Torch(_) | Held::Sprite(_),
+        ) => Some(ITEM_AIM_DROP),
         // (v388) Le micro, un peu plus bas : sa grille reste sous le viseur.
         Some(Held::Mic(_)) => Some(ITEM_AIM_DROP + MIC_AIM_LOWER),
         _ => None,
@@ -1889,7 +1904,7 @@ const TORCH_LOW: f32 = 13.0 * (32.0 / 1.8 / 16.0) * HELD_TORCH - TORCH_TOP;
 pub fn held_item_matrix(pose: &Pose) -> Option<Mat4> {
     let hand = hand_frame(pose)?;
     match pose.held? {
-        Held::Block(_) => Some(held_block_frame(pose, hand)),
+        Held::Block(_) | Held::Debris(_) => Some(held_block_frame(pose, hand)),
         // Bâton de 2 × 8 seizièmes de bloc, à la moitié de la taille du monde (un bloc :
         // 32 / 1,8 pixels).
         Held::Torch(_) => Some(
@@ -2200,6 +2215,27 @@ fn held_parts(pose: &Pose) -> Vec<(Mat4, [f32; 3], [f32; 3], RayBoxKind)> {
                     .map(|(a, b)| part(a, b, 0.0, t[1]))
                     .collect()
             }
+        }
+        // (v498) Des débris : les trois éclats, dans le cube du bloc tenu, à sa texture.
+        Held::Debris(block) => {
+            let frame = held_block_frame(pose, hand);
+            let layer = block.def().tex[1] as u32;
+            DEBRIS_CHIPS
+                .iter()
+                .map(|&(a, b)| {
+                    let (min, max) = block_box(a, b, 0.0);
+                    (
+                        frame,
+                        min,
+                        max,
+                        RayBoxKind::Block {
+                            layer,
+                            uv: [0.0, 0.0, 1.0, 1.0],
+                            glow: false,
+                        },
+                    )
+                })
+                .collect()
         }
         // (v495) Pixel par pixel, comme à la première personne (`wand::pixel_model`) : chaque
         // pixel plein de l'image est un petit pavé de sa couleur, sur la plaque de la baguette.
@@ -3840,6 +3876,22 @@ mod tests {
         assert_eq!(Sprite::of(fluid), Some(Sprite::Barrier { fluid: true }));
         assert_eq!(Sprite::of(Item::Wand), Some(Sprite::Wand));
         assert_eq!(Sprite::of(Item::Block(BlockId::STONE)), None);
+        // (v498) La scie : son image, un pavé par pixel, dans la plaque ; des débris : trois
+        // éclats dans le cube du bloc tenu (les mêmes qu'à la première personne).
+        assert_eq!(Sprite::of(Item::Saw(3)), Some(Sprite::Saw));
+        let saw = held_parts(&standing(0.4, 0.1, Some(Held::Sprite(Sprite::Saw))));
+        assert_eq!(saw.len(), Sprite::Saw.pixels().len());
+        assert!(saw.len() > 30);
+        let chips = held_parts(&standing(0.4, 0.1, Some(Held::Debris(BlockId::STONE))));
+        assert_eq!(chips.len(), DEBRIS_CHIPS.len());
+        for (_, min, max, _) in &chips {
+            for k in 0..3 {
+                assert!(
+                    min[k] >= 0.0 && max[k] <= 1.0 && min[k] < max[k],
+                    "{min:?} {max:?}"
+                );
+            }
+        }
         let wand = standing(0.4, 0.1, Some(Held::Wand([70, 60, 90])));
         for (item, sp, red) in [
             (barrier, Sprite::Barrier { fluid: false }, true),

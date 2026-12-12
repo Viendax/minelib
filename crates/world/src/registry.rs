@@ -2046,7 +2046,25 @@ fn build() -> Registry {
     speaker(&mut b);
     // (v447) Les programmes 6 à 25 de la lyre : à la fin aussi.
     more_lyre_programs(&mut b);
+    // (v498) Le recycleur (la scie) : à la fin aussi.
+    recycler(&mut b);
     b.r
+}
+
+/// (v498) « Un bloc recycleur : quand on transforme un bloc en quelque chose avec la scie, ça
+/// nous donne des débris […] 9 débris valent un bloc » (Viendax, 12 décembre) : un bloc plein,
+/// de métal teinté de vert ; des débris en main, un clic droit dessus en refait des blocs (voir
+/// `saw.rs` du jeu). À la fin du registre.
+fn recycler(b: &mut Builder) {
+    let side = TexSrc::Tint("iron_block", [110, 190, 120]);
+    let top = TexSrc::Tint("iron_block", [80, 150, 95]);
+    b.add(
+        "recycler".into(),
+        "recycleur".into(),
+        Shape::Cube,
+        &[top.clone(), side, top],
+        SOLID,
+    );
 }
 
 /// (v388) « Un micro et un bloc de haut-parleur » (Viendax, 29 novembre, 6 h 10) : un bloc
@@ -5148,12 +5166,19 @@ mod lying_wall_tests {
 
     /// (v388) Le haut-parleur : un bloc plein à la fin du registre (après la poutre noire),
     /// tenu dans la liste des blocs de son chunk (on les retrouve sans parcourir le monde).
-    /// (v447) Après lui, les programmes 6 à 25 de la lyre (`more_lyre_programs`).
+    /// (v447) Après lui, les programmes 6 à 25 de la lyre (`more_lyre_programs`). (v498) Puis le
+    /// recycleur.
     #[test]
     fn the_speaker_is_a_full_block_at_the_end() {
         let reg = registry();
         let sp = reg.by_key("speaker").unwrap();
-        assert_eq!(usize::from(sp.0) + 1 + usize::from(MORE_LYRE_STATES), reg.defs.len());
+        // (v498) Puis le recycleur de la scie, le dernier.
+        let recycler = reg.by_key("recycler").unwrap();
+        assert_eq!(usize::from(recycler.0) + 1, reg.defs.len());
+        assert_eq!(
+            usize::from(sp.0) + 1 + usize::from(MORE_LYRE_STATES),
+            usize::from(recycler.0)
+        );
         assert_eq!(sp.0, reg.by_key("truss_black:z").unwrap().0 + 1);
         let d = sp.def();
         assert_eq!(d.name, "haut-parleur");

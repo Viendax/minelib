@@ -726,6 +726,20 @@ pub fn item_mesh(
             crate::wand::pixel_model(&mut out, clip, light, crate::bucket::pixels(content))
         }
         Item::Screen(_) => crate::screen::model(&mut out, clip, light),
+        // (v498) La scie : objet plat au pixel, tenue comme la baguette.
+        Item::Saw(_) => {
+            crate::wand::pixel_model(&mut out, clip, light, crate::saw::pixels().into_iter())
+        }
+        // (v498) Des débris : trois petits éclats du bloc (le bloc, en petit), les mêmes qu'en
+        // F5 (`player_model::DEBRIS_CHIPS`).
+        Item::Debris(b) => {
+            for (a, z) in crate::player_model::DEBRIS_CHIPS {
+                let at = Vec3::from_array(a.map(|v| f32::from(v) / 16.0));
+                let size = Vec3::from_array([0, 1, 2].map(|i| f32::from(z[i] - a[i]) / 16.0));
+                let m = clip * Mat4::from_translation(at) * Mat4::from_scale(size);
+                out.extend(item_mesh(Some(Item::Block(b)), m, light, false));
+            }
+        }
         // Tête (simple ou à skin) : tenue comme un bloc, avec son skin, le visage vers soi.
         Item::Head(_) | Item::Block(_) if item.head_skin().is_some() => {
             let skin = item.head_skin().unwrap_or(crate::heads::HeadSkin::Default);
@@ -806,6 +820,9 @@ mod tests {
                 (Item::Flashlight, Held::Flashlight(true)),
                 // (v388) Le micro, debout dans le poing.
                 (Item::Mic, Held::Mic(true)),
+                // (v498) La scie (plate, comme la baguette) et des débris (trois éclats du bloc).
+                (Item::Saw(0), Held::Sprite(crate::player_model::Sprite::Saw)),
+                (Item::Debris(BlockId::STONE), Held::Debris(BlockId::STONE)),
             ] {
                 let pose = Pose {
                     feet: Vec3::new(4.0, 70.0, -3.0),

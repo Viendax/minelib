@@ -163,6 +163,8 @@ pub const HELP: &[Help] = &[
             ("/give foudre | lampe | ecran", "Foudre de Zeus, lampe torche, écran vidéo"),
             // (v389) Le micro et le haut-parleur.
             ("/give micro | speaker", "micro, haut-parleur"),
+            // (v498) La scie et le recycleur.
+            ("/give scie | recycleur", "la scie (une par case), le recycleur des débris"),
             ("/give petit_ecran | grand_ecran | ecran_geant", "autres tailles d'écran"),
             ("/give tête <pseudo> [nombre]", "la tête d'un joueur, avec son skin"),
         ],
