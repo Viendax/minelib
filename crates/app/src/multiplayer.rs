@@ -270,10 +270,21 @@ fn card(
 pub fn mode_screen(c: &mut Ctx) -> Action {
     c.background();
     let s = c.s;
-    c.text_center("Multijoueur", c.h * 0.1, s * 2.0, WHITE);
-    let size = (c.h * 0.5).min(c.w * 0.36);
+    // (v510) Sur téléphone : en haut, les deux cartes et « Retour » se voient sans défiler.
+    let tel = crate::menu::telephone();
+    c.text_center(
+        "Multijoueur",
+        if tel { 8.0 * s } else { c.h * 0.1 },
+        s * 2.0,
+        WHITE,
+    );
+    let size = if tel {
+        (124.0 * s).min(c.w * 0.42)
+    } else {
+        (c.h * 0.5).min(c.w * 0.36)
+    };
     let gap = size * 0.12;
-    let y = (c.h - size) / 2.0;
+    let y = if tel { 32.0 * s } else { (c.h - size) / 2.0 };
     let left = c.w / 2.0 - gap / 2.0 - size;
     let right = c.w / 2.0 + gap / 2.0;
     let fps = card(c, left, y, size, Kind::Fps.title(), &|ui, cx, cy, size| {
@@ -289,7 +300,11 @@ pub fn mode_screen(c: &mut Ctx) -> Action {
             ui.model(crate::hand::white_cube_icon(cx, cy, size * 0.42));
         },
     );
-    let back = c.button("Retour", c.w / 2.0, y + size + 16.0 * s, 200.0, true);
+    let back_y = y + size + if tel { 8.0 * s } else { 16.0 * s };
+    let back = c.button("Retour", c.w / 2.0, back_y, 200.0, true);
+    if tel {
+        c.contenu(back_y + 24.0 * s);
+    }
     if fps {
         Action::Open(Kind::Fps)
     } else if build {
@@ -328,8 +343,15 @@ pub fn list_screen(
         Kind::Fps => "Parties FPS en attente de joueurs",
         Kind::Build => "Serveurs de construction",
     };
-    c.text_center(title, 12.0 * s, s * 2.0, WHITE);
-    let list_w = (c.w - 40.0 * s).min(360.0 * s);
+    // (v510) Sur téléphone : « Rejoindre » et « Ouvrir » au-dessus de la liste, la liste en
+    // entier (la toile défile), le reste dessous ; toucher le serveur choisi le rejoint.
+    let tel = crate::menu::telephone();
+    c.text_center(title, if tel { 8.0 * s } else { 12.0 * s }, s * 2.0, WHITE);
+    let list_w = if tel {
+        (c.w - 12.0 * s).min(380.0 * s)
+    } else {
+        (c.w - 40.0 * s).min(360.0 * s)
+    };
     let list_x = (c.w - list_w) / 2.0;
     // Recherche (nom, carte, région), au-dessus de la liste.
     let field_w = list_w / s;
@@ -338,7 +360,7 @@ pub fn list_screen(
         &search.text,
         "rechercher un serveur",
         list_x + list_w / 2.0,
-        34.0 * s,
+        if tel { 30.0 * s } else { 34.0 * s },
         field_w,
         search.focus,
         time,
@@ -360,11 +382,15 @@ pub fn list_screen(
                 || sv.region.to_lowercase().contains(&query)
         })
         .collect();
-    let list_y = 56.0 * s;
-    let list_h = c.h - list_y - 64.0 * s;
+    let list_y = if tel { 80.0 * s } else { 56.0 * s };
+    let list_h = if tel {
+        18.0 * s + shown.len().max(3) as f32 * 24.0 * s
+    } else {
+        c.h - list_y - 64.0 * s
+    };
     c.frame(list_x, list_y, list_w, list_h);
     // En-têtes des colonnes.
-    let ds = (s / 2.0).floor().max(1.0);
+    let ds = c.ds();
     let cols = [
         ("Nom", 0.03),
         ("Carte", 0.45),
@@ -438,7 +464,11 @@ pub fn list_screen(
             &detail,
             *selected == Some(i),
         ) {
-            if *selected == Some(i) && search.click.is_some_and(|(j, t)| j == i && time - t < 0.4)
+            // (v510) Sur téléphone : toucher le serveur déjà choisi.
+            if *selected == Some(i)
+                && search
+                    .click
+                    .is_some_and(|(j, t)| j == i && (time - t < 0.4 || tel))
             {
                 double = (!sv.asleep || sv.can_wake).then_some(i);
                 search.click = None;
@@ -469,8 +499,14 @@ pub fn list_screen(
     // Boutons : rejoindre, créer, actualiser, retour.
     let by = c.h - 48.0 * s;
     let cx = c.w / 2.0;
-    let bw = 150.0;
-    let half = (bw / 2.0 + 3.0) * s;
+    let bw = if tel { (list_w / s - 8.0) / 2.0 } else { 150.0 };
+    let half = (bw / 2.0 + if tel { 4.0 } else { 3.0 }) * s;
+    // (v510) Sur téléphone : la première ligne au-dessus de la liste, la seconde dessous.
+    let (by, by2) = if tel {
+        (54.0 * s, list_y + list_h + 6.0 * s)
+    } else {
+        (by, by + 24.0 * s)
+    };
     // (v325) Un monde endormi se réveille d'ici, par son créateur ou celui qui en garde le
     // dernier état (« Ouvrir un monde » en fait un autre serveur).
     let (label, can) = join_button(selected.and_then(|i| servers.get(i)));
@@ -481,8 +517,11 @@ pub fn list_screen(
         "Créer une partie"
     };
     let create = c.button(label, cx + half, by, bw, true);
-    let refresh = c.button("Actualiser", cx - half, by + 24.0 * s, bw, true);
-    let back = c.button("Retour", cx + half, by + 24.0 * s, bw, true);
+    let refresh = c.button("Actualiser", cx - half, by2, bw, true);
+    let back = c.button("Retour", cx + half, by2, bw, true);
+    if tel {
+        c.contenu(by2 + 24.0 * s);
+    }
     if back {
         Action::Back
     } else if let (true, Some(i)) = (join, *selected) {
@@ -776,11 +815,40 @@ pub fn fps_screen(
         return add_screen(c, input, st, adds, status, busy, time);
     }
     let s = c.s;
-    let ds = (s / 2.0).floor().max(1.0);
+    let ds = c.ds();
     // (v340) « Équipe : 5v5 », tout en haut à gauche. Sa liste ouverte passe par-dessus le
     // classement : ce qui est dessous ne voit ni la souris ni ses clics (rendus plus bas,
     // quand la liste est dessinée).
     let team = st.team();
+    // (v510) Sur téléphone, l'une sous l'autre (la toile défile) : la carte (la recherche,
+    // « Jouer », la liste en entier, le reste des boutons), puis le lobby et les amis, puis le
+    // classement.
+    let tel = crate::menu::telephone();
+    let row_h = 26.0 * s;
+    let shown_n = maps_for(maps, team, &st.map_search).len();
+    let fits_lobby = lobby.members.len()
+        <= st
+            .selected
+            .and_then(|i| maps.get(i))
+            .map_or(usize::MAX, |m| (m.players.max(2) / 2) as usize);
+    let t_my = 24.0 * s;
+    let t_maps_y = t_my + 62.0 * s;
+    let t_maps_h = shown_n.max(1) as f32 * row_h + 4.0 * s;
+    let t_by2 = t_maps_y + t_maps_h + 6.0 * s;
+    let t_status = t_by2 + 26.0 * s;
+    let t_lobby = t_status
+        + if status.is_some() || !fits_lobby {
+            14.0 * s
+        } else {
+            0.0
+        }
+        + 4.0 * s;
+    let t_lobby_h = 270.0 * s;
+    let t_tabs = t_lobby + t_lobby_h + 10.0 * s;
+    let t_board_h = 150.0 * s;
+    if tel {
+        c.contenu(t_tabs + 24.0 * s + t_board_h + 6.0 * s);
+    }
     let drop = TeamDrop::at(s);
     let over_drop = c.hovered(drop.x, drop.y, drop.w, drop.h)
         || (st.team_open && c.hovered(drop.x, drop.y + drop.h, drop.w, drop.list_h()));
@@ -789,25 +857,35 @@ pub fn fps_screen(
         c.cursor = None;
         c.click = false;
     }
-    // Panneau du lobby à droite, le reste à gauche.
+    // Panneau du lobby à droite, le reste à gauche. (v510) Sur téléphone : en dessous, sur
+    // toute la largeur.
     let panel_w = (c.w * 0.26).clamp(120.0 * s, 170.0 * s);
-    let avail = c.w - panel_w - 12.0 * s;
+    let avail = if tel { c.w } else { c.w - panel_w - 12.0 * s };
     // Couleurs proposées : celles d'une équipe de la carte choisie (5 sans carte).
     let colors = st
         .selected
         .and_then(|i| maps.get(i))
         .map_or(5, |m| (m.players.max(2) / 2) as usize)
         .clamp(1, PLAYER_COLORS.len());
-    let panel_action = lobby_panel(c, input, st, &lobby, avail + 6.0 * s, panel_w, time, colors);
+    let panel_rect = if tel {
+        (6.0 * s, t_lobby, c.w - 12.0 * s, t_lobby_h)
+    } else {
+        (avail + 6.0 * s, 8.0 * s, panel_w, c.h - 16.0 * s)
+    };
+    let panel_action = lobby_panel(c, input, st, &lobby, panel_rect, time, colors);
     let title = "FPS - compétitif";
     let tw = Ui::text_width(title, s * 1.5);
     // (v340) Jamais sur « Équipe : 5v5 » (en haut à gauche) : décalé à sa droite s'il le faut.
     let title_x = ((avail - tw) / 2.0).max(drop.x + drop.w + 8.0 * s);
     c.ui.text(title_x, 8.0 * s, s * 1.5, WHITE, title);
-    let w = (avail - 16.0 * s).min(440.0 * s);
+    let w = if tel {
+        c.w - 12.0 * s
+    } else {
+        (avail - 16.0 * s).min(440.0 * s)
+    };
     let x = (avail - w) / 2.0;
     // Onglets du classement : les amis d'abord, le top mondial à droite.
-    let tab_y = 24.0 * s;
+    let tab_y = if tel { t_tabs } else { 24.0 * s };
     let tab_w = 110.0;
     // (v340) Pas de classement hors du 5v5 (pour le moment) : onglets éteints.
     let ranked = team == RANKED_TEAM;
@@ -837,7 +915,11 @@ pub fn fps_screen(
     }
     // Classement.
     let list_y = tab_y + 24.0 * s;
-    let list_h = (c.h * 0.28).max(70.0 * s);
+    let list_h = if tel {
+        t_board_h
+    } else {
+        (c.h * 0.28).max(70.0 * s)
+    };
     c.frame(x, list_y, w, list_h);
     // Colonnes : le pseudo, puis sept nombres à intervalles égaux (la barre de défilement
     // à droite). Un nombre trop large pour sa colonne passe en petit (jamais collé au
@@ -942,7 +1024,7 @@ pub fn fps_screen(
                 );
             }
             let over = c.hovered(x, list_y, w, list_h);
-            Ctx::wheel(input, over, list.len(), visible, &mut st.scroll);
+            Ctx::wheel(input, over, list.len(), visible, row, &mut st.scroll);
             let mut drag = st.drag == 1;
             c.scrollbar(
                 x + w - bar - 3.0 * s,
@@ -984,7 +1066,7 @@ pub fn fps_screen(
         }
     }
     // Choix de la carte : « Carte » en grand, la recherche à sa droite.
-    let my = list_y + list_h + 6.0 * s;
+    let my = if tel { t_my } else { list_y + list_h + 6.0 * s };
     let big = s * 1.5;
     c.ui.text(x, my + 4.0 * s, big, WHITE, "Carte");
     // Recherche alignée sur le bord droit de la liste.
@@ -993,7 +1075,11 @@ pub fn fps_screen(
     let field_x = x + w - field_w * s;
     // (v505) La famille avec laquelle on cherche (« Tu cherches avec les manettes »), en petit,
     // entre « Carte » et la recherche (raccourcie s'il n'y a pas la place).
-    if !lobby.famille.is_empty() {
+    // (v510) Sur téléphone : sur sa propre ligne, sous « Carte ».
+    if tel && !lobby.famille.is_empty() {
+        c.text_center(lobby.famille, my + 23.0 * s, ds, GREY);
+    }
+    if !tel && !lobby.famille.is_empty() {
         let place = field_x - after_label - 8.0 * s;
         if place > 40.0 * s {
             let t = crate::menu::fit(lobby.famille, place, ds);
@@ -1028,13 +1114,16 @@ pub fn fps_screen(
     {
         st.selected = None;
     }
-    let maps_y = my + 24.0 * s;
-    let maps_h = (c.h - maps_y - 56.0 * s).max(40.0 * s);
+    let maps_y = if tel { t_maps_y } else { my + 24.0 * s };
+    let maps_h = if tel {
+        t_maps_h
+    } else {
+        (c.h - maps_y - 56.0 * s).max(40.0 * s)
+    };
     c.frame(x, maps_y, w, maps_h);
-    let row_h = 26.0 * s;
     let vis = ((maps_h - 4.0 * s) / row_h).floor().max(1.0) as usize;
     let over = c.hovered(x, maps_y, w, maps_h);
-    Ctx::wheel(input, over, shown.len(), vis, &mut st.map_scroll);
+    Ctx::wheel(input, over, shown.len(), vis, row_h, &mut st.map_scroll);
     let mut drag = st.drag == 2;
     c.scrollbar(
         x + w - bar - 3.0 * s,
@@ -1114,8 +1203,10 @@ pub fn fps_screen(
             &detail,
             st.selected == Some(i),
         ) {
+            // (v510) Sur téléphone : toucher la carte déjà choisie.
+            let deja = tel && st.selected == Some(i);
             st.selected = Some(i);
-            if st.map_click.is_some_and(|(j, t)| j == i && time - t < 0.4) {
+            if deja || st.map_click.is_some_and(|(j, t)| j == i && time - t < 0.4) {
                 double = Some(i);
                 st.map_click = None;
             } else {
@@ -1150,10 +1241,11 @@ pub fn fps_screen(
             c.ui.text(right_x, y + 16.0 * s, ds, GOLD, r);
         }
     }
+    let status_y = if tel { t_status } else { c.h - 60.0 * s };
     if let Some(t) = status {
         let t = crate::menu::fit(t, avail - 8.0 * s, s);
         let tw = Ui::text_width(&t, s);
-        c.ui.text((avail - tw) / 2.0, c.h - 60.0 * s, s, GOLD, t);
+        c.ui.text((avail - tw) / 2.0, status_y, s, GOLD, t);
     }
     // (v340) La liste des formats, par-dessus le reste : la souris lui revient.
     (c.cursor, c.click) = mouse;
@@ -1166,9 +1258,15 @@ pub fn fps_screen(
         action = FpsAction::Team(n);
     }
     let esc = esc && !was_open;
-    let by = c.h - 48.0 * s;
     let cx = avail / 2.0;
-    let half = (150.0 / 2.0 + 3.0) * s;
+    // (v510) Sur téléphone : « Jouer » et « Ajouter » sous la recherche, le reste sous la liste.
+    let bw = if tel { (w / s - 8.0) / 2.0 } else { 150.0 };
+    let half = (bw / 2.0 + if tel { 4.0 } else { 3.0 }) * s;
+    let (by, by2) = if tel {
+        (my + 36.0 * s, t_by2)
+    } else {
+        (c.h - 48.0 * s, c.h - 24.0 * s)
+    };
     // En lobby, seul son hôte lance (pour tout le monde).
     let leader = lobby
         .members
@@ -1188,19 +1286,19 @@ pub fn fps_screen(
         );
         let t = crate::menu::fit(&t, avail - 8.0 * s, s);
         let tw = Ui::text_width(&t, s);
-        c.ui.text((avail - tw) / 2.0, c.h - 60.0 * s, s, crate::menu::RED, t);
+        c.ui.text((avail - tw) / 2.0, status_y, s, crate::menu::RED, t);
     }
     let search = c.button(
         label,
         cx - half,
         by,
-        150.0,
+        bw,
         st.selected.is_some() && !busy && leader && fits,
     );
     // (v340) « Ajouter une carte » : un de ses mondes dans la liste FPS de tous.
-    let add = c.button("Ajouter une carte", cx + half, by, 150.0, !busy);
-    let refresh = c.button("Actualiser", cx - half, by + 24.0 * s, 150.0, true);
-    let back = c.button("Retour", cx + half, by + 24.0 * s, 150.0, true);
+    let add = c.button("Ajouter une carte", cx + half, by, bw, !busy);
+    let refresh = c.button("Actualiser", cx - half, by2, bw, true);
+    let back = c.button("Retour", cx + half, by2, bw, true);
     if back || esc {
         return FpsAction::Back;
     }
@@ -1391,7 +1489,7 @@ fn add_screen(
     let row_h = 26.0 * s;
     let vis = ((list_h - 4.0 * s) / row_h).floor().max(1.0) as usize;
     let over = c.hovered(x, list_y, w, list_h);
-    Ctx::wheel(input, over, adds.len(), vis, &mut st.add_scroll);
+    Ctx::wheel(input, over, adds.len(), vis, row_h, &mut st.add_scroll);
     let bar = c.bar_w();
     let mut drag = st.drag == 5;
     c.scrollbar(
@@ -1518,17 +1616,17 @@ fn lobby_panel(
     input: &minelib_platform::Input,
     st: &mut FpsHome,
     v: &LobbyView,
-    x: f32,
-    w: f32,
+    rect: (f32, f32, f32, f32),
     time: f32,
     colors: usize,
 ) -> FpsAction {
     use crate::menu::fit;
     use minelib_net::proto;
     let s = c.s;
-    let ds = (s / 2.0).floor().max(1.0);
+    let ds = c.ds();
     let mut out = FpsAction::None;
-    let (y0, h) = (8.0 * s, c.h - 16.0 * s);
+    // (v510) Où il est : à droite sur PC, sous la carte sur téléphone.
+    let (x, y0, w, h) = rect;
     c.frame(x, y0, w, h);
     let inner = w - 12.0 * s;
     let lx = x + 6.0 * s;
@@ -1630,7 +1728,7 @@ fn lobby_panel(
     let list_h = (members_y - y - 6.0 * s).max(row);
     let vis = (list_h / row).floor().max(1.0) as usize;
     let over = c.hovered(x, y, w, list_h);
-    Ctx::wheel(input, over, list.len(), vis, &mut st.friends_scroll);
+    Ctx::wheel(input, over, list.len(), vis, row, &mut st.friends_scroll);
     let bar = c.bar_w();
     let mut drag = st.drag == 3;
     c.scrollbar(
@@ -1707,7 +1805,14 @@ fn lobby_panel(
     let right = input.mouse_pressed(minelib_platform::Mouse::Right);
     let slots_y = members_y + 10.0 * s;
     let over = c.hovered(lx, slots_y, inner, slot_h * SLOTS_SHOWN as f32);
-    Ctx::wheel(input, over, slots, SLOTS_SHOWN, &mut st.members_scroll);
+    Ctx::wheel(
+        input,
+        over,
+        slots,
+        SLOTS_SHOWN,
+        slot_h,
+        &mut st.members_scroll,
+    );
     let mut drag = st.drag == 4;
     c.scrollbar(
         lx + inner - bar,

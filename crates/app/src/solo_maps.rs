@@ -77,21 +77,38 @@ pub fn screen(
     time: f32,
 ) -> SoloMapsAction {
     let s = c.s;
-    let ds = (s / 2.0).floor().max(1.0);
+    let ds = c.ds();
+    // (v510) Sur téléphone : « Jouer » et « Télécharger » au-dessus de la liste, la liste en
+    // entier (la toile défile), le reste dessous ; toucher la carte choisie la lance.
+    let tel = crate::menu::telephone();
     let mut out = SoloMapsAction::None;
     if logged_in && time - st.polled >= 3.0 {
         st.polled = time;
         out = SoloMapsAction::Poll;
     }
-    c.text_center("Cartes FPS", 10.0 * s, s * 2.0, WHITE);
+    c.text_center(
+        "Cartes FPS",
+        if tel { 8.0 * s } else { 10.0 * s },
+        s * 2.0,
+        WHITE,
+    );
     let hint = if logged_in {
         "Contre des bots. Celles du relais se téléchargent dans tes mondes."
     } else {
         "Contre des bots. Connecte-toi pour voir aussi les cartes du relais."
     };
-    let w = (c.w / s - 24.0).clamp(260.0, 420.0) * s;
+    let w = if tel {
+        (c.w - 12.0 * s).min(380.0 * s)
+    } else {
+        (c.w / s - 24.0).clamp(260.0, 420.0) * s
+    };
     let x = (c.w - w) / 2.0;
-    c.text_center(&fit(hint, w, ds), 30.0 * s, ds, GREY);
+    c.text_center(
+        &fit(hint, w, ds),
+        if tel { 28.0 * s } else { 30.0 * s },
+        ds,
+        GREY,
+    );
     if c.text_field(
         "",
         &st.search,
@@ -116,14 +133,18 @@ pub fn screen(
     if st.selected.is_some_and(|i| !shown.contains(&i)) {
         st.selected = None;
     }
-    let list_y = 66.0 * s;
-    let by = c.h - 48.0 * s;
-    let list_h = (by - 22.0 * s - list_y).max(30.0 * s);
-    c.frame(x, list_y, w, list_h);
     let row_h = 26.0 * s;
+    let list_y = if tel { 92.0 * s } else { 66.0 * s };
+    let by = c.h - 48.0 * s;
+    let list_h = if tel {
+        shown.len().max(1) as f32 * row_h + 4.0 * s
+    } else {
+        (by - 22.0 * s - list_y).max(30.0 * s)
+    };
+    c.frame(x, list_y, w, list_h);
     let vis = ((list_h - 4.0 * s) / row_h).floor().max(1.0) as usize;
     let over = c.hovered(x, list_y, w, list_h);
-    Ctx::wheel(input, over, shown.len(), vis, &mut st.scroll);
+    Ctx::wheel(input, over, shown.len(), vis, row_h, &mut st.scroll);
     let bar = c.bar_w();
     c.scrollbar(
         x + w - bar - 3.0 * s,
@@ -160,8 +181,10 @@ pub fn screen(
             &fit(&r.detail, w - fw - 24.0 * s - right, ds),
             st.selected == Some(i),
         ) {
+            // (v510) Sur téléphone : toucher la carte déjà choisie.
+            let deja = tel && st.selected == Some(i);
             st.selected = Some(i);
-            if st.click.is_some_and(|(j, t)| j == i && time - t < 0.4) {
+            if deja || st.click.is_some_and(|(j, t)| j == i && time - t < 0.4) {
                 double = Some(i);
                 st.click = None;
             } else {
@@ -170,27 +193,47 @@ pub fn screen(
         }
         c.ui.text(x + w - fw - 8.0 * s - right, y + 7.0 * s, big, WHITE, fmt);
     }
+    let cx = c.w / 2.0;
+    // (v510) Sur téléphone : deux par ligne à la largeur de la liste ; la première au-dessus
+    // de la liste, la seconde dessous, l'état encore dessous.
+    let (bw, d) = if tel {
+        let half = (w / s - 8.0) / 2.0;
+        (half, (half + 8.0) / 2.0 * s)
+    } else {
+        (180.0, 95.0 * s)
+    };
+    let (by, by2) = if tel {
+        (64.0 * s, list_y + list_h + 6.0 * s)
+    } else {
+        (by, by + 24.0 * s)
+    };
     if let Some(t) = status {
-        c.text_center(&fit(t, w, s), by - 18.0 * s, s, GOLD);
+        if tel {
+            c.text_center(&fit(t, w, s), by2 + 26.0 * s, s, GOLD);
+        } else {
+            c.text_center(&fit(t, w, s), by - 18.0 * s, s, GOLD);
+        }
+    }
+    if tel {
+        c.contenu(by2 + if status.is_some() { 38.0 } else { 24.0 } * s);
     }
     let sel = st.selected.and_then(|i| rows.get(i));
-    let cx = c.w / 2.0;
     let play = c.button(
         "Jouer contre des bots",
-        cx - 95.0 * s,
+        cx - d,
         by,
-        180.0,
+        bw,
         sel.is_some_and(|r| r.can_play) && !busy,
     );
     let download = c.button(
         "Télécharger",
-        cx + 95.0 * s,
+        cx + d,
         by,
-        180.0,
+        bw,
         sel.is_some_and(|r| r.can_download) && !busy,
     );
-    let refresh = c.button("Actualiser", cx - 95.0 * s, by + 24.0 * s, 180.0, true);
-    let back = c.button("Retour", cx + 95.0 * s, by + 24.0 * s, 180.0, true);
+    let refresh = c.button("Actualiser", cx - d, by2, bw, true);
+    let back = c.button("Retour", cx + d, by2, bw, true);
     if let Some(i) = double.filter(|&i| rows[i].can_play && !busy) {
         out = SoloMapsAction::Play(i);
     } else if play {

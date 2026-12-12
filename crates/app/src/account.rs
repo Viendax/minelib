@@ -1735,6 +1735,9 @@ pub struct Accounts {
     /// et la clé du coffre de la clé donnée.
     pub passkeys: Vec<proto::PasskeyInfo>,
     passkeys_asked: bool,
+    /// (v510) Sur téléphone : le bas de la page de compte de cette image (pixels de la toile),
+    /// quand elle est rangée pour lui ; la ligne d'état et le relais vont dessous.
+    bas_page: Option<f32>,
     passkey_job: Option<std::sync::mpsc::Receiver<crate::passkeys::Done>>,
     passkey_login: bool,
     passkey_key: Option<[u8; 32]>,
@@ -2012,6 +2015,7 @@ impl Accounts {
             requests_seen: HashSet::new(),
             passkeys: Vec::new(),
             passkeys_asked: false,
+            bas_page: None,
             passkey_job: None,
             passkey_login: false,
             passkey_key: None,
@@ -5997,6 +6001,7 @@ impl Accounts {
         c.background();
         let s = c.s;
         let cx = c.w / 2.0;
+        self.bas_page = None;
         let out = match page {
             Page::Welcome => self.welcome(c),
             Page::Login | Page::Register => self.form(c, input, page, time),
@@ -6020,6 +6025,19 @@ impl Accounts {
         } else {
             (String::new(), WHITE)
         };
+        // (v510) Sur téléphone, sous la page (rangée pour lui) : la ligne d'état coupée en
+        // lignes, puis le relais.
+        if let Some(mut y) = self.bas_page.take() {
+            let ds = c.ds();
+            if !msg.is_empty() {
+                y += c.text_center_wrapped(&msg, y, s, 11.0 * s, color) as f32 * 11.0 * s;
+                y += 4.0 * s;
+            }
+            let relay = format!("Relais : {}", self.relay_addr);
+            y += c.text_center_wrapped(&relay, y, ds, 10.0 * ds, GREY) as f32 * 10.0 * ds;
+            c.contenu(y);
+            return out;
+        }
         if !msg.is_empty() {
             let ds = (s / 2.0).floor().max(1.0);
             let scale = if Ui::text_width(&msg, s) < c.w * 0.9 {
@@ -6038,36 +6056,48 @@ impl Accounts {
 
     fn welcome(&mut self, c: &mut Ctx) -> Outcome {
         let s = c.s;
+        // (v510) Sur téléphone : plus haut et plus serré, les trois boutons se voient sans
+        // défiler.
+        let tel = menu::telephone();
+        let (logo_y, logo) = if tel {
+            (8.0 * s, s * 3.0)
+        } else {
+            (c.h * 0.16, s * 4.0)
+        };
         // (v414) Le nom aux couleurs du logo, comme dans le lanceur.
-        c.logo_title("MINELIB", c.w / 2.0, c.h * 0.16, s * 4.0);
-        c.text_center("Compte", c.h * 0.16 + 36.0 * s, s, GREY);
+        c.logo_title("MINELIB", c.w / 2.0, logo_y, logo);
+        c.text_center("Compte", logo_y + logo * 9.0, s, GREY);
         let cx = c.w / 2.0;
-        let mut y = c.h * 0.42;
+        let top = if tel { 64.0 * s } else { c.h * 0.42 };
+        let mut y = top;
         let step = 24.0 * s;
-        let login = c.button("Se connecter", cx, y, 200.0, true);
+        let bw = if tel {
+            (c.w / s - 16.0).min(220.0)
+        } else {
+            200.0
+        };
+        let login = c.button("Se connecter", cx, y, bw, true);
         y += step;
-        let register = c.button("Créer un compte", cx, y, 200.0, true);
+        let register = c.button("Créer un compte", cx, y, bw, true);
         y += step * 1.5;
-        let offline = c.button("Jouer hors ligne (solo)", cx, y, 200.0, true);
+        let offline = c.button("Jouer hors ligne (solo)", cx, y, bw, true);
         // Compte gardé sur ce PC : la connexion se fait toute seule.
         if self.account.is_some() {
             return Outcome::Leave;
         }
         if let Some((p, _)) = &self.sent {
-            c.text_center(
-                &format!("Connexion de {p}…"),
-                c.h * 0.42 - 20.0 * s,
-                s,
-                WHITE,
-            );
+            let dy = if tel { 14.0 * s } else { 20.0 * s };
+            c.text_center(&format!("Connexion de {p}…"), top - dy, s, WHITE);
         }
-        let ds = (s / 2.0).floor().max(1.0);
-        c.text_center(
-            "Un pseudo et un mot de passe suffisent : ni e-mail, ni numéro.",
-            y + 28.0 * s,
-            ds,
-            GREY,
-        );
+        let ds = c.ds();
+        let note = "Un pseudo et un mot de passe suffisent : ni e-mail, ni numéro.";
+        if tel {
+            y += 26.0 * s;
+            y += c.text_center_wrapped(note, y, ds, 10.0 * ds, GREY) as f32 * 10.0 * ds;
+            self.bas_page = Some(y + 4.0 * s);
+        } else {
+            c.text_center(note, y + 28.0 * s, ds, GREY);
+        }
         if login {
             Outcome::Goto(Page::Login)
         } else if register {
@@ -6109,9 +6139,15 @@ impl Accounts {
         } else {
             "Créer un compte"
         };
-        c.text_center(title, 14.0 * s, s * 2.0, WHITE);
-        let y = self.draw_fields(c, page, c.h * 0.2, time);
-        let ds = (s / 2.0).floor().max(1.0);
+        // (v510) Sur téléphone : le bouton juste sous les champs (le clavier à l'écran cache le
+        // bas), le reste en dessous.
+        let tel = menu::telephone();
+        c.text_center(title, if tel { 8.0 * s } else { 14.0 * s }, s * 2.0, WHITE);
+        let y = self.draw_fields(c, page, if tel { 42.0 * s } else { c.h * 0.2 }, time);
+        let ds = c.ds();
+        if tel {
+            return self.form_telephone(c, input, page, y);
+        }
         if page == Page::Register {
             c.text_center(
                 "Pseudo : 3 à 16 lettres, chiffres ou _. Sans e-mail, un mot de passe",
@@ -6210,14 +6246,131 @@ impl Accounts {
         Outcome::None
     }
 
+    /// (v510) La suite du formulaire de connexion ou de création sur téléphone, sous ses champs
+    /// (le bas du dernier en `y`) : le bouton qui envoie, ce qu'il faut savoir, la clé d'accès,
+    /// la clé de secours, « Retour ».
+    fn form_telephone(&mut self, c: &mut Ctx, input: &Input, page: Page, mut y: f32) -> Outcome {
+        let s = c.s;
+        let ds = c.ds();
+        let cx = c.w / 2.0;
+        let bw = (c.w / s - 16.0).min(220.0);
+        let idle = self.busy.is_none();
+        let ok = idle
+            && match page {
+                Page::Login => {
+                    !self.pseudo.is_empty()
+                        && !self.password.is_empty()
+                        && (!self.need_totp || self.code.len() == 6)
+                }
+                _ => {
+                    proto::valid_pseudo(&self.pseudo)
+                        && proto::valid_password(&self.password)
+                        && self.password == self.confirm
+                }
+            };
+        y -= 14.0 * s;
+        let label = if page == Page::Login {
+            "Se connecter"
+        } else {
+            "Créer le compte"
+        };
+        let go = c.button(label, cx, y, bw, ok);
+        y += 26.0 * s;
+        if page == Page::Register {
+            if !self.confirm.is_empty() && self.password != self.confirm && idle {
+                y += c.text_center_wrapped(
+                    "Les deux mots de passe sont différents.",
+                    y,
+                    ds,
+                    10.0 * ds,
+                    RED,
+                ) as f32
+                    * 10.0
+                    * ds;
+            }
+            y += c.text_center_wrapped(
+                "Pseudo : 3 à 16 lettres, chiffres ou _. Sans e-mail, un mot de passe oublié ne se \
+                 récupère pas : note-le dans un endroit sûr.",
+                y,
+                ds,
+                10.0 * ds,
+                GREY,
+            ) as f32
+                * 10.0
+                * ds;
+            y += 6.0 * s;
+        }
+        // (v240) Connexion par une clé d'accès.
+        if page == Page::Login && crate::passkeys::available() {
+            if c.button("Avec une clé d'accès", cx, y, bw, idle) {
+                self.passkey_login_start();
+            }
+            y += 24.0 * s;
+        }
+        // (Secours) Mot de passe oublié, téléphone perdu, relais qui ne connaît pas le compte.
+        let recover = page == Page::Login && {
+            let r = c.button("Retrouver mon compte (clé de secours)", cx, y, bw, idle);
+            y += 24.0 * s;
+            r
+        };
+        y += 4.0 * s;
+        let back = c.button("Retour", cx, y, bw, true);
+        self.bas_page = Some(y + 28.0 * s);
+        if recover {
+            return Outcome::Goto(Page::Recover);
+        }
+        if go || (ok && input.pressed(KeyCode::Enter)) {
+            let pseudo = self.pseudo.trim().to_string();
+            let password = self.password.clone();
+            if page == Page::Login {
+                let totp = self.need_totp.then(|| self.code.parse().unwrap_or(0));
+                let backup = std::fs::read(self.backup_path(&pseudo)).ok();
+                self.sent = Some((pseudo.clone(), password.clone()));
+                let device = self.device_here(&pseudo);
+                self.send(Cmd::Login {
+                    pseudo,
+                    password,
+                    totp,
+                    backup,
+                    device,
+                });
+            } else {
+                self.sent = Some((pseudo.clone(), password.clone()));
+                self.send(Cmd::Register { pseudo, password });
+            }
+        }
+        if self.account.is_some() {
+            return Outcome::Leave;
+        }
+        if back || input.pressed(KeyCode::Escape) {
+            self.password.clear();
+            self.confirm.clear();
+            return Outcome::Goto(Page::Welcome);
+        }
+        Outcome::None
+    }
+
     fn profile(&mut self, c: &mut Ctx) -> Outcome {
         let s = c.s;
         let cx = c.w / 2.0;
-        c.text_center("Compte", 14.0 * s, s * 2.0, WHITE);
+        // (v510) Sur téléphone : une colonne qui défile, toutes les clés d'accès, « Retour » en
+        // dessous.
+        let tel = menu::telephone();
+        c.text_center(
+            "Compte",
+            if tel { 8.0 * s } else { 14.0 * s },
+            s * 2.0,
+            WHITE,
+        );
         let Some(a) = self.account.clone() else {
             return Outcome::Goto(Page::Welcome);
         };
-        let mut y = c.h * 0.24;
+        let bw = if tel {
+            (c.w / s - 16.0).min(310.0)
+        } else {
+            310.0
+        };
+        let mut y = if tel { 34.0 * s } else { c.h * 0.24 };
         c.text_center(&a.pseudo, y, s * 2.0, GOLD);
         y += 24.0 * s;
         c.text_center(
@@ -6240,22 +6393,28 @@ impl Accounts {
             "Activer la double authentification"
         };
         let idle = self.busy.is_none();
-        let toggle = c.button(toggle_label, cx, y, 310.0, idle);
+        let toggle = c.button(toggle_label, cx, y, bw, idle);
         // (Secours) Une nouvelle clé de secours (l'ancienne ne vaut plus), avec un code de la
         // double authentification.
         let renew = a.totp && {
             y += 24.0 * s;
-            c.button("Nouvelle clé de secours", cx, y, 310.0, idle && self.relay_level >= proto::DEPOT_LEVEL)
+            c.button(
+                "Nouvelle clé de secours",
+                cx,
+                y,
+                bw,
+                idle && self.relay_level >= proto::DEPOT_LEVEL,
+            )
         };
         y += 24.0 * s;
-        let logout = c.button("Se déconnecter", cx, y, 310.0, idle);
+        let logout = c.button("Se déconnecter", cx, y, bw, idle);
         // (v240) Clés d'accès : les voir, en ajouter, en retirer.
         if !self.passkeys_asked {
             self.passkeys_asked = true;
             self.client().send(Cmd::PasskeyList);
         }
         y += 34.0 * s;
-        let ds = (s / 2.0).floor().max(1.0);
+        let ds = c.ds();
         let n = self.passkeys.len();
         let state = match n {
             0 => "Clés d'accès : aucune".to_string(),
@@ -6266,28 +6425,29 @@ impl Accounts {
         y += 14.0 * s;
         let usable = crate::passkeys::available();
         let can_add = usable && idle && self.login_secret.is_some();
-        let add = c.button("Ajouter une clé d'accès", cx, y, 310.0, can_add);
-        if !usable {
-            c.text_center(
-                "Clés d'accès : Windows 10 (1903) ou plus récent.",
-                y + 22.0 * s,
-                ds,
-                GREY,
-            );
+        let add = c.button("Ajouter une clé d'accès", cx, y, bw, can_add);
+        let explication = if !usable {
+            Some("Clés d'accès : Windows 10 (1903) ou plus récent.")
         } else if n == 0 {
-            c.text_center(
-                "Windows Hello (visage, empreinte, code PIN), une clé de sécurité ou ton téléphone.",
-                y + 22.0 * s,
-                ds,
-                GREY,
-            );
+            Some("Windows Hello (visage, empreinte, code PIN), une clé de sécurité ou ton téléphone.")
+        } else {
+            None
+        };
+        if let Some(t) = explication {
+            if tel {
+                y += 22.0 * s;
+                y += c.text_center_wrapped(t, y, ds, 10.0 * ds, GREY) as f32 * 10.0 * ds - 22.0 * s;
+            } else {
+                c.text_center(t, y + 22.0 * s, ds, GREY);
+            }
         }
         y += 32.0 * s;
         let mut remove = None;
-        let w = 310.0 * s;
+        let w = bw * s;
         for (i, k) in self.passkeys.iter().enumerate() {
-            // Autant qu'il en tient au-dessus de « Retour ».
-            if y + 22.0 * s > c.h - 52.0 * s {
+            // Autant qu'il en tient au-dessus de « Retour » (sur téléphone : toutes, la page
+            // défile).
+            if !tel && y + 22.0 * s > c.h - 52.0 * s {
                 break;
             }
             let used = if k.used > 0 {
@@ -6302,7 +6462,14 @@ impl Accounts {
             }
             y += 22.0 * s;
         }
-        let back = c.button("Retour", cx, c.h - 48.0 * s, 200.0, true);
+        let back = if tel {
+            y += 6.0 * s;
+            let b = c.button("Retour", cx, y, bw.min(220.0), true);
+            self.bas_page = Some(y + 28.0 * s);
+            b
+        } else {
+            c.button("Retour", cx, c.h - 48.0 * s, 200.0, true)
+        };
         if add {
             self.passkey_add_start();
         }

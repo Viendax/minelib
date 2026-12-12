@@ -67,7 +67,13 @@
 //!                               secondes : un bouton (a, b, x, y, lb, rb, lt, rt, l3, r3, menu,
 //!                               vue, haut, bas, gauche, droite), `avance`, `regarde` (essais)
 //!   MINELIB_ECRAN=commandes[,clavier|manette|tactile][,fps][@<s>]  (v499) les réglages des
-//!                               commandes ouverts au lancement, sur cette page (essais)
+//!                               commandes ouverts au lancement, sur cette page (essais) ;
+//!                               (v510) ou titre, solo, nouveau, packs, parametres,
+//!                               graphiques, lumieres, son, avances, multi, hote, cartes, fps
+//!   MINELIB_TELEPHONE=1         (v510) les menus du téléphone sur un PC : la toile qui défile
+//!                               (avec MINELIB_DENSITE et MINELIB_BORDS) (essais)
+//!   MINELIB_DEFILE=<0 à 1>      (v510) un menu qui s'ouvre sur la toile y est déjà défilé
+//!                               d'autant (0 : en haut, 1 : en bas) (essais)
 //!   MINELIB_DENSITE=<px par dp> (v490) finesse d'écran d'un téléphone donnée à un PC (2.625 :
 //!                               un téléphone de 1 080 pixels de haut) (essais : la taille des
 //!                               boutons tactiles)
@@ -156,6 +162,8 @@ mod manette;
 mod familles;
 mod tactile;
 mod tele;
+// (v510) Les menus du téléphone : plus grands, sur une toile qui défile au doigt.
+mod toile;
 // (v477) Téléphones : le lancement Android (`android_main`) et le presse-papier de secours.
 mod mobile;
 mod multiplayer;
@@ -243,6 +251,75 @@ enum Screen {
     /// (v232) Solo → Cartes FPS : jouer contre des bots sur une carte FPS (de ce PC, ou du
     /// relais, copiée dans ses mondes).
     SoloMaps,
+}
+
+/// (v510) Ce que montre la toile des menus d'un téléphone (`toile.rs`) : un écran du jeu, ou ce
+/// qui le remplace (la fermeture du jeu, l'âge au premier lancement, un monde qu'on rejoint, un
+/// monde qui charge). On revient au même endroit d'un écran qu'on a quitté.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToileEcran {
+    Ecran(Screen),
+    Fermeture,
+    Age,
+    Rejoindre,
+    Chargement,
+}
+
+/// (v510) Ce qu'on a choisi à l'accueil, à cette image (`App::title_actions`).
+struct TitleActions {
+    solo: bool,
+    multi: bool,
+    account: bool,
+    settings: bool,
+    quit: bool,
+    do_update: bool,
+    share_answer: Option<bool>,
+    friends_action: friends::FriendsAction,
+}
+
+impl ToileEcran {
+    /// Sa largeur minimale et sa hauteur, en points de menu : la toile fait au moins cette
+    /// hauteur (plus haute que l'écran, elle défile), et l'échelle descend juste assez pour que
+    /// cette largeur tienne. Les menus du jeu tiennent dans 300 points de haut ; ceux qui ont
+    /// des listes ou des réglages en nombre en ont plus, pour tout montrer d'un seul défilement
+    /// (sans liste qui défile dans la toile qui défile).
+    fn mesures(self) -> Option<(f32, f32)> {
+        // Rangé pour le téléphone (une colonne) : à sa taille sous le doigt.
+        let range = Some((360.0, toile::HAUTEUR));
+        // Pas encore : sa mise en page de PC, aussi grande qu'elle tient en largeur.
+        let large = Some((533.0, toile::HAUTEUR));
+        // Un écran de chargement : la toile est l'écran (son logo, sa barre en bas), à la
+        // taille du téléphone.
+        let ecran = Some((360.0, 0.0));
+        match self {
+            ToileEcran::Chargement | ToileEcran::Rejoindre => ecran,
+            ToileEcran::Ecran(Screen::Loading) => ecran,
+            ToileEcran::Fermeture => ecran,
+            ToileEcran::Age => range,
+            ToileEcran::Ecran(Screen::DeleteWorld | Screen::WorldLimit) => range,
+            // Les réglages des lumières ont leur propre panneau (`light_editor`) : comme avant.
+            ToileEcran::Ecran(Screen::Lights) => None,
+            ToileEcran::Ecran(
+                Screen::Title
+                | Screen::Account(_)
+                | Screen::Settings
+                | Screen::Paused
+                | Screen::Solo
+                | Screen::NewWorld
+                | Screen::Multiplayer
+                | Screen::Servers(_)
+                | Screen::HostPick
+                | Screen::Graphics
+                | Screen::Sound
+                | Screen::Advanced
+                | Screen::Controls
+                | Screen::Packs
+                | Screen::SoloMaps
+                | Screen::FpsHome,
+            ) => range,
+            _ => large,
+        }
+    }
 }
 
 /// (v215) Sorties son et micros du système, relevés en arrière-plan : le relevé (cpal)
@@ -780,6 +857,15 @@ struct Game {
     auto_world: Option<String>,
     /// (v499) Essais : l'écran à ouvrir au lancement (`MINELIB_ECRAN`).
     auto_screen: Option<String>,
+    /// (v510) Les menus du téléphone (`toile.rs`) : le défilement de la toile au doigt, l'écran
+    /// qu'elle montre, et où l'on en était dans les écrans quittés (on y revient au même
+    /// endroit).
+    toile: toile::Defilement,
+    toile_ecran: Option<ToileEcran>,
+    toile_gardes: Vec<(ToileEcran, f32)>,
+    /// (v510) La hauteur de ce que le menu de la toile a dessiné à l'image d'avant (points de
+    /// menu), s'il l'a dit (`menu::Ctx::contenu`).
+    toile_contenu: Option<f32>,
     /// Essais (`MINELIB_EN_LIGNE=1`) : monde à ouvrir en ligne dès que le compte est connecté.
     auto_online: Option<PathBuf>,
     /// (v318) Essais (`MINELIB_REJOINDRE`) : serveur de construction à rejoindre (un morceau
@@ -1158,6 +1244,10 @@ impl Game {
             auto_world: std::env::var("MINELIB_WORLD")
                 .ok()
                 .filter(|s| !s.trim().is_empty()),
+            toile: toile::Defilement::default(),
+            toile_ecran: None,
+            toile_gardes: Vec::new(),
+            toile_contenu: None,
             auto_screen: std::env::var("MINELIB_ECRAN")
                 .ok()
                 .filter(|s| !s.trim().is_empty()),
@@ -1923,6 +2013,11 @@ impl Game {
         self.friends_refresh();
         let (in_world, note) = self.friends_context();
         let time = self.time;
+        // (v510) Sur téléphone : rangé pour lui (une colonne qui défile).
+        if menu::telephone() {
+            self.title_screen_telephone(input, size, in_world, note);
+            return;
+        }
         let mut c = Ctx::new(&mut self.ui, input, size);
         c.background();
         let s = c.s;
@@ -2053,6 +2148,144 @@ impl Game {
             GREY,
             credit,
         );
+        self.title_actions(TitleActions {
+            solo,
+            multi,
+            account,
+            settings,
+            quit,
+            do_update,
+            share_answer,
+            friends_action,
+        });
+    }
+
+    /// (v510) L'accueil sur téléphone : le nom du jeu, le compte, les quatre boutons (tout se
+    /// voit sans défiler), puis plus bas les amis, la question du journal réseau, la mise à jour,
+    /// la version et les crédits, l'un sous l'autre.
+    fn title_screen_telephone(
+        &mut self,
+        input: &Input,
+        size: (u32, u32),
+        in_world: Option<u64>,
+        note: Option<(String, Option<String>)>,
+    ) {
+        let time = self.time;
+        let mut c = Ctx::new(&mut self.ui, input, size);
+        c.background();
+        let s = c.s;
+        let ds = c.ds();
+        let cx = c.w / 2.0;
+        let mut y = 8.0 * s;
+        c.logo_title("MINELIB", cx, y, s * 3.0);
+        let sub = "moteur voxel en Rust";
+        c.ui.text(
+            cx - Ui::text_width(sub, s) / 2.0,
+            y + 27.0 * s,
+            s,
+            GREY,
+            sub,
+        );
+        y += 42.0 * s;
+        let account_label = match &self.accounts.account {
+            Some(a) => format!("Compte : {}", a.pseudo),
+            None => "Hors ligne - Se connecter".to_string(),
+        };
+        let bw = (c.w / s - 16.0).min(220.0);
+        let account = c.button(&account_label, cx, y, bw, true);
+        y += 26.0 * s;
+        let step = 24.0 * s;
+        let solo = c.button("Solo", cx, y, bw, true);
+        y += step;
+        let multi = c.button("Multijoueur", cx, y, bw, true);
+        y += step;
+        let settings = c.button("Paramètres", cx, y, bw, true);
+        y += step;
+        let quit = c.button("Quitter le jeu", cx, y, bw, true);
+        y += 32.0 * s;
+        // Les amis : en dessous, sur toute la largeur (connecté : sans compte, le bouton du
+        // compte suffit).
+        let mut friends_action = friends::FriendsAction::None;
+        if self.accounts.logged_in() {
+            let pw = (c.w - 12.0 * s).min(320.0 * s);
+            let rect = ((c.w - pw) / 2.0, y, pw, 150.0 * s);
+            friends_action = Self::friends_panel(
+                &mut c,
+                input,
+                &mut self.friends_ui,
+                &self.accounts,
+                in_world,
+                note.as_ref().map(|(n, p)| (n.as_str(), p.as_deref())),
+                rect,
+                time,
+            );
+            y += 150.0 * s + 10.0 * s;
+        }
+        // La mise à jour publiée (pas pendant une partie en cours dans cette version).
+        let mut do_update = false;
+        if let (Some(r), None) = (&self.updater.available, self.updater.hold) {
+            let label = format!("Mettre à jour (v{})", r.version);
+            do_update = c.button(&label, cx, y, bw, !self.updater.busy());
+            y += 26.0 * s;
+        }
+        if let Some(t) = &self.updater.status {
+            y += c.text_center_wrapped(t, y, ds, 10.0 * ds, update::ORANGE) as f32 * 10.0 * ds;
+            y += 4.0 * s;
+        }
+        // (v307) La question du journal réseau, une seule fois.
+        let mut share_answer = None;
+        if self.updater.available.is_none()
+            && self.updater.status.is_none()
+            && self.options.share_netlog.is_none()
+        {
+            y += c.text_center_wrapped("Aider à corriger le réseau du jeu ?", y, s, 11.0 * s, WHITE)
+                as f32
+                * 11.0
+                * s;
+            let lines = "Partager des lignes sur l'état de ton réseau avec le relais : ni pseudo, \
+                         ni adresse. Se change dans Paramètres avancés.";
+            y += 2.0 * s;
+            y += c.text_center_wrapped(lines, y, ds, 10.0 * ds, GREY) as f32 * 10.0 * ds;
+            y += 4.0 * s;
+            if c.button("Oui", cx - 52.0 * s, y, 96.0, true) {
+                share_answer = Some(true);
+            }
+            if c.button("Non", cx + 52.0 * s, y, 96.0, true) {
+                share_answer = Some(false);
+            }
+            y += 30.0 * s;
+        }
+        let (line, color) = self.updater.line();
+        y += c.text_center_wrapped(&line, y, ds, 10.0 * ds, color) as f32 * 10.0 * ds;
+        y += 2.0 * s;
+        let credit = "Textures : VoxelArt Libre (CC BY 4.0 / CC0) - voir CREDITS.txt";
+        y += c.text_center_wrapped(credit, y, ds, 10.0 * ds, GREY) as f32 * 10.0 * ds;
+        c.contenu(y);
+        drop(c);
+        self.title_actions(TitleActions {
+            solo,
+            multi,
+            account,
+            settings,
+            quit,
+            do_update,
+            share_answer,
+            friends_action,
+        });
+    }
+
+    /// (v510) Ce qu'on a choisi à l'accueil (sur PC comme sur téléphone).
+    fn title_actions(&mut self, a: TitleActions) {
+        let TitleActions {
+            solo,
+            multi,
+            account,
+            settings,
+            quit,
+            do_update,
+            share_answer,
+            friends_action,
+        } = a;
         if let Some(yes) = share_answer {
             self.options.share_netlog = Some(yes);
             minelib_net::netlog::set_share(yes);
@@ -2203,7 +2436,13 @@ impl Game {
         } else {
             "Fermeture du jeu…"
         };
-        c.text_center(title, c.h * 0.42, s * 2.0, WHITE);
+        // (v510) Sur téléphone : plus haut (tout se voit sans défiler).
+        let haut = if menu::telephone() {
+            30.0 * s
+        } else {
+            c.h * 0.42
+        };
+        c.text_center(title, haut, s * 2.0, WHITE);
         if left > 0 {
             let what = if left == 1 {
                 "Le monde part au dépôt, pour se rouvrir ailleurs avec ce qui y a été fait."
@@ -2216,7 +2455,7 @@ impl Game {
             // (v495) Coupées en lignes à la largeur de la fenêtre : la seconde phrase sortait
             // de l'écran (capture de Viendax, 1 920 pixels de large).
             let line_h = 12.0 * s;
-            let mut y = c.h * 0.42 + 22.0 * s;
+            let mut y = haut + 22.0 * s;
             y += c.text_center_wrapped(&what, y, s, line_h, GREY) as f32 * line_h + 2.0 * s;
             if !update && !relaunch {
                 c.text_center_wrapped(
@@ -2234,19 +2473,29 @@ impl Game {
         let mut c = Ctx::new(&mut self.ui, input, size);
         c.background();
         let s = c.s;
+        // (v510) Sur téléphone : tous les mondes (la toile défile), « Retour » dessous.
+        let tel = menu::telephone();
         c.text_center(
             "Ouvrir un monde en construction en ligne",
-            12.0 * s,
+            if tel { 8.0 * s } else { 12.0 * s },
             s * 2.0,
             WHITE,
         );
-        let list_w = 280.0 * s;
+        let list_w = if tel {
+            (c.w - 12.0 * s).min(360.0 * s)
+        } else {
+            280.0 * s
+        };
         let list_x = (c.w - list_w) / 2.0;
-        let list_y = 36.0 * s;
+        let list_y = if tel { 30.0 * s } else { 36.0 * s };
         let row_h = 24.0 * s;
-        let list_h = (c.h - 64.0 * s - list_y).max(row_h);
+        let list_h = if tel {
+            self.worlds.len().max(1) as f32 * row_h + 4.0 * s
+        } else {
+            (c.h - 64.0 * s - list_y).max(row_h)
+        };
         c.frame(list_x, list_y, list_w, list_h);
-        let ds = (s / 2.0).floor().max(1.0);
+        let ds = c.ds();
         c.text_center(
             "Le monde est envoyé au relais : les joueurs le téléchargent en rejoignant.",
             list_y + list_h + 4.0 * s,
@@ -2294,7 +2543,15 @@ impl Game {
                 WHITE,
             );
         }
-        let back = c.button("Retour", c.w / 2.0, c.h - 28.0 * s, 150.0, !converting);
+        let back_y = if tel {
+            list_y + list_h + 4.0 * s + 20.0 * ds + 6.0 * s
+        } else {
+            c.h - 28.0 * s
+        };
+        let back = c.button("Retour", c.w / 2.0, back_y, 150.0, !converting);
+        if tel {
+            c.contenu(back_y + 24.0 * s);
+        }
         // La conversion se fait à l'image suivante : le mot « Conversion… » est déjà affiché.
         if self.host_converting.is_some() {
             if !self.host_convert_shown {
@@ -5139,8 +5396,20 @@ impl Game {
         let mut c = Ctx::new(&mut self.ui, input, size);
         c.background();
         let s = c.s;
-        c.text_center("Mondes", 12.0 * s, s * 2.0, WHITE);
-        let list_w = 260.0 * s;
+        // (v510) Sur téléphone : « Jouer » et « Nouveau monde » au-dessus de la liste, la liste
+        // en entier (la toile défile), le reste dessous ; toucher le monde choisi le lance.
+        let tel = menu::telephone();
+        c.text_center(
+            "Mondes",
+            if tel { 8.0 * s } else { 12.0 * s },
+            s * 2.0,
+            WHITE,
+        );
+        let list_w = if tel {
+            (c.w - 12.0 * s).min(360.0 * s)
+        } else {
+            260.0 * s
+        };
         let list_x = (c.w - list_w) / 2.0;
         // (v363) Pendant la confirmation d'une suppression, la recherche et la liste ne
         // bougent pas.
@@ -5174,10 +5443,14 @@ impl Game {
         if self.selected_world.is_some_and(|k| !shown.contains(&k)) {
             self.selected_world = None;
         }
-        let list_y = 50.0 * s;
+        let list_y = if tel { 80.0 * s } else { 50.0 * s };
         let row_h = 26.0 * s;
         let bottom = c.h - 54.0 * s;
-        let list_h = (bottom - list_y).max(row_h);
+        let list_h = if tel {
+            shown.len().max(1) as f32 * row_h + 4.0 * s
+        } else {
+            (bottom - list_y).max(row_h)
+        };
         let visible = ((list_h - 4.0 * s) / row_h).floor().max(1.0) as usize;
         c.frame(list_x, list_y, list_w, list_h);
 
@@ -5191,6 +5464,12 @@ impl Game {
             );
         }
         self.world_scroll = self.world_scroll.min(shown.len().saturating_sub(visible));
+        // (v510) Le doigt qui glisse sur la liste (téléphone) : elle le suit.
+        if !confirming && shown.len() > visible && c.hovered(list_x, list_y, list_w, list_h) {
+            let max = shown.len() - visible;
+            let n = Ctx::liste_ici(row_h, self.world_scroll > 0, self.world_scroll < max);
+            self.world_scroll = (self.world_scroll as i32 - n).clamp(0, max as i32) as usize;
+        }
         if !confirming && input.scroll.abs() >= 1.0 && shown.len() > visible {
             let max = shown.len() - visible;
             let d = -input.scroll.signum() as i32;
@@ -5230,44 +5509,76 @@ impl Game {
         let by = c.h - 48.0 * s;
         // (v363) Une confirmation de suppression est ouverte : rien d'autre ne se clique.
         let free = !confirming;
-        let play = c.button(
-            "Jouer",
-            cx - 130.0 * s,
-            by,
-            120.0,
-            free && self.selected_world.is_some(),
-        );
+        // (v510) Sur téléphone : deux par ligne, à la largeur de la liste.
+        let half = (list_w / s - 8.0) / 2.0;
+        let (lx, rx) = (cx - (half + 8.0) / 2.0 * s, cx + (half + 8.0) / 2.0 * s);
+        let play = if tel {
+            c.button(
+                "Jouer",
+                lx,
+                54.0 * s,
+                half,
+                free && self.selected_world.is_some(),
+            )
+        } else {
+            c.button(
+                "Jouer",
+                cx - 130.0 * s,
+                by,
+                120.0,
+                free && self.selected_world.is_some(),
+            )
+        };
         // (v363) « Je dois pouvoir supprimer un monde solo depuis la liste, avec un bouton et
         // une confirmation » (pas un monde Minecraft : ses fichiers sont les originaux).
         let deletable = self
             .selected_world
             .is_some_and(|k| self.worlds.get(k).is_some_and(|w| !w.minecraft));
-        let delete = c.button("Supprimer", cx, by, 120.0, free && deletable);
-        let new = c.button("Nouveau monde", cx + 130.0 * s, by, 120.0, free);
-        // (v232) Cartes FPS (de ce PC et du relais) : contre des bots.
-        let fps_maps = c.button("Cartes FPS", cx - 65.0 * s, by + 24.0 * s, 120.0, free);
-        let back = c.button("Retour", cx + 65.0 * s, by + 24.0 * s, 120.0, free);
-        // (v363) La confirmation, par-dessus la liste.
+        let (delete, new, fps_maps, back) = if tel {
+            let new = c.button("Nouveau monde", rx, 54.0 * s, half, free);
+            let y = list_y + list_h + 6.0 * s;
+            let delete = c.button("Supprimer", lx, y, half, free && deletable);
+            // (v232) Cartes FPS (de ce PC et du relais) : contre des bots.
+            let fps_maps = c.button("Cartes FPS", rx, y, half, free);
+            let back = c.button("Retour", cx, y + 24.0 * s, list_w / s, free);
+            c.contenu(y + 48.0 * s);
+            (delete, new, fps_maps, back)
+        } else {
+            let delete = c.button("Supprimer", cx, by, 120.0, free && deletable);
+            let new = c.button("Nouveau monde", cx + 130.0 * s, by, 120.0, free);
+            // (v232) Cartes FPS (de ce PC et du relais) : contre des bots.
+            let fps_maps = c.button("Cartes FPS", cx - 65.0 * s, by + 24.0 * s, 120.0, free);
+            let back = c.button("Retour", cx + 65.0 * s, by + 24.0 * s, 120.0, free);
+            (delete, new, fps_maps, back)
+        };
+        // (v363) La confirmation, par-dessus la liste. (v510) Dans ce qui se voit de l'écran.
         let mut confirm_delete = false;
         let mut cancel_delete = false;
         if let Some(w) = self.solo_delete.and_then(|k| self.worlds.get(k)) {
             c.dim(0.75);
-            let ds = (s / 2.0).floor().max(1.0);
-            c.text_center(&format!("Supprimer « {} » ?", w.meta.name), c.h * 0.3, s * 2.0, WHITE);
+            let ds = c.ds();
+            let (vy, vh) = c.vue();
+            let top = if tel { vy + 10.0 * s } else { vy + vh * 0.3 };
+            c.text_center(
+                &format!("Supprimer « {} » ?", w.meta.name),
+                top,
+                s * 2.0,
+                WHITE,
+            );
             c.text_center(
                 "C'est définitif : le monde et ses fichiers sont effacés de ce PC.",
-                c.h * 0.3 + 26.0 * s,
+                top + 26.0 * s,
                 ds,
                 GREY,
             );
             c.text_center(
                 "S'il a été mis en ligne, le monde en ligne n'est pas touché.",
-                c.h * 0.3 + 26.0 * s + 8.0 * ds,
+                top + 26.0 * s + if tel { 10.0 } else { 8.0 } * ds,
                 ds,
                 GREY,
             );
-            confirm_delete = c.button("Supprimer définitivement", cx, c.h * 0.3 + 56.0 * s, 200.0, true);
-            cancel_delete = c.button("Annuler", cx, c.h * 0.3 + 80.0 * s, 200.0, true);
+            confirm_delete = c.button("Supprimer définitivement", cx, top + 56.0 * s, 200.0, true);
+            cancel_delete = c.button("Annuler", cx, top + 80.0 * s, 200.0, true);
         }
 
         if self.solo_delete.is_some() {
@@ -5284,8 +5595,11 @@ impl Game {
         }
         let mut launch = None;
         if let Some(k) = clicked {
-            // Double clic : jouer directement.
-            if self.last_row_click.0 == Some(k) && time - self.last_row_click.1 < 0.4 {
+            // Double clic : jouer directement. (v510) Sur téléphone : toucher le monde déjà
+            // choisi.
+            if self.last_row_click.0 == Some(k)
+                && (time - self.last_row_click.1 < 0.4 || tel && self.selected_world == Some(k))
+            {
                 launch = Some(k);
             }
             self.selected_world = Some(k);
@@ -5369,9 +5683,17 @@ impl Game {
         let mut c = Ctx::new(&mut self.ui, input, size);
         c.background();
         let s = c.s;
-        c.text_center("Nouveau monde", 12.0 * s, s * 2.0, WHITE);
+        // (v510) Sur téléphone : en haut, les boutons juste sous les champs (le clavier à
+        // l'écran cache le bas).
+        let tel = menu::telephone();
+        c.text_center(
+            "Nouveau monde",
+            if tel { 8.0 * s } else { 12.0 * s },
+            s * 2.0,
+            WHITE,
+        );
         let cx = c.w / 2.0;
-        let mut y = c.h * 0.3;
+        let mut y = if tel { 46.0 * s } else { c.h * 0.3 };
         if c.text_field(
             "Nom du monde",
             &self.new_name,
@@ -5397,10 +5719,13 @@ impl Game {
         ) {
             self.focus = Field::Seed;
         }
-        let by = c.h - 48.0 * s;
+        let by = if tel { y + 28.0 * s } else { c.h - 48.0 * s };
         let ok = !self.new_name.trim().is_empty();
         let create = c.button("Créer le monde", cx - 80.0 * s, by, 150.0, ok);
         let cancel = c.button("Annuler", cx + 80.0 * s, by, 150.0, true);
+        if tel {
+            c.contenu(by + 24.0 * s);
+        }
         if create || (ok && input.pressed(KeyCode::Enter)) {
             let seed = save::parse_seed(&self.new_seed);
             match save::create_world(&self.paths.saves, &self.new_name, seed) {
@@ -5428,22 +5753,40 @@ impl Game {
             c.background();
         }
         let s = c.s;
-        c.text_center("Textures", 12.0 * s, s * 2.0, WHITE);
+        // (v510) Sur téléphone : la liste en entier (la toile défile), les boutons dessous ;
+        // pas de dossier à ouvrir (un téléphone n'en montre pas).
+        let tel = menu::telephone();
+        c.text_center(
+            "Textures",
+            if tel { 8.0 * s } else { 12.0 * s },
+            s * 2.0,
+            WHITE,
+        );
+        let mut list_y = 36.0 * s;
         // (v501) En mode FPS : celles du jeu, obligatoires ; le choix vaut pour après.
         if fps_textures {
-            let ds = (s / 2.0).floor().max(1.0);
-            c.text_center(
-                "Mode FPS : les textures du jeu sont obligatoires. Ton choix reviendra en quittant le mode FPS.",
-                28.0 * s,
-                ds,
-                GOLD,
-            );
+            let ds = c.ds();
+            let t = "Mode FPS : les textures du jeu sont obligatoires. Ton choix reviendra en \
+                     quittant le mode FPS.";
+            if tel {
+                let n = c.text_center_wrapped(t, 28.0 * s, ds, 10.0 * ds, GOLD);
+                list_y = 28.0 * s + n as f32 * 10.0 * ds + 6.0 * s;
+            } else {
+                c.text_center(t, 28.0 * s, ds, GOLD);
+            }
         }
-        let list_w = 260.0 * s;
+        let list_w = if tel {
+            (c.w - 12.0 * s).min(360.0 * s)
+        } else {
+            260.0 * s
+        };
         let list_x = (c.w - list_w) / 2.0;
-        let list_y = 36.0 * s;
         let row_h = 26.0 * s;
-        let list_h = (c.h - 60.0 * s - list_y).max(row_h);
+        let list_h = if tel {
+            self.packs.len().max(1) as f32 * row_h + 4.0 * s
+        } else {
+            (c.h - 60.0 * s - list_y).max(row_h)
+        };
         c.frame(list_x, list_y, list_w, list_h);
         let visible = ((list_h - 4.0 * s) / row_h).floor().max(1.0) as usize;
         let mut chosen = None;
@@ -5476,10 +5819,21 @@ impl Game {
             }
         }
         let cx = c.w / 2.0;
-        let by = c.h - 48.0 * s;
-        let open = c.button("Ouvrir le dossier", cx - 80.0 * s, by, 150.0, true);
-        let refresh = c.button("Actualiser", cx + 80.0 * s, by, 150.0, true);
-        let done = c.button("Terminé", cx, by + 24.0 * s, 150.0, true);
+        let (open, refresh, done) = if tel {
+            let by = list_y + list_h + 6.0 * s;
+            let half = (list_w / s - 8.0) / 2.0;
+            let d = (half + 8.0) / 2.0 * s;
+            let refresh = c.button("Actualiser", cx - d, by, half, true);
+            let done = c.button("Terminé", cx + d, by, half, true);
+            c.contenu(by + 24.0 * s);
+            (false, refresh, done)
+        } else {
+            let by = c.h - 48.0 * s;
+            let open = c.button("Ouvrir le dossier", cx - 80.0 * s, by, 150.0, true);
+            let refresh = c.button("Actualiser", cx + 80.0 * s, by, 150.0, true);
+            let done = c.button("Terminé", cx, by + 24.0 * s, 150.0, true);
+            (open, refresh, done)
+        };
         if let Some(k) = chosen {
             self.pack_request = Some(self.packs[k].clone());
         }
@@ -5520,36 +5874,58 @@ impl Game {
         let mut c = Ctx::new(&mut self.ui, input, size);
         c.dim(0.55);
         let s = c.s;
+        // (v510) Sur téléphone : une colonne qui commence en haut, « Quitter » juste dessous,
+        // les amis plus bas (la toile défile).
+        let tel = menu::telephone();
         // (v233) Module d'amis à droite (comme celui du lobby FPS) : les inviter dans ce
         // monde, en rejoindre un ; le menu reste au milieu tant qu'il a la place.
         let pw = friends::panel_width(&c);
         let px = c.w - pw - 6.0 * s;
-        let rect = (px, 8.0 * s, pw, c.h - 16.0 * s);
-        let friends_action = Self::friends_panel(
-            &mut c,
-            input,
-            &mut self.friends_ui,
-            &self.accounts,
-            in_world,
-            note.as_ref().map(|(n, p)| (n.as_str(), p.as_deref())),
-            rect,
-            time,
-        );
-        let cx = (c.w / 2.0).min(px - 126.0 * s);
+        let mut friends_action = friends::FriendsAction::None;
+        if !tel {
+            let rect = (px, 8.0 * s, pw, c.h - 16.0 * s);
+            friends_action = Self::friends_panel(
+                &mut c,
+                input,
+                &mut self.friends_ui,
+                &self.accounts,
+                in_world,
+                note.as_ref().map(|(n, p)| (n.as_str(), p.as_deref())),
+                rect,
+                time,
+            );
+        }
+        let cx = if tel {
+            c.w / 2.0
+        } else {
+            (c.w / 2.0).min(px - 126.0 * s)
+        };
+        let (bw, bw2) = if tel {
+            let b = (c.w / s - 16.0).min(260.0);
+            (b, b)
+        } else {
+            (200.0, 240.0)
+        };
         let title = "Jeu en pause";
         let tw = Ui::text_width(title, s * 2.0);
-        c.ui.text(cx - tw / 2.0, c.h * 0.2, s * 2.0, WHITE, title);
-        let mut y = c.h * 0.36;
-        let resume = c.button("Reprendre", cx, y, 200.0, true);
+        c.ui.text(
+            cx - tw / 2.0,
+            if tel { 8.0 * s } else { c.h * 0.2 },
+            s * 2.0,
+            WHITE,
+            title,
+        );
+        let mut y = if tel { 34.0 * s } else { c.h * 0.36 };
+        let resume = c.button("Reprendre", cx, y, bw, true);
         y += 24.0 * s;
-        let settings = c.button("Paramètres", cx, y, 200.0, true);
+        let settings = c.button("Paramètres", cx, y, bw, true);
         // Serveur de construction : une copie du monde tel qu'il est, dans ses mondes solo.
         // (v328) Pas quand ses OP ont verrouillé la graine du monde (par défaut : seuls eux).
         let on_build = self.session.as_ref().is_some_and(|s| s.build.is_some());
         let may_download = self.session.as_ref().is_some_and(|s| s.seed_allowed());
         let download = on_build && {
             y += 24.0 * s;
-            c.button("Télécharger la carte", cx, y, 200.0, may_download)
+            c.button("Télécharger la carte", cx, y, bw, may_download)
         };
         let locked_note = (on_build && !may_download)
             .then(|| "Carte verrouillée par les OP du serveur (/seed lock).".to_string());
@@ -5558,9 +5934,14 @@ impl Game {
             .or(self.download_note.as_ref())
             .filter(|_| on_build)
         {
-            // (v328) Sous le bouton (haut de 20), plus sur son bas.
-            let tw = Ui::text_width(t, s);
-            c.ui.text(cx - tw / 2.0, y + 23.0 * s, s, GREY, t.clone());
+            // (v328) Sous le bouton (haut de 20), plus sur son bas. (v510) Sur téléphone : à
+            // la largeur de l'écran.
+            if tel {
+                c.text_center(t, y + 23.0 * s, c.ds(), GREY);
+            } else {
+                let tw = Ui::text_width(t, s);
+                c.ui.text(cx - tw / 2.0, y + 23.0 * s, s, GREY, t.clone());
+            }
         }
         // Partie FPS en ligne : votes d'équipe (comme dans CS).
         let choices = self.session.as_ref().and_then(|s| s.vote_choices());
@@ -5568,7 +5949,7 @@ impl Game {
         if let Some((mates, timeouts, can_pause)) = &choices {
             y += 24.0 * s;
             let label = format!("Proposer une pause tactique ({timeouts} / 3)");
-            if c.button(&label, cx, y, 240.0, *can_pause && *timeouts > 0) {
+            if c.button(&label, cx, y, bw2, *can_pause && *timeouts > 0) {
                 vote = Some((minelib_net::game::VOTE_PAUSE, u64::MAX));
             }
             y += 24.0 * s;
@@ -5576,7 +5957,7 @@ impl Game {
                 "Proposer d'exclure un coéquipier",
                 cx,
                 y,
-                240.0,
+                bw2,
                 !mates.is_empty(),
             ) {
                 self.kick_pick = !self.kick_pick;
@@ -5591,7 +5972,7 @@ impl Game {
             }
             // Abandon : toute l'équipe doit dire oui (l'autre équipe gagne).
             y += 24.0 * s;
-            if c.button("Proposer d'abandonner la partie", cx, y, 240.0, *can_pause) {
+            if c.button("Proposer d'abandonner la partie", cx, y, bw2, *can_pause) {
                 vote = Some((minelib_net::game::VOTE_SURRENDER, u64::MAX));
             }
         }
@@ -5604,7 +5985,7 @@ impl Game {
             } else {
                 "Passer chez les antiterroristes"
             };
-            if c.button(label, cx, y, 240.0, true) {
+            if c.button(label, cx, y, bw2, true) {
                 switch_team = Some(1 - t);
             }
         }
@@ -5617,9 +5998,37 @@ impl Game {
         } else {
             "Sauvegarder et quitter"
         };
-        let quit = c.button(label, cx, (c.h * 0.72).max(y + 40.0 * s), 200.0, true);
+        let quit_y = if tel {
+            y + 32.0 * s
+        } else {
+            (c.h * 0.72).max(y + 40.0 * s)
+        };
+        let quit = c.button(label, cx, quit_y, bw, true);
         let (line, color) = self.updater.line();
-        c.ui.text(4.0 * s, c.h - 12.0 * s, s, color, line);
+        if tel {
+            let ds = c.ds();
+            let mut yy = quit_y + 28.0 * s;
+            yy += c.text_center_wrapped(&line, yy, ds, 10.0 * ds, color) as f32 * 10.0 * ds;
+            yy += 8.0 * s;
+            if self.accounts.logged_in() {
+                let pw = (c.w - 12.0 * s).min(320.0 * s);
+                let rect = ((c.w - pw) / 2.0, yy, pw, 150.0 * s);
+                friends_action = Self::friends_panel(
+                    &mut c,
+                    input,
+                    &mut self.friends_ui,
+                    &self.accounts,
+                    in_world,
+                    note.as_ref().map(|(n, p)| (n.as_str(), p.as_deref())),
+                    rect,
+                    time,
+                );
+                yy += 156.0 * s;
+            }
+            c.contenu(yy);
+        } else {
+            c.ui.text(4.0 * s, c.h - 12.0 * s, s, color, line);
+        }
         if let Some((kind, target)) = vote {
             self.kick_pick = false;
             if let Some(sess) = &mut self.session {
@@ -5673,23 +6082,36 @@ impl Game {
             c.background();
         }
         let s = c.s;
-        c.text_center("Paramètres", c.h * 0.18, s * 2.0, WHITE);
+        // (v510) Sur téléphone : une colonne qui commence en haut, « Terminé » juste dessous,
+        // le skin plus bas (la toile défile).
+        let tel = menu::telephone();
+        c.text_center(
+            "Paramètres",
+            if tel { 8.0 * s } else { c.h * 0.18 },
+            s * 2.0,
+            WHITE,
+        );
         let cx = c.w / 2.0;
-        let mut y = c.h * 0.36;
-        let graphics = c.button("Paramètres graphiques", cx, y, 200.0, true);
+        let bw = if tel {
+            (c.w / s - 16.0).min(240.0)
+        } else {
+            200.0
+        };
+        let mut y = if tel { 34.0 * s } else { c.h * 0.36 };
+        let graphics = c.button("Paramètres graphiques", cx, y, bw, true);
         y += 24.0 * s;
-        let controls = c.button("Régler les commandes", cx, y, 200.0, true);
+        let controls = c.button("Régler les commandes", cx, y, bw, true);
         y += 24.0 * s;
-        let packs = c.button("Textures", cx, y, 200.0, true);
+        let packs = c.button("Textures", cx, y, bw, true);
         y += 24.0 * s;
         // Langue : « < Français > » ; les flèches (ou un clic au milieu) passent d'une langue
         // à l'autre. Chaque langue est écrite dans sa langue (jamais traduite).
         let n = i18n::LANGS.len();
         let cur = i18n::current().min(n.saturating_sub(1));
         let lang = i18n::LANGS.get(cur).map_or("Français", |l| l.1);
-        let prev = c.button("<", cx - 100.0 * s + 11.0 * s, y, 22.0, n > 1);
-        let mid = c.button(&format!("Langue : {lang}"), cx, y, 152.0, n > 1);
-        let next = c.button(">", cx + 100.0 * s - 11.0 * s, y, 22.0, n > 1);
+        let prev = c.button("<", cx - bw / 2.0 * s + 11.0 * s, y, 22.0, n > 1);
+        let mid = c.button(&format!("Langue : {lang}"), cx, y, bw - 48.0, n > 1);
+        let next = c.button(">", cx + bw / 2.0 * s - 11.0 * s, y, 22.0, n > 1);
         let mut picked = None;
         if n > 1 && (prev || next || mid) {
             let k = if prev {
@@ -5701,18 +6123,31 @@ impl Game {
         }
         y += 24.0 * s;
         // Son : sortie, micro et volumes.
-        let sound = c.button("Son", cx, y, 200.0, true);
+        let sound = c.button("Son", cx, y, bw, true);
         y += 24.0 * s;
         // (v307) Journal réseau : partage et réception.
-        let advanced = c.button("Paramètres avancés", cx, y, 200.0, true);
+        let advanced = c.button("Paramètres avancés", cx, y, bw, true);
         y += 30.0 * s;
-        let done = c.button("Terminé", cx, (c.h * 0.72).max(y), 200.0, true);
-        // Skin : aperçu en 3D qui tourne, à droite, et le bouton pour en changer.
+        let done_y = if tel { y } else { (c.h * 0.72).max(y) };
+        let done = c.button("Terminé", cx, done_y, bw, true);
+        // Skin : aperçu en 3D qui tourne, à droite, et le bouton pour en changer. (v510) Sur
+        // téléphone : sous « Terminé ».
         let mut want_pick = false;
-        let px = (c.w * 0.82).max(cx + 130.0 * s);
+        let px = if tel {
+            cx
+        } else {
+            (c.w * 0.82).max(cx + 130.0 * s)
+        };
         if px + 40.0 * s < c.w {
-            let ph = (c.h * 0.42).min(150.0 * s);
-            let py = c.h * 0.22;
+            let ph = if tel {
+                110.0 * s
+            } else {
+                (c.h * 0.42).min(150.0 * s)
+            };
+            let py = if tel { done_y + 40.0 * s } else { c.h * 0.22 };
+            if tel {
+                c.contenu(py + ph + 64.0 * s);
+            }
             c.frame(px - 45.0 * s, py - 6.0 * s, 90.0 * s, ph + 60.0 * s);
             // (v364) « Mon skin en 3D, je dois pouvoir l'attraper avec ma souris pour le
             // tourner moi-même à 360 degrés, à l'infini, sans bug » (`skin::Spin`) : clic
@@ -5847,9 +6282,16 @@ impl Game {
         c.dim(0.7);
         let s = c.s;
         let ds = (s / 2.0).floor().max(1.0);
-        c.text_center("Supprimer ce monde ?", c.h * 0.2, s * 2.0, WHITE);
+        // (v510) Sur téléphone : en haut (la toile défile).
+        let tel = menu::telephone();
+        c.text_center(
+            "Supprimer ce monde ?",
+            if tel { 8.0 * s } else { c.h * 0.2 },
+            s * 2.0,
+            WHITE,
+        );
         let cx = c.w / 2.0;
-        let mut y = c.h * 0.32;
+        let mut y = if tel { 32.0 * s } else { c.h * 0.32 };
         // (v326) La copie en ligne de ceux qui y sont est effacée (v325) : dit ici.
         for line in [
             "Tous ses joueurs en sortent, et le relais oublie ses OP, ses bannis, sa liste blanche",
@@ -5878,6 +6320,9 @@ impl Game {
         let confirm = c.button("Supprimer définitivement", cx, y, 200.0, ready);
         y += 24.0 * s;
         let cancel = c.button("Annuler", cx, y, 200.0, true);
+        if tel {
+            c.contenu(y + 24.0 * s);
+        }
         if confirm {
             let code = self
                 .delete_code
@@ -5915,9 +6360,16 @@ impl Game {
             "Tu as déjà {} mondes en ligne",
             minelib_net::proto::WORLDS_PER_CREATOR
         );
-        c.text_center(&title, c.h * 0.2, s * 2.0, WHITE);
+        // (v510) Sur téléphone : en haut (la toile défile).
+        let tel = menu::telephone();
+        c.text_center(
+            &title,
+            if tel { 8.0 * s } else { c.h * 0.2 },
+            s * 2.0,
+            WHITE,
+        );
         let cx = c.w / 2.0;
-        let mut y = c.h * 0.32;
+        let mut y = if tel { 32.0 * s } else { c.h * 0.32 };
         let first = format!(
             "Pour ouvrir celui-ci, ton plus ancien monde endormi, « {} », est supprimé :",
             ask.name
@@ -5952,7 +6404,10 @@ impl Game {
         let label = format!("Supprimer « {} » et ouvrir", ask.name);
         let confirm = c.button(&label, cx, y, 260.0, ready);
         y += 24.0 * s;
-        let cancel = c.button("Annuler", cx, y, 260.0, true);
+        let cancel = c.button("Annuler", cx, y, if tel { 200.0 } else { 260.0 }, true);
+        if tel {
+            c.contenu(y + 24.0 * s);
+        }
         if confirm {
             let code = ask.code.parse::<u32>().ok().filter(|_| ask.totp);
             ask.sent_code = code.is_some();
@@ -6001,15 +6456,32 @@ impl Game {
             c.background();
         }
         let s = c.s;
-        let ds = (s / 2.0).floor().max(1.0);
+        let ds = c.ds();
+        // (v510) Sur téléphone : une colonne qui défile avec la toile, les explications coupées
+        // en lignes à la largeur de l'écran, « Terminé » dessous.
+        let tel = menu::telephone();
+        let bw = if tel {
+            (c.w / s - 16.0).min(300.0)
+        } else {
+            300.0
+        };
         // (v427) Six réglages : le titre monte, et l'écart entre eux se resserre quand la
         // fenêtre est basse, pour que « Terminé » reste à l'écran (avant, il en sortait déjà
         // sous 1000 pixels de haut).
         let lines = 1 + 2 + 2 + 4 + 4 + 2;
         let fixed = 6.0 * 23.0 * s + lines as f32 * 7.0 * ds + 20.0 * s;
-        let top = c.h * 0.2;
-        let gap = ((c.h - 6.0 * s - top - fixed) / 6.0).clamp(2.0 * s, 12.0 * s);
-        c.text_center("Paramètres avancés", c.h * 0.1, s * 2.0, WHITE);
+        let top = if tel { 34.0 * s } else { c.h * 0.2 };
+        let gap = if tel {
+            8.0 * s
+        } else {
+            ((c.h - 6.0 * s - top - fixed) / 6.0).clamp(2.0 * s, 12.0 * s)
+        };
+        c.text_center(
+            "Paramètres avancés",
+            if tel { 8.0 * s } else { c.h * 0.1 },
+            s * 2.0,
+            WHITE,
+        );
         let cx = c.w / 2.0;
         let mut y = top;
         // (v370) Le contenu du jeu (paliers d'âge) et le contrôle parental.
@@ -6019,30 +6491,34 @@ impl Game {
             if self.parental.verrous.actif() { " (code)" } else { "" }
         );
         // (v379) La page du contenu du jeu montre les trois paliers en liste.
-        let open_parental = c.button(&label, cx, y, 300.0, true);
+        let open_parental = c.button(&label, cx, y, bw, true);
         y += 23.0 * s;
-        c.text_center(
-            "Tout public, 12 ans et plus (le mode FPS), 18 ans et plus (tout), et le contrôle parental.",
+        y = notes_lignes(
+            &mut c,
+            &["Tout public, 12 ans et plus (le mode FPS), 18 ans et plus (tout), et le contrôle parental."],
             y,
             ds,
             GREY,
         );
-        y += 7.0 * ds + gap;
+        y += gap;
         let share = self.options.share_netlog == Some(true);
         let label = if share {
             "Partager mon journal réseau : oui"
         } else {
             "Partager mon journal réseau : non"
         };
-        let flip_share = c.button(label, cx, y, 300.0, true);
+        let flip_share = c.button(label, cx, y, bw, true);
         y += 23.0 * s;
-        for line in [
-            "Des lignes sur l'état de ton réseau (débits, retards, tunnels), sans pseudo ni adresse,",
-            "envoyées au relais auquel tu es connecté, si son hôte a demandé à les recevoir.",
-        ] {
-            c.text_center(line, y, ds, GREY);
-            y += 7.0 * ds;
-        }
+        y = notes_lignes(
+            &mut c,
+            &[
+                "Des lignes sur l'état de ton réseau (débits, retards, tunnels), sans pseudo ni adresse,",
+                "envoyées au relais auquel tu es connecté, si son hôte a demandé à les recevoir.",
+            ],
+            y,
+            ds,
+            GREY,
+        );
         y += gap;
         let recv = self.options.receive_netlogs;
         let label = if recv {
@@ -6050,15 +6526,18 @@ impl Game {
         } else {
             "Recevoir les journaux réseau des joueurs : non"
         };
-        let flip_recv = c.button(label, cx, y, 300.0, true);
+        let flip_recv = c.button(label, cx, y, bw, true);
         y += 23.0 * s;
-        for line in [
-            "Quand ce PC est le relais : les journaux des joueurs qui les partagent, le relevé du relais",
-            "et ses alertes (tentatives de le faire tomber) sont rangés dans journaux_reseau.txt.",
-        ] {
-            c.text_center(line, y, ds, GREY);
-            y += 7.0 * ds;
-        }
+        y = notes_lignes(
+            &mut c,
+            &[
+                "Quand ce PC est le relais : les journaux des joueurs qui les partagent, le relevé du relais",
+                "et ses alertes (tentatives de le faire tomber) sont rangés dans journaux_reseau.txt.",
+            ],
+            y,
+            ds,
+            GREY,
+        );
         y += gap;
         // (v308) Passeur.
         let pass = self.options.passeur == Some(true);
@@ -6067,27 +6546,33 @@ impl Game {
         } else {
             "Relayer pour les autres joueurs : non"
         };
-        let flip_pass = c.button(label, cx, y, 300.0, true);
+        let flip_pass = c.button(label, cx, y, bw, true);
         y += 23.0 * s;
-        for line in [
-            "Ton jeu fait passer des paquets scellés de parties d'autres joueurs, sans pouvoir les lire.",
-            "C'est ce qui donne le 256 tick en FPS ; sans assez de joueurs qui relaient, souvent 128.",
-            "Ceux à qui ton jeu remet un paquet voient ton adresse IP, jamais ton pseudo.",
-            "Qui relaie est servi en premier. Ta box doit ouvrir un port : le jeu le lui demande tout seul.",
-        ] {
-            c.text_center(line, y, ds, GREY);
-            y += 7.0 * ds;
-        }
+        y = notes_lignes(
+            &mut c,
+            &[
+                "Ton jeu fait passer des paquets scellés de parties d'autres joueurs, sans pouvoir les lire.",
+                "C'est ce qui donne le 256 tick en FPS ; sans assez de joueurs qui relaient, souvent 128.",
+                "Ceux à qui ton jeu remet un paquet voient ton adresse IP, jamais ton pseudo.",
+                "Qui relaie est servi en premier. Ta box doit ouvrir un port : le jeu le lui demande tout seul.",
+            ],
+            y,
+            ds,
+            GREY,
+        );
         y += gap;
         // (v449) Plus d'option « Liens directs » pour tout le monde : la liaison directe se
         // règle ami par ami.
-        for line in [
-            "Liaison directe : elle se règle ami par ami (clic droit sur un ami, « Liaison directe »).",
-            "Ton jeu ne montre ton adresse IP qu'aux amis pour qui tu l'as activée, et qui l'ont activée aussi.",
-        ] {
-            c.text_center(line, y, ds, GREY);
-            y += 7.0 * ds;
-        }
+        y = notes_lignes(
+            &mut c,
+            &[
+                "Liaison directe : elle se règle ami par ami (clic droit sur un ami, « Liaison directe »).",
+                "Ton jeu ne montre ton adresse IP qu'aux amis pour qui tu l'as activée, et qui l'ont activée aussi.",
+            ],
+            y,
+            ds,
+            GREY,
+        );
         y += gap;
         // (v427) Entre les PC de la maison : par le réseau (par défaut), ou en local.
         let lan = self.options.local_network;
@@ -6103,18 +6588,24 @@ impl Game {
         } else {
             label.to_string()
         };
-        let (flip_lan, restart_lan) =
-            c.button_with_restart(&label, cx, y, 300.0, true, lan_pending);
+        let (flip_lan, restart_lan) = c.button_with_restart(&label, cx, y, bw, true, lan_pending);
         y += 23.0 * s;
-        for line in [
-            "Par le réseau : tes PC se joignent comme des joueurs du dehors, sans voir leurs adresses IP.",
-            "En local : en direct sur le réseau de ta maison, plus vite ; ils voient leurs adresses locales.",
-        ] {
-            c.text_center(line, y, ds, if lan { WHITE } else { GREY });
-            y += 7.0 * ds;
-        }
+        y = notes_lignes(
+            &mut c,
+            &[
+                "Par le réseau : tes PC se joignent comme des joueurs du dehors, sans voir leurs adresses IP.",
+                "En local : en direct sur le réseau de ta maison, plus vite ; ils voient leurs adresses locales.",
+            ],
+            y,
+            ds,
+            if lan { WHITE } else { GREY },
+        );
         y += gap;
-        let done = c.button("Terminé", cx, (c.h * 0.78).max(y), 200.0, true);
+        let done_y = if tel { y } else { (c.h * 0.78).max(y) };
+        let done = c.button("Terminé", cx, done_y, 200.0, true);
+        if tel {
+            c.contenu(done_y + 24.0 * s);
+        }
         if open_parental {
             self.parental.page = true;
             self.parental.mot = None;
@@ -6265,11 +6756,18 @@ impl Game {
             c.background();
         }
         let s = c.s;
-        let ds = (s / 2.0).floor().max(1.0);
+        let ds = c.ds();
         let cx = c.w / 2.0;
+        // (v510) Sur téléphone : en haut (la toile défile).
+        let tel = menu::telephone();
         let p = &mut self.parental;
-        c.text_center("Paramètres avancés", c.h * 0.18, s * 2.0, WHITE);
-        let mut y = c.h * 0.30;
+        c.text_center(
+            "Paramètres avancés",
+            if tel { 8.0 * s } else { c.h * 0.18 },
+            s * 2.0,
+            WHITE,
+        );
+        let mut y = if tel { 32.0 * s } else { c.h * 0.30 };
         let max = p.verrous.max().unwrap_or_default();
         for line in [
             "Verrouillés par le contrôle parental ou scolaire de ce PC.".to_string(),
@@ -6294,12 +6792,19 @@ impl Game {
             "Code oublié ? Administrateur de Windows",
             cx,
             y,
-            340.0,
+            if tel {
+                (c.w / s - 16.0).min(340.0)
+            } else {
+                340.0
+            },
             !waiting,
         );
         y += 24.0 * s;
         let back = c.button("Retour", cx, y, 240.0, true);
         y += 30.0 * s;
+        if tel {
+            c.contenu(y + 12.0 * s);
+        }
         if waiting {
             c.text_center(
                 "Windows demande un administrateur de ce PC : réponds dans sa fenêtre.",
@@ -6605,15 +7110,17 @@ impl Game {
             c.background();
         }
         let s = c.s;
-        let ds = (s / 2.0).floor().max(1.0);
+        let ds = c.ds();
         let cx = c.w / 2.0;
+        // (v510) Sur téléphone : en haut, les explications coupées en lignes.
+        let tel = menu::telephone();
         c.text_center(
             &format!("Contenu « {} » ?", want.libelle()),
-            c.h * 0.22,
+            if tel { 8.0 * s } else { c.h * 0.22 },
             s * 2.0,
             WHITE,
         );
-        let mut y = c.h * 0.34;
+        let mut y = if tel { 32.0 * s } else { c.h * 0.34 };
         let lines: &[&str] = if want == Palier::DixHuit {
             &[
                 "L'Évidé, qui mange la chair jusqu'aux organes ; le sang ; les morts qui fondent en sang ;",
@@ -6626,10 +7133,7 @@ impl Game {
                 "sur les écrans, la connexion à un compte Google (YouTube en mode restreint).",
             ]
         };
-        for line in lines {
-            c.text_center(line, y, ds, GREY);
-            y += 7.0 * ds;
-        }
+        y = notes_lignes(&mut c, lines, y, ds, GREY);
         y += 6.0 * s;
         c.text_center(
             &format!("Ce contenu est réservé aux {} ans et plus.", want.age()),
@@ -6637,7 +7141,7 @@ impl Game {
             ds,
             WHITE,
         );
-        y += 22.0 * s;
+        y += if tel { 16.0 * s } else { 22.0 * s };
         let yes = c.button(
             &format!("Oui, j'ai {} ans ou plus", want.age()),
             cx,
@@ -6646,6 +7150,9 @@ impl Game {
             true,
         );
         let no = c.button("Non", cx, y + 24.0 * s, 240.0, true);
+        if tel {
+            c.contenu(y + 48.0 * s);
+        }
         if yes {
             self.parental.age = None;
             self.set_palier(want);
@@ -6680,40 +7187,56 @@ impl Game {
         let mut c = Ctx::new(&mut self.ui, input, size);
         c.background();
         let s = c.s;
-        let ds = (s / 2.0).floor().max(1.0);
+        let ds = c.ds();
         let cx = c.w / 2.0;
-        c.text_center("Bienvenue dans Minelib", c.h * 0.18, s * 2.0, WHITE);
-        let mut y = c.h * 0.30;
+        // (v510) Sur téléphone : en haut, « Valider » à côté du champ (le clavier à l'écran
+        // cache le bas), les explications dessous, coupées en lignes.
+        let tel = menu::telephone();
+        c.text_center(
+            "Bienvenue dans Minelib",
+            if tel { 8.0 * s } else { c.h * 0.18 },
+            s * 2.0,
+            WHITE,
+        );
+        let mut y = if tel { 32.0 * s } else { c.h * 0.30 };
         c.text_center("Quel âge as-tu ?", y, s, WHITE);
         y += 16.0 * s;
         // Le champ, puis « ans » à sa droite.
         let field_w = 44.0;
-        c.text_field("", &self.age_text, "", cx, y, field_w, true, time);
-        c.ui.text(cx + (field_w / 2.0 + 4.0) * s, y + 6.0 * s, s, WHITE, "ans");
+        let fx = if tel { cx - 66.0 * s } else { cx };
+        c.text_field("", &self.age_text, "", fx, y, field_w, true, time);
+        c.ui.text(fx + (field_w / 2.0 + 4.0) * s, y + 6.0 * s, s, WHITE, "ans");
+        let ok_tel = tel && c.button("Valider", cx + 62.0 * s, y, 110.0, age.is_some());
         y += 30.0 * s;
         let tier = age.map(Palier::pour_age);
         let note = match tier {
             Some(t) => format!("Contenu du jeu : {}.", t.libelle()),
             None => "Tape ton âge en chiffres.".to_string(),
         };
-        c.text_center(&note, y, ds, GREY);
-        y += 9.0 * ds;
-        c.text_center(
+        let lignes = [
             "Tout public avant 12 ans ; 12 ans et plus (le mode FPS, sans sang) ; 18 ans et plus (tout).",
-            y,
-            ds,
-            GREY,
-        );
-        y += 9.0 * ds;
-        c.text_center(
             "Ton âge n'est gardé nulle part. Le contenu se change dans Paramètres → Paramètres avancés → Contenu du jeu.",
-            y,
-            ds,
-            GREY,
-        );
-        y += 9.0 * ds + 14.0 * s;
+        ];
+        if tel {
+            for t in std::iter::once(note.as_str()).chain(lignes) {
+                y += c.text_center_wrapped(t, y, ds, 10.0 * ds, GREY) as f32 * 10.0 * ds + 3.0 * s;
+            }
+            c.contenu(y);
+        } else {
+            c.text_center(&note, y, ds, GREY);
+            y += 9.0 * ds;
+            for t in lignes {
+                c.text_center(t, y, ds, GREY);
+                y += 9.0 * ds;
+            }
+            y += 14.0 * s;
+        }
         let enter = input.pressed(KeyCode::Enter) || input.pressed(KeyCode::NumpadEnter);
-        let ok = c.button("Valider", cx, y, 160.0, age.is_some()) || (enter && age.is_some());
+        let ok = if tel {
+            ok_tel || (enter && age.is_some())
+        } else {
+            c.button("Valider", cx, y, 160.0, age.is_some()) || (enter && age.is_some())
+        };
         let Some(tier) = tier.filter(|_| ok) else {
             return;
         };
@@ -6748,25 +7271,38 @@ impl Game {
             c.background();
         }
         let s = c.s;
-        let ds = (s / 2.0).floor().max(1.0);
+        let ds = c.ds();
         let cx = c.w / 2.0;
+        // (v510) Sur téléphone : en haut, les explications coupées en lignes.
+        let tel = menu::telephone();
         let titre = format!("Autoriser la liaison directe avec {ami} ?");
-        c.text_center(&titre, c.h * 0.22, s * 2.0, WHITE);
-        let mut y = c.h * 0.34;
-        for line in [
-            "Vos deux jeux se parleront sans intermédiaire : 256 mises à jour par seconde au lieu",
-            "de 128 quand vous jouez ensemble, et un monde reçu plus vite.",
-            "En échange, chacun de vous peut connaître l'adresse IP de l'autre : elle dit à peu près",
-            "où tu habites (ville, fournisseur d'accès), et permet de viser ta connexion.",
-            "Le lien ne s'ouvre que si vous l'autorisez tous les deux. Personne d'autre ne voit rien.",
-            "Tu peux couper ça quand tu veux : clic droit sur cet ami.",
-        ] {
-            c.text_center(line, y, ds, GREY);
-            y += 7.0 * ds;
-        }
-        y += 20.0 * s;
+        c.text_center(
+            &titre,
+            if tel { 8.0 * s } else { c.h * 0.22 },
+            s * 2.0,
+            WHITE,
+        );
+        let mut y = if tel { 32.0 * s } else { c.h * 0.34 };
+        y = notes_lignes(
+            &mut c,
+            &[
+                "Vos deux jeux se parleront sans intermédiaire : 256 mises à jour par seconde au lieu",
+                "de 128 quand vous jouez ensemble, et un monde reçu plus vite.",
+                "En échange, chacun de vous peut connaître l'adresse IP de l'autre : elle dit à peu près",
+                "où tu habites (ville, fournisseur d'accès), et permet de viser ta connexion.",
+                "Le lien ne s'ouvre que si vous l'autorisez tous les deux. Personne d'autre ne voit rien.",
+                "Tu peux couper ça quand tu veux : clic droit sur cet ami.",
+            ],
+            y,
+            ds,
+            GREY,
+        );
+        y += if tel { 10.0 * s } else { 20.0 * s };
         let yes = c.button("Autoriser", cx, y, 240.0, true);
         let no = c.button("Non", cx, y + 24.0 * s, 240.0, true);
+        if tel {
+            c.contenu(y + 48.0 * s);
+        }
         if yes {
             self.accounts.set_direct_choice(&ami, true);
             self.friends_note = Some((
@@ -6793,23 +7329,36 @@ impl Game {
             c.background();
         }
         let s = c.s;
-        let ds = (s / 2.0).floor().max(1.0);
+        let ds = c.ds();
         let cx = c.w / 2.0;
-        c.text_center("Passer en local ?", c.h * 0.22, s * 2.0, WHITE);
-        let mut y = c.h * 0.34;
-        for line in [
-            "Les jeux de tes PC se trouveront et se joindront en direct sur le réseau de ta maison :",
-            "c'est plus rapide, mais chacun verra l'adresse IP locale des autres (192.168…), et tout",
-            "appareil branché sur ce réseau (invités compris) verra qu'un relais du jeu tourne ici.",
-            "Les joueurs du dehors n'en voient rien de plus. À choisir sur chacun de tes PC.",
-            "Pris en compte au prochain lancement ; tu peux revenir à « par le réseau » ici.",
-        ] {
-            c.text_center(line, y, ds, GREY);
-            y += 7.0 * ds;
-        }
-        y += 20.0 * s;
+        // (v510) Sur téléphone : en haut, les explications coupées en lignes.
+        let tel = menu::telephone();
+        c.text_center(
+            "Passer en local ?",
+            if tel { 8.0 * s } else { c.h * 0.22 },
+            s * 2.0,
+            WHITE,
+        );
+        let mut y = if tel { 32.0 * s } else { c.h * 0.34 };
+        y = notes_lignes(
+            &mut c,
+            &[
+                "Les jeux de tes PC se trouveront et se joindront en direct sur le réseau de ta maison :",
+                "c'est plus rapide, mais chacun verra l'adresse IP locale des autres (192.168…), et tout",
+                "appareil branché sur ce réseau (invités compris) verra qu'un relais du jeu tourne ici.",
+                "Les joueurs du dehors n'en voient rien de plus. À choisir sur chacun de tes PC.",
+                "Pris en compte au prochain lancement ; tu peux revenir à « par le réseau » ici.",
+            ],
+            y,
+            ds,
+            GREY,
+        );
+        y += if tel { 10.0 * s } else { 20.0 * s };
         let yes = c.button("Passer en local", cx, y, 240.0, true);
         let no = c.button("Annuler", cx, y + 24.0 * s, 240.0, true);
+        if tel {
+            c.contenu(y + 48.0 * s);
+        }
         if yes {
             self.options.local_network = true;
             minelib_net::lan::set_enabled(true);
@@ -6866,15 +7415,31 @@ impl Game {
             c.background();
         }
         let s = c.s;
-        c.text_center("Son", c.h * 0.08, s * 2.0, WHITE);
+        // (v510) Sur téléphone : une colonne qui défile avec la toile (la sortie, puis le
+        // micro, en entier, des lignes plus hautes sous le doigt ; un réglage par ligne).
+        let tel = menu::telephone();
+        c.text_center(
+            "Son",
+            if tel { 8.0 * s } else { c.h * 0.08 },
+            s * 2.0,
+            WHITE,
+        );
         let cx = c.w / 2.0;
+        let bw = if tel {
+            (c.w / s - 16.0).min(300.0)
+        } else {
+            200.0
+        };
         // Deux colonnes de 200 (pixels de texture), 10 d'écart.
-        let col = [cx - 105.0 * s, cx + 105.0 * s];
-        let list_w = 200.0 * s;
-        let row_h = 13.0 * s;
-        let rows_shown = 5;
-        let top = c.h * 0.08 + 30.0 * s;
-        let list_h = row_h * rows_shown as f32 + 4.0 * s;
+        let col = if tel {
+            [cx, cx]
+        } else {
+            [cx - 105.0 * s, cx + 105.0 * s]
+        };
+        let list_w = bw * s;
+        let row_h = if tel { 20.0 * s } else { 13.0 * s };
+        let top = if tel { 46.0 * s } else { c.h * 0.08 + 30.0 * s };
+        let mut ty = top;
         let mut chosen: [Option<String>; 2] = [None, None];
         for k in 0..2 {
             let (title, devices, current) = if k == 0 {
@@ -6890,13 +7455,18 @@ impl Game {
                     &self.options.audio_in,
                 )
             };
-            let x = col[k] - list_w / 2.0;
-            c.ui.text(x, top - 11.0 * s, s, GREY, title);
-            c.frame(x, top, list_w, list_h);
             // « Périphérique par défaut » (nom vide), puis ceux du système.
             let names: Vec<&str> = std::iter::once("")
                 .chain(devices.iter().map(String::as_str))
                 .collect();
+            let rows_shown = if tel { names.len().min(8) } else { 5 };
+            let list_h = row_h * rows_shown as f32 + 4.0 * s;
+            let top = if tel { ty } else { top };
+            ty += list_h + 24.0 * s;
+            let x = col[k] - list_w / 2.0;
+            let title = crate::menu::fit(title, list_w, s);
+            c.ui.text(x, top - 11.0 * s, s, GREY, title);
+            c.frame(x, top, list_w, list_h);
             let inner_w = list_w - c.bar_w() - 6.0 * s;
             let over = c.hovered(x, top, list_w, list_h);
             Ctx::wheel(
@@ -6904,6 +7474,7 @@ impl Game {
                 over,
                 names.len(),
                 rows_shown,
+                row_h,
                 &mut self.sound_scroll[k],
             );
             for (i, name) in names
@@ -6947,58 +7518,56 @@ impl Game {
             );
             self.sound_drag[k] = drag;
         }
-        // Sous la sortie : le volume du jeu ; sous l'entrée : celui du micro.
-        let y = top + list_h + 10.0 * s;
+        // Sous la sortie : le volume du jeu ; sous l'entrée : celui du micro. (v510) Sur
+        // téléphone, un par ligne : jeu, micro, écrans, tchat vocal, météo.
+        let y = if tel {
+            ty - 14.0 * s
+        } else {
+            top + row_h * 5.0 + 4.0 * s + 10.0 * s
+        };
+        let (ym, y2, yv, y3) = if tel {
+            (y + 26.0 * s, y + 52.0 * s, y + 78.0 * s, y + 104.0 * s)
+        } else {
+            (y, y + 30.0 * s, y + 30.0 * s, y + 60.0 * s)
+        };
         let vol = self.options.volume;
         let label = format!("Volume du jeu : {} %", (vol * 100.0).round());
-        let game_vol = c.slider(7, &mut self.slider_drag, &label, vol, col[0], y, 200.0);
+        let game_vol = c.slider(7, &mut self.slider_drag, &label, vol, col[0], y, bw);
         let mic = self.options.volume_mic;
         let label = format!("Volume du micro : {} %", (mic * 100.0).round());
-        let mic_vol = c.slider(
-            20,
-            &mut self.slider_drag,
-            &label,
-            mic / 2.0,
-            col[1],
-            y,
-            200.0,
-        );
+        let mic_vol = c.slider(20, &mut self.slider_drag, &label, mic / 2.0, col[1], ym, bw);
         // En dessous : les écrans vidéo, et à droite le tchat vocal entrant.
-        let y2 = y + 30.0 * s;
         let scr = self.options.volume_screens;
         let label = format!("Volume des écrans : {} %", (scr * 100.0).round());
-        let screens_vol = c.slider(21, &mut self.slider_drag, &label, scr, col[0], y2, 200.0);
+        let screens_vol = c.slider(21, &mut self.slider_drag, &label, scr, col[0], y2, bw);
         let vc = self.options.volume_voice;
         let label = format!("Tchat vocal entrant : {} %", (vc * 100.0).round());
-        let voice_vol = c.slider(
-            22,
-            &mut self.slider_drag,
-            &label,
-            vc / 2.0,
-            col[1],
-            y2,
-            200.0,
-        );
+        let voice_vol = c.slider(22, &mut self.slider_drag, &label, vc / 2.0, col[1], yv, bw);
         // (v234) En dessous, à gauche : la météo (pluie et tonnerre).
-        let y3 = y2 + 30.0 * s;
         let wv = self.options.volume_weather;
         let label = format!("Volume de la météo : {} %", (wv * 100.0).round());
-        let weather_vol = c.slider(23, &mut self.slider_drag, &label, wv, col[0], y3, 200.0);
-        // (v445) À droite : le casque Bluetooth relié à deux appareils (`casque`).
-        let bt_label = format!(
-            "Casque Bluetooth prioritaire : {}",
-            if self.options.bt_first { "oui" } else { "non" }
-        );
-        let bt_click = c.button(&bt_label, col[1], y3, 200.0, cfg!(windows));
-        let bt_text = self.bt_note.clone().unwrap_or_else(|| {
-            "Oui : au lancement, le son du PC passe avant celui de l'autre appareil.".to_string()
-        });
-        let small = (s / 2.0).floor().max(1.0);
-        let bt_text = crate::menu::fit(&bt_text, list_w, small);
-        let tw = Ui::text_width(&bt_text, small);
-        c.ui.text(col[1] - tw / 2.0, y3 + 21.0 * s, small, GREY, bt_text);
+        let weather_vol = c.slider(23, &mut self.slider_drag, &label, wv, col[0], y3, bw);
+        // (v445) À droite : le casque Bluetooth relié à deux appareils (`casque`). (v510)
+        // Windows seulement : pas sur téléphone.
+        let mut bt_click = false;
+        if !tel {
+            let bt_label = format!(
+                "Casque Bluetooth prioritaire : {}",
+                if self.options.bt_first { "oui" } else { "non" }
+            );
+            bt_click = c.button(&bt_label, col[1], y3, 200.0, cfg!(windows));
+            let bt_text = self.bt_note.clone().unwrap_or_else(|| {
+                "Oui : au lancement, le son du PC passe avant celui de l'autre appareil."
+                    .to_string()
+            });
+            let small = (s / 2.0).floor().max(1.0);
+            let bt_text = crate::menu::fit(&bt_text, list_w, small);
+            let tw = Ui::text_width(&bt_text, small);
+            c.ui.text(col[1] - tw / 2.0, y3 + 21.0 * s, small, GREY, bt_text);
+        }
         // (v179) En dessous : couper le son des écrans quand on ouvre le menu du jeu.
-        let y3 = y3 + 30.0 * s;
+        let y3 = if tel { y3 + 26.0 * s } else { y3 + 30.0 * s };
+        let ds = c.ds();
         let mute_label = format!(
             "Couper le son des écrans dans le menu : {}",
             if self.options.mute_screens_menu {
@@ -7007,15 +7576,18 @@ impl Game {
                 "non"
             }
         );
-        let mute_click = c.button(&mute_label, cx, y3, 410.0, true);
-        c.text_center(
-            "Oui : en solo, les vidéos se mettent en pause ; en ligne, le son est coupé tant que le menu est ouvert.",
-            y3 + 24.0 * s,
-            (s / 2.0).floor().max(1.0),
-            GREY,
-        );
+        let mute_click = c.button(&mute_label, cx, y3, if tel { bw } else { 410.0 }, true);
+        let note =
+            "Oui : en solo, les vidéos se mettent en pause ; en ligne, le son est coupé tant \
+                    que le menu est ouvert.";
         // (v355) En dessous : les bruitages du jeu quand sa fenêtre n'est plus au premier plan.
-        let y4 = y3 + 50.0 * s;
+        let y4 = if tel {
+            let n = c.text_center_wrapped(note, y3 + 23.0 * s, ds, 10.0 * ds, GREY);
+            y3 + 23.0 * s + n as f32 * 10.0 * ds + 6.0 * s
+        } else {
+            c.text_center(note, y3 + 24.0 * s, ds, GREY);
+            y3 + 50.0 * s
+        };
         let bg_label = format!(
             "Couper les bruitages en arrière-plan : {}",
             if self.options.mute_background {
@@ -7024,14 +7596,20 @@ impl Game {
                 "non"
             }
         );
-        let bg_click = c.button(&bg_label, cx, y4, 410.0, true);
-        c.text_center(
-            "Oui : une autre fenêtre au premier plan, les bruitages du jeu se taisent (pas le tchat vocal ni les écrans).",
-            y4 + 24.0 * s,
-            (s / 2.0).floor().max(1.0),
-            GREY,
-        );
-        let done = c.button("Terminé", cx, (y4 + 40.0 * s).max(c.h * 0.84), 200.0, true);
+        let bg_click = c.button(&bg_label, cx, y4, if tel { bw } else { 410.0 }, true);
+        let note = "Oui : une autre fenêtre au premier plan, les bruitages du jeu se taisent (pas \
+                    le tchat vocal ni les écrans).";
+        let done_y = if tel {
+            let n = c.text_center_wrapped(note, y4 + 23.0 * s, ds, 10.0 * ds, GREY);
+            y4 + 23.0 * s + n as f32 * 10.0 * ds + 6.0 * s
+        } else {
+            c.text_center(note, y4 + 24.0 * s, ds, GREY);
+            (y4 + 40.0 * s).max(c.h * 0.84)
+        };
+        let done = c.button("Terminé", cx, done_y, 200.0, true);
+        if tel {
+            c.contenu(done_y + 24.0 * s);
+        }
         if mute_click {
             self.options.mute_screens_menu = !self.options.mute_screens_menu;
         }
@@ -7139,21 +7717,52 @@ impl Game {
             c.background();
         }
         let s = c.s;
-        c.text_center("Régler les commandes", c.h * 0.04, s * 2.0, WHITE);
+        // (v510) Sur téléphone : une colonne qui défile avec la toile ; les façons de jouer en
+        // deux lignes, les onglets l'un sous l'autre, chaque liste en entier.
+        let tel = menu::telephone();
+        let bw = if tel {
+            (c.w / s - 16.0).min(300.0)
+        } else {
+            300.0
+        };
+        c.text_center(
+            "Régler les commandes",
+            if tel { 8.0 * s } else { c.h * 0.04 },
+            s * 2.0,
+            WHITE,
+        );
         let cx = c.w / 2.0;
         // (v499) La façon de jouer, tout en haut (« une option pour pouvoir désactiver que le jeu
         // change de mode clavier-souris / manette automatiquement, peu importe le device, et
         // qu'on puisse facilement le choisir ») : quatre boutons, celui qui vaut souligné.
         // (Une lettre fait 8 unités de large : les boutons ont la largeur de leur nom.)
-        let y_a = c.h * 0.04 + 21.0 * s;
-        c.ui.text(cx - 250.0 * s, y_a + 6.0 * s, s, WHITE, "Façon de jouer :");
+        let mut y_a = if tel { 30.0 * s } else { c.h * 0.04 + 21.0 * s };
+        if tel {
+            c.text_center("Façon de jouer :", y_a, s, WHITE);
+            y_a += 12.0 * s;
+        } else {
+            c.ui.text(cx - 250.0 * s, y_a + 6.0 * s, s, WHITE, "Façon de jouer :");
+        }
         let style = self.options.play_style;
         let mut x = cx - 116.0 * s;
-        for (p, w) in minelib_assets::PlayStyle::ALL
+        let demi = (bw - 4.0) / 2.0;
+        for (i, (p, w)) in minelib_assets::PlayStyle::ALL
             .into_iter()
             .zip([100.0, 124.0, 68.0, 68.0])
+            .enumerate()
         {
-            if tab_button(&mut c, p.label(), x + w * s / 2.0, y_a, w, p == style) && p != style {
+            // (v510) Sur téléphone : deux par ligne.
+            let (bx, by, w) = if tel {
+                let col = (i % 2) as f32 * 2.0 - 1.0;
+                (
+                    cx + col * (demi / 2.0 + 2.0) * s,
+                    y_a + (i / 2) as f32 * 24.0 * s,
+                    demi,
+                )
+            } else {
+                (x + w * s / 2.0, y_a, w)
+            };
+            if tab_button(&mut c, p.label(), bx, by, w, p == style) && p != style {
                 self.options.play_style = p;
                 // Ses réglages se montrent.
                 if let Some(o) = manette::Onglet::de(p) {
@@ -7183,12 +7792,28 @@ impl Game {
                 "Seul l'écran tactile joue ; les menus marchent avec tout.".to_string()
             }
         };
-        text_fit_center(&mut c, &dit, y_a + 24.0 * s, GREY);
+        let ds = c.ds();
+        let tab_y = if tel {
+            let y = y_a + 50.0 * s;
+            y + c.text_center_wrapped(&dit, y, ds, 10.0 * ds, GREY) as f32 * 10.0 * ds + 6.0 * s
+        } else {
+            text_fit_center(&mut c, &dit, y_a + 24.0 * s, GREY);
+            y_a + 38.0 * s
+        };
         // Deux rangées d'onglets en une : à gauche l'appareil qu'on règle, à droite le mode
-        // (construction ou FPS : chacun a ses commandes).
-        let tab_y = y_a + 38.0 * s;
-        let mut x = cx - 226.0 * s;
-        for (o, w) in manette::Onglet::ALL.into_iter().zip([124.0, 68.0, 68.0]) {
+        // (construction ou FPS : chacun a ses commandes). (v510) Sur téléphone : l'une sous
+        // l'autre, à la largeur de la colonne.
+        let mut x = if tel {
+            cx - bw / 2.0 * s
+        } else {
+            cx - 226.0 * s
+        };
+        let largeurs = if tel {
+            [bw * 0.44 - 2.0, bw * 0.28 - 2.0, bw * 0.28 - 2.0]
+        } else {
+            [124.0, 68.0, 68.0]
+        };
+        for (o, w) in manette::Onglet::ALL.into_iter().zip(largeurs) {
             if tab_button(
                 &mut c,
                 o.label(),
@@ -7206,22 +7831,28 @@ impl Game {
             x += (w + 2.0) * s;
         }
         let fps_tab = self.keys_tab_fps;
-        if tab_button(
-            &mut c,
-            "Construction",
-            cx + 126.0 * s,
-            tab_y,
-            108.0,
-            !fps_tab,
-        ) && fps_tab
-        {
+        // (v510) Sur téléphone : le mode sur la ligne d'en dessous.
+        let (mode_y, cons_x, cons_w, fps_x, fps_w) = if tel {
+            let (a, b) = (bw * 0.6 - 2.0, bw * 0.4 - 2.0);
+            let x0 = cx - bw / 2.0 * s;
+            (
+                tab_y + 24.0 * s,
+                x0 + a / 2.0 * s,
+                a,
+                x0 + (a + 4.0 + b / 2.0) * s,
+                b,
+            )
+        } else {
+            (tab_y, cx + 126.0 * s, 108.0, cx + 204.0 * s, 44.0)
+        };
+        if tab_button(&mut c, "Construction", cons_x, mode_y, cons_w, !fps_tab) && fps_tab {
             self.keys_tab_fps = false;
             self.keys_scroll = 0;
             self.binding = None;
             self.sens_text = format_sens(self.options.sensitivity);
             self.sens_focus = false;
         }
-        if tab_button(&mut c, "FPS", cx + 204.0 * s, tab_y, 44.0, fps_tab) && !fps_tab {
+        if tab_button(&mut c, "FPS", fps_x, mode_y, fps_w, fps_tab) && !fps_tab {
             self.keys_tab_fps = true;
             self.options.fps_keys_seen = true;
             self.keys_scroll = 0;
@@ -7234,17 +7865,17 @@ impl Game {
         if !self.options.fps_keys_seen {
             tactile::disque(
                 c.ui,
-                (cx + 225.0 * s, tab_y + 1.0 * s),
+                (fps_x + (fps_w / 2.0 - 1.0) * s, mode_y + 1.0 * s),
                 3.5 * s,
                 [0.95, 0.16, 0.14, 1.0],
             );
         }
-        let y = tab_y + 26.0 * s;
+        let y = mode_y + 26.0 * s;
         // (v499) La manette et le tactile : leurs réglages, et ce que fait chaque bouton ou
         // chaque geste dans le mode choisi.
         if self.keys_device != manette::Onglet::Clavier {
             let fps = self.keys_tab_fps;
-            let done_y = c.h * 0.91;
+            let mut done_y = c.h * 0.91;
             let mut liste: Vec<(String, &str)> = Vec::new();
             let mut top = y;
             // Largeur de la colonne des noms, nombre de colonnes, ligne du bas.
@@ -7255,14 +7886,19 @@ impl Game {
                 let (lo, hi) = (0.2f32, 3.0f32);
                 let v = self.options.pad_sensitivity.clamp(lo, hi);
                 let label = format!("Vitesse de la vue : x{v:.1}");
+                let (sx, sw, iy) = if tel {
+                    (cx, bw, y + 24.0 * s)
+                } else {
+                    (cx - 114.0 * s, 212.0, y)
+                };
                 if let Some(f) = c.slider(
                     4,
                     &mut self.slider_drag,
                     &label,
                     (v - lo) / (hi - lo),
-                    cx - 114.0 * s,
+                    sx,
                     y,
-                    212.0,
+                    sw,
                 ) {
                     self.options.pad_sensitivity = ((lo + f * (hi - lo)) * 10.0).round() / 10.0;
                 }
@@ -7274,7 +7910,12 @@ impl Game {
                         "non"
                     }
                 );
-                if c.button(&inverse, cx + 108.0 * s, y, 228.0, true) {
+                let (ix, iw) = if tel {
+                    (cx, bw)
+                } else {
+                    (cx + 108.0 * s, 228.0)
+                };
+                if c.button(&inverse, ix, iy, iw, true) {
                     self.options.pad_invert_y = !self.options.pad_invert_y;
                 }
                 let (etat, couleur) = match &pad {
@@ -7299,8 +7940,14 @@ impl Game {
                         GREY,
                     ),
                 };
-                text_fit_center(&mut c, &etat, y + 25.0 * s, couleur);
-                top = y + 39.0 * s;
+                if tel {
+                    let ey = iy + 25.0 * s;
+                    let n = c.text_center_wrapped(&etat, ey, ds, 10.0 * ds, couleur);
+                    top = ey + n as f32 * 10.0 * ds + 6.0 * s;
+                } else {
+                    text_fit_center(&mut c, &etat, y + 25.0 * s, couleur);
+                    top = y + 39.0 * s;
+                }
                 let kind = pad.as_ref().map_or_else(Default::default, |(k, _)| *k);
                 liste.extend(
                     manette::commandes(fps)
@@ -7315,7 +7962,7 @@ impl Game {
                         .map(|(q, a)| (q.nom(kind), *a)),
                 );
                 nom_w = 108.0 * s;
-                colonnes = 2;
+                colonnes = if tel { 1 } else { 2 };
                 pied = if fps {
                     "Stick gauche poussé à moitié : marcher sans bruit. Les boutons ne se changent pas encore."
                 } else {
@@ -7327,7 +7974,7 @@ impl Game {
                         .iter()
                         .map(|(q, a)| (q.to_string(), *a)),
                 );
-                nom_w = 140.0 * s;
+                nom_w = if tel { 120.0 * s } else { 140.0 * s };
                 colonnes = 1;
                 pied = if minelib_platform::MOBILE {
                     ""
@@ -7344,7 +7991,46 @@ impl Game {
                 (520.0 * s).min(c.w - 12.0 * s)
             };
             let x_left = cx - col_w * colonnes as f32 / 2.0;
-            for (i, (qui, quoi)) in liste.iter().enumerate() {
+            // (v510) Sur téléphone : une colonne, chaque ligne à sa hauteur (ce que fait un
+            // bouton, coupé en lignes s'il est long), puis le pied et « Terminé » dessous.
+            if tel {
+                let mut ry = top;
+                for (qui, quoi) in &liste {
+                    if quoi.is_empty() {
+                        c.ui.text(x_left, ry, s, WHITE, qui);
+                        ry += 12.0 * s;
+                        continue;
+                    }
+                    let noms = menu::wrap(qui, nom_w - 4.0 * s, s);
+                    for (k, l) in noms.iter().enumerate() {
+                        c.ui.text(
+                            x_left,
+                            ry + k as f32 * 10.0 * s,
+                            s,
+                            chat::YELLOW,
+                            l.as_str(),
+                        );
+                    }
+                    let lignes = menu::wrap(quoi, col_w - nom_w - 2.0 * s, s);
+                    for (k, l) in lignes.iter().enumerate() {
+                        c.ui.text(
+                            x_left + nom_w,
+                            ry + k as f32 * 10.0 * s,
+                            s,
+                            WHITE,
+                            l.as_str(),
+                        );
+                    }
+                    ry += (lignes.len().max(noms.len()).max(1) as f32 * 10.0 + 2.0) * s;
+                }
+                ry += 4.0 * s;
+                if !pied.is_empty() {
+                    let n = c.text_center_wrapped(pied, ry, ds, 10.0 * ds, GREY);
+                    ry += n as f32 * 10.0 * ds + 4.0 * s;
+                }
+                done_y = ry;
+            }
+            for (i, (qui, quoi)) in liste.iter().enumerate().filter(|_| !tel) {
                 let (col, row) = (i / rows, i % rows);
                 let x0 = x_left + col as f32 * col_w;
                 let ry = top + row as f32 * row_h;
@@ -7361,10 +8047,13 @@ impl Game {
                     &menu::fit(quoi, col_w - nom_w - 2.0 * s, s),
                 );
             }
-            if !pied.is_empty() {
+            if !pied.is_empty() && !tel {
                 text_fit_center(&mut c, pied, done_y - 11.0 * s, GREY);
             }
             let done = c.button("Terminé", cx, done_y, 200.0, true);
+            if tel {
+                c.contenu(done_y + 24.0 * s);
+            }
             if let Some(sess) = &mut self.session {
                 sess.keys = self.keys.clone();
             }
@@ -7410,7 +8099,6 @@ impl Game {
         } else if c.click && self.sens_focus {
             self.sens_focus = false; // clic ailleurs : on valide
         }
-        let ds = (s / 2.0).floor().max(1.0);
         c.text_center(
             "Valeurs de Counter-Strike : 0,022° par unité de souris × sensibilité.",
             y + 23.0 * s,
@@ -7446,25 +8134,42 @@ impl Game {
             let mode = |t: bool| if t { "bascule" } else { "maintenir" };
             let walk = format!("Marcher : {}", mode(self.keys.walk_toggle));
             let duck = format!("S'accroupir : {}", mode(self.keys.duck_toggle));
-            if c.button(&walk, cx - 124.0 * s, top, 240.0, true) {
+            // (v510) Sur téléphone : l'un sous l'autre.
+            let (wx, dx, dy, w) = if tel {
+                (cx, cx, top + 24.0 * s, bw)
+            } else {
+                (cx - 124.0 * s, cx + 124.0 * s, top, 240.0)
+            };
+            if c.button(&walk, wx, top, w, true) {
                 self.keys.walk_toggle = !self.keys.walk_toggle;
             }
-            if c.button(&duck, cx + 124.0 * s, top, 240.0, true) {
+            if c.button(&duck, dx, dy, w, true) {
                 self.keys.duck_toggle = !self.keys.duck_toggle;
             }
-            top += 24.0 * s;
+            top = dy + 24.0 * s;
         }
 
         // Une ligne par action : nom, bouton de la touche (cliquer puis appuyer sur la
         // nouvelle touche ou cliquer), bouton X pour la retirer. Deux colonnes ; la molette
         // fait défiler quand tout ne tient pas.
         let actions = keys::Action::tab(self.keys_tab_fps);
-        let row_h = 20.0 * s;
+        let row_h = if tel { 22.0 * s } else { 20.0 * s };
         let col_w = 244.0 * s;
-        let done_y = c.h * 0.91;
-        let rows = actions.len().div_ceil(2);
+        // (v510) Sur téléphone : une colonne, en entier (la toile défile).
+        let cols = if tel { 1 } else { 2 };
+        let rows = actions.len().div_ceil(cols);
+        let done_y = if tel {
+            top + rows as f32 * row_h + 14.0 * s
+        } else {
+            c.h * 0.91
+        };
         let visible = (((done_y - 14.0 * s - top) / row_h).floor() as usize).max(1);
         let max_scroll = rows.saturating_sub(visible);
+        // (v510) Le doigt qui glisse sur la liste (téléphone) : elle le suit.
+        if max_scroll > 0 && c.hovered(cx - 256.0 * s, top, 520.0 * s, visible as f32 * row_h) {
+            let n = Ctx::liste_ici(row_h, self.keys_scroll > 0, self.keys_scroll < max_scroll);
+            self.keys_scroll = (self.keys_scroll as i32 - n).clamp(0, max_scroll as i32) as usize;
+        }
         if input.scroll.abs() >= 1.0 {
             self.keys_scroll = if input.scroll > 0.0 {
                 self.keys_scroll.saturating_sub(1)
@@ -7516,11 +8221,15 @@ impl Game {
         }
         self.keys_scroll = self.keys_scroll.min(max_scroll);
         for (i, action) in actions.into_iter().enumerate() {
-            let (row, col) = (i / 2, i % 2);
+            let (row, col) = (i / cols, i % cols);
             if row < self.keys_scroll || row >= self.keys_scroll + visible {
                 continue;
             }
-            let x0 = cx - col_w + col as f32 * (col_w + 6.0 * s);
+            let x0 = if tel {
+                cx - col_w / 2.0
+            } else {
+                cx - col_w + col as f32 * (col_w + 6.0 * s)
+            };
             let ry = top + (row - self.keys_scroll) as f32 * row_h;
             let grey = action.coming_soon();
             c.ui.text(
@@ -7566,7 +8275,10 @@ impl Game {
             }
             c.text_center(&hint, done_y - 11.0 * s, ds, GREY);
         }
-        let done = c.button("Terminé", cx, c.h * 0.91, 200.0, true);
+        let done = c.button("Terminé", cx, done_y, 200.0, true);
+        if tel {
+            c.contenu(done_y + 24.0 * s);
+        }
         if self.sens_focus {
             for ch in input
                 .text
@@ -7647,10 +8359,20 @@ impl Game {
             c.background();
         }
         let s = c.s;
-        c.text_center("Paramètres graphiques", c.h * 0.14, s * 2.0, WHITE);
+        // (v510) Sur téléphone : une colonne qui défile avec la toile (tous les réglages, à
+        // leur taille), « Lumières » et « Terminé » dessous ; pas de plein écran (un téléphone
+        // l'est toujours).
+        let tel = menu::telephone();
+        let plein = !minelib_platform::MOBILE;
+        c.text_center(
+            "Paramètres graphiques",
+            if tel { 8.0 * s } else { c.h * 0.14 },
+            s * 2.0,
+            WHITE,
+        );
         let cx = c.w / 2.0;
-        let step = 21.5 * s;
-        let ds = (s / 2.0).floor().max(1.0);
+        let step = if tel { 24.0 * s } else { 21.5 * s };
+        let ds = c.ds();
         // (v251) « Dans les paramètres graphiques, deux par ligne les boutons et curseurs si c'est
         // trop grand pour l'écran, et la barre de défilement à droite, comme celle de
         // l'inventaire créatif » : les réglages se rangent sur une colonne s'ils tiennent entre
@@ -7660,21 +8382,29 @@ impl Game {
         // ligne. Dans une fenêtre trop étroite pour deux réglages de 300, ils rétrécissent
         // (leur texte aussi) ; une seule colonne seulement sous 150 chacun.
         let several = gpu_report::several_cards();
-        let n = 9 + usize::from(several) + usize::from(low_latency.is_some());
+        let n = 8 + usize::from(plein) + usize::from(several) + usize::from(low_latency.is_some());
         let notes = 1 + usize::from(self.options.point_torches) + usize::from(self.optimus.is_some());
-        let top = c.h * 0.21;
+        let top = if tel { 34.0 * s } else { c.h * 0.21 };
         let bottom = c.h * 0.78 - 14.0 * s - notes as f32 * ds * 10.0 - 4.0 * s;
         let avail = (bottom - top).max(step);
-        let fit = ((avail / step).floor() as usize).max(1);
+        let fit = if tel {
+            n
+        } else {
+            ((avail / step).floor() as usize).max(1)
+        };
         let half = ((c.w / s - 24.0) / 2.0 - 10.0).min(300.0).floor();
-        let cols = if half >= 150.0 { 2 } else { 1 };
-        let bw = if cols == 2 { half } else { 300.0 };
+        let cols = if !tel && half >= 150.0 { 2 } else { 1 };
+        let bw = if cols == 2 {
+            half
+        } else {
+            (c.w / s - 16.0).min(300.0)
+        };
         let rows = n.div_ceil(cols);
         let vis = fit.min(rows);
         let col_w = if cols == 2 { (bw + 10.0) * s } else { 0.0 };
         let area_w = (bw + 10.0) * s * cols as f32;
         let over = c.hovered(cx - area_w / 2.0, top, area_w, vis as f32 * step);
-        Ctx::wheel(input, over, rows, vis, &mut self.graphics_scroll);
+        Ctx::wheel(input, over, rows, vis, step, &mut self.graphics_scroll);
         if rows > vis {
             let bar_x = cx + area_w / 2.0 + 4.0 * s;
             c.scrollbar(
@@ -7794,7 +8524,7 @@ impl Game {
                 self.options.light_rays = !self.options.light_rays;
             }
         }
-        if let Some((x, y)) = next() {
+        if let Some((x, y)) = plein.then(&mut next).flatten() {
             let fs_label = if self.options.fullscreen {
                 "Plein écran : oui (F11)"
             } else {
@@ -7897,11 +8627,16 @@ impl Game {
                 ds,
                 GREY,
             );
+            hint_y += ds * 10.0;
         }
         // (v215) Les réglages de toutes les lumières (avant : bouton « Réglages » de
         // l'éditeur de lumières), à côté de « Terminé ».
-        let to_lights = c.button("Lumières", cx - 76.0 * s, c.h * 0.78, 148.0, true);
-        let done = c.button("Terminé", cx + 76.0 * s, c.h * 0.78, 148.0, true);
+        let by = if tel { hint_y + 6.0 * s } else { c.h * 0.78 };
+        let to_lights = c.button("Lumières", cx - 76.0 * s, by, 148.0, true);
+        let done = c.button("Terminé", cx + 76.0 * s, by, 148.0, true);
+        if tel {
+            c.contenu(by + 24.0 * s);
+        }
         let leave = done || input.pressed(KeyCode::Escape);
         if to_lights && !leave {
             self.slider_drag = None;
@@ -7975,6 +8710,120 @@ impl Game {
         }
     }
 
+    /// (v510) Les menus de cette image sur la toile d'un téléphone (`toile.rs`) : leurs entrées
+    /// (le curseur suit le défilement ; l'appui d'un doigt qui fait défiler ne clique rien),
+    /// leur taille (la toile entière) et leurs bords (décalés du défilement) ; `None` : ils se
+    /// dessinent comme avant (un PC, une tablette, ou rien à gagner).
+    fn toile_image(
+        &mut self,
+        ecran: ToileEcran,
+        input: &Input,
+        size: (u32, u32),
+        bords: [f32; 4],
+        hauteur_ecran: f32,
+    ) -> Option<(Input, (u32, u32), [f32; 4])> {
+        if !toile::active() {
+            return None;
+        }
+        let densite = toile::densite();
+        let (w, h) = (size.0 as f32, size.1 as f32);
+        let (largeur, hauteur) = ecran.mesures()?;
+        let p = toile::echelle(densite, w, h, largeur)?;
+        // Un autre écran : sa hauteur est à revoir (celle qu'il dira).
+        if self.toile_ecran != Some(ecran) {
+            self.toile_contenu = None;
+        }
+        let hauteur = self.toile_contenu.unwrap_or(hauteur);
+        let hv = (hauteur * p).max(h).round();
+        let plage = hv - h;
+        // Un autre écran : on garde où l'on en était dans celui qu'on quitte, et on revient où
+        // l'on en était dans celui-ci (en haut s'il est nouveau).
+        if self.toile_ecran != Some(ecran) {
+            if let Some(avant) = self.toile_ecran {
+                self.toile_gardes.retain(|(e, _)| *e != avant);
+                self.toile_gardes.push((avant, self.toile.defile));
+            }
+            self.toile.repart();
+            self.toile.defile = self
+                .toile_gardes
+                .iter()
+                .find(|(e, _)| *e == ecran)
+                .map(|(_, d)| *d)
+                .unwrap_or_else(|| toile::essai_defile() * plage);
+            self.toile_ecran = Some(ecran);
+        }
+        // Essais (`MINELIB_DEFILE`) : défilé d'autant, la hauteur de l'écran connue.
+        if toile::essai_defile() > 0.0 {
+            self.toile.defile = toile::essai_defile() * plage;
+        }
+        let sous = menu::liste_sous();
+        let image = self
+            .toile
+            .doigts(&input.fingers, densite, plage, sous, self.time);
+        let leve = input.fingers.iter().any(|f| {
+            matches!(
+                f.phase,
+                minelib_platform::FingerPhase::Up | minelib_platform::FingerPhase::Cancel
+            )
+        });
+        menu::glisse_liste(image.liste, leve);
+        // La molette (deux doigts, le stick droit d'une manette, une souris) hors d'une liste :
+        // la toile défile.
+        let molette = sous.is_none() && input.scroll != 0.0;
+        if molette {
+            self.toile.molette(input.scroll, 24.0 * p);
+        }
+        let d = self.toile.defile;
+        let mut i = input.shifted(0.0, -d);
+        if molette {
+            i.scroll = 0.0;
+        }
+        let sur_toile = |(x, y): (f32, f32)| (x - bords[0], y - bords[1] + d);
+        let gauche = minelib_platform::Mouse::Left;
+        match image.clic {
+            toile::Clic::Normal => {}
+            toile::Clic::Retenu => i.drop_mouse_buttons(),
+            toile::Clic::Appui(a) => {
+                i.drop_mouse_buttons();
+                i.hold_mouse(gauche, true);
+                i.set_mouse_pressed_at(gauche, Some(sur_toile(a)));
+            }
+            toile::Clic::Tape(a) => {
+                i.drop_mouse_buttons();
+                i.press_mouse(gauche);
+                i.release_mouse(gauche);
+                i.set_mouse_pressed_at(gauche, Some(sur_toile(a)));
+            }
+        }
+        let mut b = bords;
+        b[1] -= d;
+        b[3] = hauteur_ecran - b[1] - hv;
+        menu::impose_echelle(Some(p), d);
+        menu::impose_vue(h);
+        Some((i, (size.0, hv as u32), b))
+    }
+
+    /// (v510) Pas de toile à cette image (un PC, une tablette, le jeu sans menu) : la prochaine
+    /// repartira de là où l'on en était.
+    fn toile_sans(&mut self) {
+        self.toile_contenu = None;
+        if let Some(avant) = self.toile_ecran.take() {
+            self.toile_gardes.retain(|(e, _)| *e != avant);
+            self.toile_gardes.push((avant, self.toile.defile));
+        }
+        menu::impose_echelle(None, 0.0);
+        let _ = menu::liste_sous();
+    }
+
+    /// (v510) La barre fine, à droite de l'écran, qui dit où l'on est dans la toile (`size` :
+    /// l'écran, dans ses bords sûrs ; `hv` : la hauteur de la toile, en pixels).
+    fn toile_barre(&mut self, size: (u32, u32), hv: f32) {
+        let densite = toile::densite();
+        if let Some([x, y, w, h]) = self.toile.barre(size.0 as f32, size.1 as f32, hv, densite) {
+            self.ui.rect(x, y, w, h, [1.0, 1.0, 1.0, 0.45]);
+        }
+    }
+
     fn draw_message(&mut self, size: (u32, u32), dt: f32) {
         let Some((text, t)) = &mut self.message else {
             return;
@@ -7988,7 +8837,8 @@ impl Game {
         // en faisant attention aux zones non affichées » : il tient dans la largeur (celle que
         // l'encoche et les coins d'un téléphone laissent, voir `on_frame`), sur autant de lignes
         // qu'il faut ; avant, une seule ligne, qui sortait de l'écran des deux côtés.
-        let s = (size.1 as f32 / 300.0).floor().clamp(1.0, 6.0);
+        // (v510 : sur la toile d'un téléphone, à son échelle.)
+        let s = menu::echelle(size.1 as f32);
         // (Traduit d'abord : c'est le texte affiché qui doit tenir.)
         let lines = menu::wrap(&minelib_render::tr(text), size.0 as f32 - 24.0 * s, s);
         let tw = lines.iter().map(|l| Ui::text_width(l, s)).fold(0.0, f32::max);
@@ -8397,6 +9247,25 @@ impl GameLoop for Game {
                 // (v505) `MINELIB_ECRAN=fps` : l'écran du FPS en ligne (la famille qui cherche).
                 if premier == Some("fps") {
                     self.screen = Screen::FpsHome;
+                }
+                // (v510) Les autres menus (essais des menus du téléphone).
+                let ecran = match premier {
+                    Some("titre") => Some(Screen::Title),
+                    Some("solo") => Some(Screen::Solo),
+                    Some("nouveau") => Some(Screen::NewWorld),
+                    Some("packs") => Some(Screen::Packs),
+                    Some("parametres") => Some(Screen::Settings),
+                    Some("graphiques") => Some(Screen::Graphics),
+                    Some("lumieres") => Some(Screen::Lights),
+                    Some("son") => Some(Screen::Sound),
+                    Some("avances") => Some(Screen::Advanced),
+                    Some("multi") => Some(Screen::Multiplayer),
+                    Some("hote") => Some(Screen::HostPick),
+                    Some("cartes") => Some(Screen::SoloMaps),
+                    _ => None,
+                };
+                if let Some(e) = ecran {
+                    self.screen = e;
                 }
                 if premier == Some("commandes") {
                     self.keys_device = manette::Onglet::premier(
@@ -8807,13 +9676,27 @@ impl GameLoop for Game {
                     );
                 }
             }
+            // (v510) Sur téléphone, les menus (et l'écran d'un monde qui charge) sur la toile qui
+            // défile au doigt (`toile.rs`).
+            let cle = match self.screen {
+                Screen::Playing => loading.as_ref().map(|_| ToileEcran::Chargement),
+                e => Some(ToileEcran::Ecran(e)),
+            };
+            let toile = cle.and_then(|e| self.toile_image(e, input_m, size_m, bords, sizef.1));
+            if toile.is_none() {
+                self.toile_sans();
+            }
+            let (input_t, size_t, bords_t) = match &toile {
+                Some((i, z, b)) => (i, *z, *b),
+                None => (input_m, size_m, bords),
+            };
             if let Some(view) = loading {
                 // (v490 : dans les bords sûrs de l'écran, comme les menus.)
-                self.ui.set_safe(bords);
+                self.ui.set_safe(bords_t);
                 world_loading_screen(
                     &mut self.ui,
-                    input_m,
-                    size_m,
+                    input_t,
+                    size_t,
                     Some(&view),
                     self.joining.as_ref(),
                     self.time,
@@ -8831,18 +9714,23 @@ impl GameLoop for Game {
                 self.delete_code_needed = false;
                 self.screen = Screen::DeleteWorld;
             }
-            self.ui.set_safe(bords);
+            self.ui.set_safe(bords_t);
             match self.screen {
-                Screen::DeleteWorld => self.delete_world_screen(input_m, size_m),
-                Screen::Paused => self.pause_menu(input_m, size_m),
-                Screen::Packs => self.packs_screen(input_m, size_m, true),
-                Screen::Settings => self.settings_screen(input_m, size_m, true),
-                Screen::Graphics => self.graphics_screen(input_m, size_m, true, &mut renderer),
-                Screen::Lights => self.lights_screen(input_m, size_m, true),
-                Screen::Controls => self.controls_screen(input_m, size_m, true),
-                Screen::Sound => self.sound_screen(input_m, size_m, true),
-                Screen::Advanced => self.advanced_screen(input_m, size_m, true),
+                Screen::DeleteWorld => self.delete_world_screen(input_t, size_t),
+                Screen::Paused => self.pause_menu(input_t, size_t),
+                Screen::Packs => self.packs_screen(input_t, size_t, true),
+                Screen::Settings => self.settings_screen(input_t, size_t, true),
+                Screen::Graphics => self.graphics_screen(input_t, size_t, true, &mut renderer),
+                Screen::Lights => self.lights_screen(input_t, size_t, true),
+                Screen::Controls => self.controls_screen(input_t, size_t, true),
+                Screen::Sound => self.sound_screen(input_t, size_t, true),
+                Screen::Advanced => self.advanced_screen(input_t, size_t, true),
                 _ => {}
+            }
+            self.ui.set_safe(bords);
+            self.toile_contenu = menu::prends_contenu();
+            if toile.is_some() {
+                self.toile_barre(size_m, size_t.1 as f32);
             }
             // Monde ouvert dans les toutes premières secondes du jeu : les shaders lourds
             // finissent de se compiler en tâche de fond.
@@ -8854,6 +9742,7 @@ impl GameLoop for Game {
             }
             self.draw_message(size_m, dt);
             self.ui.set_safe([0.0; 4]);
+            menu::impose_echelle(None, 0.0);
             // (v499) Le curseur de la manette, dans une interface ouverte par-dessus le jeu.
             if interface {
                 self.manette
@@ -8881,42 +9770,66 @@ impl GameLoop for Game {
             let joining = self.session.is_none() && self.joining.is_some();
             // (v459) La fermeture du jeu : son écran, à la place de tout autre.
             let closing = self.closing.is_some();
-            self.ui.set_safe(bords);
             // (v495) Premier lancement : l'âge d'abord, à la place de tout autre écran.
             let asking = self.ask_age && !closing;
-            if closing {
-                self.closing_screen(input_m, size_m);
+            // (v510) Sur téléphone, sur la toile qui défile au doigt (`toile.rs`).
+            let cle = if closing {
+                ToileEcran::Fermeture
             } else if asking {
-                self.age_ask_screen(input_m, size_m);
+                ToileEcran::Age
             } else if joining {
-                self.joining_screen(input_m, size_m);
+                ToileEcran::Rejoindre
+            } else {
+                ToileEcran::Ecran(self.screen)
+            };
+            let toile = self.toile_image(cle, input_m, size_m, bords, sizef.1);
+            if toile.is_none() {
+                self.toile_sans();
+            }
+            let (input_t, size_t, bords_t) = match &toile {
+                Some((i, z, b)) => (i, *z, *b),
+                None => (input_m, size_m, bords),
+            };
+            self.ui.set_safe(bords_t);
+            if closing {
+                self.closing_screen(input_t, size_t);
+            } else if asking {
+                self.age_ask_screen(input_t, size_t);
+            } else if joining {
+                self.joining_screen(input_t, size_t);
             }
             match self.screen {
                 _ if joining || closing || asking => {}
-                Screen::Title => self.title_screen(input_m, size_m),
-                Screen::Solo => self.solo_screen(input_m, size_m),
-                Screen::NewWorld => self.new_world_screen(input_m, size_m),
-                Screen::Packs => self.packs_screen(input_m, size_m, false),
-                Screen::Settings => self.settings_screen(input_m, size_m, false),
-                Screen::Graphics => self.graphics_screen(input_m, size_m, false, &mut renderer),
-                Screen::Lights => self.lights_screen(input_m, size_m, false),
-                Screen::Controls => self.controls_screen(input_m, size_m, false),
-                Screen::Sound => self.sound_screen(input_m, size_m, false),
-                Screen::Advanced => self.advanced_screen(input_m, size_m, false),
+                Screen::Title => self.title_screen(input_t, size_t),
+                Screen::Solo => self.solo_screen(input_t, size_t),
+                Screen::NewWorld => self.new_world_screen(input_t, size_t),
+                Screen::Packs => self.packs_screen(input_t, size_t, false),
+                Screen::Settings => self.settings_screen(input_t, size_t, false),
+                Screen::Graphics => self.graphics_screen(input_t, size_t, false, &mut renderer),
+                Screen::Lights => self.lights_screen(input_t, size_t, false),
+                Screen::Controls => self.controls_screen(input_t, size_t, false),
+                Screen::Sound => self.sound_screen(input_t, size_t, false),
+                Screen::Advanced => self.advanced_screen(input_t, size_t, false),
                 // (Seulement dans un monde : hors d'un monde, retour à l'accueil.)
                 Screen::DeleteWorld => self.screen = Screen::Title,
-                Screen::Loading => self.loading_screen(input_m, size_m),
-                Screen::Multiplayer => self.multiplayer_screen(input_m, size_m),
-                Screen::Servers(kind) => self.servers_screen(input_m, size_m, kind),
-                Screen::Account(page) => self.account_screen(input_m, size_m, page),
-                Screen::HostPick => self.host_pick_screen(input_m, size_m),
-                Screen::WorldLimit => self.world_limit_screen(input_m, size_m),
-                Screen::FpsHome => self.fps_home_screen(input_m, size_m),
-                Screen::SoloMaps => self.solo_maps_screen(input_m, size_m),
+                Screen::Loading => self.loading_screen(input_t, size_t),
+                Screen::Multiplayer => self.multiplayer_screen(input_t, size_t),
+                Screen::Servers(kind) => self.servers_screen(input_t, size_t, kind),
+                Screen::Account(page) => self.account_screen(input_t, size_t, page),
+                Screen::HostPick => self.host_pick_screen(input_t, size_t),
+                Screen::WorldLimit => self.world_limit_screen(input_t, size_t),
+                Screen::FpsHome => self.fps_home_screen(input_t, size_t),
+                Screen::SoloMaps => self.solo_maps_screen(input_t, size_t),
                 Screen::Playing | Screen::Paused => self.screen = Screen::Title,
+            }
+            self.ui.set_safe(bords);
+            self.toile_contenu = menu::prends_contenu();
+            if toile.is_some() {
+                self.toile_barre(size_m, size_t.1 as f32);
             }
             self.draw_message(size_m, dt);
             self.ui.set_safe([0.0; 4]);
+            menu::impose_echelle(None, 0.0);
             // (v499) Le curseur de la manette, dans les menus.
             self.manette
                 .dessine_curseur(&mut self.ui, (sizef.1 / 360.0).floor().max(1.0));
@@ -9289,6 +10202,23 @@ fn text_fit_center(c: &mut Ctx, text: &str, y: f32, color: [f32; 4]) {
     }
     let y = y + (c.s - ts) * 4.0;
     c.text_center(text, y, ts, color);
+}
+
+/// (v510) Des lignes d'explication sous un réglage, en `y` : sur PC, telles qu'écrites (serrées) ;
+/// sur la toile d'un téléphone, mises bout à bout puis coupées à la largeur de l'écran. Rend le
+/// bas de la dernière.
+fn notes_lignes(c: &mut Ctx, lines: &[&str], y: f32, ds: f32, color: [f32; 4]) -> f32 {
+    if menu::telephone() {
+        let tout = lines.join(" ");
+        let n = c.text_center_wrapped(&tout, y, ds, 10.0 * ds, color);
+        return y + n as f32 * 10.0 * ds;
+    }
+    let mut y = y;
+    for line in lines {
+        c.text_center(line, y, ds, color);
+        y += 7.0 * ds;
+    }
+    y
 }
 
 fn format_sens(v: f32) -> String {
@@ -9862,8 +10792,9 @@ mod joining_tests {
         // L'écran est dessiné à la place du menu d'où on rejoint, et ses étapes restent
         // affichées pendant le chargement du monde.
         let frame = body("fn on_frame(&mut self");
-        // (v490 : dans les bords sûrs de l'écran, voir `on_frame`.)
-        assert!(frame.contains("self.joining_screen(input_m, size_m);"));
+        // (v490 : dans les bords sûrs de l'écran, voir `on_frame` ; v510 : sur la toile d'un
+        // téléphone, `input_t` et `size_t`.)
+        assert!(frame.contains("self.joining_screen(input_t, size_t);"));
         // (v495) Et à la place de l'écran de l'âge du premier lancement (`asking`).
         assert!(frame.contains("_ if joining || closing || asking => {}"));
         assert!(frame.contains("self.joining.as_ref(),"));
@@ -9895,7 +10826,8 @@ mod joining_tests {
         assert!(tick.contains("t >= CLOSING_MAX"));
         // (Écrit en deux morceaux : cet essai ne compte pas lui-même.)
         let fin = ["self.quit", " = true;"].concat();
-        let title = body("fn title_screen(&mut self");
+        // (v510) Ce qu'on choisit à l'accueil (sur PC comme sur téléphone) : `title_actions`.
+        let title = body("fn title_actions(&mut self");
         assert!(title.contains("self.request_quit(false);") && !title.contains(&fin));
         let frame = body("fn on_frame(&mut self");
         assert!(frame.contains("self.closing_tick();"));

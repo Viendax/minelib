@@ -360,7 +360,7 @@ pub fn panel(
     let row = 20.0 * s;
     let vis = (list_h / row).floor().max(1.0) as usize;
     let over = c.hovered(x, list_y, w, list_h);
-    Ctx::wheel(input, over, order.len(), vis, &mut st.scroll);
+    Ctx::wheel(input, over, order.len(), vis, row, &mut st.scroll);
     let bar = c.bar_w();
     c.scrollbar(
         lx + inner - bar,

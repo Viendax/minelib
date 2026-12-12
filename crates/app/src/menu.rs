@@ -35,6 +35,74 @@ thread_local! {
     /// défilement, une touche à régler…) : son relâcher n'actionne aucun bouton. Remis à faux à
     /// chaque nouvel appui.
     static PRESS_USED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// (v510) Sur téléphone (`toile.rs`) : l'échelle des menus, donnée par la taille réelle de
+    /// l'écran (sinon : la plus grande qui leur laisse 300 points de haut).
+    static ECHELLE: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
+    /// (v510) Le doigt qui fait défiler la liste qui est sous lui : pixels de cette image (vers
+    /// le bas positif : le contenu suit le doigt), et ce qui reste de moins d'une ligne.
+    static GLISSE: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+    static GLISSE_RESTE: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+    /// (v510) La liste sous le curseur à cette image : peut-elle défiler vers le haut, vers le
+    /// bas (pour décider, à l'image suivante, qui défile : elle ou la toile).
+    static SOUS: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };
+    /// (v510) Le défilement de la toile (pixels) : les champs de texte disent où ils sont à
+    /// l'écran (le clavier à l'écran ne doit pas les cacher).
+    static DEFILE: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+    /// (v510) Le bas de ce qu'un menu rangé pour le téléphone a dessiné (en points de menu) :
+    /// la toile fait cette hauteur à l'image suivante.
+    static CONTENU: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
+    /// (v510) La hauteur de l'écran (pixels) sous la toile : ce qui s'en voit.
+    static VUE_H: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+}
+
+/// (v510) Les menus sont-ils sur la toile d'un téléphone (`toile.rs`) ? Ils s'y rangent pour le
+/// téléphone : une colonne, moins de choses côte à côte, ce qui ne tient pas plus bas (la toile
+/// défile au doigt).
+pub fn telephone() -> bool {
+    ECHELLE.with(|e| e.get()).is_some()
+}
+
+/// (v510) Le bas de ce qu'a dessiné le menu de cette image (points de menu), s'il l'a dit
+/// (`Ctx::contenu`), et on l'oublie.
+pub fn prends_contenu() -> Option<f32> {
+    CONTENU.with(|c| c.take())
+}
+
+/// (v510) L'échelle des menus pour un écran de `h` pixels de haut (pixels par point de menu) :
+/// celle de la toile du téléphone si elle sert (`impose_echelle`), sinon la plus grande qui
+/// laisse 300 points de haut (au plus 6).
+pub fn echelle(h: f32) -> f32 {
+    ECHELLE
+        .with(|e| e.get())
+        .unwrap_or_else(|| (h / 300.0).floor().clamp(1.0, 6.0))
+}
+
+/// (v510) La toile du téléphone donne l'échelle des menus de cette image (`None` : plus de
+/// toile), et son défilement (pixels).
+pub fn impose_echelle(e: Option<f32>, defile: f32) {
+    ECHELLE.with(|c| c.set(e));
+    DEFILE.with(|c| c.set(defile));
+}
+
+/// (v510) Ce qui se voit de la toile du téléphone : sa hauteur à l'écran (pixels), donnée avec
+/// l'échelle (`impose_echelle`).
+pub fn impose_vue(h: f32) {
+    VUE_H.with(|c| c.set(h));
+}
+
+/// (v510) Le glissé du doigt pour la liste qui est sous lui, à cette image (pixels) ; `fin` : le
+/// doigt s'est levé (ce qui restait de moins d'une ligne est oublié).
+pub fn glisse_liste(dy: f32, fin: bool) {
+    GLISSE.with(|g| g.set(dy));
+    if fin {
+        GLISSE_RESTE.with(|g| g.set(0.0));
+    }
+}
+
+/// (v510) La liste qui était sous le curseur à l'image qui vient d'être dessinée (peut-elle
+/// défiler vers le haut, vers le bas), et on l'oublie.
+pub fn liste_sous() -> Option<(bool, bool)> {
+    SOUS.with(|s| s.take())
 }
 
 pub struct Ctx<'a> {
@@ -69,7 +137,39 @@ impl<'a> Ctx<'a> {
             held: input.mouse_held(Mouse::Left),
             w,
             h,
-            s: (h / 300.0).floor().clamp(1.0, 6.0),
+            s: echelle(h),
+        }
+    }
+
+    /// (v510) Sur la toile d'un téléphone : le bas de ce que ce menu a dessiné (pixels de la
+    /// toile) ; elle fait cette hauteur (et un peu d'air) à l'image suivante.
+    pub fn contenu(&self, y: f32) {
+        let unites = y / self.s + 8.0;
+        CONTENU.with(|c| c.set(Some(c.get().map_or(unites, |v: f32| v.max(unites)))));
+    }
+
+    /// (v510) La part de ce menu qui se voit à l'écran : son haut et sa hauteur (pixels du
+    /// menu). Sur la toile d'un téléphone, ce qui n'est pas défilé ; sinon, tout le menu. Une
+    /// question posée par-dessus le menu (une confirmation) s'y met.
+    pub fn vue(&self) -> (f32, f32) {
+        if telephone() {
+            let h = VUE_H.with(|v| v.get());
+            (
+                DEFILE.with(|d| d.get()),
+                if h > 0.0 { h.min(self.h) } else { self.h },
+            )
+        } else {
+            (0.0, self.h)
+        }
+    }
+
+    /// (v510) L'échelle des petits textes (les explications sous un réglage) : la moitié de
+    /// celle des menus sur PC ; sur un téléphone, les deux tiers (lisibles sous le doigt).
+    pub fn ds(&self) -> f32 {
+        if telephone() {
+            (self.s * 2.0 / 3.0).floor().max(1.0)
+        } else {
+            (self.s / 2.0).floor().max(1.0)
         }
     }
 
@@ -232,8 +332,27 @@ impl<'a> Ctx<'a> {
         );
     }
 
-    /// Molette au-dessus d'une liste : une ligne à la fois.
-    pub fn wheel(input: &Input, over: bool, rows: usize, visible: usize, scroll: &mut usize) {
+    /// Molette au-dessus d'une liste : une ligne à la fois. (v510) Et le doigt qui glisse dessus
+    /// (téléphone) : elle le suit, ligne par ligne (`ligne` : la hauteur d'une ligne, en pixels).
+    pub fn wheel(
+        input: &Input,
+        over: bool,
+        rows: usize,
+        visible: usize,
+        ligne: f32,
+        scroll: &mut usize,
+    ) {
+        let max = rows.saturating_sub(visible);
+        if over && rows > visible {
+            let reste = GLISSE_RESTE.with(|r| r.get()) + GLISSE.with(|g| g.replace(0.0));
+            let n = (reste / ligne.max(1.0)).trunc();
+            GLISSE_RESTE.with(|r| r.set(reste - n * ligne.max(1.0)));
+            if n > 0.0 {
+                *scroll = scroll.saturating_sub(n as usize);
+            } else if n < 0.0 {
+                *scroll += (-n) as usize;
+            }
+        }
         if over && input.scroll.abs() >= 1.0 && rows > visible {
             *scroll = if input.scroll > 0.0 {
                 scroll.saturating_sub(1)
@@ -241,7 +360,21 @@ impl<'a> Ctx<'a> {
                 *scroll + 1
             };
         }
-        *scroll = (*scroll).min(rows.saturating_sub(visible));
+        *scroll = (*scroll).min(max);
+        if over && rows > visible {
+            SOUS.with(|s| s.set(Some((*scroll > 0, *scroll < max))));
+        }
+    }
+
+    /// (v510) Une liste qui défile à sa façon (pas avec `wheel`) dit qu'elle est sous le
+    /// curseur (peut-elle défiler vers le haut, vers le bas), et prend le glissé du doigt :
+    /// rendu en lignes (positif : le contenu descend, on remonte dans la liste).
+    pub fn liste_ici(ligne: f32, haut: bool, bas: bool) -> i32 {
+        SOUS.with(|s| s.set(Some((haut, bas))));
+        let reste = GLISSE_RESTE.with(|r| r.get()) + GLISSE.with(|g| g.replace(0.0));
+        let n = (reste / ligne.max(1.0)).trunc();
+        GLISSE_RESTE.with(|r| r.set(reste - n * ligne.max(1.0)));
+        n as i32
     }
 
     /// Bouton centré horizontalement en `cx`. Largeur en pixels de texture (×`s`).
@@ -442,7 +575,10 @@ impl<'a> Ctx<'a> {
         // (v490) Et le jeu remonte l'interface pour qu'il reste visible au-dessus du clavier
         // (où il est sans ce décalage : le bord du haut de l'écran, sans celui du clavier).
         if focused {
-            minelib_platform::focused_field(y + h + minelib_platform::safe_insets()[1]);
+            // (v510) Sur la toile d'un téléphone : là où il est à l'écran, défilement compris.
+            minelib_platform::focused_field(
+                y + h + minelib_platform::safe_insets()[1] - DEFILE.with(|d| d.get()),
+            );
         }
         let ty = y + (h - 8.0 * s) / 2.0;
         if value.is_empty() && !focused {

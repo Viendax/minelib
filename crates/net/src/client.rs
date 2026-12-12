@@ -3841,6 +3841,9 @@ impl Worker {
             } => {
                 use ed25519_dalek::Signer;
                 self.chan = None;
+                // (v505) Le niveau de ce relais-ci, pas celui du relais d'avant (il le dit à la
+                // connexion) : sans lui, rien de nouveau ne lui est envoyé.
+                self.relay_level = 0;
                 self.connect()?;
                 // (v505) Sa famille, avant d'entrer : une partie d'une autre famille ne le prend
                 // pas.
