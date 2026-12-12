@@ -9,6 +9,10 @@ description = "Minelib : relais joignable sans port ouvert (iroh) et rendez-vous
 anyhow = "1"
 # (v301) Transports sur mesure : les paquets d'iroh passent aussi par les passeurs.
 iroh = { version = "1.4.1", features = ["unstable-custom-transports"] }
+# (v504) Pour `set_ack_hold` (vendor/noq-proto : les accusés de réception avec les mises à jour).
+# Sans ses options par défaut : celles que demande iroh restent les seules (rien ne change
+# dans le chiffrement ni ailleurs).
+noq-proto = { version = "1.4.0", default-features = false }
 iroh-base = "1"
 # (v352) Cartes partagées entre relais, passeurs et joueurs : flux vérifiés BLAKE3.
 iroh-blobs = { version = "0.105", default-features = false, features = ["fs-store"] }

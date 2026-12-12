@@ -3257,6 +3257,7 @@ dependencies = [
  "md-5",
  "minelib-net",
  "n0-watcher",
+ "noq-proto",
  "noq-udp",
  "portmapper",
  "postcard",
@@ -3768,8 +3769,6 @@ dependencies = [
 [[package]]
 name = "noq-proto"
 version = "1.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c01a35be3ed37558c8db69554419f24eff8a63599b54f711bbe3863ec727c47d"
 dependencies = [
  "aes-gcm",
  "bytes",

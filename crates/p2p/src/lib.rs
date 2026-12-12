@@ -308,7 +308,37 @@ pub static ACKS_AS_BEFORE: std::sync::atomic::AtomicBool = std::sync::atomic::At
 
 /// (v465) Le réglage de QUIC des nœuds du jeu : celui d'iroh, avec moins d'accusés de
 /// réception (`ACK_AFTER`).
+/// (v504) « Mettre les accusés de réception de l'hôte dans ses mises à jour » (Viendax, 12
+/// décembre 2026, point 11) : un accusé de réception que QUIC enverrait à la fin de son délai
+/// (`ACK_DELAY` ramené à l'aller-retour) devient dû un peu plus tôt et attend jusqu'à cette même
+/// fin un paquet qui part de toute façon (une mise à jour), pour partir dedans au lieu de
+/// partir seul dans un paquet à lui (`vendor/noq-proto/MINELIB.md`). Jamais plus tard qu'avant.
+/// « Un peu plus tôt » : au moins ce temps (16 ms : une mise à jour à 64 par seconde), un
+/// quart de plus que l'écart habituel entre deux paquets de la connexion (à 32 mises à jour
+/// par seconde : 39 ms). Ce que QUIC envoie tout de suite (le nombre de paquets atteint : un
+/// téléchargement ; une perte possible ; une demande) part toujours tout de suite. Pour tout
+/// le programme.
+pub(crate) const ACK_HOLD: Duration = Duration::from_millis(16);
+/// (v504, essais) Les accusés de réception partent seuls, comme avant la v504.
+#[doc(hidden)]
+pub static ACK_HOLD_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// (v504) Règle `ACK_HOLD` pour tout le programme (`ACK_HOLD_OFF` : pas de retenue).
+fn set_ack_hold() {
+    let off = ACK_HOLD_OFF.load(std::sync::atomic::Ordering::Relaxed);
+    noq_proto::set_ack_hold(if off { Duration::ZERO } else { ACK_HOLD });
+}
+
+/// (v504, essais) Sans retenue des accusés de réception (`off`), ou avec : tout de suite, pour
+/// toutes les connexions du programme.
+#[doc(hidden)]
+pub fn ack_hold_off(off: bool) {
+    ACK_HOLD_OFF.store(off, std::sync::atomic::Ordering::Relaxed);
+    set_ack_hold();
+}
+
 fn transport() -> iroh::endpoint::QuicTransportConfig {
+    set_ack_hold();
     let b = iroh::endpoint::QuicTransportConfig::builder();
     if ACKS_AS_BEFORE.load(std::sync::atomic::Ordering::Relaxed) {
         return b.build();
@@ -1813,7 +1843,9 @@ mod tests {
     /// invité qui lui envoie 64 entrées par seconde (comme une partie). Avant, l'hôte accusait
     /// réception d'une entrée sur deux ; maintenant, bien moins. Toutes les mises à jour
     /// arrivent. (Compté en accusés, pas en paquets : sur une machine chargée, les mises à
-    /// jour se regroupent dans moins de paquets.)
+    /// jour se regroupent dans moins de paquets.) (v504) Sans la retenue des accusés, qui les
+    /// fait partir un peu plus tôt dans les mises à jour (plus d'accusés, presque aucun seul :
+    /// `the_host_acks_ride_in_its_updates`) : ici, le réglage de QUIC seul.
     #[test]
     fn fewer_acks_go_out_on_their_own() {
         use std::io::{Read, Write};
@@ -1823,9 +1855,11 @@ mod tests {
         impl Drop for Back {
             fn drop(&mut self) {
                 ACKS_AS_BEFORE.store(false, Relaxed);
+                ack_hold_off(false);
             }
         }
         let _back = Back;
+        ack_hold_off(true);
         let net = LocalNet::new();
         // Ce que l'hôte a envoyé jusqu'ici : paquets, et accusés de réception.
         let sent = |host: [u8; 32]| -> (u64, u64) {
@@ -1847,6 +1881,7 @@ mod tests {
         // accusés envoyés par l'hôte ; et toutes les mises à jour reçues.
         let run = |avant: bool| -> (u64, u64, usize) {
             ACKS_AS_BEFORE.store(avant, Relaxed);
+            ack_hold_off(true);
             let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let at = server.local_addr().unwrap();
             std::thread::spawn(move || {
@@ -1976,6 +2011,127 @@ mod tests {
         assert_eq!(got(g, 0xd3).len(), 1);
         assert!(!voie::send(h, &vec![0u8; voie::MAX + 1]));
         assert!(!voie::send([9; 32], b"\xd1"), "personne");
+    }
+
+    /// (v504) Le QUIC d'iroh est notre copie (`vendor/noq-proto`, où les accusés de réception
+    /// partent dans les mises à jour), et la seule : si iroh passait à une autre version de
+    /// noq-proto, `set_ack_hold` réglerait une copie que plus personne n'utilise.
+    #[test]
+    fn the_quic_library_is_our_copy() {
+        let lock = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+        )
+        .unwrap();
+        let copies: Vec<&str> = lock
+            .split("[[package]]")
+            .filter(|p| p.contains("\nname = \"noq-proto\"\n"))
+            .collect();
+        assert_eq!(copies.len(), 1, "une seule version de noq-proto : {copies:?}");
+        assert!(
+            !copies[0].contains("source ="),
+            "celle de vendor/, pas celle de crates.io : {}",
+            copies[0]
+        );
+    }
+
+    /// (v504) Les accusés de réception de l'hôte partent dans ses mises à jour : un hôte
+    /// envoie 128 mises à jour par seconde par la voie iroh à un invité qui lui envoie 64
+    /// entrées par seconde (comme une partie). Sans la retenue (comme avant la v504), presque
+    /// chaque accusé part dans un paquet à lui, des deux côtés ; avec, presque aucun. De même
+    /// quand l'hôte n'envoie que 43 mises à jour par seconde (une toutes les 23 ms, plus que
+    /// les 16 ms de `ACK_HOLD` : la retenue suit l'écart entre deux paquets). Toutes les mises
+    /// à jour et toutes les entrées arrivent.
+    #[test]
+    fn the_host_acks_ride_in_its_updates() {
+        use std::io::Read;
+        let _serial = serial();
+        struct Back;
+        impl Drop for Back {
+            fn drop(&mut self) {
+                ack_hold_off(false);
+            }
+        }
+        let _back = Back;
+        let net = LocalNet::new();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = server.local_addr().unwrap();
+        std::thread::spawn(move || {
+            while let Ok((mut s, _)) = server.accept() {
+                std::thread::spawn(move || {
+                    let mut b = [0u8; 4096];
+                    while s.read(&mut b).is_ok_and(|n| n > 0) {}
+                });
+            }
+        });
+        let host = Node::start_local(&net).unwrap();
+        host.serve(at);
+        let guest = Node::start_local(&net).unwrap();
+        let (h, g) = (host.id(), guest.id());
+        let t = guest.tunnel_checked(h, Duration::from_secs(10)).unwrap();
+        let _c = std::net::TcpStream::connect(t).unwrap();
+        let t0 = std::time::Instant::now();
+        while !(voie::open(h) && voie::open(g)) {
+            assert!(t0.elapsed() < Duration::from_secs(10), "les deux bouts ont la connexion");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Les paquets partis sans datagramme ni morceau de flux (des accusés seuls).
+        let alone = |a: (u64, u64, u64, u64), b: (u64, u64, u64, u64)| {
+            (b.0 - a.0).saturating_sub((b.2 - a.2) + (b.3 - a.3))
+        };
+        // 2,5 s d'échanges, une mise à jour tous les `every` pas de 1/128 s ; pendant les 2
+        // dernières : ces paquets de l'hôte et de l'invité ; et ce qui est arrivé de part et
+        // d'autre.
+        let run = |off: bool, every: u32| -> (u64, u64, usize, usize) {
+            ack_hold_off(off);
+            let start = std::time::Instant::now();
+            let mut from = None;
+            let (mut updates, mut inputs) = (0, 0);
+            for tick in 0..320u32 {
+                let due = Duration::from_secs_f64(f64::from(tick) / 128.0);
+                if let Some(w) = due.checked_sub(start.elapsed()) {
+                    std::thread::sleep(w);
+                }
+                // (Redit à chaque pas : un autre essai qui lance un nœud le règle aussi.)
+                ack_hold_off(off);
+                if tick == 64 {
+                    from = Some((voie::sent_by(h), voie::sent_by(g)));
+                }
+                if tick % every == 0 {
+                    assert!(voie::send_from(h, g, b"\xd5une mise a jour de quarante octets...."));
+                }
+                if tick % 2 == 0 {
+                    assert!(voie::send_from(g, h, b"\xd6des entrees"));
+                }
+                // (Pris au fur et à mesure, comme le jeu : la boîte ne garde pas longtemps.)
+                updates += voie::take(&|l, r, d| *l == g && *r == h && d[0] == 0xd5).len();
+                inputs += voie::take(&|l, r, d| *l == h && *r == g && d[0] == 0xd6).len();
+            }
+            let (hb, gb) = (voie::sent_by(h), voie::sent_by(g));
+            let end = std::time::Instant::now() + Duration::from_secs(2);
+            let n = 320_usize.div_ceil(every as usize);
+            while (updates < n || inputs < 160) && std::time::Instant::now() < end {
+                updates += voie::take(&|l, r, d| *l == g && *r == h && d[0] == 0xd5).len();
+                inputs += voie::take(&|l, r, d| *l == h && *r == g && d[0] == 0xd6).len();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let (ha, ga) = from.unwrap();
+            (alone(ha, hb), alone(ga, gb), updates, inputs)
+        };
+        for every in [1, 3] {
+            let (h0, g0, u0, i0) = run(true, every);
+            let (h1, g1, u1, i1) = run(false, every);
+            eprintln!(
+                "{} mises à jour par seconde, accusés seuls en 2 s : l'hôte {h0}, l'invité {g0} \
+                 sans la retenue ; {h1} et {g1} avec",
+                (128.0 / f64::from(every)).round()
+            );
+            let n = 320_usize.div_ceil(every as usize);
+            assert_eq!((u0, i0, u1, i1), (n, 160, n, 160), "tout arrive");
+            // (Ici l'aller-retour est nul : un accusé dû toutes les 25 à 31 ms, des deux côtés.)
+            assert!(h0 >= 30 && g0 >= 30, "sans la retenue : {h0} et {g0}");
+            assert!(h1 * 4 < h0, "l'hôte : avant {h0}, maintenant {h1}");
+            assert!(g1 * 4 < g0, "l'invité : avant {g0}, maintenant {g1}");
+        }
     }
 
     /// (v317) Un jeu en veille au fond d'un pays n'a plus de lien avec le relais du monde.
@@ -3032,6 +3188,18 @@ mod tests {
         // par seconde). Les entrées de chaque invité : par la voie 128 fois par seconde (30
         // octets), par le tunnel 16 fois (40 octets).
         let voie_on = std::env::var("MINELIB_ESSAI_VOIE").is_ok_and(|v| v == "1");
+        // (v504) `MINELIB_ESSAI_RETENUE=0` : les accusés de réception partent seuls, comme
+        // avant la v504 (sans la variable : dans les mises à jour).
+        let held = std::env::var("MINELIB_ESSAI_RETENUE").map_or(true, |v| v != "0");
+        ack_hold_off(!held);
+        eprintln!(
+            "RESEAU accusés de réception : {}",
+            if held {
+                "retenus pour partir dans les mises à jour (v504)"
+            } else {
+                "partent seuls (comme avant la v504)"
+            }
+        );
         let snap_size = var("MINELIB_ESSAI_OCTETS_ETAT", size, 8, 1100);
         let relay_copy = var("MINELIB_ESSAI_OCTETS_RELAIS", 72, 16, 1200);
         let guarantor = var("MINELIB_ESSAI_OCTETS_COPIE", 1650, 16, 60_000);
@@ -3323,7 +3491,10 @@ mod tests {
             })
             .collect();
         // Chaque seconde, comme le jeu : le vrai compte, puis le plan.
-        let mut seen: Vec<(Vec<u32>, f64, f64, f64, f64, Option<debit::Seen>)> = Vec::new();
+        // (Par seconde : les cadences, le vrai compte, ce qui part d'autre, la limite crue, ce
+        // qu'on peut envoyer, ce que l'apprentissage a vu.)
+        type Second = (Vec<u32>, f64, f64, f64, f64, Option<debit::Seen>);
+        let mut seen: Vec<Second> = Vec::new();
         // (v485) Ce que l'hôte envoie, paquet par paquet (depuis la deuxième seconde).
         let mut sent0 = None;
         for s in 0..secs {
@@ -3413,13 +3584,18 @@ mod tests {
             let b = voie::sent_by(remote);
             let d = t.elapsed().as_secs_f64();
             let per = |x: u64, y: u64| (y - x) as f64 / d;
+            // (v504) Les paquets qui ne portent ni datagramme ni morceau de flux : presque tous
+            // un accusé de réception seul (un peu moins quand plusieurs datagrammes partent dans
+            // le même paquet).
+            let alone = (b.0 - a.0).saturating_sub((b.2 - a.2) + (b.3 - a.3));
             eprintln!(
                 "RESEAU paquets de l'hôte : {:.0}/s ; trames d'accusés {:.0}/s, datagrammes {:.0}/s, \
-                 morceaux de flux {:.0}/s",
+                 morceaux de flux {:.0}/s ; sans datagramme ni flux (des accusés seuls) {:.0}/s",
                 per(a.0, b.0),
                 per(a.1, b.1),
                 per(a.2, b.2),
-                per(a.3, b.3)
+                per(a.3, b.3),
+                alone as f64 / d
             );
         }
         let (relay, paths) = paths_of(remote, 0);

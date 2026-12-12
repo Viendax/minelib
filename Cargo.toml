@@ -43,3 +43,6 @@ netwatch = { path = "vendor/netwatch" }
 # (v502) winit 0.30.13 retouché : sur Android, la manette (ses sticks devenaient des doigts posés
 # sur l'écran) : voir vendor/winit/MINELIB.md.
 winit = { path = "vendor/winit" }
+# (v504) noq-proto 1.4.0 (le QUIC d'iroh) : un accusé de réception dû sans urgence attend la
+# mise à jour suivante pour partir avec elle (vendor/noq-proto/MINELIB.md).
+noq-proto = { path = "vendor/noq-proto" }

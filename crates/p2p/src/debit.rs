@@ -1175,7 +1175,9 @@ pub const COST_DEFAULT: f64 = 37_400.0;
 /// fois les 10,5 à 11 Ko/s mesurés à 128 sur le vrai réseau (7 décembre, 9 invités, tout
 /// compris), arrondi au-dessus. Avec `COST_DEFAULT`, neuf invités arrivés ensemble passaient
 /// leurs dix premières secondes à 3 × 128 et 6 × 64.
-pub const COST_DEFAULT_WAY: f64 = 22_000.0;
+/// (v504) Les accusés de réception de l'hôte partent dans ses mises à jour : 10,4 Ko/s à 128
+/// (11,0 sans ; vrai réseau, 12 décembre, 9 invités), deux fois, arrondi au-dessus.
+pub const COST_DEFAULT_WAY: f64 = 21_000.0;
 
 /// (v452) La cadence de chaque invité pour que le total tienne dans `avail` (octets par
 /// seconde). `guests` : son numéro, ce que coûte son lien à 256 mises à jour par seconde, la
