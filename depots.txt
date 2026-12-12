@@ -1,7 +1,7 @@
 # Dépôts de Minelib connus d'avance (v508) : des machines qui gardent des objets du jeu
 # (`minelib-relay --depot`, `deploiement/depot-linux`), ajoutées aux gardiens du dehors (les
 # relais Nostr publics de `minelib_net::depot::POINTS`). Pas plus de confiance qu'un gardien :
-# un objet n'est jamais posé chez deux dépôts, l'autre copie est toujours chez un gardien du
+# un objet n'est jamais posé chez deux dépôts, les autres copies sont toujours chez des gardiens du
 # dehors, et tout ce qu'on y lit est vérifié.
 #
 # Un dépôt par ligne : <adresse> <nom> [pays]. L'adresse : `iroh:` suivi du nœud du dépôt (64

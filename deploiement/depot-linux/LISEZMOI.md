@@ -9,11 +9,12 @@
 
 ## Ce qu'il fait
 
-Les relais posent les mondes publics (et ce qui va avec) chez deux gardiens : des relais
-Nostr publics, et des dépôts comme celui-ci. Ce qu'il garde est **scellé** (illisible pour
+Les relais posent les mondes publics (et ce qui va avec) chez plusieurs gardiens (trois
+copies ; cinq pour la liste des mondes publics et les cartes certifiées) : des relais Nostr
+publics, et des dépôts comme celui-ci. Ce qu'il garde est **scellé** (illisible pour
 lui), **signé** (il ne peut pas le changer sans que ça se voie) et a une **date de fin**. Un
-relais qui lit compare toujours avec l'autre gardien. Un même monde n'est jamais chez deux
-dépôts : l'autre copie est toujours chez un gardien du dehors.
+relais qui lit compare toujours avec les autres gardiens. Un même monde n'est jamais chez deux
+dépôts : les autres copies sont toujours chez des gardiens du dehors.
 
 Il refuse tout ce qui n'est pas un objet du jeu (autre genre, autre forme d'adresse, sans
 date de fin, trop gros, mal signé). Plein, il refuse aussi : les relais en prennent un autre.

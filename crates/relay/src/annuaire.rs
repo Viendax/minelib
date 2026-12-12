@@ -126,11 +126,10 @@ pub struct Annuaires {
     /// La sienne : l'empreinte de la dernière posée, et quand.
     posee: ([u8; 32], u64),
     /// (Pas gardé.) Dernière lecture où un gardien a répondu, dernière essayée, lecture
-    /// demandée par un joueur, pose en cours, et pas de pose avant.
+    /// demandée par un joueur, et pas de pose avant.
     lu: u64,
     essaye: u64,
     voulu: bool,
-    en_pose: bool,
     pose_pas_avant: u64,
 }
 
@@ -261,44 +260,40 @@ pub(crate) fn tour(state: &Mutex<State>) {
 
 fn pose(state: &Mutex<State>) {
     let now = unix_now();
-    let (objet, urls, e, n) = {
-        let mut st = state.lock().unwrap();
-        if st.annuaires.en_pose || now < st.annuaires.pose_pas_avant {
-            return;
-        }
-        let (a, e) = la_mienne(&st, now);
-        let (avant, quand) = st.annuaires.posee;
-        // Rien à dire tant qu'aucun monde public n'a été posé (un relais sans monde public ne
-        // pose pas de liste) ; une liste qui se vide, elle, est posée (ses mondes s'en vont
-        // des listes des autres).
-        if (avant == [0; 32] && a.mondes.is_empty()) || (avant == e && now.saturating_sub(quand) < REPOSER_S) {
-            return;
-        }
-        let seed = st.id.sign_seed;
-        let Some(objet) = sceller(&SigningKey::from_bytes(&seed), &seed, &a, now) else {
-            return;
-        };
-        let tous = st.depot.meilleurs(stockes::LECTEURS);
-        let urls = st.depot.debit_pour(&tous, 1, stockes::COPIES_LISTES, now);
-        if urls.is_empty() {
-            return;
-        }
-        st.annuaires.en_pose = true;
-        (objet, urls, e, a.mondes.len())
-    };
-    let chez = crate::depot::poser_chez(&urls, &[objet]);
     let mut st = state.lock().unwrap();
-    st.annuaires.en_pose = false;
-    if chez == 0 {
+    if now < st.annuaires.pose_pas_avant {
+        return;
+    }
+    let (a, e) = la_mienne(&st, now);
+    let (avant, quand) = st.annuaires.posee;
+    // Rien à dire tant qu'aucun monde public n'a été posé (un relais sans monde public ne pose
+    // pas de liste) ; une liste qui se vide, elle, est posée (ses mondes s'en vont des listes
+    // des autres).
+    if (avant == [0; 32] && a.mondes.is_empty()) || (avant == e && now.saturating_sub(quand) < REPOSER_S) {
+        return;
+    }
+    let seed = st.id.sign_seed;
+    let Some((_, _, evenement)) = sceller(&SigningKey::from_bytes(&seed), &seed, &a, now) else {
+        return;
+    };
+    // (v511) Rangée dans le dépôt de ce relais (`depot::Store::pose_pour_tous`) : son fil la
+    // pose chez `stockes::COPIES_LISTES` gardiens, la revoit et la recopie dès qu'un gardien la
+    // perd, comme les objets des comptes ; la suivante la remplace. Avant, elle n'était posée
+    // qu'une fois, et rien ne voyait un gardien qui la perdait.
+    if !st.depot.pose_pour_tous(&evenement, now) {
         st.annuaires.pose_pas_avant = now + REESSAI_S * 5;
-        log::warn!("liste des mondes publics : pas posée au dépôt (aucun gardien ne l'a prise), réessayée plus tard");
+        log::warn!("liste des mondes publics : pas rangée dans le dépôt de ce relais (plein ?), réessayée plus tard");
         return;
     }
     st.annuaires.posee = (e, now);
     // (Jamais plus d'une pose par minute, quoi qu'il change.)
     st.annuaires.pose_pas_avant = now + REESSAI_S;
     st.annuaires.save();
-    log::info!("liste des mondes publics posée au dépôt : {n} monde(s), gardée par {chez} gardien(s)");
+    log::info!(
+        "liste des mondes publics confiée au dépôt : {} monde(s), posée chez {} gardiens, revue et recopiée si l'un d'eux la perd",
+        a.mondes.len(),
+        stockes::COPIES_LISTES
+    );
 }
 
 fn lecture(state: &Mutex<State>) {

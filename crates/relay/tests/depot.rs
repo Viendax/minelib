@@ -63,13 +63,13 @@ fn a_skin_and_an_account_follow_their_owner_through_the_recovery_key() {
     minelib_relay::set_depot_outside(true);
     let dir = std::env::temp_dir().join(format!("minelib-depot-bout-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let gardiens = [faux::lance(), faux::lance(), faux::lance()];
-    // Un gardien sur trois ne suit pas les demandes d'effacement (au vrai, un sur dix).
-    // (v493 : le deuxième, un des deux qui gardent les objets ; le troisième n'en reçoit pas.)
+    let gardiens = [faux::lance(), faux::lance(), faux::lance(), faux::lance()];
+    // Un gardien ne suit pas les demandes d'effacement (au vrai, un sur dix). (v511 : le
+    // deuxième, un des trois qui gardent les objets ; le quatrième n'en reçoit pas.)
     gardiens[1].etat.lock().unwrap().sourd = true;
     let points: Vec<Point> = gardiens
         .iter()
-        .zip(["a", "b", "c"])
+        .zip(["a", "b", "c", "d"])
         .map(|(g, groupe)| Point { url: Box::leak(g.url.clone().into_boxed_str()), pays: "", groupe })
         .collect();
     let (r1, r2) = (relais(&dir.join("r1"), &points), relais(&dir.join("r2"), &points));
@@ -98,10 +98,10 @@ fn a_skin_and_an_account_follow_their_owner_through_the_recovery_key() {
     assert_eq!(cle1.len(), 29, "{cle1}");
     assert_eq!(format!("{:?}", Event::RecoveryKey(Secret(cle1.clone()))), "RecoveryKey(Secret(…))", "jamais dans un journal");
     // Deux objets scellés (le skin, la sauvegarde de secours), posés chez les gardiens.
-    // (v493) Chez deux gardiens, pas plus : « 2 suffit (pour les joueurs aussi) ».
+    // (v511) Chez trois gardiens, pas plus : « mets 3 au cas où ».
     until("objets rangés au dépôt du premier relais", || r1.depot_place().0 == 2);
-    until("objets posés chez deux gardiens", || gardiens[..2].iter().all(|g| g.etat.lock().unwrap().gardes.len() == 2));
-    assert!(gardiens[2].etat.lock().unwrap().gardes.is_empty(), "le troisième n'a rien reçu");
+    until("objets posés chez trois gardiens", || gardiens[..3].iter().all(|g| g.etat.lock().unwrap().gardes.len() == 2));
+    assert!(gardiens[3].etat.lock().unwrap().gardes.is_empty(), "le quatrième n'a rien reçu");
     // Ce que voient les gardiens ne dit rien : ni pseudo, ni skin, ni clé.
     for g in &gardiens {
         for ev in g.etat.lock().unwrap().gardes.values() {
@@ -119,10 +119,12 @@ fn a_skin_and_an_account_follow_their_owner_through_the_recovery_key() {
         _ => unreachable!(),
     };
     assert_ne!(cle1, cle2);
-    until("ancienne sauvegarde effacée chez le gardien qui suit", || {
-        gardiens[0].etat.lock().unwrap().gardes.len() == 2 && gardiens[1].etat.lock().unwrap().gardes.len() == 4
+    until("ancienne sauvegarde effacée chez les gardiens qui suivent", || {
+        gardiens[0].etat.lock().unwrap().gardes.len() == 2
+            && gardiens[2].etat.lock().unwrap().gardes.len() == 2
+            && gardiens[1].etat.lock().unwrap().gardes.len() == 4
     });
-    assert!(gardiens[2].etat.lock().unwrap().gardes.is_empty(), "le troisième n'a toujours rien");
+    assert!(gardiens[3].etat.lock().unwrap().gardes.is_empty(), "le quatrième n'a toujours rien");
 
     // Sur le premier relais, qui connaît Fox : l'ancienne clé ne trouve plus rien ; la nouvelle
     // lui donne un nouveau mot de passe, et retire sa double authentification (téléphone perdu).

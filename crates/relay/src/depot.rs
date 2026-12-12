@@ -44,6 +44,12 @@ pub const PAR_ADRESSE: usize = 4;
 /// Le « compte » des objets que le relais range lui-même (`Store::pose_relais`) : aucun
 /// pseudo ne peut s'écrire ainsi.
 const DU_RELAIS: &str = "\u{0}relais";
+/// (v511) Le « compte » des objets que le relais range pour tous les relais
+/// (`Store::pose_pour_tous` : la liste de ses mondes publics, les copies des cartes
+/// certifiées) : posés chez `stockes::COPIES_LISTES` gardiens au lieu de `depot::copies`,
+/// revus et recopiés comme les objets des comptes. « Fais la même règle que pour les joueurs »
+/// (Viendax, 12 décembre 2026).
+const DU_RELAIS_POUR_TOUS: &str = "\u{0}relais-tous";
 /// Une adresse qu'on n'a pas n'est cherchée dehors qu'une fois par dix minutes.
 const RECHERCHE_S: u64 = 600;
 /// Dépôts par heure chez un même gardien, au plus : on reste un invité discret.
@@ -562,6 +568,32 @@ impl Store {
     /// sa propre clé : hors des parts des comptes, dans la place du dépôt. Posé dehors comme
     /// les autres.
     pub fn pose_relais(&mut self, evenement: &str, now: u64) -> bool {
+        self.pose_du_relais(DU_RELAIS, evenement, now)
+    }
+
+    /// (v511) Le relais range un objet pour tous les relais (la liste de ses mondes publics, la
+    /// copie d'une carte certifiée), signé par sa propre clé : posé chez
+    /// `stockes::COPIES_LISTES` gardiens (cinq : tous les relais les lisent, ils doivent rester
+    /// disponibles), revu et recopié dès qu'un gardien le perd, comme les objets des comptes ;
+    /// la version suivante (même adresse, même auteur) le remplace. Hors des parts des comptes.
+    pub fn pose_pour_tous(&mut self, evenement: &str, now: u64) -> bool {
+        self.pose_du_relais(DU_RELAIS_POUR_TOUS, evenement, now)
+    }
+
+    /// (v511) Combien de copies pour l'objet `id` rangé à cette adresse.
+    fn copies_de(&self, adresse: &[u8; 32], id: &str, prouves: &[f32]) -> usize {
+        let pour_tous = self
+            .objets
+            .get(adresse)
+            .is_some_and(|v| v.iter().any(|m| m.id == id && m.compte == DU_RELAIS_POUR_TOUS));
+        if pour_tous {
+            crate::stockes::COPIES_LISTES
+        } else {
+            depot::copies(prouves)
+        }
+    }
+
+    fn pose_du_relais(&mut self, compte: &str, evenement: &str, now: u64) -> bool {
         let Ok(ev) = serde_json::from_str::<nostr::Event>(evenement) else {
             return false;
         };
@@ -571,7 +603,7 @@ impl Store {
                 return false;
             }
         }
-        let g = Garde { compte: DU_RELAIS.to_string(), marque: [0; 8], pose: 0, evenement: evenement.to_string() };
+        let g = Garde { compte: compte.to_string(), marque: [0; 8], pose: 0, evenement: evenement.to_string() };
         let Some(adresse) = self.range(g) else {
             return false;
         };
@@ -739,7 +771,8 @@ impl Store {
         autres.sort_by_key(|p| (perdu(p.url), lent(p.url, &tous)));
         tries.extend(autres);
         let prouves: Vec<f32> = tries.iter().map(|p| self.jauge(p.url).prouve()).collect();
-        let urls: Vec<String> = depot::choisir(&tries, depot::copies(&prouves))
+        let k = self.copies_de(adresse, id, &prouves);
+        let urls: Vec<String> = depot::choisir(&tries, k)
             .iter()
             .map(|p| p.url.to_string())
             .filter(|u| {
@@ -905,9 +938,9 @@ impl Store {
             Rendu::Pose { adresse, id, url, reussi } => {
                 self.jauges.entry(url.clone()).or_default().depose(reussi);
                 if !reussi {
-                    // (v493) Deux copies seulement : un dépôt raté est refait chez un autre
-                    // gardien, tant qu'il en reste un chez qui il n'a pas raté depuis `PERDU_S`
-                    // (sinon : au prochain redépôt).
+                    // (v493) Peu de copies : un dépôt raté est refait chez un autre gardien, tant
+                    // qu'il en reste un chez qui il n'a pas raté depuis `PERDU_S` (sinon : au
+                    // prochain redépôt). (v511) Autant qu'il en faut à cet objet.
                     self.perdus.insert((adresse, url), now);
                     let tenus = self
                         .suivis
@@ -928,9 +961,10 @@ impl Store {
                         .objets
                         .get(&adresse)
                         .is_some_and(|v| v.iter().any(|m| m.id == id));
+                    let voulues = self.copies_de(&adresse, &id, &[]);
                     if vivant
                         && reste
-                        && tenus < depot::COPIES_MIN
+                        && tenus < voulues
                         && !self.a_poser.contains(&adresse)
                     {
                         self.a_poser.push_back(adresse);
@@ -1823,7 +1857,8 @@ mod tests {
     /// remplacé aussitôt par un autre ; celui qui l'a déjà ne le reçoit pas une seconde fois.
     #[test]
     fn a_skin_stored_on_one_relay_is_found_from_another_through_outside_keepers() {
-        let (bon, oublieux, ferme, secours) = (
+        let (bon, oublieux, autre, ferme, secours) = (
+            ws::faux::lance(),
             ws::faux::lance(),
             ws::faux::lance(),
             ws::faux::lance(),
@@ -1833,6 +1868,7 @@ mod tests {
         let points = vec![
             point(&bon.url, "a"),
             point(&oublieux.url, "b"),
+            point(&autre.url, "e"),
             point(&ferme.url, "c"),
             point(&secours.url, "d"),
         ];
@@ -1847,15 +1883,16 @@ mod tests {
         assert_eq!(bon.etat.lock().unwrap().depots, 0);
         r1.set_dehors(true);
         assert_eq!(tourne(&mut r1, T0 + 1), 1);
-        // Posé et relu chez deux gardiens, pas plus : les autres n'ont rien reçu.
-        assert_eq!(bon.etat.lock().unwrap().gardes.len(), 1);
-        assert_eq!(oublieux.etat.lock().unwrap().gardes.len(), 1);
+        // (v511) Posé et relu chez trois gardiens, pas plus : les autres n'ont rien reçu.
+        for g in [&bon, &oublieux, &autre] {
+            assert_eq!(g.etat.lock().unwrap().gardes.len(), 1);
+        }
         assert_eq!(r1.jauge(&bon.url).depot.essais(), 1.0);
         assert_eq!(
             ferme.etat.lock().unwrap().depots + secours.etat.lock().unwrap().depots,
             0
         );
-        assert_eq!(r1.suivis.len(), 2);
+        assert_eq!(r1.suivis.len(), depot::COPIES_MIN);
         // Le même contenu redonné le lendemain : rien n'est refait (ni ici, ni dehors).
         assert_eq!(r1.put("Fox", &pk, &skin_de(&fox, b"mon skin", T0 + 86_400), [7; 8], T0 + 86_400), Ok(Pose::Inchange));
         assert_eq!(tourne(&mut r1, T0 + 100), 0);
@@ -1863,7 +1900,7 @@ mod tests {
         let vu = serde_json::to_string(&bon.etat.lock().unwrap().gardes.values().next().unwrap().clone()).unwrap();
         assert!(!vu.contains("mon skin") && !vu.contains("Fox") && !vu.contains(&crypto::hex(&pk)));
 
-        // Un autre relais, vide, qui préfère d'autres gardiens (les deux copies sont chez ses
+        // Un autre relais, vide, qui préfère d'autres gardiens (les copies sont chez ses
         // derniers) : on lui demande le skin de Fox (il connaît sa clé publique).
         let mut r2 = Store::open(d2.clone());
         r2.set_points(points.iter().rev().cloned().collect());
@@ -1885,45 +1922,47 @@ mod tests {
         tourne(&mut r3, T0 + 301);
         assert_eq!(r3.lire(depot::SKIN, &pk, T0 + 302).as_deref(), Some(b"mon skin".as_slice()));
 
-        // Une heure après : le relais revient voir. L'un a tout oublié.
+        // Une heure après : le relais revient voir chacun (leur échéance d'une heure). L'un a
+        // tout oublié.
         oublieux.etat.lock().unwrap().gardes.clear();
         let apres = T0 + 1 + 3_600;
-        assert_eq!(tourne(&mut r1, apres), 2);
+        assert_eq!(tourne(&mut r1, apres), 3);
         assert!(r1.jauge(&bon.url).tenu[0].bornes().1 > 0.99);
         assert!(r1.jauge(&oublieux.url).tenu[0].bornes().1 < 0.9);
-        assert_eq!(r1.suivis.len(), 1);
-        assert_eq!(r1.suivis[0].echeance, 1);
+        assert_eq!(r1.suivis.len(), 2);
+        assert!(r1.suivis.iter().all(|s| s.echeance == 1));
         // (v493) Recopié aussitôt chez un autre : le premier essayé refuse (c'est compté), le
-        // suivant le prend. Celui qui l'a toujours ne le reçoit pas une seconde fois, et celui
-        // qui vient de le perdre ne le reprend pas.
-        let (depots_bon, depots_oublieux) = (
+        // suivant le prend. Ceux qui l'ont toujours ne le reçoivent pas une seconde fois, et
+        // celui qui vient de le perdre ne le reprend pas.
+        let (depots_bon, depots_autre, depots_oublieux) = (
             bon.etat.lock().unwrap().depots,
+            autre.etat.lock().unwrap().depots,
             oublieux.etat.lock().unwrap().depots,
         );
         assert_eq!(tourne(&mut r1, apres + 5), 1);
         assert!(r1.jauge(&ferme.url).depot.bornes().1 < 0.9);
-        assert_eq!(r1.suivis.len(), 1, "refusé : toujours une seule copie");
+        assert_eq!(r1.suivis.len(), 2, "refusé : toujours deux copies");
         assert_eq!(tourne(&mut r1, apres + 10), 1);
         assert_eq!(secours.etat.lock().unwrap().gardes.len(), 1);
-        assert_eq!(r1.suivis.len(), 2);
+        assert_eq!(r1.suivis.len(), 3);
         assert_eq!(bon.etat.lock().unwrap().depots, depots_bon);
+        assert_eq!(autre.etat.lock().unwrap().depots, depots_autre);
         assert_eq!(oublieux.etat.lock().unwrap().depots, depots_oublieux);
         assert_eq!(
             tourne(&mut r1, apres + 15),
             0,
-            "deux copies : plus rien à faire"
+            "trois copies : plus rien à faire"
         );
-        // La veille : six heures après, ce que garde chaque gardien lui est redemandé (ici
-        // l'ancien ; le nouveau est revu par son échéance d'une heure). Tout y est.
+        // La veille : six heures après, ce que garde chaque gardien lui est redemandé, un
+        // gardien par tour (le nouveau est revu par son échéance d'une heure). Tout y est.
         let veille = apres + 10 + depot::VEILLE_S;
-        assert_eq!(tourne(&mut r1, veille), 2);
-        assert_eq!(tourne(&mut r1, veille + 5), 0);
-        // Six heures plus tard : les deux, un gardien par tour.
-        let veille = veille + depot::VEILLE_S;
-        assert_eq!(tourne(&mut r1, veille), 1);
-        assert_eq!(tourne(&mut r1, veille + 5), 1);
-        assert_eq!(tourne(&mut r1, veille + 10), 0);
-        assert_eq!(r1.suivis.len(), 2);
+        let mut n = 0;
+        for i in 0..6 {
+            n += tourne(&mut r1, veille + 5 * i);
+        }
+        assert_eq!(n, 3, "l'échéance du nouveau (qui le revoit), et la veille des deux autres");
+        assert_eq!(tourne(&mut r1, veille + 30), 0);
+        assert_eq!(r1.suivis.len(), 3);
         // Un gardien injoignable à la veille : on ne sait pas, rien n'est refait ; trois
         // veilles de suite, ce qu'il gardait est recopié ailleurs.
         let muet = secours.url.clone();
@@ -1935,7 +1974,7 @@ mod tests {
             .collect();
         for n in 1..=MUET_MAX {
             r1.rendu(
-                veille + 20,
+                veille + 40,
                 Rendu::Veille {
                     url: muet.clone(),
                     objets: objets.clone(),
@@ -1948,14 +1987,14 @@ mod tests {
                 "veille {n}"
             );
         }
-        assert_eq!(r1.suivis.len(), 1);
+        assert_eq!(r1.suivis.len(), 2);
         // (Recopié chez celui qui l'avait perdu il y a plus d'un jour, ou chez un autre : ici
         // tous les autres l'ont perdu ou refusé depuis peu ; le premier d'entre eux est repris.)
-        assert_eq!(tourne(&mut r1, veille + 25), 1);
+        assert_eq!(tourne(&mut r1, veille + 45), 1);
         // Sept jours après le dépôt : redéposé de lui-même, y compris chez celui qui avait perdu.
         r1.suivis.clear();
         r1.perdus.clear();
-        assert!(tourne(&mut r1, veille + 30 + depot::REFAIRE_S) >= 1);
+        assert!(tourne(&mut r1, veille + 50 + depot::REFAIRE_S) >= 1);
         assert_eq!(oublieux.etat.lock().unwrap().gardes.len(), 1);
         // Le carnet survit à un redémarrage.
         r1.sauve();
@@ -1965,6 +2004,66 @@ mod tests {
         for d in [d1, d2] {
             let _ = std::fs::remove_dir_all(d);
         }
+    }
+
+    /// (v511) La liste des mondes publics d'un relais et les copies des cartes certifiées
+    /// (`Store::pose_pour_tous`) : cinq copies (`stockes::COPIES_LISTES`), revues et recopiées
+    /// comme les objets des comptes ; la version suivante remplace la précédente chez les mêmes
+    /// gardiens. Un objet d'un compte, lui, n'en a que trois.
+    #[test]
+    fn a_list_for_all_relays_keeps_five_copies_and_is_copied_again_when_one_is_lost() {
+        let faux: Vec<ws::faux::Faux> = (0..7).map(|_| ws::faux::lance()).collect();
+        let groupes = ["a", "b", "c", "d", "e", "f", "g"];
+        let points: Vec<Point> = faux.iter().zip(groupes).map(|(f, g)| point(&f.url, g)).collect();
+        let dir = dossier("pour-tous");
+        let mut r = Store::open(dir.clone());
+        r.set_points(points);
+        r.set_dehors(true);
+        let relais = SigningKey::from_bytes(&[5; 32]);
+        let seed = relais.to_bytes();
+        let liste = |n: u8, quand: u64| {
+            let a = crate::annuaire::Annuaire {
+                home: [9; 32],
+                node: [8; 32],
+                name: format!("Relais {n}"),
+                saved: quand,
+                mondes: Vec::new(),
+            };
+            crate::annuaire::sceller(&relais, &seed, &a, quand).unwrap()
+        };
+        let (adresse, _, v1) = liste(1, T0);
+        assert!(r.pose_pour_tous(&v1, T0));
+        assert_eq!(tourne(&mut r, T0), 1);
+        let chez = |r: &Store| r.suivis.iter().filter(|s| s.adresse == adresse).count();
+        assert_eq!(chez(&r), crate::stockes::COPIES_LISTES);
+        assert_eq!(faux.iter().filter(|f| !f.etat.lock().unwrap().gardes.is_empty()).count(), 5);
+        // Un gardien la perd : vu à son échéance, recopiée chez un autre (le sixième).
+        let perdant = r.suivis.iter().find(|s| s.adresse == adresse).unwrap().url.clone();
+        faux.iter().find(|f| f.url == perdant).unwrap().etat.lock().unwrap().gardes.clear();
+        let apres = T0 + 3_600;
+        assert_eq!(tourne(&mut r, apres), 5);
+        assert_eq!(chez(&r), 4);
+        assert_eq!(tourne(&mut r, apres + 5), 1);
+        assert_eq!(chez(&r), 5);
+        assert!(!r.suivis.iter().any(|s| s.adresse == adresse && s.url == perdant));
+        assert_eq!(tourne(&mut r, apres + 10), 0);
+        // La version suivante remplace la précédente, chez les mêmes gardiens (rien de plus).
+        let (_, _, v2) = liste(2, apres + 20);
+        let id2 = serde_json::from_str::<nostr::Event>(&v2).unwrap().id;
+        assert!(r.pose_pour_tous(&v2, apres + 20));
+        assert_eq!(tourne(&mut r, apres + 20), 1);
+        assert_eq!(chez(&r), 5);
+        let avec: Vec<&ws::faux::Faux> = faux.iter().filter(|f| !f.etat.lock().unwrap().gardes.is_empty()).collect();
+        assert_eq!(avec.len(), 5, "les mêmes cinq : la v2 y remplace la v1");
+        assert!(avec.iter().all(|f| f.etat.lock().unwrap().gardes.values().all(|e| e.id == id2)));
+        // Un objet d'un compte, lui, en a trois.
+        let fox = SigningKey::from_bytes(&[1; 32]);
+        let pk = fox.verifying_key().to_bytes();
+        r.put("Fox", &pk, &skin_de(&fox, b"skin", apres + 30), [1; 8], apres + 30).unwrap();
+        assert_eq!(tourne(&mut r, apres + 30), 1);
+        let skin = depot::adresse(depot::SKIN, &pk);
+        assert_eq!(r.suivis.iter().filter(|s| s.adresse == skin).count(), depot::COPIES_MIN);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// (Secours) Le déposant fait effacer son objet : sa demande part chez les gardiens. Celui

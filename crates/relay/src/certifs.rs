@@ -25,7 +25,8 @@
 //! **Pour les bénévoles.** Une carte certifiée fait 1 à 6 morceaux (25 à 170 Ko en écriture
 //! compacte), posés chez `stockes::COPIES_LISTES` gardiens, dans leur débit de l'heure ; une carte de
 //! plus d'un Mio comprimée n'est pas posée. Une copie n'est reposée que si le dépôt n'en a pas
-//! de plus récente que vingt jours.
+//! de plus récente que vingt jours. (v511) Elle passe par le dépôt de ce relais
+//! (`depot::Store::pose_pour_tous`) : revue et recopiée dès qu'un gardien en perd un morceau.
 //!
 //! **Ce que ça ne fait pas.** Retirer sa certification à une carte la retire de la liste
 //! signée ; les relais l'apprennent à leur lecture suivante. La carte elle-même reste là où
@@ -566,27 +567,25 @@ fn pose(state: &Mutex<State>) {
     let Some(objets) = sceller(&SigningKey::from_bytes(&seed), &seed, &tete, &morceaux, now) else {
         return;
     };
-    let chez = {
-        let mut st = state.lock().unwrap();
-        let tous = st.depot.meilleurs(stockes::LECTEURS);
-        st.depot
-            .debit_pour(&tous, objets.len() as u32, stockes::COPIES_LISTES, now)
-    };
-    let n = if chez.is_empty() { 0 } else { crate::depot::poser_chez(&chez, &objets) };
+    // (v511) Rangée dans le dépôt de ce relais (`depot::Store::pose_pour_tous`) : son fil la
+    // pose chez `stockes::COPIES_LISTES` gardiens, la revoit et la recopie dès qu'un gardien en
+    // perd un morceau, comme les objets des comptes. Avant, elle n'était posée qu'une fois.
     let mut st = state.lock().unwrap();
-    if n == 0 {
+    let ranges = objets.iter().filter(|(_, _, ev)| st.depot.pose_pour_tous(ev, now)).count();
+    if ranges < objets.len() {
         st.certifs.rate(sig, now);
-        log::warn!("carte certifiée « {nom} » : copie pas posée au dépôt (aucun gardien ne l'a prise), réessayée plus tard");
+        log::warn!("carte certifiée « {nom} » : copie pas rangée dans le dépôt de ce relais (plein ?), réessayée plus tard");
         return;
     }
     st.certifs.attente.remove(&sig);
     st.certifs.posees.insert(sig, now);
     st.certifs.save();
     log::info!(
-        "carte certifiée « {nom} » ({}) posée au dépôt : {} morceau(x), {} octets comprimés, gardée par {n} gardien(s)",
+        "carte certifiée « {nom} » ({}) confiée au dépôt : {} morceau(x), {} octets comprimés, posée chez {} gardiens, revue et recopiée si l'un d'eux la perd",
         crypto::hex(&sig[..6]),
         tete.pieces.len(),
-        tete.size
+        tete.size,
+        stockes::COPIES_LISTES
     );
 }
 

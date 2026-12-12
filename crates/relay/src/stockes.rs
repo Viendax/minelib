@@ -73,13 +73,16 @@ pub const BRUT_MAX: usize = 96 << 20;
 /// sauvegarder sur 1000 serveurs la même information, 2 suffit […] si une sauvegarde tombe tu
 /// recopies sur un autre serveur directement (regarde que les deux serveurs ne soient pas
 /// situés dans le même datacenter en priorité) » (Viendax, 12 décembre 2026). Ce qui manque
-/// chez l'un des deux est reposé à la version suivante, ou à la ronde (`RONDE_S`).
-pub const COPIES: usize = 2;
+/// chez l'un d'eux est reposé à la version suivante, ou à la ronde (`RONDE_S`). (v511) Trois,
+/// dans trois groupes différents : « si t'es sûr que 2 suffit ok, mets 3 au cas où » (Viendax,
+/// 12 décembre 2026, 22 h 02).
+pub const COPIES: usize = 3;
 /// (v493) La liste des mondes publics d'un relais (`annuaire`) et les copies des cartes
-/// certifiées (`certifs`) restent chez cinq gardiens, comme avant : de petits objets, ou
-/// partagés par tous les relais, que chacun lit chez ses huit gardiens les mieux prouvés
-/// (pas chez tous) et que rien ne revoit encore entre deux poses. À passer à deux quand ils
-/// auront leur veille et leur recopie, comme les mondes et les objets des comptes.
+/// certifiées (`certifs`) restent chez cinq gardiens : partagées par tous les relais, que
+/// chacun lit chez ses huit gardiens les mieux prouvés (pas chez tous), elles doivent rester
+/// disponibles (« c'était pour assurer qu'elle reste dispo », Viendax, 12 décembre 2026).
+/// (v511) Rangées dans le dépôt du relais (`depot::Store::pose_pour_tous`) : revues et
+/// recopiées dès qu'un gardien les perd, « la même règle que pour les joueurs ».
 pub const COPIES_LISTES: usize = 5;
 /// (v493) Tous les combien un relais revoit, chez les gardiens, la dernière version de chacun
 /// de ses mondes endormis (la ronde) : s'il lui reste moins de `COPIES` copies, elle est
@@ -1029,7 +1032,7 @@ pub fn ou_poser(
             return false;
         }
         // (v508) Jamais deux dépôts (des machines que n'importe qui installe) pour un monde :
-        // l'autre copie est chez un gardien du dehors (`depot::choisir`).
+        // les autres copies sont chez des gardiens du dehors (`depot::choisir`).
         if minelib_net::depot::est_depot(&g) && pris.iter().any(|x| minelib_net::depot::est_depot(&lieu(x).0)) {
             return false;
         }
@@ -1605,7 +1608,7 @@ mod tests {
     }
 
     /// (v508) Jamais deux dépôts (des machines que n'importe qui installe) pour un monde, même
-    /// devant tous les autres, même quand ils l'ont déjà : l'autre copie va chez un gardien du
+    /// devant tous les autres, même quand ils l'ont déjà : les autres copies vont chez des gardiens du
     /// dehors. Sans autre gardien : une seule copie, chez un dépôt.
     #[test]
     fn a_world_never_goes_to_two_depots() {

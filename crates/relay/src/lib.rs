@@ -29896,7 +29896,11 @@ mod tests {
             let st = ha.state.lock().unwrap();
             [sig1, sig2, sig3].iter().all(|s| st.certifs.posees.contains_key(s))
         });
-        assert!(au_depot(certifs::adresse_tete(&certifs::sujet(&sig1))));
+        // (v511) Confiées au dépôt du relais : son fil les pose chez les gardiens (toutes les
+        // cinq secondes).
+        until("la copie de chaque carte chez les gardiens", 60, &|| {
+            [sig1, sig2, sig3].iter().all(|s| au_depot(certifs::adresse_tete(&certifs::sujet(s))))
+        });
         // Les gardiens ne voient ni le nom des cartes ni les pseudos (tout est scellé). (Le
         // contenu scellé voyage en base 64 : trois lettres comme « Fox » s'y trouvent par
         // hasard une fois sur vingt. On les cherche donc dans les octets qu'il code, et dans

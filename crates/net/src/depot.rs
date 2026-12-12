@@ -343,19 +343,22 @@ pub const MIN_ESSAIS: f32 = 10.0;
 pub const DEMI_VIE: f32 = 200.0;
 /// Chance tolérée de perdre toutes les copies d'un objet entre deux redépôts.
 pub const PERTE_TOLEREE: f32 = 1e-3;
-/// (v493) Deux copies, ni plus ni moins (trois à six avant, selon la tenue des gardiens) :
-/// « pense aussi à ne pas sauvegarder sur 1000 serveurs la même information, 2 suffit (pour
-/// les joueurs aussi) ; si une sauvegarde tombe tu recopies sur un autre serveur directement
-/// (regarde que les deux serveurs ne soient pas situés dans le même datacenter en priorité) »
-/// (Viendax, 12 décembre 2026). Ce qui tient la promesse : le relais revoit ses copies toutes
-/// les `VEILLE_S`, et recopie aussitôt ailleurs celle qu'un gardien ne rend plus.
-pub const COPIES_MIN: usize = 2;
-pub const COPIES_MAX: usize = 2;
+/// (v493) Peu de copies (trois à six avant, selon la tenue des gardiens) : « pense aussi à ne
+/// pas sauvegarder sur 1000 serveurs la même information, 2 suffit (pour les joueurs aussi) ; si
+/// une sauvegarde tombe tu recopies sur un autre serveur directement (regarde que les deux
+/// serveurs ne soient pas situés dans le même datacenter en priorité) » (Viendax, 12 décembre
+/// 2026). (v511) Trois, ni plus ni moins : « si t'es sûr que 2 suffit ok, mets 3 au cas où »
+/// (Viendax, 12 décembre 2026, 22 h 02) : un gardien du dehors peut s'éteindre pendant que le PC
+/// qui a posé (le seul qui recopie) est éteint lui aussi. Ce qui tient la promesse : le relais
+/// revoit ses copies toutes les `VEILLE_S`, et recopie aussitôt ailleurs celle qu'un gardien ne
+/// rend plus.
+pub const COPIES_MIN: usize = 3;
+pub const COPIES_MAX: usize = 3;
 /// (v493) Tous les combien un relais redemande à chaque gardien ce qu'il lui a confié.
 pub const VEILLE_S: u64 = 6 * 3_600;
 /// (v493) Chez combien de gardiens, les mieux prouvés d'abord, un relais cherche d'abord un
-/// objet qu'il n'a pas (puis chez tous les autres s'il n'y est pas : deux copies seulement,
-/// posées par un autre relais chez ses meilleurs à lui).
+/// objet qu'il n'a pas (puis chez tous les autres s'il n'y est pas : (v511) trois copies
+/// seulement, posées par un autre relais chez ses meilleurs à lui).
 pub const CHERCHER_CHEZ: usize = 8;
 /// Ce qu'on suppose d'un gardien dont on ne sait rien.
 pub const A_PRIORI: f32 = 0.5;
@@ -860,22 +863,23 @@ mod tests {
         assert!(!prouve_meilleur(&t, &neuf));
     }
 
-    /// (v493) Deux copies, quoi qu'on sache des gardiens (« 2 suffit », Viendax,
-    /// 12 décembre 2026) : ce n'est plus leur nombre qui protège un objet, mais la veille
-    /// (`VEILLE_S`) et la recopie de celle qui tombe.
+    /// (v493) Peu de copies, quoi qu'on sache des gardiens : ce n'est plus leur nombre qui
+    /// protège un objet, mais la veille (`VEILLE_S`) et la recopie de celle qui tombe. (v511)
+    /// Trois (« mets 3 au cas où », Viendax, 12 décembre 2026).
     #[test]
-    fn two_copies_whatever_is_proven() {
-        assert_eq!((COPIES_MIN, COPIES_MAX), (2, 2));
+    fn three_copies_whatever_is_proven() {
+        assert_eq!((COPIES_MIN, COPIES_MAX), (3, 3));
         for prouves in [[A_PRIORI; 16], [0.9; 16], [0.8; 16], [1.0; 16]] {
-            assert_eq!(copies(&prouves), 2);
+            assert_eq!(copies(&prouves), 3);
         }
-        assert_eq!(copies(&[0.99, 0.99]), 2);
-        // Deux gardiens choisis : ni le même hébergeur, ni le même pays.
+        assert_eq!(copies(&[0.99, 0.99, 0.99]), 3);
+        assert_eq!(copies(&[0.99, 0.99]), 3, "deux gardiens connus : on en prend quand même trois");
+        // Trois gardiens choisis : trois hébergeurs, pas tous du même pays.
         let tous: Vec<&Point> = POINTS.iter().collect();
-        let deux = choisir(&tous, copies(&[A_PRIORI; 16]));
-        assert_eq!(deux.len(), 2);
-        assert_ne!(deux[0].groupe, deux[1].groupe);
-        assert_ne!(deux[0].pays, deux[1].pays);
+        let trois = choisir(&tous, copies(&[A_PRIORI; 16]));
+        assert_eq!(trois.len(), 3);
+        assert!(trois[0].groupe != trois[1].groupe && trois[1].groupe != trois[2].groupe && trois[0].groupe != trois[2].groupe);
+        assert!(!(trois[0].pays == trois[1].pays && trois[1].pays == trois[2].pays));
     }
 
     /// (v508) La liste compilée : le dépôt du serveur de Viendax, par iroh et par sa façade
