@@ -41,22 +41,56 @@ pub struct Voxels {
     pub uploaded: bool,
 }
 
+/// Une texture de grille de blocs (`VOX`, un `u16` par case) : celle de la caméra, et (v496)
+/// celles des lumières (`lights::Home`).
+pub(crate) fn grid_texture(device: &wgpu::Device, label: &str) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: VOX[0],
+            height: VOX[1],
+            depth_or_array_layers: VOX[2],
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D3,
+        format: wgpu::TextureFormat::R16Uint,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
+}
+
+/// Envoie une grille (`ids[x + VOX.x * (y + VOX.y * z)]`) dans sa texture ; faux si elle n'a
+/// pas la bonne taille (rien n'est envoyé).
+pub(crate) fn write_grid(queue: &wgpu::Queue, texture: &wgpu::Texture, ids: &[u16]) -> bool {
+    if ids.len() != (VOX[0] * VOX[1] * VOX[2]) as usize {
+        return false;
+    }
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        bytemuck::cast_slice(ids),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(VOX[0] * 2),
+            rows_per_image: Some(VOX[1]),
+        },
+        wgpu::Extent3d {
+            width: VOX[0],
+            height: VOX[1],
+            depth_or_array_layers: VOX[2],
+        },
+    );
+    true
+}
+
 impl Voxels {
     pub fn new(device: &wgpu::Device) -> Self {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("raytracing : grille"),
-            size: wgpu::Extent3d {
-                width: VOX[0],
-                height: VOX[1],
-                depth_or_array_layers: VOX[2],
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D3,
-            format: wgpu::TextureFormat::R16Uint,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
+        let texture = grid_texture(device, "raytracing : grille");
         let palette = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("raytracing : palette"),
             size: wgpu::Extent3d {
@@ -150,30 +184,11 @@ impl Voxels {
 
     /// Nouvelle grille : `ids[x + VOX.x * (y + VOX.y * z)]`, coin bas en `origin`.
     pub fn upload(&mut self, queue: &wgpu::Queue, origin: [i32; 3], ids: &[u16]) {
-        if ids.len() != (VOX[0] * VOX[1] * VOX[2]) as usize {
+        if !write_grid(queue, &self.texture, ids) {
             return;
         }
         self.origin = origin;
         self.uploaded = true;
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            bytemuck::cast_slice(ids),
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(VOX[0] * 2),
-                rows_per_image: Some(VOX[1]),
-            },
-            wgpu::Extent3d {
-                width: VOX[0],
-                height: VOX[1],
-                depth_or_array_layers: VOX[2],
-            },
-        );
     }
 }
 

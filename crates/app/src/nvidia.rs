@@ -91,13 +91,13 @@ impl Outcome {
     pub fn message(&self) -> Option<String> {
         match self {
             Outcome::Written { .. } => Some(
-                "Profil NVIDIA du jeu écrit : plus de limite d'images du pilote, dès le prochain \
-                 lancement."
+                "Profil NVIDIA du jeu écrit : plus de limite d'images ni de déchirure forcée par \
+                 le pilote, dès le prochain lancement."
                     .into(),
             ),
             Outcome::AlreadyOwn => None,
             Outcome::Refused => Some(
-                "Profil NVIDIA refusé : le pilote garde sa limite d'images (le jeu ne le \
+                "Profil NVIDIA refusé : le pilote garde ses réglages généraux (le jeu ne le \
                  redemandera plus)."
                     .into(),
             ),
@@ -110,9 +110,13 @@ impl Outcome {
 
 /// Faut-il l'écrire ? Jamais fait (`state` vide), les réglages généraux du pilote brident le
 /// jeu, et c'est bien `minelib.exe` qui tourne (pas une copie renommée pour un essai : le profil
-/// couvre ce nom-là).
-pub fn wanted(state: &str, reading: &Reading, exe_name: &str) -> bool {
-    state.is_empty() && reading.limited() && exe_name.eq_ignore_ascii_case(pilote::EXE)
+/// couvre ce nom-là). (v496) Ou ils coupent ses images en deux (`Reading::tears` : la
+/// synchronisation coupée de force) alors que le joueur veut des images entières (`tear_free` :
+/// le réglage « Image sans déchirure »).
+pub fn wanted(state: &str, reading: &Reading, exe_name: &str, tear_free: bool) -> bool {
+    state.is_empty()
+        && (reading.limited() || (tear_free && reading.tears()))
+        && exe_name.eq_ignore_ascii_case(pilote::EXE)
 }
 
 /// Le profil au lancement, regardé à chaque image (`poll`).
@@ -137,7 +141,8 @@ impl Profile {
     /// À chaque image (`state` : `Options::nvidia_profile`) : l'issue, une fois l'écriture
     /// finie. L'état à garder (`Outcome::state`), la ligne du journal et le message pour le
     /// joueur viennent d'elle.
-    pub fn poll(&mut self, state: &str) -> Option<Outcome> {
+    /// (v496) `tear_free` : le réglage « Image sans déchirure » du joueur.
+    pub fn poll(&mut self, state: &str, tear_free: bool) -> Option<Outcome> {
         if !self.decided {
             if let Some(reading) = pilote::last() {
                 self.decided = true;
@@ -145,11 +150,16 @@ impl Profile {
                     .ok()
                     .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
                     .unwrap_or_default();
-                if wanted(state, reading, &exe) {
+                if wanted(state, reading, &exe, tear_free) {
                     log::info!(
-                        "pilote NVIDIA : ses réglages généraux brident ce jeu, qui n'a pas de profil \
+                        "pilote NVIDIA : ses réglages généraux {} ce jeu, qui n'a pas de profil \
                          à lui : il écrit le sien (« {} », pour {} : pas de limite d'images, la \
                          synchronisation au choix du jeu)",
+                        if reading.limited() {
+                            "brident"
+                        } else {
+                            "coupent en deux les images de"
+                        },
                         pilote::PROFILE,
                         pilote::EXE
                     );
@@ -271,14 +281,14 @@ mod tests {
             read: vec![(0x1083_5002, 144, 0)],
             line: String::new(),
         };
-        assert!(wanted("", &limited, "minelib.exe"));
-        assert!(wanted("", &limited, "MINELIB.EXE"));
+        assert!(wanted("", &limited, "minelib.exe", true));
+        assert!(wanted("", &limited, "MINELIB.EXE", false));
         // Déjà fait, refusé, échoué : plus jamais.
         for state in [ECRIT, REFUSE, ECHEC] {
-            assert!(!wanted(state, &limited, "minelib.exe"), "{state}");
+            assert!(!wanted(state, &limited, "minelib.exe", true), "{state}");
         }
         // Une copie renommée (un essai) : rien.
-        assert!(!wanted("", &limited, "minelib_v470.exe"));
+        assert!(!wanted("", &limited, "minelib_v470.exe", true));
         // Le profil de son joueur, ou rien qui limite : rien.
         assert!(!wanted(
             "",
@@ -286,9 +296,22 @@ mod tests {
                 own: true,
                 ..limited.clone()
             },
-            "minelib.exe"
+            "minelib.exe",
+            true
         ));
-        assert!(!wanted("", &Reading::default(), "minelib.exe"));
+        assert!(!wanted("", &Reading::default(), "minelib.exe", true));
+        // (v496) La synchronisation coupée de force dans les réglages généraux, sans limite
+        // d'images : rien ne bride le jeu, mais ses images sont coupées en deux. Avec « Image
+        // sans déchirure » : le profil ; réglage coupé (le joueur accepte les déchirures) : rien.
+        let tears = Reading {
+            own: false,
+            read: vec![(0x00a8_79cf, 0x0841_6747, 0), (0x1083_5002, 0, 3)],
+            line: String::new(),
+        };
+        assert!(!tears.limited() && tears.tears());
+        assert!(wanted("", &tears, "minelib.exe", true));
+        assert!(!wanted("", &tears, "minelib.exe", false));
+        assert!(!wanted(REFUSE, &tears, "minelib.exe", true));
         // L'état gardé : écrit (ou déjà là), refusé, échoué ; tous valides dans `options.txt`.
         let outcomes = [
             Outcome::Written { elevated: true },
@@ -339,6 +362,6 @@ mod tests {
         assert!(matches!(from_exit(1137), Outcome::Failed(w) if w.contains("NVAPI -137")));
         // Sans pilote lu (hors de Windows, ou pas de carte NVIDIA) : rien ne se passe.
         let mut p = Profile::default();
-        assert_eq!(p.poll(""), None);
+        assert_eq!(p.poll("", true), None);
     }
 }

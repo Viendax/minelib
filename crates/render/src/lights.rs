@@ -504,6 +504,29 @@ fn vl_jitter(n: u64) -> (f32, f32) {
     (halton(i, 2) - 0.5, halton(i, 3) - 0.5)
 }
 
+/// (v496) La marge de l'image des rayons (ce qui est hors de l'écran, tout autour) est-elle
+/// marchée à cette image ? Elle ne sert qu'à l'image d'après : en tournant, ce qui entre à
+/// l'écran y trouve son historique. `valid` : l'image d'avant vaut encore (rien n'a changé
+/// dans les lumières à rayons) ; `was_valid` : c'était vrai à l'image d'avant.
+///
+/// - l'historique tient : une image sur deux (v223) ;
+/// - il vient de tomber (une lumière réglée, la caméra qui saute) : tout de suite, il repart
+///   avec elle ;
+/// - il tombe image après image (des lumières à rayons qui bougent : les lyres d'une soirée) :
+///   **jamais**. Celui de cette image sera jeté aussi, la marge avec : elle était pourtant
+///   marchée à chaque image (un quart de pixels en plus, tous avec toutes les lumières qui
+///   touchent la marge et la grille de blocs suivie pour trouver la surface), pour rien.
+///   « Cette même logique même sur des choses en mouvement » (Viendax, 12 décembre, 15 h 28).
+///   Quand les lumières se calment, elle revient à la première image où l'historique tient ;
+///   d'ici là ce qui entre à l'écran n'a pas d'historique, comme tout le reste de l'image.
+fn vl_margin_now(valid: bool, was_valid: bool, frame: u64) -> bool {
+    if valid {
+        frame.is_multiple_of(2)
+    } else {
+        was_valid
+    }
+}
+
 /// (v223) Marge de l'image des rayons (pixels de cette image) pour un écran de `on` pixels
 /// des rayons : de chaque côté.
 fn vl_margin(on: (u32, u32)) -> (u32, u32) {
@@ -763,6 +786,9 @@ pub struct DynSettings {
     /// Éclairage différé en demi-résolution, exact aux bords (`dyn_deferred.wgsl`) :
     /// décoché, chaque pixel est calculé exactement.
     pub half_lighting: bool,
+    /// (v496) Le cran d'économie de l'image (0 : aucun … 5), pris par le jeu quand la carte ne
+    /// tient pas l'écran (`lissage.rs`, `dl_eco` de dynlights.wgsl) ; pas un réglage du joueur.
+    pub economy: u8,
 }
 
 impl Default for DynSettings {
@@ -798,6 +824,7 @@ impl Default for DynSettings {
             vl_dither_temporal: true,
             // (v295) Décoché par défaut (voir `LightSettings` du jeu, clé `eclairage_demi2`).
             half_lighting: false,
+            economy: 0,
         }
     }
 }
@@ -962,6 +989,34 @@ pub(crate) struct GpuHeader {
     panel_c: [[f32; 4]; MAX_PANELS],
     panel_r: [[f32; 4]; MAX_PANELS],
     panel_u: [[f32; 4]; MAX_PANELS],
+    /// (v496) La boîte de tous les verres de la grille de blocs (coins bas et haut, monde) :
+    /// les rayons vus à travers du verre ne cherchent que là (`glass_box`, `vl_glass`).
+    glass_lo: [f32; 4],
+    glass_hi: [f32; 4],
+}
+
+/// (v496) La boîte qui contient tous les cubes de 8 où il y a du verre (`glass_bricks`) ;
+/// vide (coins nuls) sans verre.
+fn glass_box(bricks: &[[i32; 3]]) -> ([f32; 4], [f32; 4]) {
+    let Some(first) = bricks.first() else {
+        return ([0.0; 4], [0.0; 4]);
+    };
+    let (mut lo, mut hi) = (*first, *first);
+    for b in bricks {
+        for k in 0..3 {
+            lo[k] = lo[k].min(b[k]);
+            hi[k] = hi[k].max(b[k]);
+        }
+    }
+    (
+        [lo[0] as f32, lo[1] as f32, lo[2] as f32, 0.0],
+        [
+            (hi[0] + 8) as f32,
+            (hi[1] + 8) as f32,
+            (hi[2] + 8) as f32,
+            0.0,
+        ],
+    )
 }
 
 #[repr(C)]
@@ -971,6 +1026,20 @@ struct BakeJob {
     fwd: [f32; 4],
     right: [f32; 4],
     up: [f32; 4],
+}
+
+/// Une case d'ombre à calculer à cette image.
+#[derive(Copy, Clone)]
+struct Bake {
+    tile: u32,
+    job: BakeJob,
+    /// (v251) Sa carte de teinte à faire aussi (du verre à portée).
+    tinted: bool,
+    /// (v496) La carte est complétée (ajoutée à celle d'avant, `Slot::grow`), pas refaite.
+    merge: bool,
+    /// (v496) Avec quelle grille de blocs : 0, celle de la caméra ; k + 1, la grille des
+    /// lumières n° k (`DynGpu::homes`).
+    grid: u8,
 }
 
 #[repr(C)]
@@ -1002,6 +1071,11 @@ const F_ECONOMY: u32 = 512;
 /// toutes les lumières de chaque pixel ne servait à rien (sur scène, avec les machines de
 /// soirée : aucune lumière du jeu). Même image.
 const F_GAME_LIGHTS: u32 = 1024;
+/// (v496) Du verre dans la grille de blocs (`DL_GLASS_AROUND` de dynlights.wgsl).
+const F_GLASS_AROUND: u32 = 2048;
+/// (v496) Le cran d'économie de l'image dans les drapeaux : quatre bits à partir de celui-ci
+/// (`dl_eco` de dynlights.wgsl).
+const F_ECO_SHIFT: u32 = 16;
 
 impl crate::Renderer {
     /// (v384) Toutes les lumières du jeu avec leur ombre et leur teinte au plus simple (voir
@@ -1109,6 +1183,45 @@ pub fn bounding_sphere(l: &DynLight) -> (Vec3, f32) {
     } else {
         (p, r)
     }
+}
+
+/// (v496) Un projecteur d'au plus tant de degrés d'ouverture est rangé à l'écran par les
+/// boules de son faisceau (`beam_balls`), pas par la boule qui l'entoure.
+const BEAM_MAX_DEG: f32 = 60.0;
+/// (v496) Boules le long du faisceau d'un projecteur étroit.
+const BEAM_BALLS: usize = 8;
+
+/// (v496) « Cette même logique même sur des choses en mouvement » (Viendax, 12 décembre,
+/// 15 h 28). Une lyre était rangée, tuile d'écran par tuile et tranche de distance par tranche,
+/// dans toute la boule qui entoure son faisceau (`bounding_sphere`) : un faisceau de 11°
+/// d'ouverture en occupe 3 %, et chaque pixel du reste la parcourait pour rien dans les passes
+/// des lumières, des lumières sur l'eau et des rayons (la lumière lue, sa distance, son cône :
+/// rien ; pour les rayons, le regard coupé avec son cône : rien). Ce qu'éclaire un projecteur
+/// étroit (à sa portée, dans son cône) tient dans `BEAM_BALLS` boules le long de son axe :
+/// chacune contient la tranche du faisceau entre deux distances à la lumière, jusqu'au bord
+/// du cône. `out` : (centre, rayon) ; rend leur nombre (0 : une lumière ponctuelle ou un
+/// projecteur large, à ranger par sa boule entière). La même image, au pixel près.
+fn beam_balls(l: &DynLight, out: &mut [(Vec3, f32); BEAM_BALLS]) -> usize {
+    if l.kind != DynKind::Spot || l.outer_deg > BEAM_MAX_DEG {
+        return 0;
+    }
+    let p = Vec3::from(l.pos);
+    let r = l.range.max(0.01);
+    let d = unit_dir(l.dir);
+    // (Un rien de plus que le demi-angle : les arrondis du cosinus du shader.)
+    let c = ((l.outer_deg.clamp(1.0, BEAM_MAX_DEG) * 0.5 + 0.25).to_radians()).cos();
+    for (k, o) in out.iter_mut().enumerate() {
+        let (r0, r1) = (
+            r * k as f32 / BEAM_BALLS as f32,
+            r * (k + 1) as f32 / BEAM_BALLS as f32,
+        );
+        // Centre sur l'axe, à mi-distance ; le point le plus loin de lui est sur le bord du
+        // cône, à l'une des deux distances (distance² = ρ² − 2 a ρ cos θ + a², convexe en ρ).
+        let a = (r0 + r1) * 0.5;
+        let far = |q: f32| q * q - 2.0 * a * q * c + a * a;
+        *o = (p + d * a, far(r0).max(far(r1)).max(0.0).sqrt());
+    }
+    BEAM_BALLS
 }
 
 /// Rectangle de l'écran (uv, 0..1, y vers le bas) que couvre la sphère, ou `None` si elle
@@ -1246,31 +1359,37 @@ pub fn bin_tiles(lights: &[DynLight], view_proj: Mat4, eye: Vec3, tiles: &mut [u
         {
             tiles[margin + word] |= bit;
         }
-        let d = c - eye;
-        let dist = d.length();
-        // (Une marge : le décalage de l'anticrénelage, moins d'un pixel, et les arrondis.)
-        let reach = r + 0.02 + 0.004 * dist;
-        // Tranches de distance (demi-bloc de marge).
-        if tiles.len() >= bins + (Z_BINS * WORDS) as usize {
-            let last = Z_BINS as usize - 1;
-            let k0 = (((dist - r - 0.5).max(0.0) / Z_BIN_SIZE) as usize).min(last);
-            let k1 = (((dist + r + 0.5) / Z_BIN_SIZE) as usize).min(last);
-            for k in k0..=k1 {
-                tiles[bins + k * WORDS as usize + word] |= bit;
+        // (v496) Un projecteur étroit : par les boules de son faisceau (`beam_balls`), au lieu
+        // de la boule qui l'entoure.
+        let mut balls = [(c, r); BEAM_BALLS];
+        let n = beam_balls(l, &mut balls).max(1);
+        for &(c, r) in &balls[..n] {
+            let d = c - eye;
+            let dist = d.length();
+            // (Une marge : le décalage de l'anticrénelage, moins d'un pixel, et les arrondis.)
+            let reach = r + 0.02 + 0.004 * dist;
+            // Tranches de distance (demi-bloc de marge).
+            if tiles.len() >= bins + (Z_BINS * WORDS) as usize {
+                let last = Z_BINS as usize - 1;
+                let k0 = (((dist - r - 0.5).max(0.0) / Z_BIN_SIZE) as usize).min(last);
+                let k1 = (((dist + r + 0.5) / Z_BIN_SIZE) as usize).min(last);
+                for k in k0..=k1 {
+                    tiles[bins + k * WORDS as usize + word] |= bit;
+                }
             }
-        }
-        // Toute derrière la caméra.
-        if fwd.dot(d) < -reach {
-            continue;
-        }
-        let (Some((tx0, tx1)), Some((ty0, ty1))) =
-            (cols.span(d, reach, false), rows.span(d, reach, true))
-        else {
-            continue;
-        };
-        for ty in ty0..=ty1 {
-            for tx in tx0..=tx1 {
-                tiles[((ty * TILES_X + tx) * WORDS) as usize + word] |= bit;
+            // Toute derrière la caméra.
+            if fwd.dot(d) < -reach {
+                continue;
+            }
+            let (Some((tx0, tx1)), Some((ty0, ty1))) =
+                (cols.span(d, reach, false), rows.span(d, reach, true))
+            else {
+                continue;
+            };
+            for ty in ty0..=ty1 {
+                for tx in tx0..=tx1 {
+                    tiles[((ty * TILES_X + tx) * WORDS) as usize + word] |= bit;
+                }
             }
         }
     }
@@ -1700,13 +1819,68 @@ struct Slot {
     cover: f32,
     /// (v251) Sa carte a été faite avec du verre à sa portée : elle a sa carte de teinte.
     tinted: bool,
+    /// (v496) À refaire seulement parce que la grille de blocs, en suivant la caméra, voit des
+    /// blocs que sa carte n'a encore jamais vus : la carte refaite **s'ajoute** à celle d'avant
+    /// (le bloqueur le plus proche des deux, `encode_bake`), elle ne la remplace pas. Les blocs
+    /// sortis de la grille gardent leur ombre.
+    grow: bool,
+    /// (v496) Les grilles (leur coin) avec lesquelles sa carte a été faite depuis qu'elle a été
+    /// refaite à neuf : ce qu'elle a déjà vu (`MAX_WINDOWS` au plus, les plus récentes). Un bloc
+    /// qui revient dans la grille là où une de ces grilles le voyait n'apprend rien à la carte.
+    windows: Vec<[i32; 3]>,
+    /// (v496) Sa carte est faite avec une grille de blocs **des lumières** (son coin, voir
+    /// `Home`) : centrée près d'elle, pas sur la caméra. Là où cette grille voit, la carte ne
+    /// dépend plus d'où l'on est ; la grille de la caméra ne fait que la compléter au-delà
+    /// (`Slot::grow`), pour une lumière qui porte plus loin que sa grille.
+    home: Option<[i32; 3]>,
+    /// (v496) Là où la lumière se tient (à `HOME_STILL` blocs près), et depuis quelle image :
+    /// seule une lumière qui tient en place se fait faire une grille des lumières
+    /// (`Slot::still`), pas la tache d'un laser qui balaie la salle.
+    anchor: [f32; 3],
+    since: u64,
 }
+
+/// (v496) Grilles retenues par carte (`Slot::windows`).
+const MAX_WINDOWS: usize = 24;
 
 impl Slot {
     /// (v222) Carte calculée pour la lumière telle qu'elle est (ni déplacée, ni tournée, ni
     /// changée depuis) : à refaire seulement si des blocs ont changé.
     fn current(&self) -> bool {
         self.baked && self.baked_key == Some(self.key)
+    }
+
+    /// (v496) Le cube de 8 blocs de coin `brick` était-il dans une des grilles avec lesquelles
+    /// la carte a été faite (sa grille des lumières, ou une de celles de la caméra) ?
+    fn has_seen(&self, brick: [i32; 3]) -> bool {
+        self.home
+            .iter()
+            .chain(&self.windows)
+            .any(|o| grid_holds_brick(*o, brick))
+    }
+
+    /// (v496) La lumière, vue en `pos` à l'image `frame`, tient-elle en place depuis
+    /// `HOME_STILL_FRAMES` images (la tête d'une lyre tourne autour de son axe : elle tient en
+    /// place) ?
+    fn still(&self, pos: [f32; 3], frame: u64) -> bool {
+        Vec3::from(pos).distance(Vec3::from(self.anchor)) <= HOME_STILL
+            && frame >= self.since + HOME_STILL_FRAMES
+    }
+
+    /// (v496) La carte vient d'être faite avec la grille de coin `origin` ; `merge` : ajoutée
+    /// à celle d'avant (sinon à neuf : elle n'a vu que cette grille).
+    fn note_window(&mut self, origin: Option<[i32; 3]>, merge: bool) {
+        if !merge {
+            self.windows.clear();
+        }
+        if let Some(o) = origin {
+            if !self.windows.contains(&o) {
+                if self.windows.len() >= MAX_WINDOWS {
+                    self.windows.remove(0);
+                }
+                self.windows.push(o);
+            }
+        }
     }
 }
 
@@ -1794,6 +1968,11 @@ impl ShadowCache {
                     placed: l.owner == 0,
                     cover: 0.0,
                     tinted: false,
+                    grow: false,
+                    windows: Vec::new(),
+                    home: None,
+                    anchor: l.pos,
+                    since: frame,
                 },
             );
         }
@@ -1801,6 +1980,12 @@ impl ShadowCache {
         if s.key != key {
             s.key = key;
             s.dirty = true;
+            s.grow = false;
+            // (v496) Partie d'où elle se tenait : elle se tient ici, depuis cette image.
+            if Vec3::from(l.pos).distance(Vec3::from(s.anchor)) > HOME_STILL {
+                s.anchor = l.pos;
+                s.since = frame;
+            }
         }
         s.seen = frame;
         Some(s)
@@ -1833,11 +2018,17 @@ impl ShadowCache {
         for s in self.slots.values_mut() {
             let c = Vec3::from(s.key.pos);
             let r = s.key.range;
+            // (v496) Là où voit sa grille des lumières, une carte faite avec elle attend la
+            // sienne (`invalidate_home`) : refaite d'ici, elle le serait avec ses blocs
+            // d'avant. Au-delà, la grille de la caméra fait foi.
+            let home = s.home;
             let hit = boxes.iter().any(|(a, b)| {
                 box_touches_sphere(a.map(|v| v as f32), b.map(|v| v as f32), c, r + 1.0)
+                    && !home.is_some_and(|o| grid_holds_brick(o, *a))
             });
             if hit {
                 s.dirty = true;
+                s.grow = false;
             }
         }
     }
@@ -1845,7 +2036,220 @@ impl ShadowCache {
     fn invalidate_all(&mut self) {
         for s in self.slots.values_mut() {
             s.dirty = true;
+            s.grow = false;
         }
+    }
+
+    /// (v496) « Pourquoi l'ombre se met à jour en haut quand je m'éloigne ? La lumière est fixe
+    /// et les blocs aussi, il n'y a pas de raison de la mettre à jour, elle ne devrait pas
+    /// consommer plus » (Viendax, 12 décembre, 14 h 05 ; ses deux captures : l'ombre sur son
+    /// enseigne, puis plus d'ombre, d'un peu plus loin). La grille de blocs suit la caméra (son
+    /// coin `origin`, celui d'avant `prev`) : des cubes de 8 y entrent (`boxes`, monde). Avant,
+    /// toute carte dont la lumière touchait l'un d'eux était refaite avec la grille du moment,
+    /// sans les blocs qui venaient d'en sortir : leur ombre disparaissait. Une carte n'est plus
+    /// à refaire que si elle ne l'a jamais vu (`Slot::has_seen`), et elle est alors
+    /// **complétée**, pas remplacée (`Slot::grow`). La grille de la caméra n'apprend quelque
+    /// chose à une carte que si elle contient sa lumière (le calcul part de la lumière et
+    /// s'arrête au bord de la grille). Une carte qui a vu tout le volume de sa lumière n'est
+    /// plus jamais refaite parce qu'on bouge.
+    fn entered(
+        &mut self,
+        origin: [i32; 3],
+        prev: Option<[i32; 3]>,
+        boxes: &[([i32; 3], [i32; 3])],
+    ) {
+        for s in self.slots.values_mut() {
+            if s.dirty {
+                continue;
+            }
+            let c = Vec3::from(s.key.pos);
+            let r = s.key.range;
+            let touches = |(a, b): &([i32; 3], [i32; 3])| {
+                box_touches_sphere(a.map(|v| v as f32), b.map(|v| v as f32), c, r + 1.0)
+            };
+            // Une lumière portée (lampe torche) : comme avant, refaite avec la grille du
+            // moment, qui la suit.
+            if !s.placed {
+                s.dirty = boxes.iter().any(touches);
+                continue;
+            }
+            if !grid_holds(origin, s.key.pos) {
+                continue;
+            }
+            let news = if prev.is_some_and(|p| grid_holds(p, s.key.pos)) {
+                boxes.iter().any(|b| touches(b) && !s.has_seen(b.0))
+            } else {
+                // Sa lumière vient d'entrer dans la grille : tout ce que la grille voit d'elle
+                // compte, si la carte ne l'a pas déjà vu d'ici.
+                !s.windows.contains(&origin)
+                    && !s.home.is_some_and(|h| !grid_adds(origin, h, s.key.pos, r))
+            };
+            if news {
+                s.dirty = true;
+                s.grow = true;
+            }
+        }
+    }
+
+    /// (v496) Des blocs ont changé dans ces boîtes (monde) de la grille des lumières de coin
+    /// `origin` : les cartes faites avec elle qui les touchent sont à refaire.
+    fn invalidate_home(&mut self, origin: [i32; 3], boxes: &[([i32; 3], [i32; 3])]) {
+        for s in self.slots.values_mut() {
+            if s.home != Some(origin) {
+                continue;
+            }
+            let c = Vec3::from(s.key.pos);
+            let r = s.key.range;
+            if boxes.iter().any(|(a, b)| {
+                box_touches_sphere(a.map(|v| v as f32), b.map(|v| v as f32), c, r + 1.0)
+            }) {
+                s.dirty = true;
+                s.grow = false;
+            }
+        }
+    }
+}
+
+/// (v496) « Pourquoi l'ombre se met à jour en haut quand je m'éloigne ? La lumière est fixe et
+/// les blocs aussi, il n'y a pas de raison de la mettre à jour, elle ne devrait pas consommer
+/// plus » (Viendax, 12 décembre, 14 h 05). Les cartes d'ombre se calculaient toutes dans la
+/// grille de blocs qui suit la caméra : la carte d'une lumière dépendait de l'endroit d'où on
+/// l'avait regardée, et changeait quand on bougeait. Les lumières posées ont maintenant leurs
+/// **grilles des lumières** : la même grille de blocs (`rt::VOX`), centrée près d'elles et qui
+/// ne bouge pas. Le jeu les remplit en arrière-plan à la demande (`DynGpu::wanted_home`,
+/// `on_home_grid`) ; une carte faite avec l'une d'elles est la même d'où qu'on regarde, d'une
+/// session à l'autre, et n'est refaite que si un bloc change dans cette grille (ses empreintes,
+/// comparées à chaque version) ou si la lumière bouge. `HOMES` grilles à la fois (3,1 Mo sur
+/// la carte et autant en mémoire, chacune) : une lumière prend celle dont elle est près du
+/// milieu (`HOME_CORE`), sinon une nouvelle centrée sur elle, sinon (toutes prises) la grille
+/// de la caméra, comme avant. Une lumière qui porte plus loin que sa grille est complétée par
+/// celle de la caméra quand on passe près d'elle (`ShadowCache::entered`), sans rien perdre.
+/// Les lumières portées (lampe torche) restent sur la grille de la caméra : elles bougent avec
+/// elle.
+struct Home {
+    origin: [i32; 3],
+    texture: wgpu::Texture,
+    uniform: wgpu::Buffer,
+    group: wgpu::BindGroup,
+    /// Empreintes de son contenu (cubes de 8 blocs), et ses cubes de verre.
+    bricks: HashMap<[i32; 3], u64>,
+    glass: Vec<[i32; 3]>,
+    /// Son contenu (les cases envoyées à la carte) : rendu au jeu avec la demande suivante,
+    /// pour que les morceaux du monde qui ne sont plus chargés gardent leurs blocs.
+    cells: Option<std::sync::Arc<Vec<u16>>>,
+    /// Son contenu est sur la carte graphique.
+    ready: bool,
+    /// Demandée au jeu, pas encore reçue.
+    asked: bool,
+    /// Des blocs ont peut-être changé depuis sa dernière version (`DynGpu::homes_stale_in`).
+    stale: bool,
+    /// Sa dernière version (ou sa demande).
+    checked: std::time::Instant,
+    /// Dernière image où une lumière l'a voulue.
+    used: u64,
+}
+
+/// (v496) Une grille des lumières à faire par le jeu (`DynGpu::wanted_home`) : son coin, et son
+/// contenu d'avant s'il y en a un.
+pub type WantedGrid = ([i32; 3], Option<std::sync::Arc<Vec<u16>>>);
+
+/// (v496) Grilles des lumières gardées à la fois.
+const HOMES: usize = 6;
+/// (v496) Une lumière prend une grille des lumières quand elle est à moins de tant de blocs de
+/// son milieu (en x et en z ; en y) : la grille voit alors au moins 40 blocs autour d'elle à
+/// l'horizontale et 32 à la verticale.
+const HOME_CORE: [f32; 2] = [24.0, 16.0];
+/// (v496) Une grille des lumières est redemandée au jeu (refaite en arrière-plan, puis comparée :
+/// rien n'est renvoyé à la carte ni recalculé si rien n'a changé) au plus toutes les
+/// `HOME_REFRESH_S` secondes quand le maillage d'un morceau du monde qu'elle touche a été
+/// refait, posé ou retiré (un bloc posé ou cassé, un morceau arrivé : `DynGpu::homes_stale_in` ;
+/// le rythme de la grille de la caméra), et par précaution toutes les `HOME_CHECK_S` (sur son
+/// portable, refaire une grille prend 40 à 90 ms d'un fil d'arrière-plan). Une demande restée
+/// sans réponse `HOME_ASK_S` secondes est refaite.
+const HOME_REFRESH_S: f32 = 0.25;
+const HOME_CHECK_S: f32 = 60.0;
+const HOME_ASK_S: f32 = 10.0;
+/// (v496) Une grille des lumières qu'aucune lumière ne veut depuis tant d'images peut être
+/// reprise pour d'autres.
+const HOME_IDLE: u64 = 600;
+/// (v496) Une lumière se fait faire une grille des lumières quand elle se tient depuis
+/// `HOME_STILL_FRAMES` images à `HOME_STILL` blocs près au même endroit (une lumière de
+/// l'éditeur, un bloc lumineux, une lyre dont la tête tourne) ; la tache d'un laser qui balaie
+/// la salle prend celle qui est là, ou la grille de la caméra : sinon chaque endroit où elle
+/// passe ferait refaire une grille au jeu.
+const HOME_STILL: f32 = 1.5;
+const HOME_STILL_FRAMES: u64 = 30;
+
+/// (v496) Le coin de la grille de blocs centrée sur `pos` (au pas de 8, comme celle de la
+/// caméra).
+fn home_origin(pos: [f32; 3]) -> [i32; 3] {
+    use crate::rt::VOX;
+    std::array::from_fn(|a| ((pos[a].floor() as i32 - VOX[a] as i32 / 2).div_euclid(8)) * 8)
+}
+
+/// (v496) `pos` est-il assez près du milieu de la grille de coin `origin` (`HOME_CORE`) ?
+fn home_holds(origin: [i32; 3], pos: [f32; 3]) -> bool {
+    use crate::rt::VOX;
+    (0..3).all(|a| {
+        let mid = origin[a] as f32 + VOX[a] as f32 / 2.0;
+        (pos[a] - mid).abs() <= HOME_CORE[usize::from(a == 1)]
+    })
+}
+
+/// (v496) Le point `pos` est-il dans la grille de blocs de coin `origin` ?
+fn grid_holds(origin: [i32; 3], pos: [f32; 3]) -> bool {
+    use crate::rt::VOX;
+    (0..3).all(|a| pos[a] >= origin[a] as f32 && pos[a] < (origin[a] + VOX[a] as i32) as f32)
+}
+
+/// (v496) Le cube de 8 blocs de coin `brick` est-il dans la grille de blocs de coin `origin` ?
+fn grid_holds_brick(origin: [i32; 3], brick: [i32; 3]) -> bool {
+    use crate::rt::VOX;
+    (0..3).all(|a| brick[a] >= origin[a] && brick[a] + 8 <= origin[a] + VOX[a] as i32)
+}
+
+/// (v496) La grille de la caméra (coin `cam`) voit-elle, de la lumière en `pos` de portée
+/// `range`, quelque chose que sa grille des lumières (coin `home`) ne voit pas ? Il faut
+/// qu'elle contienne la lumière (le calcul d'une carte part d'elle et s'arrête au bord de la
+/// grille), et que ce qu'elle voit de sa portée dépasse l'autre grille.
+fn grid_adds(cam: [i32; 3], home: [i32; 3], pos: [f32; 3], range: f32) -> bool {
+    use crate::rt::VOX;
+    grid_holds(cam, pos)
+        && (0..3).any(|a| {
+            let lo = (pos[a] - range).max(cam[a] as f32);
+            let hi = (pos[a] + range).min((cam[a] + VOX[a] as i32) as f32);
+            lo < home[a] as f32 || hi > (home[a] + VOX[a] as i32) as f32
+        })
+}
+
+/// (v496) La grille des lumières pour une lumière en `pos`, parmi celles de coins `homes`
+/// (`used` : la dernière image où chacune a servi), à l'image `frame` : celle qui la tient
+/// déjà ; sinon, pour une lumière qui tient en place (`still`), une de plus (`Err(None)` : à
+/// créer) ou une qui ne sert plus (`Err(Some(k))` : à reprendre) ; `Ok(None)` : toutes servent
+/// (ou la lumière ne tient pas en place), elle reste sur la grille de la caméra.
+fn pick_home(
+    homes: &[([i32; 3], u64)],
+    pos: [f32; 3],
+    frame: u64,
+    still: bool,
+) -> Result<Option<usize>, Option<usize>> {
+    if let Some(k) = homes.iter().position(|h| home_holds(h.0, pos)) {
+        return Ok(Some(k));
+    }
+    if !still {
+        return Ok(None);
+    }
+    if homes.len() < HOMES {
+        return Err(None);
+    }
+    match homes
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| h.1 + HOME_IDLE < frame)
+        .min_by_key(|(_, h)| h.1)
+    {
+        Some((k, _)) => Err(Some(k)),
+        None => Ok(None),
     }
 }
 
@@ -1853,6 +2257,8 @@ impl ShadowCache {
 /// arrière-plan : à son arrivée, l'image n'a plus à parcourir son million de cases (une
 /// demi à plus d'une milliseconde, à chaque grille refaite pendant qu'on se déplace).
 pub struct VoxelBricks {
+    /// (v496) Le coin de la grille.
+    origin: [i32; 3],
     hashes: HashMap<[i32; 3], u64>,
     /// (v251) Cubes de 8 où il y a du verre (coin monde).
     glass: Vec<[i32; 3]>,
@@ -1861,6 +2267,7 @@ pub struct VoxelBricks {
 impl VoxelBricks {
     pub fn new(origin: [i32; 3], ids: &[u16]) -> Self {
         Self {
+            origin,
             hashes: brick_hashes(origin, ids),
             glass: glass_bricks(origin, ids),
         }
@@ -1937,22 +2344,29 @@ fn brick_hashes(origin: [i32; 3], ids: &[u16]) -> HashMap<[i32; 3], u64> {
     out
 }
 
-/// Cubes de 8 blocs à refaire dans les cartes, en boîtes monde (coin bas, coin haut) : ceux
-/// dont les blocs ont changé, et ceux qui entrent dans la grille (on ne les voyait pas). Ceux
-/// qui en sortent n'ont pas changé : on ne les voit plus, c'est tout ; les cartes calculées
-/// quand on les voyait restent justes (sinon, de loin, une carte refaite sans eux laisserait
-/// passer la lumière à travers les murs).
+/// Cubes de 8 blocs qui comptent pour les cartes, en boîtes monde (coin bas, coin haut) :
+/// ceux dont les blocs ont changé (`.0` : les cartes qui les touchent sont à refaire à neuf),
+/// et (v496) à part ceux qui entrent dans la grille (`.1` : on ne les voyait pas ; une carte
+/// qui ne les a jamais vus est à compléter, `ShadowCache::entered`). Ceux qui en sortent n'ont
+/// pas changé : on ne les voit plus, c'est tout ; les cartes calculées quand on les voyait
+/// restent justes (sinon, de loin, une carte refaite sans eux laisserait passer la lumière à
+/// travers les murs).
+type BrickBoxes = Vec<([i32; 3], [i32; 3])>;
+
 fn changed_bricks(
     old: &HashMap<[i32; 3], u64>,
     new: &HashMap<[i32; 3], u64>,
-) -> Vec<([i32; 3], [i32; 3])> {
-    let mut out = Vec::new();
+) -> (BrickBoxes, BrickBoxes) {
+    let (mut changed, mut entered) = (Vec::new(), Vec::new());
     for (c, h) in new {
-        if old.get(c) != Some(h) {
-            out.push((*c, [c[0] + 8, c[1] + 8, c[2] + 8]));
+        let b = (*c, [c[0] + 8, c[1] + 8, c[2] + 8]);
+        match old.get(c) {
+            Some(o) if o == h => {}
+            Some(_) => changed.push(b),
+            None => entered.push(b),
         }
     }
-    out
+    (changed, entered)
 }
 
 /// La grille de blocs (coin `origin`) voit-elle tout le volume de la lumière (sa sphère, ou
@@ -2306,8 +2720,12 @@ pub(crate) struct DynGpu {
     bake_group: Option<wgpu::BindGroup>,
     jobs_buf: wgpu::Buffer,
     bake_uniform: wgpu::Buffer,
-    /// (v251) Case, travail, et sa carte de teinte à faire aussi (du verre à portée).
-    jobs: Vec<(u32, BakeJob, bool)>,
+    /// Les cases à calculer à cette image (`Bake`).
+    jobs: Vec<Bake>,
+    /// (v496) Les grilles des lumières (`Home`), et de quoi faire le groupe de leur calcul
+    /// (palette, textures des blocs, échantillonneur : ceux de `bind_bake`).
+    homes: Vec<Home>,
+    bake_res: Option<(wgpu::TextureView, wgpu::TextureView, wgpu::Sampler)>,
     // Volumétrique.
     pub(crate) vl_bgl: wgpu::BindGroupLayout,
     pub(crate) comp_bgl: wgpu::BindGroupLayout,
@@ -2325,6 +2743,8 @@ pub(crate) struct DynGpu {
     vl_sig_changed: bool,
     vl_last: u64,
     vl_margin_lights: bool,
+    /// (v496) L'image des rayons d'avant valait encore à l'image d'avant (`vl_margin_now`).
+    vl_was_valid: bool,
     // Éclairage différé.
     pub(crate) def_bgl: wgpu::BindGroupLayout,
     /// Celles de `fs_interp` : les mêmes, plus la lumière d'un pixel sur quatre.
@@ -2341,6 +2761,8 @@ pub(crate) struct DynGpu {
     settings: DynSettings,
     cache: ShadowCache,
     bricks: HashMap<[i32; 3], u64>,
+    /// (v496) Le coin de la grille de blocs de la caméra dont `bricks` sont les empreintes.
+    vox_origin: Option<[i32; 3]>,
     /// (v488) Écrans vidéo qui arrêtent la lumière (`set_panels`).
     panels: Vec<LightPanel>,
     frame: u64,
@@ -2607,7 +3029,11 @@ pub(crate) fn light_pipes(
     water_interp_bgl: &wgpu::BindGroupLayout,
     surface: wgpu::TextureFormat,
 ) -> (
-    (wgpu::RenderPipeline, wgpu::RenderPipeline),
+    (
+        wgpu::RenderPipeline,
+        wgpu::RenderPipeline,
+        wgpu::RenderPipeline,
+    ),
     VlPipes,
     DeferredPipes,
     wgpu::RenderPipeline,
@@ -2864,35 +3290,50 @@ pub(crate) fn light_pipes(
                 )
             })
         });
-        let bake = sc.spawn(|| {
+        // (v496) Deux fois le même calcul : la carte refaite à neuf (tout est écrit), et la
+        // carte complétée (`Slot::grow` : écrit seulement là où le bloqueur trouvé est plus
+        // proche que celui de la carte d'avant ; la distance est la profondeur de la case).
+        let bake_pipe = |label: &'static str, compare: wgpu::CompareFunction| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&bake_layout),
+                vertex: wgpu::VertexState {
+                    module: &bake_shader,
+                    entry_point: Some("vs_bake"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: Default::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: ATLAS_FORMAT,
+                    depth_write_enabled: true,
+                    depth_compare: compare,
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &bake_shader,
+                    entry_point: Some("fs_bake"),
+                    compilation_options: Default::default(),
+                    targets: &[],
+                }),
+                multiview: None,
+                cache: None,
+            })
+        };
+        let bake = sc.spawn(move || {
             timed("cartes d'ombre", || {
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("ombres des lumières : calcul"),
-                    layout: Some(&bake_layout),
-                    vertex: wgpu::VertexState {
-                        module: &bake_shader,
-                        entry_point: Some("vs_bake"),
-                        compilation_options: Default::default(),
-                        buffers: &[],
-                    },
-                    primitive: Default::default(),
-                    depth_stencil: Some(wgpu::DepthStencilState {
-                        format: ATLAS_FORMAT,
-                        depth_write_enabled: true,
-                        depth_compare: wgpu::CompareFunction::Always,
-                        stencil: Default::default(),
-                        bias: Default::default(),
-                    }),
-                    multisample: Default::default(),
-                    fragment: Some(wgpu::FragmentState {
-                        module: &bake_shader,
-                        entry_point: Some("fs_bake"),
-                        compilation_options: Default::default(),
-                        targets: &[],
-                    }),
-                    multiview: None,
-                    cache: None,
-                })
+                (
+                    bake_pipe(
+                        "ombres des lumières : calcul",
+                        wgpu::CompareFunction::Always,
+                    ),
+                    bake_pipe(
+                        "ombres des lumières : calcul ajouté",
+                        wgpu::CompareFunction::Less,
+                    ),
+                )
             })
         });
         // (v251) Cartes de teinte (lumière passée par le verre) : même calcul, une couleur.
@@ -3014,9 +3455,11 @@ pub(crate) fn light_pipes(
                 )
             })
         });
+        let (bake, bake_merge) = bake.join().expect("pipeline des ombres des lumières");
         (
             (
-                bake.join().expect("pipeline des ombres des lumières"),
+                bake,
+                bake_merge,
                 tint.join().expect("pipeline des teintes des lumières"),
             ),
             VlPipes {
@@ -3656,6 +4099,8 @@ impl DynGpu {
             jobs_buf,
             bake_uniform,
             jobs: Vec::new(),
+            homes: Vec::new(),
+            bake_res: None,
             vl_bgl,
             comp_bgl,
             noise_view,
@@ -3668,6 +4113,7 @@ impl DynGpu {
             vl_sig_changed: true,
             vl_last: 0,
             vl_margin_lights: false,
+            vl_was_valid: false,
             def_bgl,
             interp_bgl,
             def_targets: None,
@@ -3678,6 +4124,7 @@ impl DynGpu {
             settings: DynSettings::default(),
             cache: ShadowCache::default(),
             bricks: HashMap::new(),
+            vox_origin: None,
             panels: Vec::new(),
             frame: 0,
             stats: DynStats::default(),
@@ -3927,7 +4374,7 @@ impl DynGpu {
     /// rien d'autre ne bouge. (v419) Celle de ce que voit la carte (`light_box`) : le cône d'un
     /// projecteur jusqu'aux coins de sa carte carrée ; une face des six d'une lumière ponctuelle.
     pub fn baked_boxes(&self) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
-        self.jobs.iter().map(|(_, j, _)| {
+        self.jobs.iter().map(|Bake { job: j, .. }| {
             let c = Vec3::new(j.pos_range[0], j.pos_range[1], j.pos_range[2]);
             let f = Vec3::new(j.fwd[0], j.fwd[1], j.fwd[2]);
             let corner = (j.fwd[3] * std::f32::consts::SQRT_2).atan();
@@ -3972,17 +4419,23 @@ impl DynGpu {
         if self.cache.slots.is_empty() && !self.wants_voxels() {
             // Personne n'en a besoin : l'empreinte sera prise à la prochaine grille utile.
             self.bricks.clear();
+            self.vox_origin = None;
             return;
         }
         let new = bricks.hashes;
         if self.bricks.is_empty() {
             self.cache.invalidate_all();
         } else {
-            let changed = changed_bricks(&self.bricks, &new);
+            let (changed, entered) = changed_bricks(&self.bricks, &new);
             if !changed.is_empty() {
                 self.cache.invalidate(&changed);
             }
+            // (v496) Ce qui entre dans la grille complète les cartes qui ne l'ont jamais vu.
+            if !entered.is_empty() {
+                self.cache.entered(bricks.origin, self.vox_origin, &entered);
+            }
         }
+        self.vox_origin = Some(bricks.origin);
         self.bricks = new;
     }
 
@@ -4022,6 +4475,24 @@ impl DynGpu {
             self.ensure_atlas(device, st.shadow_quality, self.wants_dense);
         }
         let block_maps = block_maps && self.quality != u8::MAX;
+        // (v496) La grille des lumières de chaque lumière posée qui a une carte (`Home`) ;
+        // `None` : la grille de la caméra.
+        let mut home_of: Vec<Option<usize>> = vec![None; self.lights.len()];
+        if block_maps {
+            let mut known: Vec<([i32; 3], u64)> =
+                self.homes.iter().map(|h| (h.origin, h.used)).collect();
+            for (i, home) in home_of.iter_mut().enumerate() {
+                let l = self.lights[i];
+                if !l.no_map && l.owner == 0 {
+                    let still = self
+                        .cache
+                        .slots
+                        .get(&l.id)
+                        .is_some_and(|s| s.still(l.pos, frame));
+                    *home = self.home_for(device, &mut known, l.pos, frame, still);
+                }
+            }
+        }
         // 1. Places dans l'atlas, dans l'ordre des lumières (les premières passent avant).
         let mut tiles_of: Vec<Option<u32>> = vec![None; self.lights.len()];
         let mut first = Vec::new();
@@ -4038,14 +4509,34 @@ impl DynGpu {
                 }
                 match self.cache.request(l, frame) {
                     Some(s) => {
+                        // (v496) Sa grille des lumières est prête et sa carte n'a pas été
+                        // faite avec elle : à refaire à neuf, une fois, avec elle. Sa grille
+                        // n'est plus là (reprise pour d'autres lumières) : sa carte reste, et
+                        // redevient une carte de la grille de la caméra.
+                        let ready = home_of[i]
+                            .map(|h| &self.homes[h])
+                            .filter(|h| h.ready)
+                            .map(|h| h.origin);
+                        if ready.is_some() && s.home != ready {
+                            s.dirty = true;
+                            s.grow = false;
+                        } else if ready.is_none() && s.home.is_some() {
+                            s.home = None;
+                            s.windows.clear();
+                        }
                         // (v247) Faite avec une grille qui voyait bien moins de la lumière que
                         // celle d'aujourd'hui : refaite (la lumière n'en traverse plus les
                         // blocs que la grille ne voyait pas).
+                        // (v496) Complétée (`Slot::grow`), si elle est faite pour la lumière telle
+                        // qu'elle est : ce qu'elle a déjà vu reste.
                         if s.baked
+                            && !s.dirty
                             && l.owner == 0
+                            && s.home.is_none()
                             && voxels.is_some_and(|o| grid_cover(o, l) > s.cover + REBAKE_GAIN)
                         {
                             s.dirty = true;
+                            s.grow = s.current();
                         }
                         if !s.baked {
                             first.push(i);
@@ -4085,10 +4576,27 @@ impl DynGpu {
                 // pour la lumière telle qu'elle est. Déplacée ou tournée, sa carte d'avant ne
                 // vaut plus rien : son ombre ne suivait plus (un projecteur mis tout droit
                 // vers le bas, loin de la caméra, gardait l'ombre de sa direction d'avant).
-                if keeps_old_map(s, &l, voxels) {
+                // (v496) Avec sa grille des lumières si elle est prête : toujours à neuf, et
+                // toujours faisable (elle ne dépend pas d'où est la caméra).
+                let home = home_of[i].filter(|&h| self.homes[h].ready);
+                // (v496) Une carte à compléter (`Slot::grow`) l'est toujours, avec la grille de
+                // la caméra : elle ne perd rien.
+                let grows = s.grow && s.current() && l.owner == 0;
+                let fresh_home = home.filter(|_| !grows);
+                if fresh_home.is_none() && !grows && keeps_old_map(s, &l, voxels) {
                     continue;
                 }
-                let n = s.count as usize;
+                // (v496) Faite à neuf avec sa grille des lumières : complétée dans la foulée
+                // par celle de la caméra, si elle voit de sa portée ce que l'autre ne voit pas
+                // (sinon, à chaque bloc posé près d'elle, ses ombres lointaines s'éteindraient
+                // une image). Pas pour une lumière qui a bougé depuis sa carte (une lyre qui
+                // tourne la tête) : la sienne est refaite à chaque image, une seule fois.
+                let moved = s.baked && !s.current();
+                let also = !moved
+                    && fresh_home.is_some_and(|h| {
+                        voxels.is_some_and(|o| grid_adds(o, self.homes[h].origin, l.pos, l.range))
+                    });
+                let n = s.count as usize * if also { 2 } else { 1 };
                 if used > 0 && used + n > limit {
                     if !s.baked {
                         waiting += 1;
@@ -4103,31 +4611,73 @@ impl DynGpu {
                 let range = l.range.max(0.05);
                 let inside = if l.inside_block { 1.0 } else { 0.0 };
                 // (v251) Du verre à sa portée : sa carte de teinte aussi.
-                let tinted = glass_near(&self.glass_bricks, &l);
-                let mut push = |tile: u32, (r, u, f): (Vec3, Vec3, Vec3), tan_half: f32| {
-                    self.jobs.push((
-                        tile,
-                        BakeJob {
-                            pos_range: [p.x, p.y, p.z, range],
-                            fwd: [f.x, f.y, f.z, tan_half],
-                            right: [r.x, r.y, r.z, inside],
-                            up: [u.x, u.y, u.z, 0.0],
-                        },
-                        tinted,
-                    ));
+                let tinted = match fresh_home {
+                    Some(h) => glass_near(&self.homes[h].glass, &l),
+                    None => glass_near(&self.glass_bricks, &l),
                 };
-                if s.key.kind == 2 {
-                    for f in 0..6 {
-                        push(s.tile + f, face_basis(f), 1.0);
+                // (Sa grille des lumières voit toujours la même chose : rien à gagner d'une
+                // grille de la caméra mieux placée.)
+                let cover = match (fresh_home, s.home) {
+                    (Some(_), _) | (None, Some(_)) => 1.0,
+                    (None, None) => voxels.map_or(0.0, |o| grid_cover(o, &l)),
+                };
+                // (v496) Une carte complétée garde sa carte de teinte d'avant quand la grille
+                // d'aujourd'hui voit moins de sa lumière (une couleur ne s'ajoute pas comme une
+                // distance : refaite, elle perdrait les verres sortis de la grille) ; toujours,
+                // si elle a sa grille des lumières.
+                let tint_now = tinted && (!grows || (s.home.is_none() && cover >= s.cover - 1e-3));
+                // Les travaux : à neuf (avec sa grille des lumières ou celle de la caméra) ou
+                // complétée ; puis, à neuf avec la sienne, complétée par celle de la caméra.
+                let passes = [
+                    Some((tint_now, grows, fresh_home.map_or(0, |h| h as u8 + 1))),
+                    also.then_some((false, true, 0)),
+                ];
+                for (tinted, merge, grid) in passes.into_iter().flatten() {
+                    let mut push = |tile: u32, (r, u, f): (Vec3, Vec3, Vec3), tan_half: f32| {
+                        self.jobs.push(Bake {
+                            tile,
+                            job: BakeJob {
+                                pos_range: [p.x, p.y, p.z, range],
+                                fwd: [f.x, f.y, f.z, tan_half],
+                                right: [r.x, r.y, r.z, inside],
+                                up: [u.x, u.y, u.z, 0.0],
+                            },
+                            tinted,
+                            merge,
+                            grid,
+                        });
+                    };
+                    if s.key.kind == 2 {
+                        for f in 0..6 {
+                            push(s.tile + f, face_basis(f), 1.0);
+                        }
+                    } else {
+                        push(s.tile, spot_basis(unit_dir(l.dir)), s.key.tan_half);
                     }
-                } else {
-                    push(s.tile, spot_basis(unit_dir(l.dir)), s.key.tan_half);
                 }
                 s.baked = true;
                 s.baked_key = Some(s.key);
                 s.dirty = false;
-                s.cover = voxels.map_or(0.0, |o| grid_cover(o, &l));
-                s.tinted = tinted;
+                s.grow = false;
+                // (v496) Complétée : ce qu'elle voyait de mieux, et sa teinte d'avant si elle
+                // n'est pas refaite ; à neuf : ce que voit la grille d'aujourd'hui.
+                s.cover = if grows { s.cover.max(cover) } else { cover };
+                s.tinted = if grows { s.tinted || tint_now } else { tinted };
+                match fresh_home {
+                    Some(h) => {
+                        s.home = Some(self.homes[h].origin);
+                        s.windows.clear();
+                        if also {
+                            s.note_window(voxels, true);
+                        }
+                    }
+                    // Complétée : sa grille des lumières, si elle en a une, reste la sienne.
+                    None if grows => s.note_window(voxels, true),
+                    None => {
+                        s.home = None;
+                        s.note_window(voxels, false);
+                    }
+                }
                 rebaked_beam |= l.owner == 0 && l.beam > 0.0;
             }
         }
@@ -4257,12 +4807,34 @@ impl DynGpu {
         crate::perf::gauge("lumières dynamiques", self.lights.len() as f32);
         crate::perf::gauge("lumières dynamiques avec carte d'ombre", shadowed as f32);
         crate::perf::gauge("cases d'ombre refaites par image", self.jobs.len() as f32);
+        // (v496) Dont celles des cartes complétées parce que la grille de blocs a suivi la
+        // caméra (`Slot::grow`) : nulles une fois que les cartes ont tout vu.
+        crate::perf::gauge(
+            "cases d'ombre complétées par image",
+            self.jobs.iter().filter(|j| j.merge).count() as f32,
+        );
         crate::perf::gauge(
             "cases de teinte refaites par image",
-            self.jobs.iter().filter(|j| j.2).count() as f32,
+            self.jobs.iter().filter(|j| j.tinted).count() as f32,
         );
         crate::perf::gauge("cases des ombres des joueurs par image", self.ent_jobs.len() as f32);
         crate::perf::gauge("rectangles éclairés de l'écran", self.rects.len() as f32);
+        // (v496) Lumières par tuile éclairée de l'écran, en moyenne : ce que chaque pixel d'une
+        // tuile parcourt dans les passes des lumières et des rayons (`bin_tiles`).
+        {
+            let n = (TILES_X * TILES_Y * WORDS) as usize;
+            let (mut lit, mut bits) = (0u32, 0u32);
+            for t in self.tiles[..n.min(self.tiles.len())].chunks(WORDS as usize) {
+                let b: u32 = t.iter().map(|w| w.count_ones()).sum();
+                lit += u32::from(b > 0);
+                bits += b;
+            }
+            crate::perf::gauge(
+                "lumières par tuile éclairée",
+                bits as f32 / lit.max(1) as f32,
+            );
+            crate::perf::gauge("tuiles éclairées de l'écran", lit as f32);
+        }
         // (v223) Rayons repris d'une image à l'autre : la caméra de cette image, et l'empreinte
         // des lumières posées à rayons (une lumière ajoutée, retirée, déplacée, changée, ou dont
         // la carte d'ombre est refaite : l'image d'avant ne vaut plus, elle est oubliée).
@@ -4322,6 +4894,12 @@ impl DynGpu {
         if self.lights.iter().any(|l| l.wait_for_map) {
             flags |= F_GAME_LIGHTS;
         }
+        // (v496) Du verre autour : les rayons vus à travers lui en prennent la couleur.
+        if !self.glass_bricks.is_empty() {
+            flags |= F_GLASS_AROUND;
+        }
+        // (v496) Le cran d'économie de l'image (`dl_eco`).
+        flags |= u32::from(st.economy.min(15)) << F_ECO_SHIFT;
         // Demi-résolution : seulement quand elle est plus rapide que le calcul exact ici.
         if !st.half_lighting {
             self.half_trial = HalfTrial::default();
@@ -4344,6 +4922,7 @@ impl DynGpu {
         // (toutes les heures).
         let q4 = |v: f32| (v * 4.0).round() / 4.0;
         let [panel_c, panel_r, panel_u] = panel_rows(&self.panels);
+        let (glass_lo, glass_hi) = glass_box(&self.glass_bricks);
         let header = GpuHeader {
             counts: [self.gpu_lights.len() as u32, TILES_X, TILES_Y, WORDS],
             vl_a: [
@@ -4389,6 +4968,8 @@ impl DynGpu {
             panel_c,
             panel_r,
             panel_u,
+            glass_lo,
+            glass_hi,
         };
         queue.write_buffer(&self.header, 0, bytemuck::bytes_of(&header));
         if !self.gpu_lights.is_empty() {
@@ -4401,7 +4982,7 @@ impl DynGpu {
         }
         // 5. Travaux du calcul des ombres.
         if !self.jobs.is_empty() {
-            let jobs: Vec<BakeJob> = self.jobs.iter().map(|j| j.1).collect();
+            let jobs: Vec<BakeJob> = self.jobs.iter().map(|j| j.job).collect();
             queue.write_buffer(&self.jobs_buf, 0, bytemuck::cast_slice(&jobs));
             let o = voxels.unwrap_or_default();
             self.bake_sent.write(
@@ -4415,6 +4996,22 @@ impl DynGpu {
                     panel_u,
                 }),
             );
+            // (v496) Et celui de chaque grille des lumières qui sert à cette image.
+            for (k, h) in self.homes.iter().enumerate() {
+                if self.jobs.iter().any(|j| usize::from(j.grid) == k + 1) {
+                    let o = h.origin;
+                    queue.write_buffer(
+                        &h.uniform,
+                        0,
+                        bytemuck::bytes_of(&BakeUniform {
+                            origin: [o[0], o[1], o[2], 0],
+                            panel_c,
+                            panel_r,
+                            panel_u,
+                        }),
+                    );
+                }
+            }
         }
         self.vl_active = vl_on && !self.gpu_lights.is_empty();
         self.stats = DynStats {
@@ -4439,7 +5036,41 @@ impl DynGpu {
         blocks: &wgpu::TextureView,
         sampler: &wgpu::Sampler,
     ) {
-        self.bake_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+        self.bake_group = Some(self.bake_group_for(
+            device,
+            &self.bake_uniform,
+            &voxels.view,
+            &voxels.palette_view,
+            blocks,
+            sampler,
+        ));
+        // (v496) Les grilles des lumières : les mêmes palette et textures de blocs.
+        self.bake_res = Some((voxels.palette_view.clone(), blocks.clone(), sampler.clone()));
+        for k in 0..self.homes.len() {
+            let view = self.homes[k].texture.create_view(&Default::default());
+            let group = self.bake_group_for(
+                device,
+                &self.homes[k].uniform,
+                &view,
+                &voxels.palette_view,
+                blocks,
+                sampler,
+            );
+            self.homes[k].group = group;
+        }
+    }
+
+    /// Le groupe du calcul des ombres pour une grille de blocs (`voxels`) et son uniforme.
+    fn bake_group_for(
+        &self,
+        device: &wgpu::Device,
+        uniform: &wgpu::Buffer,
+        voxels: &wgpu::TextureView,
+        palette: &wgpu::TextureView,
+        blocks: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ombres : calcul"),
             layout: &self.bake_bgl,
             entries: &[
@@ -4449,15 +5080,15 @@ impl DynGpu {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: self.bake_uniform.as_entire_binding(),
+                    resource: uniform.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&voxels.view),
+                    resource: wgpu::BindingResource::TextureView(voxels),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&voxels.palette_view),
+                    resource: wgpu::BindingResource::TextureView(palette),
                 },
                 wgpu::BindGroupEntry {
                     binding: 4,
@@ -4468,15 +5099,164 @@ impl DynGpu {
                     resource: wgpu::BindingResource::Sampler(sampler),
                 },
             ],
-        }));
+        })
+    }
+
+    /// (v496) La grille des lumières d'une lumière posée en `pos` (son rang dans `homes`) :
+    /// celle qui la tient ; pour une lumière qui tient en place (`still`), une nouvelle, ou une
+    /// qui ne sert plus, reprise (`pick_home`) ; `None` : la grille de la caméra. `known` : le
+    /// coin et le dernier usage de chacune, tenus à jour ici.
+    fn home_for(
+        &mut self,
+        device: &wgpu::Device,
+        known: &mut Vec<([i32; 3], u64)>,
+        pos: [f32; 3],
+        frame: u64,
+        still: bool,
+    ) -> Option<usize> {
+        let k = match pick_home(known, pos, frame, still) {
+            Ok(k) => k?,
+            Err(reuse) => {
+                let origin = home_origin(pos);
+                match reuse {
+                    Some(k) => {
+                        // Reprise : son contenu n'est plus le bon tant que le jeu ne l'a pas
+                        // refaite (les cartes faites avec l'ancienne restent, voir `prepare`).
+                        let h = &mut self.homes[k];
+                        h.origin = origin;
+                        h.bricks.clear();
+                        h.glass.clear();
+                        h.cells = None;
+                        (h.ready, h.asked, h.stale) = (false, false, false);
+                        k
+                    }
+                    None => {
+                        let (palette, blocks, sampler) = self.bake_res.clone()?;
+                        let texture =
+                            crate::rt::grid_texture(device, "ombres : grille des lumières");
+                        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("ombres : grille des lumières"),
+                            size: std::mem::size_of::<BakeUniform>() as u64,
+                            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        });
+                        let view = texture.create_view(&Default::default());
+                        let group = self
+                            .bake_group_for(device, &uniform, &view, &palette, &blocks, &sampler);
+                        self.homes.push(Home {
+                            origin,
+                            texture,
+                            uniform,
+                            group,
+                            bricks: HashMap::new(),
+                            glass: Vec::new(),
+                            cells: None,
+                            ready: false,
+                            asked: false,
+                            stale: false,
+                            checked: std::time::Instant::now(),
+                            used: frame,
+                        });
+                        known.push((origin, frame));
+                        self.homes.len() - 1
+                    }
+                }
+            }
+        };
+        self.homes[k].used = frame;
+        known[k] = (self.homes[k].origin, frame);
+        Some(k)
+    }
+
+    /// (v496) La grille des lumières que le jeu doit faire maintenant (son coin) : une qui sert
+    /// et n'a pas encore son contenu ; sinon une dont des blocs ont peut-être changé
+    /// (`homes_stale_in`), ou pas revue depuis `HOME_CHECK_S`. Une à la fois ; elle revient par
+    /// `on_home_grid`. Avec son contenu d'avant, s'il y en a un : le jeu le garde là où le
+    /// monde n'est pas chargé (de loin, une grille refaite perdrait les blocs des morceaux
+    /// partis, et les cartes seraient refaites pour rien, à l'aller puis au retour).
+    pub fn wanted_home(&mut self) -> Option<WantedGrid> {
+        if self
+            .homes
+            .iter()
+            .any(|h| h.asked && h.checked.elapsed().as_secs_f32() < HOME_ASK_S)
+        {
+            return None;
+        }
+        let frame = self.frame;
+        let due = |h: &Home| {
+            let t = h.checked.elapsed().as_secs_f32();
+            !h.ready || (h.stale && t >= HOME_REFRESH_S) || t >= HOME_CHECK_S
+        };
+        let h = self
+            .homes
+            .iter_mut()
+            .filter(|h| h.used + 120 >= frame && due(h))
+            .min_by_key(|h| h.ready)?;
+        h.asked = true;
+        h.checked = std::time::Instant::now();
+        Some((h.origin, h.cells.clone()))
+    }
+
+    /// (v496) On quitte un monde : ses grilles des lumières ne valent plus rien (les cartes
+    /// faites avec elles redeviennent des cartes de la grille de la caméra, voir `prepare`).
+    pub fn forget_homes(&mut self) {
+        self.homes.clear();
+    }
+
+    /// (v496) Le maillage d'un morceau du monde a été refait, posé ou retiré dans cette boîte
+    /// (x et z, monde ; `hi` exclu) : des blocs y ont peut-être changé, les grilles des
+    /// lumières qui la touchent sont à revoir.
+    pub fn homes_stale_in(&mut self, lo: [i32; 2], hi: [i32; 2]) {
+        use crate::rt::VOX;
+        for h in &mut self.homes {
+            let (x, z) = (h.origin[0], h.origin[2]);
+            if lo[0] < x + VOX[0] as i32 && hi[0] > x && lo[1] < z + VOX[2] as i32 && hi[1] > z {
+                h.stale = true;
+            }
+        }
+    }
+
+    /// (v496) La grille des lumières de coin `origin` faite par le jeu (`ids` et ses
+    /// empreintes, comme celle de la caméra). Envoyée à la carte seulement si son contenu a
+    /// changé ; les cartes faites avec elle ne sont refaites que près des blocs changés.
+    pub fn on_home_grid(
+        &mut self,
+        queue: &wgpu::Queue,
+        origin: [i32; 3],
+        ids: Vec<u16>,
+        bricks: VoxelBricks,
+    ) {
+        let Some(h) = self.homes.iter_mut().find(|h| h.origin == origin) else {
+            return;
+        };
+        (h.asked, h.stale) = (false, false);
+        h.checked = std::time::Instant::now();
+        let (changed, entered) = changed_bricks(&h.bricks, &bricks.hashes);
+        if h.ready && changed.is_empty() && entered.is_empty() {
+            return;
+        }
+        if !crate::rt::write_grid(queue, &h.texture, &ids) {
+            return;
+        }
+        let was_ready = h.ready;
+        h.bricks = bricks.hashes;
+        h.glass = bricks.glass;
+        h.cells = Some(std::sync::Arc::new(ids));
+        h.ready = true;
+        if was_ready {
+            self.cache.invalidate_home(origin, &changed);
+        }
     }
 
     /// Calcule les cases d'ombre préparées par `prepare` (`pipeline` : voir `light_pipes`),
-    /// puis (v251) les cartes de teinte des lumières près du verre (`tint`).
+    /// puis (v251) les cartes de teinte des lumières près du verre (`tint`). (v496) `merge` :
+    /// le même calcul, écrit seulement là où il trouve un bloqueur plus proche que celui de la
+    /// carte d'avant (les cartes à compléter, `Slot::grow`).
     pub fn encode_bake(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         pipeline: &wgpu::RenderPipeline,
+        merge: &wgpu::RenderPipeline,
         tint: &wgpu::RenderPipeline,
         timer: Option<&crate::gpu_timer::GpuTimer>,
     ) {
@@ -4486,6 +5266,13 @@ impl DynGpu {
         if self.jobs.is_empty() {
             return;
         }
+        // (v496) Le groupe de chaque grille de blocs : celle de la caméra, puis celles des
+        // lumières (`Bake::grid`).
+        let group_of = |grid: u8| match grid {
+            0 => Some(group),
+            k => self.homes.get(usize::from(k) - 1).map(|h| &h.group),
+        };
+        let grids = 1 + self.homes.len() as u8;
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("ombres des lumières"),
             color_attachments: &[],
@@ -4500,22 +5287,41 @@ impl DynGpu {
             timestamp_writes: timer.and_then(|t| t.pass(crate::gpu_timer::BAKE)),
             occlusion_query_set: None,
         });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, group, &[]);
         let per = (self.atlas_size / self.tile_size.max(1)).max(1);
         let t = self.tile_size;
-        for (k, (tile, _, _)) in self.jobs.iter().enumerate() {
-            let (x, y) = ((tile % per) * t, (tile / per) * t);
-            pass.set_viewport(x as f32, y as f32, t as f32, t as f32, 0.0, 1.0);
-            pass.set_scissor_rect(x, y, t, t);
-            pass.draw(0..3, k as u32..k as u32 + 1);
+        // Les cartes refaites à neuf, puis (v496) celles à compléter ; grille par grille.
+        for (pipe, merged) in [(pipeline, false), (merge, true)] {
+            if !self.jobs.iter().any(|j| j.merge == merged) {
+                continue;
+            }
+            pass.set_pipeline(pipe);
+            for grid in 0..grids {
+                let Some(g) = group_of(grid) else { continue };
+                if !self
+                    .jobs
+                    .iter()
+                    .any(|j| j.merge == merged && j.grid == grid)
+                {
+                    continue;
+                }
+                pass.set_bind_group(0, g, &[]);
+                for (k, j) in self.jobs.iter().enumerate() {
+                    if j.merge != merged || j.grid != grid {
+                        continue;
+                    }
+                    let (x, y) = ((j.tile % per) * t, (j.tile / per) * t);
+                    pass.set_viewport(x as f32, y as f32, t as f32, t as f32, 0.0, 1.0);
+                    pass.set_scissor_rect(x, y, t, t);
+                    pass.draw(0..3, k as u32..k as u32 + 1);
+                }
+            }
         }
         drop(pass);
         // (v251) Teintes : les mêmes cases dans l'atlas des teintes (plus petit en proportion).
         let Some((_, tint_view)) = &self.tint_atlas else {
             return;
         };
-        if !self.jobs.iter().any(|j| j.2) {
+        if !self.jobs.iter().any(|j| j.tinted) {
             return;
         }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -4533,16 +5339,22 @@ impl DynGpu {
             occlusion_query_set: None,
         });
         pass.set_pipeline(tint);
-        pass.set_bind_group(0, group, &[]);
         let tt = (self.tint_size / per).max(1);
-        for (k, (tile, _, tinted)) in self.jobs.iter().enumerate() {
-            if !tinted {
+        for grid in 0..grids {
+            let Some(g) = group_of(grid) else { continue };
+            if !self.jobs.iter().any(|j| j.tinted && j.grid == grid) {
                 continue;
             }
-            let (x, y) = ((tile % per) * tt, (tile / per) * tt);
-            pass.set_viewport(x as f32, y as f32, tt as f32, tt as f32, 0.0, 1.0);
-            pass.set_scissor_rect(x, y, tt, tt);
-            pass.draw(0..3, k as u32..k as u32 + 1);
+            pass.set_bind_group(0, g, &[]);
+            for (k, j) in self.jobs.iter().enumerate() {
+                if !j.tinted || j.grid != grid {
+                    continue;
+                }
+                let (x, y) = ((j.tile % per) * tt, (j.tile / per) * tt);
+                pass.set_viewport(x as f32, y as f32, tt as f32, tt as f32, 0.0, 1.0);
+                pass.set_scissor_rect(x, y, tt, tt);
+                pass.draw(0..3, k as u32..k as u32 + 1);
+            }
         }
     }
 
@@ -5128,7 +5940,17 @@ impl DynGpu {
         self.vl_last = self.frame;
         self.vl_prev = self.vl_cur;
         // La marge, une image sur deux (et toujours quand l'historique repart de zéro).
-        let margin_now = self.vl_margin_lights && (!valid || self.frame.is_multiple_of(2));
+        let margin_now = self.vl_margin_lights
+            && vl_margin_now(
+                valid,
+                std::mem::replace(&mut self.vl_was_valid, valid),
+                self.frame,
+            );
+        // (v496) Au journal : la part des images où la marge est marchée.
+        crate::perf::gauge(
+            "rayons : marge hors de l'écran marchée",
+            if margin_now { 1.0 } else { 0.0 },
+        );
         let (jx, jy) = vl_jitter(self.frame);
         // Part de la nouvelle image (voir `jitter` plus bas).
         let fresh = vl_fresh(delta.length());
@@ -6035,6 +6857,63 @@ mod tests {
         assert!(vl.contains("if dot(col, col) > 1e-8 {"));
     }
 
+    /// (v496) Les crans d'économie de l'image : le même champ de bits des deux côtés ; ce que
+    /// chaque cran allège, dans l'ordre demandé (le verre d'abord, les lumières faibles avant
+    /// les autres, le bord des ombres ensuite) ; les faces translucides et l'image des miroirs
+    /// ont leur tour des lumières ; sans cran, rien ne change (aucune part comptée en plus).
+    #[test]
+    fn the_shader_spares_the_lights_by_steps() {
+        let src = include_str!("shaders/dynlights.wgsl");
+        assert!(src.contains(&format!("return (dh.vl_c.w >> {F_ECO_SHIFT}u) & 15u;")));
+        // Aucun drapeau n'empiète sur le cran.
+        for f in [
+            F_VL_SHADOWS,
+            F_VL_NOISE,
+            F_DITHER,
+            F_SHADOWS,
+            F_TOON,
+            F_SPECULAR,
+            F_VOLUMETRIC,
+            F_BOX_SHADOWS,
+            F_HALF_LIGHT,
+            F_ECONOMY,
+            F_GAME_LIGHTS,
+            F_GLASS_AROUND,
+        ] {
+            assert!(f < 1 << F_ECO_SHIFT, "{f}");
+        }
+        assert!(src.contains(&format!("const DL_GLASS_AROUND: u32 = {F_GLASS_AROUND}u;")));
+        const { assert!(crate::lissage::ECO_MAX <= 15) };
+        for line in [
+            "const DL_WEAK: f32 = 0.25;",
+            "let faint = brings < weak;",
+            "let map_tint = small || mirror || eco >= 2u || (eco >= 1u && (faint || face));",
+            "let map_edge = eco >= 4u || (eco >= 3u && faint) || (eco >= 2u && face);",
+            "let one_read = small || kind == DL_MIRROR_PLAIN || (eco >= 5u && (faint || face));",
+            "if map_tint {",
+            "if edge && v > 0.0 && v < 1.0 {",
+            "let spare = dl_eco() >= 1u && kind == DL_OPAQUE;",
+            "weak = DL_WEAK * total;",
+            "kind = select(DL_MIRROR, DL_MIRROR_PLAIN, count > DL_MIRROR_MANY || dl_eco() >= 3u);",
+        ] {
+            assert!(src.contains(line), "{line}");
+        }
+        // Les faces translucides (eau, verre, glace) : leur tour, dans les deux passes.
+        let def = include_str!("shaders/dyn_deferred.wgsl");
+        assert_eq!(
+            def.matches("light_at(px, f.depth, f.s, f.a, true)").count(),
+            2
+        );
+        assert!(def.contains("return light_at(px, textureLoad(scene_depth, px, 0), s, a, false);"));
+        assert!(def.contains(
+            "return dyn_light_face(p, n, g.cam_pos.xyz, gloss, entity, frag, g.screen.xy);"
+        ));
+        // Le cran dans l'en-tête : seulement lui (les autres drapeaux comme sans).
+        let st = DynSettings::default();
+        let spared = DynSettings { economy: 3, ..st };
+        assert_ne!(st, spared);
+    }
+
     #[test]
     fn the_shader_knows_the_lights_of_the_game() {
         let placed = DynLight::default();
@@ -6049,10 +6928,20 @@ mod tests {
         // (v384) Le drapeau de la partie graphique intégrée, le même des deux côtés.
         assert!(src.contains(&format!("const DL_ECONOMY: u32 = {F_ECONOMY}u;")));
         assert!(src.contains(&format!("const DL_GAME_LIGHTS: u32 = {F_GAME_LIGHTS}u;")));
-        assert!(src.contains("if (dh.vl_c.w & DL_ECONOMY) == 0u && (dh.vl_c.w & DL_GAME_LIGHTS) != 0u {"));
+        // (v496) Dans les deux tours des lumières ; la part de chaque lumière est comptée
+        // aussi quand un cran d'économie est pris.
+        assert_eq!(
+            src.matches(
+                "let game = (dh.vl_c.w & DL_ECONOMY) == 0u && (dh.vl_c.w & DL_GAME_LIGHTS) != 0u;"
+            )
+            .count(),
+            2
+        );
+        assert_eq!(src.matches("if game || spare {").count(), 2);
         assert!(src.contains("const DL_MINOR: f32 = 0.1;"));
-        assert!(src.contains("L.tint.w > 0.5 && att * ndl"));
-        assert!(src.contains("minor = DL_MINOR * total;"));
+        assert!(src.contains("let brings = att * ndl * (L.color.r + L.color.g + L.color.b);"));
+        assert!(src.contains("let small = L.tint.w > 0.5 && brings < minor;"));
+        assert_eq!(src.matches("minor = DL_MINOR * total;").count(), 2);
     }
 
     /// (v426) L'éclairage différé et le mouvement des ombres des joueurs en une passe
@@ -6335,6 +7224,41 @@ mod tests {
         assert!(r.is_finite() && u.is_finite() && r.length() > 0.99);
     }
 
+    /// (v496) La marge hors de l'écran des rayons n'est marchée que si elle peut servir : une
+    /// image sur deux tant que l'historique tient ; à l'image où il tombe ; plus du tout tant
+    /// qu'il tombe image après image (des lyres qui bougent) ; de nouveau dès qu'il tient.
+    #[test]
+    fn the_rays_do_not_prepare_a_margin_nobody_will_read() {
+        // L'historique tient : une image sur deux.
+        assert!(vl_margin_now(true, true, 10));
+        assert!(!vl_margin_now(true, true, 11));
+        // Il tombe une fois : la marge repart avec lui, à cette image, paire ou non.
+        assert!(vl_margin_now(false, true, 11));
+        assert!(vl_margin_now(false, true, 12));
+        // Il tombe à chaque image : jamais.
+        for f in 0..100 {
+            assert!(!vl_margin_now(false, false, f), "{f}");
+        }
+        // Une soirée de 3 secondes, puis les lumières s'arrêtent : marchée une fois au début
+        // (l'historique tombe), plus du tout pendant, puis une image sur deux.
+        let mut was = true;
+        let mut marched = Vec::new();
+        for f in 0..440u64 {
+            let valid = !(1..=432).contains(&f);
+            if vl_margin_now(valid, std::mem::replace(&mut was, valid), f) {
+                marched.push(f);
+            }
+        }
+        assert_eq!(marched, vec![0, 1, 434, 436, 438]);
+        // La marche de la marge est bien commandée par là (et rien d'autre).
+        let src: String = include_str!("lights.rs").split_whitespace().collect();
+        assert_eq!(
+            src.matches("letmargin_now=self.vl_margin_lights&&vl_margin_now(")
+                .count(),
+            2
+        );
+    }
+
     /// (v223) Les rayons repris d'une image à l'autre : l'échantillon de la marche visite tout
     /// son carré en huit images (moyenne au centre), et la marge autour de l'écran reçoit les
     /// lumières posées à rayons qui la touchent, pas les lumières portées.
@@ -6372,6 +7296,151 @@ mod tests {
         assert_eq!(tiles[m] & 0b111, 0b001, "{:b}", tiles[m]);
         let on_screen: u32 = tiles[..m].iter().fold(0, |a, w| a | w);
         assert_eq!(on_screen & 1, 0, "hors de l'écran");
+    }
+
+    /// (v496) « Cette même logique même sur des choses en mouvement » : une lyre n'est rangée
+    /// que dans les tuiles de l'écran et les tranches de distance où passe son faisceau
+    /// (`beam_balls`), bien moins que dans la boule qui l'entoure ; et jamais une tuile ni une
+    /// tranche oubliée : tout point à sa portée, dans son cône et à l'écran la trouve dans les
+    /// deux (la même image). Un projecteur large et une lumière ponctuelle : comme avant.
+    #[test]
+    fn a_narrow_beam_is_binned_only_where_it_passes() {
+        let proj = Mat4::perspective_infinite_reverse_rh(75f32.to_radians(), 16.0 / 9.0, 0.05);
+        let eye = Vec3::new(3.0, 64.0, -2.0);
+        let look = Vec3::new(0.2, -0.1, -1.0).normalize();
+        let vp = proj * Mat4::look_to_rh(eye, look, Vec3::Y);
+        let right = look.cross(Vec3::Y).normalize();
+        let up = right.cross(look);
+        let bit = |tiles: &[u32], base: usize| tiles[base] & 1 != 0;
+        let tile_of = |p: Vec3| -> Option<usize> {
+            let c = vp * p.extend(1.0);
+            if c.w <= 0.05 {
+                return None;
+            }
+            let (x, y) = (c.x / c.w, c.y / c.w);
+            if x.abs() >= 1.0 || y.abs() >= 1.0 {
+                return None;
+            }
+            let tx = (((x * 0.5 + 0.5) * TILES_X as f32) as u32).min(TILES_X - 1);
+            let ty = (((0.5 - y * 0.5) * TILES_Y as f32) as u32).min(TILES_Y - 1);
+            Some(((ty * TILES_X + tx) * WORDS) as usize)
+        };
+        let zbin_of = |p: Vec3| {
+            let k = ((p.distance(eye) / Z_BIN_SIZE) as usize).min(Z_BINS as usize - 1);
+            ((TILES_X * TILES_Y + 1) * WORDS) as usize + k * WORDS as usize
+        };
+        let lit_tiles = |tiles: &[u32]| {
+            (0..(TILES_X * TILES_Y) as usize)
+                .filter(|t| bit(tiles, t * WORDS as usize))
+                .count()
+        };
+        let mut seen_points = 0;
+        // Des faisceaux qui traversent l'écran en biais, vers la caméra, qui s'en éloignent,
+        // qui partent de derrière elle ; de 6 à 60° d'ouverture.
+        let beams = [
+            (
+                eye + look * 40.0 - right * 25.0 + up * 12.0,
+                right * 1.0 - up * 0.3 + look * 0.1,
+                40.0,
+                11.0,
+            ),
+            (
+                eye + look * 55.0 + right * 10.0 + up * 15.0,
+                -look - up * 0.25 - right * 0.2,
+                60.0,
+                22.0,
+            ),
+            (
+                eye + look * 8.0 - up * 3.0,
+                look + right * 0.4 + up * 0.2,
+                45.0,
+                6.0,
+            ),
+            (
+                eye - look * 6.0 + right * 2.0,
+                look * 1.0 + up * 0.1,
+                50.0,
+                45.0,
+            ),
+            (
+                eye + look * 30.0 + up * 20.0,
+                -up + right * 0.05,
+                40.0,
+                60.0,
+            ),
+            (eye + look * 20.0 - right * 30.0, right, 73.0, 16.0),
+        ];
+        for (k, &(pos, dir, range, outer)) in beams.iter().enumerate() {
+            let l = spot(1, pos.to_array(), dir.to_array(), range, outer);
+            let mut tiles = vec![0u32; TILE_WORDS];
+            bin_tiles(&[l], vp, eye, &mut tiles);
+            // Tout ce qu'il éclaire : à sa portée, dans son cône.
+            let d = dir.normalize();
+            let u1 = d.any_orthonormal_vector();
+            let u2 = d.cross(u1);
+            let theta = (outer * 0.5).to_radians();
+            for ir in 1..=40 {
+                let rho = range * ir as f32 / 40.0 * 0.9999;
+                for ia in 0..=6 {
+                    let phi = theta * ia as f32 / 6.0 * 0.9999;
+                    for ip in 0..12 {
+                        let psi = ip as f32 * std::f32::consts::TAU / 12.0;
+                        let p = pos
+                            + (d * phi.cos() + (u1 * psi.cos() + u2 * psi.sin()) * phi.sin()) * rho;
+                        let Some(t) = tile_of(p) else { continue };
+                        seen_points += 1;
+                        assert!(bit(&tiles, t), "faisceau {k} : tuile oubliée en {p}");
+                        assert!(
+                            bit(&tiles, zbin_of(p)),
+                            "faisceau {k} : tranche oubliée en {p}"
+                        );
+                    }
+                }
+            }
+            // Bien moins de tuiles que la boule qui l'entoure (un faisceau étroit).
+            let (c, r) = bounding_sphere(&l);
+            let ball = DynLight {
+                id: 1,
+                pos: c.to_array(),
+                range: r,
+                ..Default::default()
+            };
+            let mut whole = vec![0u32; TILE_WORDS];
+            bin_tiles(&[ball], vp, eye, &mut whole);
+            let (a, b) = (lit_tiles(&tiles), lit_tiles(&whole));
+            assert!(a <= b, "faisceau {k} : {a} tuiles pour {b}");
+            // (Les deux qui traversent l'écran de côté ; un faisceau qui arrive sur la caméra
+            // ou en part couvre l'écran, comme sa boule.)
+            if k == 0 {
+                assert!(a * 3 < b, "faisceau {k} : {a} tuiles pour {b}");
+            }
+            // (Le dernier passe tout près de la caméra, long de 73 blocs : les deux tiers.)
+            if k == 5 {
+                assert!(a * 3 < b * 2, "faisceau {k} : {a} tuiles pour {b}");
+            }
+        }
+        assert!(seen_points > 5_000, "{seen_points}");
+        // Un projecteur large, une lumière ponctuelle : par leur boule entière, comme avant.
+        let mut balls = [(Vec3::ZERO, 0.0); BEAM_BALLS];
+        let wide = spot(1, [0.0, 70.0, -30.0], [0.0, -1.0, 0.0], 30.0, 90.0);
+        assert_eq!(beam_balls(&wide, &mut balls), 0);
+        let point = DynLight {
+            pos: [0.0, 70.0, -30.0],
+            range: 30.0,
+            ..Default::default()
+        };
+        assert_eq!(beam_balls(&point, &mut balls), 0);
+        // Les boules d'un faisceau de 11° : petites (la plus grosse fait moins du quart de la
+        // boule qui l'entoure), à peine au-delà d'elle, et la dernière va jusqu'à sa portée.
+        let l = spot(1, [0.0, 70.0, 0.0], [1.0, 0.0, 0.0], 40.0, 11.0);
+        assert_eq!(beam_balls(&l, &mut balls), BEAM_BALLS);
+        let (c, r) = bounding_sphere(&l);
+        for (bc, br) in balls {
+            assert!(bc.distance(c) + br <= r * 1.15, "{bc} {br}");
+            assert!(br < 0.25 * r, "{br} pour {r}");
+        }
+        let (bc, br) = balls[BEAM_BALLS - 1];
+        assert!(bc.x + br >= 40.0, "{bc} {br}");
     }
 
     /// (v378) « 200 FPS avec les lumières ponctuelles » : une lumière n'est rangée que dans
@@ -6569,7 +7638,10 @@ mod tests {
             2
         );
         assert!(lit.contains("if contact && vis > 0.0 {"));
-        assert!(lit.contains("att * L.color.w > 0.003 && !small, d, !entity);"));
+        // (v496) Sauf pour une lumière qui prend le bord de son ombre à sa carte (économie).
+        assert!(lit.contains(
+            "att * L.color.w > 0.003 && !one_read, d, !entity && !map_edge, !map_edge);"
+        ));
         // Les deux shaders complets se lisent (comme au lancement du jeu).
         use wgpu::naga;
         for src in [
@@ -6831,7 +7903,8 @@ mod tests {
         ids[x + VOX[0] as usize * (y + VOX[1] as usize * z)] = 0x0005;
         ids[1 + VOX[0] as usize * (2 + VOX[1] as usize * 3)] = 0xf000;
         let b = brick_hashes(origin, &ids);
-        let ch = changed_bricks(&a, &b);
+        let (ch, entered) = changed_bricks(&a, &b);
+        assert!(entered.is_empty(), "la grille n'a pas bougé");
         assert_eq!(ch.len(), 1);
         let (lo, hi) = ch[0];
         let w = [
@@ -6957,10 +8030,271 @@ mod tests {
         let o2 = [o[0] + 8, o[1], o[2]];
         let a = brick_hashes(o, &grid(o));
         let b = brick_hashes(o2, &grid(o2));
-        let ch = changed_bricks(&a, &b);
-        // Seulement la tranche qui entre (aucun bloc n'a changé, rien de ce qui sort).
+        let (changed, ch) = changed_bricks(&a, &b);
+        // Seulement la tranche qui entre (aucun bloc n'a changé, rien de ce qui sort) ; (v496)
+        // à part de ce qui a changé.
+        assert!(changed.is_empty(), "{changed:?}");
         assert_eq!(ch.len(), (vy / 8 * vz / 8) as usize);
         assert!(ch.iter().all(|(lo, _)| lo[0] == o[0] + vx), "{ch:?}");
+    }
+
+    /// (v496) Les grilles des lumières : une lumière posée prend celle dont elle est près du
+    /// milieu ; sinon une nouvelle, centrée sur elle (au pas de 8) ; quand toutes servent, la
+    /// grille de la caméra ; une qui ne sert plus depuis longtemps est reprise. Une carte faite
+    /// avec l'une d'elles ne dépend plus de la grille de la caméra (ni ses blocs changés, ni ce
+    /// qui y entre) : seulement des blocs changés dans la sienne, près de sa lumière.
+    #[test]
+    fn placed_lights_get_grids_that_do_not_follow_the_camera() {
+        use crate::rt::VOX;
+        // Une lyre de sa scène.
+        let p = [-170.5, 205.0, -70.0];
+        let o = home_origin(p);
+        assert!(o.iter().all(|v| v.rem_euclid(8) == 0), "{o:?}");
+        for a in 0..3 {
+            let mid = o[a] as f32 + VOX[a] as f32 / 2.0;
+            assert!((p[a] - mid).abs() <= 8.0, "{a} : {o:?}");
+        }
+        assert!(home_holds(o, p));
+        // Une lyre voisine, 15 blocs plus loin et 10 plus haut : la même grille.
+        assert!(home_holds(o, [p[0] + 15.0, p[1] + 10.0, p[2] - 15.0]));
+        // Trop loin de son milieu : une autre.
+        assert!(!home_holds(o, [p[0] + 40.0, p[1], p[2]]));
+        assert!(!home_holds(o, [p[0], p[1] + 30.0, p[2]]));
+        // Le choix.
+        assert_eq!(
+            pick_home(&[], p, 10, true),
+            Err(None),
+            "la première : à créer"
+        );
+        let homes = vec![(o, 10u64)];
+        assert_eq!(pick_home(&homes, p, 11, true), Ok(Some(0)));
+        let far = [p[0] + 200.0, p[1], p[2]];
+        assert_eq!(pick_home(&homes, far, 11, true), Err(None), "une de plus");
+        // La tache d'un laser qui passe : la grille qui est là, sinon celle de la caméra.
+        assert_eq!(pick_home(&homes, p, 11, false), Ok(Some(0)));
+        assert_eq!(pick_home(&homes, far, 11, false), Ok(None));
+        assert_eq!(pick_home(&[], p, 10, false), Ok(None));
+        let full: Vec<_> = (0..HOMES as i32)
+            .map(|k| (home_origin([1000.0 * k as f32, 100.0, 0.0]), 500u64))
+            .collect();
+        assert_eq!(
+            pick_home(&full, far, 600, true),
+            Ok(None),
+            "toutes servent : la caméra"
+        );
+        let mut idle = full.clone();
+        idle[2].1 = 10;
+        assert_eq!(pick_home(&idle, far, 700, true), Err(Some(2)), "reprise");
+        // Une lumière tient en place quand elle est restée `HOME_STILL_FRAMES` images au même
+        // endroit, à `HOME_STILL` blocs près (la tête d'une lyre tourne autour de son axe).
+        let mut c = ShadowCache::default();
+        c.reset(64);
+        let mut lyre = spot(5, [0.5, 90.0, 0.5], [0.0, -1.0, 0.0], 30.0, 30.0);
+        c.request(&lyre, 100);
+        assert!(!c.slots[&5].still(lyre.pos, 101));
+        for f in 101..=130 {
+            lyre.pos[0] = 0.5 + 0.4 * (f as f32 * 0.3).sin();
+            lyre.dir = [(f as f32 * 0.1).sin(), -1.0, 0.0];
+            c.request(&lyre, f);
+        }
+        assert!(c.slots[&5].still(lyre.pos, 130));
+        // La tache d'un laser : 2 blocs plus loin à chaque image.
+        let mut dot = spot(6, [0.5, 64.0, 0.5], [0.0, -1.0, 0.0], 6.0, 90.0);
+        for f in 100..=200 {
+            dot.pos[0] += 2.0;
+            c.request(&dot, f);
+            assert!(!c.slots[&6].still(dot.pos, f), "{f}");
+        }
+        // Les cartes : `a` est faite avec sa grille des lumières, `b` avec celle de la caméra ;
+        // `big` (portée 100) aussi avec la sienne, dont elle dépasse.
+        let mut c = ShadowCache::default();
+        c.reset(64);
+        let a = spot(1, [0.5, 90.0, 0.5], [0.0, -1.0, 0.0], 30.0, 30.0);
+        let b = spot(2, [10.5, 90.0, 0.5], [0.0, -1.0, 0.0], 30.0, 30.0);
+        let big = spot(3, [0.5, 90.0, 0.5], [1.0, 0.0, 0.0], 100.0, 30.0);
+        for l in [&a, &b, &big] {
+            baked_slot(&mut c, l, 1.0);
+            c.slots.get_mut(&l.id).unwrap().dirty = false;
+        }
+        let ho = home_origin(a.pos);
+        assert_eq!(ho, [-64, 40, -64]);
+        c.slots.get_mut(&1).unwrap().home = Some(ho);
+        c.slots.get_mut(&3).unwrap().home = Some(ho);
+        let near = [([0, 88, 0], [8, 96, 8])];
+        // Un bloc changé que voit la grille de la caméra, là où voit aussi la grille des
+        // lumières : `b` seule (les deux autres attendent la leur).
+        c.invalidate(&near);
+        assert!(!c.slots[&1].dirty && c.slots[&2].dirty && !c.slots[&3].dirty);
+        // Hors de la grille des lumières, à portée de la grande : elle est refaite.
+        c.invalidate(&[([72, 88, 0], [80, 96, 8])]);
+        assert!(!c.slots[&1].dirty, "hors de sa portée");
+        assert!(c.slots[&3].dirty && !c.slots[&3].grow);
+        c.slots.get_mut(&3).unwrap().dirty = false;
+        // Un bloc changé dans une autre grille des lumières, ou loin de sa lumière : rien.
+        c.invalidate_home([ho[0] + 800, ho[1], ho[2]], &near);
+        c.invalidate_home(ho, &[([400, 88, 0], [408, 96, 8])]);
+        assert!(!c.slots[&1].dirty && !c.slots[&3].dirty);
+        // Dans la sienne, près d'elle : à refaire à neuf.
+        c.invalidate_home(ho, &near);
+        assert!(c.slots[&1].dirty && !c.slots[&1].grow);
+        assert!(c.slots[&3].dirty && !c.slots[&3].grow);
+        for id in [1, 3] {
+            c.slots.get_mut(&id).unwrap().dirty = false;
+        }
+        // La grille de la caméra avance de 8 blocs vers +x (de la grille des lumières, par
+        // exemple) : la tranche qui entre est hors de la grille des lumières. Elle ne touche
+        // pas la petite lumière (rien, jamais : toute sa portée tient dans sa grille) ; elle
+        // touche la grande, qui ne l'a pas vue : à compléter.
+        let slab: BrickBoxes = (40..136)
+            .step_by(8)
+            .flat_map(|y| {
+                (-64..64)
+                    .step_by(8)
+                    .map(move |z| ([64, y, z], [72, y + 8, z + 8]))
+            })
+            .collect();
+        let cam = [ho[0] + 8, ho[1], ho[2]];
+        c.entered(cam, Some(ho), &slab);
+        assert!(!c.slots[&1].dirty);
+        assert!(c.slots[&3].dirty && c.slots[&3].grow);
+        // Ce que la grille de la caméra ajoute à une grille des lumières : il faut qu'elle
+        // contienne la lumière et voie de sa portée ce que l'autre ne voit pas.
+        assert!(
+            !grid_adds(cam, ho, a.pos, a.range),
+            "toute sa portée tient dans sa grille"
+        );
+        assert!(grid_adds(cam, ho, big.pos, big.range));
+        assert!(!grid_adds(ho, ho, big.pos, big.range), "la même grille");
+        assert!(
+            !grid_adds([ho[0] + 400, ho[1], ho[2]], ho, big.pos, big.range),
+            "la lumière n'y est pas"
+        );
+        // Le rendu marque les grilles que touche un maillage refait, et rend son contenu au jeu.
+        let lib = include_str!("lib.rs");
+        for f in [
+            "pub fn wanted_light_grid(",
+            "pub fn set_light_grid(",
+            "self.dyn_gpu.homes_stale_in(",
+            "self.dyn_gpu.forget_homes();",
+        ] {
+            assert!(lib.contains(f), "{f}");
+        }
+    }
+
+    /// (v496) « Pourquoi l'ombre se met à jour en haut quand je m'éloigne ? La lumière est fixe
+    /// et les blocs aussi » (Viendax, 12 décembre). Une lumière posée dont la carte est faite :
+    /// la grille de blocs qui suit la caméra ne la fait refaire que pour des blocs que la carte
+    /// n'a jamais vus, et alors elle est complétée (`grow`), pas refaite à neuf ; ce qu'elle a
+    /// déjà vu (les grilles de ses calculs) ne la fait plus jamais refaire ; un bloc qui change
+    /// vraiment la fait refaire à neuf.
+    #[test]
+    fn a_map_keeps_what_it_has_seen_when_the_grid_follows_the_camera() {
+        use crate::rt::VOX;
+        let (vx, vy, vz) = (VOX[0] as i32, VOX[1] as i32, VOX[2] as i32);
+        // Une tranche de cubes de 8 qui entre du côté +x d'une grille de coin `o`.
+        let slab = |o: [i32; 3]| -> BrickBoxes {
+            let mut v = Vec::new();
+            for y in (0..vy).step_by(8) {
+                for z in (0..vz).step_by(8) {
+                    let c = [o[0] + vx, o[1] + y, o[2] + z];
+                    v.push((c, [c[0] + 8, c[1] + 8, c[2] + 8]));
+                }
+            }
+            v
+        };
+        let mut c = ShadowCache::default();
+        c.reset(64);
+        let o = [-64, 40, -64];
+        // Une lumière dont toute la sphère tient dans la grille, et une grande (portée 100)
+        // qui en dépasse.
+        let small = spot(1, [0.5, 90.0, 0.5], [0.0, -1.0, 0.0], 30.0, 30.0);
+        let big = spot(2, [0.5, 90.0, 0.5], [1.0, 0.0, 0.0], 100.0, 30.0);
+        for l in [&small, &big] {
+            baked_slot(&mut c, l, grid_cover(o, l));
+            let s = c.slots.get_mut(&l.id).unwrap();
+            s.dirty = false;
+            s.note_window(Some(o), false);
+        }
+        // La caméra avance de 8 blocs vers +x : une tranche entre. Elle ne touche pas la petite
+        // lumière (rien à refaire) ; elle touche la grande, qui ne l'a jamais vue : à compléter.
+        let o2 = [o[0] + 8, o[1], o[2]];
+        c.entered(o2, Some(o), &slab(o));
+        assert!(!c.slots[&1].dirty, "toute sa lumière était déjà vue");
+        assert!(c.slots[&2].dirty && c.slots[&2].grow);
+        // Complétée avec la grille d'après : elle a vu les deux.
+        let s = c.slots.get_mut(&2).unwrap();
+        (s.dirty, s.grow) = (false, false);
+        s.note_window(Some(o2), true);
+        assert_eq!(s.windows, vec![o, o2]);
+        // La caméra recule : la tranche qui « entre » de l'autre côté était dans la première
+        // grille ; puis elle revient : celle de +x aussi. Plus rien à refaire.
+        let back: BrickBoxes = slab(o)
+            .into_iter()
+            .map(|(a, b)| ([o[0], a[1], a[2]], [o[0] + 8, b[1], b[2]]))
+            .collect();
+        c.entered(o, Some(o2), &back);
+        c.entered(o2, Some(o), &slab(o));
+        assert!(!c.slots[&2].dirty, "déjà vu : rien à refaire");
+        // Plus loin encore : du jamais vu, à compléter de nouveau.
+        let o3 = [o2[0] + 8, o[1], o[2]];
+        c.entered(o3, Some(o2), &slab(o2));
+        assert!(c.slots[&2].dirty && c.slots[&2].grow);
+        c.slots.get_mut(&2).unwrap().dirty = false;
+        // La caméra loin de la lumière : sa grille ne la contient pas, elle n'apprend rien à sa
+        // carte (le calcul part de la lumière), quoi qu'il y entre.
+        let far = [o[0] + 400, o[1], o[2]];
+        c.entered(far, Some(o3), &slab(o2));
+        assert!(!c.slots[&2].dirty);
+        // De retour d'aussi loin dans une grille déjà vue : rien ; dans une autre : à compléter.
+        c.entered(o2, Some(far), &slab(o));
+        assert!(!c.slots[&2].dirty);
+        c.entered([o[0], o[1] + 8, o[2]], Some(far), &slab(o));
+        assert!(c.slots[&2].dirty && c.slots[&2].grow);
+        // Une lumière portée (lampe torche) : refaite avec la grille du moment, comme avant.
+        let mut lamp = spot(7, [0.5, 90.0, 0.5], [1.0, 0.0, 0.0], 100.0, 30.0);
+        lamp.owner = 1;
+        baked_slot(&mut c, &lamp, 1.0);
+        c.slots.get_mut(&7).unwrap().dirty = false;
+        c.entered(o2, Some(o), &slab(o));
+        assert!(c.slots[&7].dirty && !c.slots[&7].grow);
+        // Un bloc change près d'elles : refaites à neuf (plus de `grow`), et la carte refaite
+        // n'a vu que la grille du moment.
+        c.invalidate(&[([0, 88, 0], [8, 96, 8])]);
+        for id in [1, 2] {
+            assert!(c.slots[&id].dirty && !c.slots[&id].grow, "{id}");
+        }
+        let s = c.slots.get_mut(&2).unwrap();
+        s.note_window(Some(o3), false);
+        assert_eq!(s.windows, vec![o3]);
+        // Une lumière tournée ou déplacée : à neuf aussi, même si elle attendait d'être complétée.
+        let s = c.slots.get_mut(&1).unwrap();
+        (s.dirty, s.grow) = (true, true);
+        let turned = spot(1, [0.5, 90.0, 0.5], [0.3, -0.95, 0.0], 30.0, 30.0);
+        let s = c.request(&turned, 2).unwrap();
+        assert!(s.dirty && !s.grow && !s.current());
+        // Pas plus de `MAX_WINDOWS` grilles retenues : les plus récentes.
+        let s = c.slots.get_mut(&2).unwrap();
+        for k in 0..2 * MAX_WINDOWS as i32 {
+            s.note_window(Some([8 * k, 40, -64]), true);
+        }
+        assert_eq!(s.windows.len(), MAX_WINDOWS);
+        assert_eq!(
+            s.windows.last(),
+            Some(&[8 * (2 * MAX_WINDOWS as i32 - 1), 40, -64])
+        );
+        // Le calcul qui complète n'écrit que les bloqueurs plus proches (même calcul, autre
+        // comparaison de profondeur), et une carte à compléter l'est toujours : dans la source
+        // (sans ses blancs ; chaque morceau y est une fois, plus une fois ici).
+        let src: String = include_str!("lights.rs").split_whitespace().collect();
+        for needle in [
+            "wgpu::CompareFunction::Less,",
+            "letgrows=s.grow&&s.current()&&l.owner==0;",
+            "iffresh_home.is_none()&&!grows&&keeps_old_map(s,&l,voxels){",
+            "s.cover=ifgrows{s.cover.max(cover)}else{cover};",
+            "Noneifgrows=>s.note_window(voxels,true),",
+        ] {
+            assert_eq!(src.matches(needle).count(), 2, "{needle}");
+        }
     }
 
     #[test]

@@ -35,6 +35,9 @@ struct Globals {
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
+// (v496) Textures des blocs : la couleur des verres que traverse le regard (`vl_glass`).
+@group(0) @binding(1) var blocks: texture_2d_array<f32>;
+@group(0) @binding(2) var block_sampler: sampler;
 // (v223) Grille de blocs du raytracing (aussi celle des cartes d'ombre) : profondeur de la
 // marge hors de l'écran, où l'image du monde n'existe pas.
 @group(0) @binding(3) var voxels: texture_3d<u32>;
@@ -227,6 +230,200 @@ fn vl_shadow_at(L: DynLight, fr: DlFrame, q: vec3<f32>, range: f32) -> f32 {
     return select(1.0, textureSampleCompareLevel(shadow_atlas, shadow_cmp, su.xy, dist / range - 0.002), su.z > 0.5);
 }
 
+/// (v496) « À travers du verre, je devrais voir les rayons de la couleur du verre, et que ce
+/// soit cohérent quand il y a plusieurs couches, comme pour la lumière qui arrive au sol »
+/// (Viendax, 12 décembre). Les rayons étaient ajoutés à l'image tels quels, par-dessus le verre :
+/// un faisceau blanc vu à travers une vitre rouge restait blanc. Les surfaces de verre que
+/// traverse le regard sont suivies case par case dans la grille de blocs (comme `dl_glass_exact`
+/// de dynlights_glass.wgsl pour la lumière qui arrive sur une surface : même filtre, au texel de
+/// chaque face), une fois par pixel des rayons ; chaque pas de la marche prend ensuite le filtre
+/// des verres qui sont entre lui et la caméra. `VL_GLASS` surfaces au plus (les suivantes
+/// comptent à partir de la dernière gardée).
+const VL_GLASS: u32 = 4u;
+
+/// Les verres vus le long d'un regard : leur nombre, la distance de chaque surface (`t`, dans
+/// l'ordre), et ce que laissent passer toutes celles jusqu'à elle (`f0` … `f3`). (Ni tableau ni
+/// indice calculé : rien que les compilateurs de shaders de DirectX et de Metal puissent
+/// refuser.)
+struct VlGlass {
+    n: u32,
+    t: vec4<f32>,
+    f0: vec3<f32>,
+    f1: vec3<f32>,
+    f2: vec3<f32>,
+    f3: vec3<f32>,
+};
+
+/// Ce que laisse passer une surface de verre traversée (`dg_pass` de dynlights_glass.wgsl) :
+/// Fresnel (Schlick, 4 % de face), puis la couche teintée (Beer-Lambert, plus épaisse en biais).
+fn vg_pass(c: vec4<f32>, cosi: f32) -> vec3<f32> {
+    let mu = clamp(cosi, 0.0, 1.0);
+    let fresnel = 1.0 - (0.04 + 0.96 * pow(1.0 - mu, 5.0));
+    let depth = clamp(c.a, 0.0, 1.0) / max(mu, 0.2);
+    return fresnel * pow(clamp(c.rgb, vec3<f32>(1e-4), vec3<f32>(1.0)), vec3<f32>(depth));
+}
+
+/// Filtre de la face d'un bloc de verre (`pal` : ses textures) traversée à la distance `t`,
+/// perpendiculaire à l'axe `axis` (`dg_face` de dynlights_glass.wgsl). `exit` : la face par où
+/// le regard sort de la case.
+fn vg_face(o: vec3<f32>, d: vec3<f32>, t: f32, axis: i32, step: vec3<i32>, pal: vec4<u32>, exit: bool) -> vec3<f32> {
+    let p = o + d * t;
+    var uv = vec2<f32>(p.x, p.z);
+    var layer = select(pal.z, pal.x, (step.y < 0) != exit);
+    var cosi = abs(d.y);
+    if axis == 0 {
+        uv = vec2<f32>(p.z, -p.y);
+        layer = pal.y;
+        cosi = abs(d.x);
+    } else if axis == 2 {
+        uv = vec2<f32>(p.x, -p.y);
+        layer = pal.y;
+        cosi = abs(d.z);
+    }
+    let c = textureSampleLevel(blocks, block_sampler, fract(uv), i32(layer), 0.0);
+    return vg_pass(c, cosi);
+}
+
+/// Une surface de verre de plus à la distance `t` : `filt` passe après elle (avec toutes
+/// celles d'avant). Au-delà de `VL_GLASS`, la dernière gardée prend le filtre des suivantes.
+fn vg_push(gl: VlGlass, t: f32, filt: vec3<f32>) -> VlGlass {
+    var o = gl;
+    if o.n == 0u {
+        o.t.x = t;
+        o.f0 = filt;
+    } else if o.n == 1u {
+        o.t.y = t;
+        o.f1 = filt;
+    } else if o.n == 2u {
+        o.t.z = t;
+        o.f2 = filt;
+    } else {
+        if o.n == 3u {
+            o.t.w = t;
+        }
+        o.f3 = filt;
+    }
+    o.n = min(o.n + 1u, VL_GLASS);
+    return o;
+}
+
+/// Ce que laissent passer les verres `gl` entre la caméra et la distance `t` du regard.
+fn vg_seen(gl: VlGlass, t: f32) -> vec3<f32> {
+    var seen = vec3<f32>(1.0);
+    if gl.n > 0u && t > gl.t.x {
+        seen = gl.f0;
+    }
+    if gl.n > 1u && t > gl.t.y {
+        seen = gl.f1;
+    }
+    if gl.n > 2u && t > gl.t.z {
+        seen = gl.f2;
+    }
+    if gl.n > 3u && t > gl.t.w {
+        seen = gl.f3;
+    }
+    return seen;
+}
+
+/// Les verres que traverse le regard parti de `o` vers `d`, jusqu'à `max_t` (la surface au bout
+/// du regard, ou la portée des rayons). Un amas de blocs de verre collés compte ses deux
+/// surfaces (l'entrée et la sortie, pas de face entre eux) ; une vitre, ses deux faces à
+/// l'entrée de sa case ; la caméra dans du verre : la sortie seule. Hors de la grille de blocs,
+/// rien n'est connu : la suite du regard garde le filtre des verres déjà vus. Le regard n'est
+/// suivi que dans la boîte qui contient tous les verres de la grille (`dh.glass_lo`,
+/// `dh.glass_hi`) : la plupart des regards n'y passent pas, ou peu.
+fn vl_glass(o: vec3<f32>, d: vec3<f32>, max_t: f32) -> VlGlass {
+    var gl = VlGlass(0u, vec4<f32>(0.0), vec3<f32>(1.0), vec3<f32>(1.0), vec3<f32>(1.0), vec3<f32>(1.0));
+    // La part du regard dans la boîte des verres (une direction presque nulle sur un axe : en
+    // dehors de la boîte sur cet axe, jamais dedans ; dedans, toujours).
+    let safe = select(d, vec3<f32>(1e-6), abs(d) < vec3<f32>(1e-6));
+    let ta = (dh.glass_lo.xyz - o) / safe;
+    let tb = (dh.glass_hi.xyz - o) / safe;
+    let t_in = max(max(min(ta.x, tb.x), min(ta.y, tb.y)), max(min(ta.z, tb.z), 0.0));
+    let t_out = min(min(max(ta.x, tb.x), max(ta.y, tb.y)), min(max(ta.z, tb.z), max_t));
+    if t_out <= t_in {
+        return gl;
+    }
+    // Depuis un rien avant la boîte (la caméra, si elle est dedans), jusqu'à un bloc et demi
+    // après : la sortie du dernier verre.
+    let t0 = max(t_in - 0.01, 0.0);
+    let t_end = t_out + 1.5;
+    let vox = vec3<i32>(textureDimensions(voxels));
+    let origin = vec3<i32>(g.rt.yzw);
+    var cell = vec3<i32>(floor(o + d * t0));
+    let step = vec3<i32>(sign(d));
+    let inv = 1.0 / max(abs(d), vec3<f32>(1e-6));
+    // Distances (depuis `o`) des prochaines limites de case, comme si la marche était partie
+    // de `o`.
+    var t_max = (select(vec3<f32>(cell), vec3<f32>(cell) + 1.0, d > vec3<f32>(0.0)) - o) * sign(d) * inv;
+    t_max = select(t_max, vec3<f32>(1e9), abs(d) < vec3<f32>(1e-6));
+    var t = t0;
+    var axis = 1;
+    var filt = vec3<f32>(1.0);
+    var in_glass = false;
+    var glass_pal = vec4<u32>(0u);
+    let n = min(i32(ceil((t_end - t0) * 1.8)) + 3, 400);
+    for (var i = 0; i < 400; i++) {
+        if i >= n {
+            break;
+        }
+        if i > 0 {
+            if t_max.x < t_max.y && t_max.x < t_max.z {
+                t = t_max.x;
+                cell.x += step.x;
+                t_max.x += inv.x;
+                axis = 0;
+            } else if t_max.y < t_max.z {
+                t = t_max.y;
+                cell.y += step.y;
+                t_max.y += inv.y;
+                axis = 1;
+            } else {
+                t = t_max.z;
+                cell.z += step.z;
+                t_max.z += inv.z;
+                axis = 2;
+            }
+        }
+        if t > max_t || t > t_end {
+            break;
+        }
+        let l = cell - origin;
+        if any(l < vec3<i32>(0)) || any(l >= vox) {
+            break;
+        }
+        let id = textureLoad(voxels, l, 0).r & 4095u;
+        var pal = vec4<u32>(0u);
+        var pane = false;
+        if id != 0u {
+            pal = textureLoad(palette, i32(id), 0);
+            pane = (textureLoad(palette, i32(id) + 4096, 0).w & 3u) == 2u;
+        }
+        let glass = id != 0u && ((pal.w >> 11u) & 1u) == 1u;
+        // Sortie d'un amas de blocs de verre : sa surface, vue de dedans.
+        if in_glass && !(glass && !pane) {
+            filt *= vg_face(o, d, t, axis, step, glass_pal, true);
+            in_glass = false;
+            gl = vg_push(gl, t, filt);
+        }
+        if glass {
+            if pane {
+                let f = vg_face(o, d, t, axis, step, pal, false);
+                filt *= f * f;
+                gl = vg_push(gl, t, filt);
+            } else {
+                if !in_glass && i > 0 {
+                    filt *= vg_face(o, d, t, axis, step, pal, false);
+                    gl = vg_push(gl, t, filt);
+                }
+                in_glass = true;
+                glass_pal = pal;
+            }
+        }
+    }
+    return gl;
+}
+
 /// Lumière diffusée le long d'un rayon : jusqu'à la surface la plus proche (`near`) et jusqu'à
 /// la plus lointaine (`far`) des pixels couverts (égales quand ils sont à la même distance).
 struct VlLayers {
@@ -280,6 +477,13 @@ fn dyn_volumetric(o: vec3<f32>, d: vec3<f32>, cut_t: f32, max_t: f32, dither: f3
     let morph_on = dh.misc.y > 0.0;
     let off0 = fract(vec3<f32>(0.1031, 0.1030, 0.0973) * morph_k * 13.7) * 97.0;
     let off1 = fract(vec3<f32>(0.1031, 0.1030, 0.0973) * (morph_k + 1.0) * 13.7) * 97.0;
+    // (v496) Les verres que traverse le regard (`vl_glass`) : cherchés à la première lumière qui
+    // a des rayons sur ce regard, s'il y a du verre dans la grille de blocs (`DL_GLASS_AROUND`).
+    // À tous les crans d'économie : un faisceau qui changerait de couleur d'un cran à l'autre se
+    // verrait.
+    let glass_on = (flags & DL_GLASS_AROUND) != 0u;
+    var glass_known = false;
+    var gl = VlGlass(0u, vec4<f32>(0.0), vec3<f32>(1.0), vec3<f32>(1.0), vec3<f32>(1.0), vec3<f32>(1.0));
     for (var w = 0u; w < words; w++) {
         var bits = dtiles[base + w];
         loop {
@@ -332,6 +536,10 @@ fn dyn_volumetric(o: vec3<f32>, d: vec3<f32>, cut_t: f32, max_t: f32, dither: f3
             }
             let seg = tf - tn;
             if seg > 0.0 {
+                if glass_on && !glass_known {
+                    gl = vl_glass(o, d, max_t);
+                    glass_known = true;
+                }
                 // Repère, case de la carte d'ombre et gobo : une fois pour tout le rayon.
                 let fr = dl_frame(L);
                 let g_hg = clamp(L.vol.x, -0.95, 0.95);
@@ -515,6 +723,11 @@ fn dyn_volumetric(o: vec3<f32>, d: vec3<f32>, cut_t: f32, max_t: f32, dither: f3
                                     var colk = col;
                                     if L.tint.x > 0.5 {
                                         colk = col * dl_tint(L, fr, -l, dist, range, false);
+                                    }
+                                    // (v496) Et vus à travers du verre : de sa couleur aussi
+                                    // (les verres entre ce pas et la caméra).
+                                    if gl.n > 0u {
+                                        colk *= vg_seen(gl, t);
                                     }
                                     let cv = colk * ins * (ext * tr / (pu + pe));
                                     acc += cv;

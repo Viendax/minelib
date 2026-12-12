@@ -44,6 +44,22 @@ impl Reading {
                 (id == FRAME_LIMIT && value > 0) || (id == VSYNC && VSYNC_FORCED.contains(&value))
             })
     }
+
+    /// (v496) « Encore des déchirures entre le haut et le bas de l'écran, quand il n'y avait pas
+    /// le profil NVIDIA en tout cas » (Viendax, 12 décembre, ses journaux du PC fixe des 4 au
+    /// 6 décembre). Les réglages généraux coupent de force la synchronisation verticale, et ce
+    /// programme n'a pas de profil à lui : le pilote montre chaque image tout de suite, même au
+    /// milieu d'un rafraîchissement, quel que soit le mode d'affichage demandé — le réglage
+    /// « Image sans déchirure » du jeu n'y peut rien. Sur son PC fixe, c'est le profil écrit
+    /// pour la limite d'images (v472) qui les a fait cesser ; sans limite d'images, rien ne
+    /// l'aurait écrit.
+    pub fn tears(&self) -> bool {
+        !self.own
+            && self
+                .read
+                .iter()
+                .any(|&(id, value, _)| id == VSYNC && value == VSYNC_OFF)
+    }
 }
 
 /// Une ligne pour le journal ; `None` : pas de pilote NVIDIA (ou pas sous Windows).
@@ -149,7 +165,7 @@ fn unicode(text: &str, out: &mut [u16]) {
 fn tell(id: u32, raw: u32) -> String {
     match (id, raw) {
         (VSYNC, VSYNC_GAME) => "au choix du jeu".into(),
-        (VSYNC, 0x0841_6747) => "coupée de force".into(),
+        (VSYNC, VSYNC_OFF) => "coupée de force".into(),
         (VSYNC, 0x4781_4940) => "FORCÉE (une image par rafraîchissement de l'écran)".into(),
         (VSYNC, 0x3261_0244) => "FORCÉE, une image tous les 2 rafraîchissements".into(),
         (VSYNC, 0x7127_1021) => "FORCÉE, une image tous les 3 rafraîchissements".into(),
@@ -195,6 +211,9 @@ const VSYNC: u32 = 0x00a8_79cf;
 /// (v472) La synchronisation verticale au choix du jeu (`VSYNCMODE_PASSIVE`), et forcée (une
 /// image tous les 1 à 4 rafraîchissements de l'écran).
 const VSYNC_GAME: u32 = 0x6092_5292;
+/// (v496) Coupée de force (`VSYNCMODE_FORCEOFF`) : des images coupées en deux, même quand le
+/// programme demande des images entières (`Reading::tears`).
+const VSYNC_OFF: u32 = 0x0841_6747;
 const VSYNC_FORCED: [u32; 4] = [0x4781_4940, 0x3261_0244, 0x7127_1021, 0x1324_5256];
 const TEAR: u32 = 0x005a_375c;
 const FRAME_LIMIT: u32 = 0x1083_5002;
@@ -693,6 +712,19 @@ mod tests {
             assert!(!general(vec![(VSYNC, free, 3), (FRAME_LIMIT, 0, 3)]).limited());
         }
         assert!(!general(vec![]).limited());
+        // (v496) Coupée de force : des images coupées en deux quoi que demande le jeu ; pas
+        // quand c'est le choix du joueur dans le profil du programme, ni au choix du jeu.
+        assert!(pc_fixe.tears());
+        assert!(general(vec![(VSYNC, 0x0841_6747, 0), (FRAME_LIMIT, 0, 3)]).tears());
+        assert!(!Reading {
+            own: true,
+            ..pc_fixe.clone()
+        }
+        .tears());
+        for whole in [VSYNC_GAME, 0x1888_8888, 0x4781_4940] {
+            assert!(!general(vec![(VSYNC, whole, 3)]).tears());
+        }
+        assert!(!general(vec![]).tears());
         // Le profil du jeu, tel que le journal le dira : plus de limite, la synchronisation au
         // choix du jeu.
         let own: Vec<_> = PROFILE_SETTINGS.iter().map(|&(id, v)| (id, v, 0)).collect();

@@ -1411,6 +1411,8 @@ pub struct Session {
     vox_timer: f32,
     /// Grille du raytracing en cours de calcul (thread de fond).
     vox_job: Option<std::sync::mpsc::Receiver<VoxelGrid>>,
+    /// (v496) Grille « des lumières » en cours de calcul (`update_light_grids`).
+    light_grid_job: Option<std::sync::mpsc::Receiver<VoxelGrid>>,
     lights_timer: f32,
     /// Faces visibles des miroirs autour du joueur (raytracing).
     mirror_planes: Vec<MirrorPlane>,
@@ -1984,6 +1986,7 @@ impl Session {
             vox_dirty: false,
             vox_timer: 0.0,
             vox_job: None,
+            light_grid_job: None,
             lights_timer: 0.0,
             mirror_planes: Vec::new(),
             lights: {
@@ -4251,6 +4254,8 @@ impl Session {
         {
             let _s = perf::scope("grille raytracing");
             self.update_voxels(renderer, dt);
+            // (v496) Les grilles de blocs des lumières posées (elles ne suivent pas la caméra).
+            self.update_light_grids(renderer);
         }
         {
             let _s = perf::scope("lumières proches");
@@ -7592,6 +7597,79 @@ impl Session {
         self.vox_origin = Some(origin);
         self.vox_dirty = false;
         self.vox_timer = 0.25;
+    }
+
+    /// (v496) « Pourquoi l'ombre se met à jour en haut quand je m'éloigne ? La lumière est fixe
+    /// et les blocs aussi » (Viendax, 12 décembre) : les cartes d'ombre des lumières posées se
+    /// calculent dans des grilles de blocs centrées près d'elles (`Renderer::wanted_light_grid`),
+    /// pas dans celle qui suit la caméra. Le rendu dit laquelle il lui faut (une nouvelle, ou une
+    /// que touche un maillage refait) ; elle est faite ici en arrière-plan, comme celle de la
+    /// caméra (mêmes blocs, mêmes empreintes), une à la fois, et rendue par `set_light_grid` ;
+    /// si rien n'y a changé, il ne recalcule rien. Là où le monde n'est pas chargé, elle garde
+    /// ce qu'elle savait (`light_grid_keep`).
+    fn update_light_grids(&mut self, renderer: &mut Renderer) {
+        use minelib_render::rt::VOX;
+        if !renderer.dyn_lights_want_voxels() {
+            self.light_grid_job = None;
+            return;
+        }
+        if let Some(rx) = &self.light_grid_job {
+            match rx.try_recv() {
+                Ok(grid) => {
+                    minelib_render::perf::event(|| {
+                        format!(
+                            "grille des lumières reçue ({:.1} ms en arrière-plan)",
+                            grid.ms
+                        )
+                    });
+                    renderer.set_light_grid(grid.origin, grid.ids, grid.bricks);
+                    self.light_grid_job = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(_) => self.light_grid_job = None,
+            }
+        }
+        let Some((origin, old)) = renderer.wanted_light_grid() else {
+            return;
+        };
+        // Copie légère (pointeurs partagés) des chunks couverts par la grille.
+        let c0 = ChunkPos::containing(origin[0], origin[2]);
+        let c1 = ChunkPos::containing(origin[0] + VOX[0] as i32 - 1, origin[2] + VOX[2] as i32 - 1);
+        let mut chunks = HashMap::new();
+        let mut missing = Vec::new();
+        for cz in c0.z..=c1.z {
+            for cx in c0.x..=c1.x {
+                let p = ChunkPos { x: cx, z: cz };
+                match self.world.chunk_arc(p) {
+                    Some(c) => {
+                        chunks.insert(p, c);
+                    }
+                    None => missing.push(p),
+                }
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("minelib-grille-lumieres".into())
+            .spawn(move || {
+                minelib_platform::lower_thread_priority();
+                let t = std::time::Instant::now();
+                let (mut ids, planes) = build_voxel_grid(&chunks, origin);
+                if let Some(old) = &old {
+                    light_grid_keep(&mut ids, old, origin, &missing);
+                }
+                let bricks = minelib_render::VoxelBricks::new(origin, &ids);
+                let _ = tx.send(VoxelGrid {
+                    origin,
+                    ids,
+                    bricks,
+                    planes,
+                    ms: t.elapsed().as_secs_f32() * 1000.0,
+                });
+            });
+        if spawned.is_ok() {
+            self.light_grid_job = Some(rx);
+        }
     }
 
     /// Ouvre l'éditeur de lumières (touche L, `/lumieres`). Pas en mode FPS. En
@@ -19734,6 +19812,34 @@ struct VoxelGrid {
     ms: f32,
 }
 
+/// (v496) Une grille des lumières refaite (`ids`, coin `origin`) garde, dans les colonnes des
+/// morceaux du monde qui ne sont pas chargés (`missing`), ce que sa version d'avant (`old`) y
+/// savait : de loin, elle ne perd pas les blocs des morceaux partis (les cartes d'ombre
+/// seraient refaites sans eux, puis encore à leur retour).
+fn light_grid_keep(ids: &mut [u16], old: &[u16], origin: [i32; 3], missing: &[ChunkPos]) {
+    use minelib_render::rt::VOX;
+    let [vx, vy, vz] = VOX.map(|v| v as i32);
+    if ids.len() != old.len() || ids.len() != (vx * vy * vz) as usize {
+        return;
+    }
+    let n = CHUNK_SIZE as i32;
+    for p in missing {
+        let (wx, wz) = p.origin();
+        let (x0, x1) = ((wx - origin[0]).max(0), (wx + n - origin[0]).min(vx));
+        let (z0, z1) = ((wz - origin[2]).max(0), (wz + n - origin[2]).min(vz));
+        if x0 >= x1 {
+            continue;
+        }
+        for z in z0..z1 {
+            for y in 0..vy {
+                let row = (vx * (y + vy * z)) as usize;
+                let (a, b) = (row + x0 as usize, row + x1 as usize);
+                ids[a..b].copy_from_slice(&old[a..b]);
+            }
+        }
+    }
+}
+
 /// Grille de blocs autour de `origin` (identifiants + lumière du ciel) et faces visibles
 /// des miroirs, à partir des chunks donnés.
 fn build_voxel_grid(
@@ -20712,6 +20818,48 @@ mod walk_tests {
         // Sa pose d'avant va telle quelle à la carte (`player_model::instance`).
         let model = include_str!("player_model.rs");
         assert!(model.contains("prev_yaw: prev.yaw,") && model.contains("prev_pitch: prev.pitch,"));
+    }
+}
+
+#[cfg(test)]
+mod light_grid_tests {
+    use super::*;
+
+    /// (v496) « Pourquoi l'ombre se met à jour en haut quand je m'éloigne ? La lumière est fixe
+    /// et les blocs aussi » : une grille des lumières refaite garde ses blocs dans les colonnes
+    /// des morceaux du monde qui ne sont pas chargés, et prend partout ailleurs ceux
+    /// d'aujourd'hui ; un morceau hors de la grille ne change rien.
+    #[test]
+    fn a_light_grid_keeps_its_blocks_where_the_world_is_not_loaded() {
+        use minelib_render::rt::VOX;
+        let [vx, vy, vz] = VOX.map(|v| v as usize);
+        // Un coin qui n'est pas au bord d'un morceau du monde (au pas de 8, pas de 16).
+        let origin = [-72, 40, 8];
+        let old: Vec<u16> = (0..vx * vy * vz).map(|i| 1 + (i % 7) as u16).collect();
+        let new = vec![0u16; old.len()];
+        let gone = ChunkPos::containing(-70, 30);
+        let outside = ChunkPos::containing(origin[0] + 4000, origin[2]);
+        let mut ids = new.clone();
+        light_grid_keep(&mut ids, &old, origin, &[gone, outside]);
+        let (wx, wz) = gone.origin();
+        let mut kept = 0;
+        for z in 0..vz {
+            for y in 0..vy {
+                for x in 0..vx {
+                    let i = x + vx * (y + vy * z);
+                    let (gx, gz) = (origin[0] + x as i32, origin[2] + z as i32);
+                    let inside = (wx..wx + 16).contains(&gx) && (wz..wz + 16).contains(&gz);
+                    assert_eq!(ids[i], if inside { old[i] } else { new[i] }, "{x} {y} {z}");
+                    kept += usize::from(inside);
+                }
+            }
+        }
+        // Ce morceau dépasse de la grille en x (elle commence à −72, lui à −80) : 8 × 16 colonnes.
+        assert_eq!(kept, 8 * 16 * vy);
+        // Une version d'avant d'une autre taille : rien n'est touché.
+        let mut ids = new.clone();
+        light_grid_keep(&mut ids, &old[1..], origin, &[gone]);
+        assert_eq!(ids, new);
     }
 }
 

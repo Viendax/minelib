@@ -74,12 +74,12 @@ fn vs_tiles_half(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u3
 /// Lumière des lumières dynamiques au pixel `px` (surface `s`, albédo `a`) : diffus et
 /// reflets, avant l'albédo et les poids.
 fn deferred_light(px: vec2<i32>, s: vec4<f32>, a: vec4<f32>) -> DynOut {
-    return light_at(px, textureLoad(scene_depth, px, 0), s, a);
+    return light_at(px, textureLoad(scene_depth, px, 0), s, a, false);
 }
 
 /// La même chose pour une surface de profondeur `depth` (celle de l'opaque, ou celle de la
-/// face translucide).
-fn light_at(px: vec2<i32>, depth: f32, s: vec4<f32>, a: vec4<f32>) -> DynOut {
+/// face translucide : (v496) `face`, pour les crans d'économie, voir `dl_eco`).
+fn light_at(px: vec2<i32>, depth: f32, s: vec4<f32>, a: vec4<f32>, face: bool) -> DynOut {
     // Position du pixel : sa profondeur, à travers la même matrice (avec le décalage du
     // TAA) que celle qui l'a dessiné, comptée depuis la caméra (pas d'inverse : voir
     // `dl_view_ray`).
@@ -89,6 +89,9 @@ fn light_at(px: vec2<i32>, depth: f32, s: vec4<f32>, a: vec4<f32>) -> DynOut {
     let n = gb_oct_decode(s.rg);
     let entity = a.a > 0.995;
     let gloss = select(a.a / 0.99, 0.15, entity);
+    if face {
+        return dyn_light_face(p, n, g.cam_pos.xyz, gloss, entity, frag, g.screen.xy);
+    }
     return dyn_light(p, n, g.cam_pos.xyz, gloss, entity, frag, g.screen.xy);
 }
 
@@ -454,7 +457,7 @@ fn fs_water_half(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<u32> {
     if water_unlit(f) {
         return vec4<u32>(0u);
     }
-    return half_pack(light_at(px, f.depth, f.s, f.a), half_key(f.s, f.a));
+    return half_pack(light_at(px, f.depth, f.s, f.a, true), half_key(f.s, f.a));
 }
 
 /// Comme `fs_interp`, sur la face translucide (sa profondeur à elle).
@@ -497,5 +500,5 @@ fn fs_water(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     if water_unlit(f) {
         return vec4<f32>(0.0);
     }
-    return deferred_color(light_at(px, f.depth, f.s, f.a), f.a, f.s.b, gb_unpack_spec(f.s.a));
+    return deferred_color(light_at(px, f.depth, f.s, f.a, true), f.a, f.s.b, gb_unpack_spec(f.s.a));
 }

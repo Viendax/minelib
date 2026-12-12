@@ -34,6 +34,7 @@ pub mod perf;
 pub mod pilote;
 mod planar;
 mod rain;
+mod retenue;
 pub mod rt;
 mod screen;
 #[cfg(windows)]
@@ -241,6 +242,8 @@ pub(crate) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth3
 struct LitPipes {
     deferred: lights::DeferredPipes,
     bake: wgpu::RenderPipeline,
+    /// (v496) Le même calcul, ajouté à la carte d'avant (une carte à compléter, `Slot::grow`).
+    bake_merge: wgpu::RenderPipeline,
     /// (v251) Cartes de teinte (lumière passée par le verre).
     tint: wgpu::RenderPipeline,
     vl: lights::VlPipes,
@@ -1231,6 +1234,14 @@ pub struct Renderer {
     /// (v472) Les rayons de lumière lissés avec la réserve de la carte au-delà de la fréquence
     /// de l'écran (`lissage.rs`).
     lissage: lissage::Rays,
+    /// (v496) La chaîne d'images de Windows qui retient le jeu (`retenue.rs`) : son suivi, la fin
+    /// de l'image d'avant, l'heure de départ de ses mesures, la fréquence de l'écran (pour le
+    /// journal) et la fenêtre au premier plan (`set_foreground`).
+    retenue: retenue::Retenue,
+    hold_mark: Option<std::time::Instant>,
+    hold_t0: std::time::Instant,
+    screen_hz: Option<f32>,
+    foreground: bool,
     pub adapter_name: String,
     /// Type de la carte qui dessine (dédiée, intégrée, logicielle…).
     pub device_type: wgpu::DeviceType,
@@ -2102,6 +2113,11 @@ impl Renderer {
             raytracing: false,
             rt_quality: rt::RtQuality::default(),
             lissage: lissage::Rays::default(),
+            retenue: retenue::Retenue::default(),
+            hold_mark: None,
+            hold_t0: std::time::Instant::now(),
+            screen_hz: None,
+            foreground: true,
             backend,
             surface,
             device,
@@ -2232,6 +2248,12 @@ impl Renderer {
             self.mesh_version += 1;
         }
         let MeshKey::Chunk(p) = key;
+        // (v496) Maillage posé, refait ou retiré (`upload` passe par ici) : des blocs de ce
+        // morceau du monde ont peut-être changé, les grilles des lumières qui le touchent sont
+        // à revoir (`lights::Home`).
+        let (x, z) = p.origin();
+        let n = minelib_world::CHUNK_SIZE as i32;
+        self.dyn_gpu.homes_stale_in([x, z], [x + n, z + n]);
         if self.conn.contains_key(&p) {
             std::sync::Arc::make_mut(&mut self.conn).remove(&p);
             self.vis_dirty = true;
@@ -2573,6 +2595,21 @@ impl Renderer {
         self.dyn_gpu.on_voxels(bricks);
     }
 
+    /// (v496) La grille de blocs « des lumières » que le jeu doit faire maintenant (son coin :
+    /// la même grille que celle de `set_voxels`, ailleurs), s'il y en a une : les cartes
+    /// d'ombre des lumières posées se calculent dans des grilles centrées près d'elles, qui ne
+    /// suivent pas la caméra (`lights::Home`). À rendre par `set_light_grid`. Avec son contenu
+    /// d'avant, s'il y en a un : à garder tel quel là où le monde n'est pas chargé.
+    pub fn wanted_light_grid(&mut self) -> Option<lights::WantedGrid> {
+        self.dyn_gpu.wanted_home()
+    }
+
+    /// (v496) La grille des lumières de coin `origin`, faite par le jeu
+    /// (`VoxelBricks::new(origin, ids)` avec elle, en arrière-plan).
+    pub fn set_light_grid(&mut self, origin: [i32; 3], ids: Vec<u16>, bricks: VoxelBricks) {
+        self.dyn_gpu.on_home_grid(&self.queue, origin, ids, bricks);
+    }
+
     /// (v488) Les écrans vidéo qui arrêtent la lumière des lumières à ombres (au plus
     /// `MAX_PANELS` : donner les plus proches de la caméra d'abord), voir `LightPanel`.
     pub fn set_light_panels(&mut self, panels: &[LightPanel]) {
@@ -2590,7 +2627,8 @@ impl Renderer {
             let _ = self.warm_dyn_lights();
         }
         let ready = self.lit_pipes().is_some();
-        // (v472) Les rayons au niveau que permet la réserve de la carte (`lissage.rs`).
+        // (v472) Les rayons au niveau que permet la réserve de la carte (`lissage.rs`) ; (v496)
+        // ou le cran d'économie qu'il lui faut pour tenir l'écran.
         let settings = &self.lissage.apply(settings);
         // (v374) Ce qui change à l'image : autour des lumières modifiées seulement.
         match self.dyn_gpu.set(if ready { lights } else { &[] }, settings) {
@@ -2715,7 +2753,7 @@ impl Renderer {
             }
             device.push_error_scope(wgpu::ErrorFilter::Validation);
             device.push_error_scope(wgpu::ErrorFilter::Internal);
-            let ((bake, tint), vl, deferred, arm) = lights::light_pipes(
+            let ((bake, bake_merge, tint), vl, deferred, arm) = lights::light_pipes(
                 &device,
                 &bgl,
                 &bake_bgl,
@@ -2743,6 +2781,7 @@ impl Renderer {
             Ok(LitPipes {
                 deferred,
                 bake,
+                bake_merge,
                 tint,
                 vl,
                 arm,
@@ -2973,13 +3012,18 @@ impl Renderer {
         if let Some(t) = &mut self.gpu_timer {
             t.note_wake();
         }
+        let mut window_wait = 0.0;
         if self.ahead.is_none() {
             let _s = perf::scope(WAIT_WINDOW);
+            let asked = std::time::Instant::now();
             // (Refusée — fenêtre réduite, chaîne d'images à refaire… : l'image suivante la
             // redemandera et s'en occupera, comme avant.)
             self.ahead = self.surface.get_current_texture().ok();
+            window_wait = asked.elapsed().as_secs_f32() * 1000.0;
         }
         self.note_stall("l'attente de l'image de la fenêtre", waited);
+        // (v496) Windows retient-il le jeu ? (`retenue.rs`)
+        self.note_hold(window_wait);
     }
 
     /// (v216) Le ciel de cette image : atmosphère reçue, vent, rangées de nuages à dessiner
@@ -3200,6 +3244,8 @@ impl Renderer {
     /// Oublie tous les maillages (on quitte un monde).
     pub fn clear_meshes(&mut self) {
         self.meshes.clear();
+        // (v496) Les grilles des lumières de ce monde ne valent plus rien.
+        self.dyn_gpu.forget_homes();
         self.conn = Default::default();
         self.vis.clear();
         self.vis_cam = None;
@@ -3336,6 +3382,43 @@ impl Renderer {
     /// `None` : pas connue, les rayons restent aux réglages.
     pub fn set_screen_rate(&mut self, hz: Option<f32>) {
         self.lissage.set_rate(hz);
+        self.screen_hz = hz;
+    }
+
+    /// (v496) La fenêtre du jeu est-elle au premier plan ? Derrière une autre, Windows ne rend
+    /// qu'une image de sa chaîne par rafraîchissement de l'écran : cette attente-là est voulue
+    /// (`retenue.rs`).
+    pub fn set_foreground(&mut self, on: bool) {
+        self.foreground = on;
+    }
+
+    /// (v496) Fin d'une image qui a attendu `wait_ms` l'image suivante de la fenêtre : si
+    /// Windows retient le jeu dans un mode d'affichage qui ne doit pas le retenir, la chaîne
+    /// d'images est refaite (`retenue.rs`).
+    fn note_hold(&mut self, wait_ms: f32) {
+        let now = std::time::Instant::now();
+        let Some(prev) = self.hold_mark.replace(now) else {
+            return;
+        };
+        let frame_ms = (now - prev).as_secs_f32() * 1000.0;
+        let free = self.foreground && self.config.present_mode != wgpu::PresentMode::Fifo;
+        let t = (now - self.hold_t0).as_secs_f64();
+        if let Some(redo) = self.retenue.frame(t, wait_ms, frame_ms, free) {
+            log::warn!("{}", redo.line(self.screen_hz));
+            // L'image prise d'avance appartient à la chaîne d'avant : rendue d'abord.
+            self.ahead = None;
+            self.surface.configure(&self.device, &self.config);
+            self.present_stats = None;
+        }
+        if self.retenue.exhausted() {
+            let (wait, frame) = self.retenue.measured();
+            log::warn!(
+                "chaîne d'images : Windows retient toujours le jeu ({wait:.1} ms d'attente par image \
+                 sur {frame:.1}) après {} essais : la refaire ne suffit pas (affichage {:?})",
+                retenue::TRIES,
+                self.config.present_mode,
+            );
+        }
     }
 
     /// (v448) Anticrénelage allégé : le même calcul avec moitié moins de lectures par pixel
@@ -4736,8 +4819,13 @@ impl Renderer {
         }
         // Cartes d'ombre des lumières dynamiques (seulement celles qui ont changé).
         if let Some(l) = self.lit_pipes().filter(|_| self.dyn_gpu.bake_pending()) {
-            self.dyn_gpu
-                .encode_bake(&mut encoder, &l.bake, &l.tint, self.gpu_timer.as_ref());
+            self.dyn_gpu.encode_bake(
+                &mut encoder,
+                &l.bake,
+                &l.bake_merge,
+                &l.tint,
+                self.gpu_timer.as_ref(),
+            );
         }
         // (v220) Atlas des ombres des joueurs : effacé, puis les joueurs à portée de chaque
         // lumière, dans ses cases (et seulement effacé quand il n'y a plus personne).
@@ -5121,6 +5209,10 @@ impl Renderer {
                 }
                 if g.volumetric > 0.0 {
                     perf::gauge("rayons : niveau de lissage", self.lissage.level() as f32);
+                }
+                // (v496) Et le cran d'économie des lumières, quand il y en a à l'écran.
+                if g.lights + g.lights_half + g.water > 0.0 {
+                    perf::gauge("lumières : cran d'économie", self.lissage.eco() as f32);
                 }
                 perf::gpu(g);
             }

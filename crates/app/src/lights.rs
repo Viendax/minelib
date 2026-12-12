@@ -612,6 +612,8 @@ fn default_render() -> DynSettings {
         vl_dither_temporal: true,
         // (v295) Décoché par défaut : voir `eclairage_demi2`.
         half_lighting: false,
+        // (v496) Pas un réglage : le cran d'économie que prend le jeu (`lissage.rs` du rendu).
+        economy: 0,
     }
 }
 

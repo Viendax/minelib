@@ -7668,7 +7668,10 @@ impl GameLoop for Game {
         }
         // (v472) Le profil NVIDIA du jeu, écrit tout seul au lancement quand les réglages
         // généraux du pilote le brident ; une seule fois (`profil_nvidia` dans `options.txt`).
-        if let Some(o) = self.nvidia_profile.poll(&self.options.nvidia_profile) {
+        if let Some(o) = self
+            .nvidia_profile
+            .poll(&self.options.nvidia_profile, self.options.tear_free)
+        {
             log::info!("{}", o.log_line());
             self.options.nvidia_profile = o.state().into();
             if let Err(e) = self.options.save(&self.paths.options) {
@@ -7697,6 +7700,10 @@ impl GameLoop for Game {
         }
         // (v355) Fenêtre en arrière-plan : ses bruitages se taisent (réglage, oui par défaut).
         crate::audio::set_background(!input.focused());
+        // (v496) Derrière une autre fenêtre, Windows cadence les images du jeu : voulu.
+        if let Some(r) = self.renderer.as_mut() {
+            r.set_foreground(input.focused());
+        }
         self.record_frame_time(dt);
         // (v251) Ctrl+C peu après une capture : copiée. Avant toute autre touche : le C de ce
         // Ctrl+C ne compte pour rien d'autre tant qu'il est tenu (`muted_key`).
