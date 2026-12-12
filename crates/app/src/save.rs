@@ -230,7 +230,69 @@ pub fn format_date(ts: u64) -> String {
     )
 }
 
+/// (v495) Les mondes Minecraft gardés en zip dans le dossier des mondes (tels qu'on les
+/// télécharge) : chacun est décompressé une fois dans un dossier du nom de l'archive (sans
+/// « .zip »), puis vu comme un monde Minecraft ordinaire (converti à son ouverture, en solo
+/// comme en serveur). « On n'a même pas besoin de dézipper une map Minecraft pour que ça
+/// fonctionne » (Viendax). L'archive reste où elle est ; un dossier de ce nom déjà là : rien
+/// n'est fait. Une archive qui n'est pas un monde Minecraft n'est relue que si elle change.
+pub fn unpack_minecraft_zips(saves: &Path) {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    static SEEN: Mutex<Option<HashSet<(PathBuf, u64, u64)>>> = Mutex::new(None);
+    let Ok(entries) = fs::read_dir(saves) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let path = e.path();
+        let is_zip = path
+            .extension()
+            .is_some_and(|x| x.eq_ignore_ascii_case("zip"));
+        let Some(stem) = path.file_stem().map(|s| s.to_string_lossy().to_string()) else {
+            continue;
+        };
+        if !is_zip || !path.is_file() || stem.trim().is_empty() {
+            continue;
+        }
+        let dest = saves.join(stem.trim());
+        if dest.exists() {
+            continue;
+        }
+        let meta = e.metadata().ok();
+        let key = (
+            path.clone(),
+            meta.as_ref().map_or(0, |m| m.len()),
+            meta.and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs()),
+        );
+        let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
+        if seen.get_or_insert_with(HashSet::new).contains(&key) {
+            continue;
+        }
+        let Some(root) = minelib_assets::minecraft_zip_root(&path) else {
+            seen.get_or_insert_with(HashSet::new).insert(key);
+            continue;
+        };
+        match minelib_assets::extract_minecraft_zip(&path, &root, &dest) {
+            Ok(()) => log::info!(
+                "monde Minecraft « {} » décompressé dans « {} »",
+                path.display(),
+                dest.display()
+            ),
+            Err(err) => {
+                log::warn!(
+                    "monde Minecraft « {} » pas décompressé : {err:#}",
+                    path.display()
+                );
+                seen.get_or_insert_with(HashSet::new).insert(key);
+            }
+        }
+    }
+}
+
 pub fn list_worlds(saves: &Path) -> Vec<WorldSummary> {
+    unpack_minecraft_zips(saves);
     let mut out: Vec<WorldSummary> = fs::read_dir(saves)
         .into_iter()
         .flatten()
@@ -988,6 +1050,21 @@ pub fn load_world(dir: &Path) -> Result<(SaveData, World)> {
         }
     }
     Ok((data, world))
+}
+
+/// (v495) Convertit pour de bon un monde Minecraft pas encore converti (`WorldSummary::minecraft`) :
+/// ses fichiers de Minelib sont écrits à côté des originaux (gardés tels quels), comme à sa
+/// première ouverture en solo. Pour l'ouvrir en serveur directement : « je dois pouvoir
+/// directement lancer ma map Minecraft en serveur […] elle est convertie par le jeu puis lancée
+/// en serveur comme n'importe quelle autre map du jeu » (Viendax). Déjà converti : rien.
+pub fn convert_minecraft(dir: &Path) -> Result<()> {
+    if dir.join("level.txt").exists() || !mcimport::is_minecraft_world(dir) {
+        return Ok(());
+    }
+    let (data, world) = import_minecraft(dir)?;
+    save_world(dir, &data, &world)?;
+    log::info!("monde Minecraft converti : {}", dir.display());
+    Ok(())
 }
 
 /// Convertit un monde Minecraft (lecture seule) en monde Minelib en mémoire.

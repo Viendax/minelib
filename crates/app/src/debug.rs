@@ -137,10 +137,11 @@ pub fn build(d: &DebugInfo) -> Overlay {
     };
 
     let mut left = vec![
-        Line::new(
-            format!("Minelib {} (Rust + wgpu)", env!("CARGO_PKG_VERSION")),
-            Line::TITLE,
-        ),
+        // (v495) Le numéro de version du jeu, celui de l'accueil (« Minelib v486 ») : « tout en
+        // haut à gauche dans le F3, la méthode de version que tu emploies pour le jeu est à
+        // vXXX, plus de 400, donc utilise cette version […] et supprime (Rust + wgpu) »
+        // (Viendax). Avant : « Minelib 0.1.0 (Rust + wgpu) », le numéro des paquets de Rust.
+        Line::new(format!("Minelib v{}", crate::update::VERSION), Line::TITLE),
         Line::new(
             format!(
                 "{:.0} FPS   {:.2} ms  (min {:.2} / max {:.2})",

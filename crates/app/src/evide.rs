@@ -1283,7 +1283,15 @@ fn ray_box(o: Vec3, d: Vec3, lo: Vec3, hi: Vec3) -> Option<f32> {
     (t0 <= t1).then_some(t0)
 }
 
-/// Une boîte debout sur `pos` (pieds), haute de `h`, ne touche aucun bloc solide.
+thread_local! {
+    /// (v495) Les boîtes des télés (`Horde::solids`), le temps d'un `Horde::update` : L'Évidé
+    /// ne les traverse pas, comme les joueurs (« l'Évidé ne doit pas pouvoir traverser la télé
+    /// comme pour les joueurs », Viendax). Vide ailleurs (essais, autres appels).
+    static SOLIDS: std::cell::RefCell<Vec<(Vec3, Vec3)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Une boîte debout sur `pos` (pieds), haute de `h`, ne touche aucun bloc solide (v495, ni
+/// aucune télé).
 fn fits(world: &World, pos: Vec3, h: f32) -> bool {
     let (min, max) = (
         pos - Vec3::new(HALF, 0.0, HALF),
@@ -1301,7 +1309,11 @@ fn fits(world: &World, pos: Vec3, h: f32) -> bool {
             }
         }
     }
-    true
+    SOLIDS.with(|s| {
+        s.borrow()
+            .iter()
+            .all(|(a, b)| !(0..3).all(|k| min[k] < b[k] - 1e-4 && max[k] > a[k] + 1e-4))
+    })
 }
 
 /// (v277) La plus grande hauteur, de `CRAWL_H` à `HEIGHT`, à laquelle sa boîte tient là ;
@@ -3011,6 +3023,9 @@ pub struct Horde {
     /// sortis d'un œuf ne disparaissent plus loin de nous (`DESPAWN`) ; le jeu les lui lâche
     /// (`let_go_far`).
     pub keep_eggs: bool,
+    /// (v495) Les boîtes des télés (coins min et max), solides pour eux comme pour le joueur
+    /// (`Player::solids`) : le jeu les donne à chaque image.
+    pub solids: Vec<(Vec3, Vec3)>,
 }
 
 /// Secondes entre deux tirages d'une apparition naturelle.
@@ -3076,6 +3091,14 @@ impl Horde {
     /// dans `preys`. Sans nous (pas de proie de `tag` 0), aucun ne vient tout seul, et aucun
     /// ne peut nous voir ni nous suivre.
     pub fn update(&mut self, world: &World, dt: f32, preys: &[Prey], night: bool) -> Vec<Event> {
+        // (v495) Les télés, solides pour eux pendant ce pas (`fits`).
+        SOLIDS.with(|s| s.borrow_mut().clone_from(&self.solids));
+        let events = self.step_all(world, dt, preys, night);
+        SOLIDS.with(|s| s.borrow_mut().clear());
+        events
+    }
+
+    fn step_all(&mut self, world: &World, dt: f32, preys: &[Prey], night: bool) -> Vec<Event> {
         let mut events = Vec::new();
         for e in &mut self.list {
             let near = |p: &Prey| p.feet.distance_squared(e.pos);
@@ -4803,6 +4826,43 @@ mod tests {
         let [_, swim_fast, _] = crate::player::SWIM;
         assert!(swam > 5.0 / swim_fast && floated, "nagé {swam} s, à la surface : {floated}");
         assert!(reached.is_some() && e.pos.z < -15.0 && !e.swimming, "{reached:?} {}", e.pos);
+    }
+
+    /// (v495) « L'Évidé ne doit pas pouvoir traverser la télé, comme pour les joueurs » : une
+    /// télé entre lui et sa proie, il n'entre jamais dedans ; sans les boîtes des télés
+    /// (`Horde::solids`), il passait au travers.
+    #[test]
+    fn it_never_walks_through_a_tv() {
+        let w = flat();
+        let tv = (Vec3::new(-3.0, 11.0, -5.2), Vec3::new(4.0, 15.0, -4.8));
+        let p = prey(Vec3::new(0.5, 11.0, -12.5));
+        let inside = |e: &Evide| {
+            let (min, max) = (
+                e.pos - Vec3::new(HALF, 0.0, HALF),
+                e.pos + Vec3::new(HALF, e.tall, HALF),
+            );
+            (0..3).all(|k| min[k] < tv.1[k] - 1e-3 && max[k] > tv.0[k] + 1e-3)
+        };
+        for with_tv in [false, true] {
+            let mut h = Horde::default();
+            assert!(h.spawn(Vec3::new(0.5, 11.0, 0.5), 0.0));
+            if with_tv {
+                h.solids = vec![tv];
+            }
+            let mut crossed = false;
+            for _ in 0..(6 * 60) {
+                h.update(&w, 1.0 / 60.0, &[p], false);
+                let e = &h.list[0];
+                assert!(!(with_tv && inside(e)), "dans la télé : {}", e.pos);
+                crossed |= inside(e);
+            }
+            assert!(
+                with_tv || crossed,
+                "sans les boîtes des télés, il passait au travers"
+            );
+        }
+        // Hors de `Horde::update`, plus rien de solide en plus des blocs.
+        assert!(SOLIDS.with(|s| s.borrow().is_empty()));
     }
 
     /// (v272) Enregistrés avec le monde : on les retrouve où ils étaient, entamés comme on

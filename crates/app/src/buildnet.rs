@@ -473,6 +473,12 @@ pub struct BuildNet {
     evide_inbox: Vec<(String, Vec<u8>)>,
     pub evide_bites: Vec<(String, u16, String, bool, u32, u32)>,
     pub evide_eats: Vec<(String, u16, u8, [u8; 3], String, u8)>,
+    /// (v495) Le PvP du serveur, dit par le relais du monde (`BuildMsg::Pvp`) ; rien : pas
+    /// encore dit (ou relais d'avant).
+    pub pvp: Option<bool>,
+    /// (v495) Coups de poing entre joueurs publiés par le relais (victime, qui frappe, d'où :
+    /// ses yeux en place absolue, dégâts) : `take_pvp_hits`.
+    pvp_hits: Vec<(String, String, [f64; 3], u8)>,
     /// (v462) Le relais du monde garde ses Évidés (il l'a dit : `BuildMsg::EvideTake`) ; et
     /// ceux qu'il nous donne à mener, à leur place absolue (`take_evide_takes`).
     evides_kept: bool,
@@ -883,6 +889,8 @@ impl BuildNet {
             evide_takes: Vec::new(),
             evide_bites: Vec::new(),
             evide_eats: Vec::new(),
+            pvp: None,
+            pvp_hits: Vec::new(),
             crowd_denied: false,
             crowd_link_denied: None,
             link_heard: (0, 0),
@@ -1823,6 +1831,37 @@ impl BuildNet {
             .into_iter()
             .filter_map(|(who, d)| moved_evide(&d, o, false).map(|d| (who, d)))
             .collect()
+    }
+
+    /// (v495) Coups de poing entre joueurs publiés par le relais : (victime, qui frappe, ses
+    /// yeux comptés depuis l'origine de la partie, dégâts).
+    pub fn take_pvp_hits(&mut self) -> Vec<(String, String, Vec3, u8)> {
+        let o = self.origin;
+        std::mem::take(&mut self.pvp_hits)
+            .into_iter()
+            .map(|(victim, by, from, damage)| (victim, by, local_place(o, from), damage))
+            .collect()
+    }
+
+    /// (v495) Notre coup de poing au joueur `victim`, de nos yeux en `eye` : au relais qui suit
+    /// nos positions (il le vérifie, puis le publie : `BuildMsg::PvpHit`).
+    pub fn send_pvp_hit(&self, victim: &str, eye: Vec3) {
+        let Some(chunk) = self.chunk else {
+            return;
+        };
+        let msg = BuildMsg::PvpHit {
+            victim: victim.to_string(),
+            by: self.pseudo.clone(),
+            from: abs_place(self.origin, eye),
+            damage: 0,
+        };
+        self.send_at(
+            chunk,
+            Request::Nearby {
+                chunk,
+                data: game::encode(&msg),
+            },
+        );
     }
 
     /// (v227) Coups des autres à notre foule d'essai : qui, quel PNJ, d'où (ses yeux).
@@ -3089,6 +3128,24 @@ impl BuildNet {
             } => {
                 if peer == 0 {
                     self.evide_eats.push((owner, id, part, cell, by, health));
+                }
+                Vec::new()
+            }
+            // (v495) Le PvP : seulement ce qu'un relais publie (`peer` 0), jamais un joueur.
+            BuildMsg::PvpHit {
+                victim,
+                by,
+                from,
+                damage,
+            } => {
+                if peer == 0 && self.pvp_hits.len() < 64 {
+                    self.pvp_hits.push((victim, by, from, damage));
+                }
+                Vec::new()
+            }
+            BuildMsg::Pvp { on } => {
+                if peer == 0 {
+                    self.pvp = Some(on);
                 }
                 Vec::new()
             }
@@ -9098,6 +9155,38 @@ mod tests {
         assert_eq!(b.evide_inbox, vec![("Meneur".to_string(), vec![0])]);
         assert_eq!(b.evide_bites, vec![("Meneur".to_string(), 3, "Moi".to_string(), true, 5, 6)]);
         assert_eq!(b.evide_eats, vec![("Moi".to_string(), 1, 2, [1, 2, 3], "Eve".to_string(), 16)]);
+    }
+
+    /// (v495) Le PvP : ses coups et son état ne viennent que d'un relais (jamais d'un joueur) ;
+    /// les coups ressortent comptés depuis l'origine de la partie.
+    #[test]
+    fn pvp_hits_and_state_only_come_from_a_relay() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut b = BuildNet::new(tx, "Moi".into(), false);
+        let mut w = World::new(0);
+        let hit = game::encode(&BuildMsg::PvpHit {
+            victim: "Moi".into(),
+            by: "Eve".into(),
+            from: [12.5, 71.6, 8.0],
+            damage: 1,
+        });
+        let off = game::encode(&BuildMsg::Pvp { on: false });
+        for m in [&hit, &off] {
+            b.receive(9, [0, 0], m, &mut w);
+        }
+        assert!(
+            b.take_pvp_hits().is_empty() && b.pvp.is_none(),
+            "d'un joueur : rien"
+        );
+        for m in [&hit, &off] {
+            b.receive(0, [0, 0], m, &mut w);
+        }
+        assert_eq!(b.pvp, Some(false));
+        let hits = b.take_pvp_hits();
+        assert_eq!(hits.len(), 1);
+        let (victim, by, from, damage) = &hits[0];
+        assert_eq!((victim.as_str(), by.as_str(), *damage), ("Moi", "Eve", 1));
+        assert!(from.distance(Vec3::new(12.5, 71.6, 8.0)) < 1e-4, "{from}");
     }
 
     /// (v227) Foule d'essai : celle d'un OP arrive (remise par un relais, pas par un joueur ; la

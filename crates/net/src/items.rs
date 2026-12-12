@@ -27,6 +27,11 @@ pub const CHEST_SLOTS: usize = 30;
 pub const MAX_PILE: u8 = 64;
 /// Objets au sol gardés par monde (au-delà, les plus anciens disparaissent).
 pub const MAX_DROPS: usize = 4096;
+/// (v495) Bit du numéro (choisi par qui le lâche) d'un objet sorti d'un bloc cassé : il
+/// apparaît chez tous là où était le bloc, pas dans la main de qui l'a cassé. « Quand je casse
+/// un bloc en multi, on me voit le lâcher moi-même : il doit apparaître où il est, comme pour
+/// moi » (Viendax). Un jeu d'avant ne le lit pas (il le voit partir de sa main, comme avant).
+pub const BROKEN_BIT: u64 = 1 << 63;
 /// (v241) Code de l'objet légendaire (la Foudre de Zeus du jeu, `Item::Zeus`) : il n'y en a
 /// qu'un par carte et rien ne le supprime. Posé au sol, il n'est jamais celui qui disparaît
 /// quand il y a trop d'objets ; il ne se met pas en pile.

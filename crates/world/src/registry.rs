@@ -390,9 +390,11 @@ pub fn shape_boxes(
     let mut boxes = placed_boxes(id, &get);
     if let Shape::Post(kind) = id.def().shape {
         let mut any = false;
+        // (v495) Des barreaux (pas une vitre) : ils ne vont pas jusqu'à un bouton.
+        let bars = kind == PostKind::Pane && id.def().key == "iron_bars";
         for (side, dx, dz) in [(0u8, 1, 0), (1, -1, 0), (4, 0, 1), (5, 0, -1)] {
             let n = get(dx, 0, dz);
-            if post_connects(kind, n) {
+            if post_connects(kind, n, bars) {
                 boxes.extend(post_arms(kind, side));
                 any = true;
             } else if kind == PostKind::Wall && lying_wall_axis(n).is_some() {
@@ -458,16 +460,18 @@ pub fn post_center(k: PostKind) -> ([u8; 3], [u8; 3]) {
     }
 }
 
-/// Bras d'un poteau vers le côté horizontal `side` (0 +X, 1 −X, 4 +Z, 5 −Z).
-/// Les voisins horizontaux d'un poteau auxquels il se relie.
-pub fn post_connects(kind: PostKind, neighbor: BlockId) -> bool {
+/// Les voisins horizontaux d'un poteau auxquels il se relie. `bars` : le poteau est des
+/// barreaux (`iron_bars`), pas une vitre.
+pub fn post_connects(kind: PostKind, neighbor: BlockId, bars: bool) -> bool {
     let d = neighbor.def();
-    // Blocs pleins, verre compris (pas `full` : on voit au travers) ; les vitres et
-    // grilles aussi aux boutons posés contre elles.
+    // Blocs pleins, verre compris (pas `full` : on voit au travers) ; les vitres aussi aux
+    // boutons posés contre elles. (v495) Pas les barreaux : « les barreaux ne doivent pas se
+    // connecter aux boutons » (Viendax, deux captures : des barreaux couchés au sol tendaient
+    // un bras vers le bouton posé à côté).
     d.full
         || (d.solid && matches!(d.shape, Shape::Cube))
         || matches!(d.shape, Shape::Post(k) if k == kind)
-        || (kind == PostKind::Pane && d.key.starts_with("button_"))
+        || (kind == PostKind::Pane && !bars && d.key.starts_with("button_"))
 }
 
 pub fn post_arms(k: PostKind, side: u8) -> Vec<([u8; 3], [u8; 3])> {
@@ -5197,6 +5201,39 @@ mod lying_wall_tests {
             _ => BlockId::AIR,
         });
         assert_eq!(got, vec![([0, 4, 4], [16, 12, 12]), wall_stub(4), wall_stub(3)]);
+    }
+
+    /// (v495) Des barreaux entre un autre barreau et un bouton : le bras vers le barreau, pas
+    /// vers le bouton. Une vitre va toujours jusqu'au bouton ; les deux, jusqu'à un bloc plein.
+    #[test]
+    fn bars_do_not_reach_for_buttons() {
+        let r = registry();
+        let key = |k: &str| r.by_key(k).unwrap_or_else(|| panic!("{k}"));
+        let (bars, pane, stone) = (key("iron_bars"), key("pane"), key("stone"));
+        for button in [key("button_stone:floor"), key("button_wood:0")] {
+            let arms = |id: BlockId, east: BlockId| {
+                let west = id;
+                let got = shape_boxes(id, |dx, dy, dz| match (dx, dy, dz) {
+                    (1, 0, 0) => east,
+                    (-1, 0, 0) => west,
+                    _ => BlockId::AIR,
+                });
+                let has = |side: u8| {
+                    post_arms(PostKind::Pane, side)
+                        .iter()
+                        .all(|a| got.contains(a))
+                };
+                (has(1), has(0))
+            };
+            assert_eq!(
+                arms(bars, button),
+                (true, false),
+                "barreaux : pas de bras vers le bouton"
+            );
+            assert_eq!(arms(pane, button), (true, true), "vitre : jusqu'au bouton");
+            assert_eq!(arms(bars, stone), (true, true));
+            assert_eq!(arms(pane, stone), (true, true));
+        }
     }
 
     /// (v381) Chaque trappe sait où elle est et d'où elle se relève ; une trappe ouverte

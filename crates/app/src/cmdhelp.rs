@@ -56,13 +56,21 @@ pub const HELP: &[Help] = &[
             ("/bot", "lance une partie, ou la complète sans la recommencer"),
             ("/bot maxbot <2-20>", "joueurs de la partie, toi compris (gardé)"),
             ("/bot facile | normal | difficile", "leur niveau (gardé)"),
-            ("/bot off", "sans bots (serveur : ferme la partie)"),
+            (
+                "/bot off",
+                "sans bots (serveur : la partie continue si chaque équipe garde un joueur, sinon elle se ferme)",
+            ),
         ],
     },
     Help {
         names: &["start"],
-        what: "Lance la partie FPS (ou la fait commencer si elle attend)",
+        what: "Lance la partie FPS (ou la fait commencer si elle attend ; serveur : complétée de bots)",
         forms: &[("/start", "")],
+    },
+    Help {
+        names: &["team", "equipe", "équipe"],
+        what: "Partie FPS d'un serveur, avant son départ : choisir son équipe",
+        forms: &[("/team ct | t", "antiterroristes ou terroristes (sans rien : l'autre équipe)")],
     },
     Help {
         names: &["restart"],
@@ -166,6 +174,15 @@ pub const HELP: &[Help] = &[
             ("/whitelist on | off", "fermé (seulement OP, liste, amis invités) ou ouvert à tous"),
             ("/whitelist add | remove <pseudo>", "ajoute ou retire un joueur"),
             ("/whitelist list", "état et pseudos de la liste"),
+        ],
+    },
+    // (v495) Le PvP du serveur de construction.
+    Help {
+        names: &["pvp"],
+        what: "Coups entre joueurs du serveur de construction (activé par défaut)",
+        forms: &[
+            ("/pvp", "son état"),
+            ("/pvp on | off", "OP : les joueurs peuvent se frapper ou non"),
         ],
     },
     Help {

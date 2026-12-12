@@ -1568,9 +1568,13 @@ impl Brain {
             }
             _ => {}
         }
-        // Combat : s'arrêter pour tirer, se décaler entre deux rafales.
+        // Combat : s'arrêter pour tirer, se décaler entre deux rafales. (v495) Pas sur une
+        // échelle qu'il monte ou descend : il va au bout, puis se bat (« moins hésiter dans les
+        // échelles », Viendax ; avant, un ennemi en vue l'y arrêtait, tourné vers lui, et la
+        // montée s'arrêtait).
         let mut duck = mv.duck;
-        let busy = plant || defuse;
+        let climbing = me.on_ladder && mv.ladder.is_some();
+        let busy = plant || defuse || climbing;
         if let Some(t) = target.filter(|_| self.react <= 0.0 && !busy) {
             let fight = self.fight_moves(cx, me, &t);
             mv.dir = fight.0;
@@ -1586,8 +1590,8 @@ impl Brain {
                 side: side_toward(mv.dir),
             });
         }
-        // Regard.
-        self.update_look(cx, me, target.as_ref(), &mv, dt);
+        // Regard. (v495) Sur l'échelle : vers elle.
+        self.update_look(cx, me, target.as_ref().filter(|_| !climbing), &mv, dt);
         // Tir.
         if let Some(t) = target.filter(|_| self.react <= 0.0 && !busy) {
             self.try_fire(cx, s, me, &t, acts);
@@ -1615,8 +1619,20 @@ impl Brain {
             };
         }
         if mv.ladder_fwd {
-            forward = 1;
-            strafe = 0;
+            // (v495) Pour monter, encore en train de se tourner vers l'échelle : on va vers elle,
+            // sans avancer de travers (avant, la touche Avancer le menait le long du mur, à
+            // côté de l'échelle : il ne la touchait plus, restait « coincé », puis sautait, et
+            // l'échelle le rejetait en arrière). Face à elle : on avance (on monte, ou on descend
+            // en regardant en bas).
+            let up_turning = mv
+                .ladder
+                .filter(|&(y, p)| p > 0.0 && wrap(y - self.yaw).abs() > 0.8);
+            if let Some((y, _)) = up_turning {
+                (forward, strafe) = keys_for(flat(look_dir(y, 0.0)), self.yaw);
+            } else {
+                forward = 1;
+                strafe = 0;
+            }
         }
         let def = WEAPONS.get(self.weapon as usize);
         let carry = def.map_or(250, |d| d.speed(self.scoped));
@@ -1790,6 +1806,12 @@ impl Brain {
             phase::FREEZE | phase::LIVE | phase::PLANTED | phase::ROUND_END
         ) {
             self.goal = Goal::Wait;
+            return;
+        }
+        // (v495) Accroché à une échelle (pas à son pied) : il va au bout de son chemin avant de
+        // changer d'idée (« moins hésiter dans les échelles » : un nouveau but pouvait le faire
+        // redescendre à mi-hauteur, puis remonter). Sauf pour fuir la bombe.
+        if me.on_ladder && !me.on_ground && self.at < self.path.len() && !self.must_flee(m, me) {
             return;
         }
         let goal = if me.team == T {
@@ -2344,7 +2366,9 @@ impl Brain {
                 && rel.dot(mv.dir) > 0.3
                 && (b.feet.y - feet.y).abs() < 1.5
         });
-        if self.target.is_some() || m.frozen() || mate_ahead {
+        // (v495) Ni en pleine chute (un plongeon dans l'eau : il avance, vers le bas).
+        let falling = me.vel.y < -3.0 && !me.on_ground;
+        if self.target.is_some() || m.frozen() || mate_ahead || falling {
             self.stuck_t = 0.0;
             self.stuck_n = 0;
             self.stuck_at = usize::MAX;
@@ -2368,8 +2392,10 @@ impl Brain {
                 2 if step == Step::Jump => {
                     self.backoff = 0.35;
                 }
+                // (v495) Pas sur une échelle, ni au pied de celle qu'il va monter : un saut l'en
+                // rejette en arrière.
                 2 => {
-                    if me.on_ground {
+                    if me.on_ground && !me.on_ladder && step != Step::Ladder {
                         mv.jump = true;
                     }
                 }
@@ -2414,8 +2440,14 @@ impl Brain {
             mv.dir = -mv.dir;
             mv.jump = false;
         }
-        // Coéquipier juste devant : on le contourne.
-        for b in s.bodies.iter().filter(|b| b.alive && b.id != me.id) {
+        // Coéquipier juste devant : on le contourne. (v495) Pas sur une échelle (ni pour y
+        // monter) : s'en écarter l'en faisait tomber ou la lui faisait rater ; on le suit.
+        let on_ladder = me.on_ladder || step == Step::Ladder;
+        for b in s
+            .bodies
+            .iter()
+            .filter(|b| b.alive && b.id != me.id && !on_ladder)
+        {
             let rel = flat(b.feet - feet);
             let d = rel.length();
             if d < 1.0 && d > 1e-3 && rel.dot(mv.dir) > 0.5 * d && (b.feet.y - feet.y).abs() < 1.5 {
@@ -2906,6 +2938,136 @@ mod tests {
         let set: std::collections::HashSet<&String> = names.iter().collect();
         assert_eq!(set.len(), 25);
         assert!(names.iter().all(|n| n.starts_with("BOT ")));
+    }
+
+    /// (v495) Accroché à une échelle qu'il monte, un ennemi en vue derrière lui, en bas : le bot
+    /// va au bout sans s'arrêter, sans se retourner vers lui ni tirer, la touche Avancer tenue
+    /// (avant : il le visait, la tête baissée vers lui, et cette touche le faisait redescendre).
+    #[test]
+    fn a_bot_on_a_ladder_climbs_on_before_fighting() {
+        let mut w = World::new(0);
+        for cx in -1..=2 {
+            for cz in -1..=1 {
+                w.insert_empty(minelib_world::ChunkPos { x: cx, z: cz });
+            }
+        }
+        let ladder = minelib_world::registry::registry()
+            .by_key("ladder:0")
+            .expect("échelle");
+        for z in 0..=4 {
+            for x in 0..=30 {
+                let top = if x >= 22 { 15 } else { 11 };
+                for y in 10..=top {
+                    w.set(x, y, z, BlockId::STONE);
+                }
+            }
+            for y in 12..=15 {
+                w.set(21, y, z, ladder);
+            }
+        }
+        let map = FpsMap {
+            ct: Some(Zone::new([28, 16, 1], [30, 16, 3])),
+            t: Some(Zone::new([1, 12, 1], [3, 12, 3])),
+            sites: [Some(Zone::new([24, 16, 0], [27, 16, 4])), None, None],
+            max_players: 2,
+            door_list: Vec::new(),
+        };
+        let nav = Nav::build(&w, &map, &[Vec3::new(2.5, 12.0, 2.5)]);
+        let mut m = Match::new(map, [0; 32], 1);
+        m.join(1, "BOT A");
+        m.join(2, "BOT B");
+        m.players.get_mut(&1).expect("bot").team = T;
+        m.players.get_mut(&2).expect("ennemi").team = CT;
+        m.phase = phase::LIVE;
+        let wall = std::f32::consts::FRAC_PI_2;
+        let me = Body {
+            id: 1,
+            team: T,
+            alive: true,
+            feet: Vec3::new(21.7, 13.5, 2.5),
+            vel: Vec3::new(0.0, 4.0, 0.0),
+            crouch: 0.0,
+            on_ground: false,
+            on_ladder: true,
+            yaw: wall,
+            carry: 250,
+        };
+        let enemy = Body {
+            id: 2,
+            team: CT,
+            feet: Vec3::new(16.5, 12.0, 2.5),
+            vel: Vec3::ZERO,
+            on_ground: true,
+            on_ladder: false,
+            yaw: wall,
+            ..me
+        };
+        let mut b = Brain::new(1, 0.8, 1);
+        let (mut intel, mut plan, mut rng, mut search) = (
+            [Vec::new(), Vec::new()],
+            Plan::default(),
+            7u32,
+            Search::default(),
+        );
+        let last_shot = HashMap::new();
+        let top = nav.near(Vec3::new(23.5, 16.0, 2.5)).expect("haut relevé");
+        let dt = 1.0 / 256.0;
+        let mut fired = false;
+        let mut last = None;
+        for tick in 0..128u32 {
+            let time = 10.0 + tick as f32 * dt;
+            let mut cx = Ctx {
+                nav: Some(&nav),
+                intel: &mut intel,
+                plan: &mut plan,
+                rng: &mut rng,
+                search: &mut search,
+                time,
+                slot: 0,
+                calm: false,
+            };
+            if tick == 0 {
+                b.route(&mut cx, &nav, &me, Some(top));
+                assert!(!b.path.is_empty(), "un chemin vers le haut");
+                b.alive = true;
+                b.last_feet = me.feet;
+                b.yaw = wall;
+                b.react = -1.0;
+                b.target = Some(2);
+            }
+            b.seen.insert(2, (enemy.feet, time));
+            let s = Scene {
+                tick,
+                m: &m,
+                bodies: vec![me, enemy],
+                smokes: &[],
+                last_shot: &last_shot,
+            };
+            let mut acts = Vec::new();
+            b.step(&mut cx, &s, &me, &w, dt, &mut acts);
+            for a in acts {
+                match a {
+                    Act::Fire { .. } => fired = true,
+                    Act::Input(_, input) => {
+                        assert_eq!(input.forward, 1, "touche Avancer (pas {tick})");
+                        last = Some(input);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let input = last.expect("des entrées");
+        assert!(!fired, "il tire au lieu de monter");
+        assert!(
+            wrap(input.yaw - wall).abs() < 0.3,
+            "tourné vers l'échelle : {}",
+            input.yaw
+        );
+        assert!(
+            input.pitch > -0.35,
+            "la tête pas baissée (il monte) : {}",
+            input.pitch
+        );
     }
 
     /// Bombe posée : on ne fuit qu'au dernier moment, assez tôt pour s'en sortir.

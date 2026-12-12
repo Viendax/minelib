@@ -3297,14 +3297,24 @@ impl Fps {
         if !self.buy_open {
             return;
         }
-        if input.mouse_pressed(minelib_platform::Mouse::Left) {
-            if let Some(c) = input.cursor {
-                self.buy_click(size, c);
+        // (v495) Règle des boutons du jeu : un achat (clic gauche) ou une revente (clic droit) au
+        // relâcher, seulement si le clic a été appuyé et relâché sur le même objet du menu.
+        use minelib_platform::Mouse;
+        for (button, sell) in [(Mouse::Left, false), (Mouse::Right, true)] {
+            if !input.mouse_released(button) {
+                continue;
             }
-        }
-        if input.mouse_pressed(minelib_platform::Mouse::Right) {
-            if let Some(c) = input.cursor {
+            let (Some(c), Some(p)) = (input.cursor, input.mouse_pressed_at(button)) else {
+                continue;
+            };
+            let at = |q: (f32, f32)| self.buy_at(size, q.0, q.1);
+            if at(c).is_none() || at(c) != at(p) {
+                continue;
+            }
+            if sell {
                 self.sell_click(size, c);
+            } else {
+                self.buy_click(size, c);
             }
         }
     }

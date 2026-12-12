@@ -1550,7 +1550,7 @@ impl Auditor {
                             }
                             ToHost::Action { plant, defuse } => m.keys(who, *plant, *defuse),
                             ToHost::Team(team) => {
-                                settle!(m.switch_team(who, *team).into_iter().collect())
+                                settle!(m.switch_team(who, *team))
                             }
                             ToHost::Drop { weapon, at } => {
                                 if let Some(from) = me.map(|p| p.pos) {
@@ -2398,6 +2398,9 @@ pub struct Kill {
     pub flags: u8,
     /// Équipes du tueur (255 : personne) et du mort.
     pub teams: [u8; 2],
+    /// (v495) La passe décisive : qui l'a faite (vide : personne) et son équipe.
+    pub assist: String,
+    pub assist_team: u8,
 }
 
 /// Nom de l'arme d'une élimination.
@@ -2503,6 +2506,11 @@ impl NetGame {
     /// soi compris, complétés par des bots ; elle commence tout de suite), mais en ligne : les
     /// joueurs du serveur en mode FPS y entrent comme des invités (le relais leur passe ses
     /// messages). Pas de classement, ni vérificateur, ni copie de la partie.
+    ///
+    /// (v495) `lobby` : elle s'ouvre à l'échauffement, sans bots ni départ : les joueurs en mode
+    /// FPS y entrent, voient leur équipe en haut de l'écran et la choisissent (`free_teams`) ;
+    /// `/start` la complète de bots et la lance (`set_bot_count`, `start_now`).
+    #[allow(clippy::too_many_arguments)]
     pub fn build_host(
         link: Sender<Inbound>,
         pseudo: String,
@@ -2511,29 +2519,35 @@ impl NetGame {
         nav: Option<std::sync::mpsc::Receiver<std::sync::Arc<crate::bots::Nav>>>,
         level: u8,
         players: usize,
+        lobby: bool,
     ) -> Self {
         let mut g = NetGame::host(link, pseudo, map, [0; 32], spawn);
         if let NetGame::Host(h) = &mut g {
             h.build = true;
             h.auto_backup = false;
+            h.m.free_teams = true;
             let seed = h.rand();
             let mut bots = crate::bots::Bots::new(seed, level);
             if let Some(rx) = nav {
                 bots.set_building(rx);
             }
-            let names = crate::bots::Bots::names(players.saturating_sub(1), seed);
-            for (i, name) in names.into_iter().enumerate() {
-                let id = crate::bots::BOT_BASE + i as u64 + 1;
-                bots.add(id);
-                h.add_bot(id, name);
+            if !lobby {
+                let names = crate::bots::Bots::names(players.saturating_sub(1), seed);
+                for (i, name) in names.into_iter().enumerate() {
+                    let id = crate::bots::BOT_BASE + i as u64 + 1;
+                    bots.add(id);
+                    h.add_bot(id, name);
+                }
             }
             h.bot_seed = seed;
             h.bots = Some(Box::new(bots));
-            h.spawns.clear();
-            let ev = h.m.start_now();
-            let mut out = Vec::new();
-            h.events(ev, &mut out);
-            h.out.extend(out);
+            if !lobby {
+                h.spawns.clear();
+                let ev = h.m.start_now();
+                let mut out = Vec::new();
+                h.events(ev, &mut out);
+                h.out.extend(out);
+            }
         }
         g
     }
@@ -2652,6 +2666,24 @@ impl NetGame {
                 .count(),
             _ => 0,
         }
+    }
+
+    /// (v495) Joueurs (pas les bots) présents dans chaque équipe : (CT, T).
+    pub fn human_teams(&self) -> (usize, usize) {
+        let count = |team: u8| match self {
+            NetGame::Host(h) => {
+                h.m.players
+                    .iter()
+                    .filter(|(&id, p)| p.present && p.team == team && !crate::cs::is_bot(id))
+                    .count()
+            }
+            NetGame::Guest(_) => self
+                .rows()
+                .iter()
+                .filter(|r| r.team == team && !crate::cs::is_bot(r.id))
+                .count(),
+        };
+        (count(game::CT), count(game::T))
     }
 
     /// (v243) Joueurs de la partie qui ne sont pas des bots (l'hôte compris s'il joue).
@@ -4049,6 +4081,33 @@ impl NetGame {
         }
     }
 
+    /// (v495) L'hôte dit `text` à tous les joueurs de la partie (au tchat), et à lui-même.
+    pub fn announce(&mut self, text: String) -> Vec<Local> {
+        let mut out = Vec::new();
+        if let NetGame::Host(h) = self {
+            h.events(vec![Ev::Say(text)], &mut out);
+        }
+        out
+    }
+
+    /// (v495) Choisir son équipe pendant l'échauffement de la partie d'un serveur de
+    /// construction (`cs::Match::switch_team` ; refusé ailleurs, sans rien dire).
+    pub fn choose_team(&mut self, team: u8) -> Vec<Local> {
+        match self {
+            NetGame::Host(h) => {
+                h.record(0, Move::Rule(Rule::Msg(ToHost::Team(team))));
+                let ev = h.m.switch_team(0, team);
+                let mut out = Vec::new();
+                h.events(ev, &mut out);
+                out
+            }
+            NetGame::Guest(g) => {
+                g.to_host(&ToHost::Team(team));
+                Vec::new()
+            }
+        }
+    }
+
     /// Couleur préférée (bandeau des têtes, triangles des coéquipiers).
     pub fn choose_color(&mut self, color: u8) {
         match self {
@@ -4987,6 +5046,7 @@ impl Host {
                     killer,
                     weapon,
                     head,
+                    assist,
                 } => {
                     // Le mort lâche sa meilleure arme et perd le reste.
                     let at = self.feet_of(victim);
@@ -4997,14 +5057,30 @@ impl Host {
                     let team = |id: u64| self.m.players.get(&id).map_or(255, |p| p.team);
                     let teams = [killer.map_or(255, team), team(victim)];
                     let flags = self.kill_flags;
-                    self.broadcast_event(&ToPeer::Kill {
-                        killer: k.clone(),
-                        victim: v.clone(),
-                        weapon,
-                        head,
-                        flags,
-                        teams,
-                    });
+                    // (v495) Avec sa passe décisive, s'il y en a une.
+                    let a = assist.map(|a| self.shown_of(a)).unwrap_or_default();
+                    let assist_team = assist.map_or(255, team);
+                    if a.is_empty() {
+                        self.broadcast_event(&ToPeer::Kill {
+                            killer: k.clone(),
+                            victim: v.clone(),
+                            weapon,
+                            head,
+                            flags,
+                            teams,
+                        });
+                    } else {
+                        self.broadcast_event(&ToPeer::KillAssist {
+                            killer: k.clone(),
+                            victim: v.clone(),
+                            weapon,
+                            head,
+                            flags,
+                            teams,
+                            assist: a.clone(),
+                            assist_team,
+                        });
+                    }
                     out.push(Local::Kill(Kill {
                         killer: k,
                         victim: v,
@@ -5012,6 +5088,8 @@ impl Host {
                         head,
                         flags,
                         teams,
+                        assist: a,
+                        assist_team,
                     }));
                 }
                 Ev::Hp(id) => {
@@ -5363,9 +5441,8 @@ impl Host {
             }
             ToHost::Action { plant, defuse } => self.m.keys(peer, plant, defuse),
             ToHost::Team(team) => {
-                if let Some(ev) = self.m.switch_team(peer, team) {
-                    self.events(vec![ev], &mut out);
-                }
+                let ev = self.m.switch_team(peer, team);
+                self.events(ev, &mut out);
             }
             // Ce que le joueur dit porter ne compte pas : les règles le savent.
             ToHost::Loadout { .. } => {}
@@ -6905,6 +6982,27 @@ impl Guest {
                 head,
                 flags,
                 teams,
+                assist: String::new(),
+                assist_team: 255,
+            })),
+            ToPeer::KillAssist {
+                killer,
+                victim,
+                weapon,
+                head,
+                flags,
+                teams,
+                assist,
+                assist_team,
+            } => out.push(Local::Kill(Kill {
+                killer,
+                victim,
+                weapon,
+                head,
+                flags,
+                teams,
+                assist,
+                assist_team,
             })),
             ToPeer::Kicked { reason } => out.push(Local::Kicked(reason)),
             ToPeer::Shot {
@@ -8600,7 +8698,7 @@ mod tests {
                         Some(ToPeer::Scoreboard { .. }) => "tableau des scores",
                         Some(ToPeer::Shot { .. }) => "tirs",
                         Some(ToPeer::Hit { .. }) => "touches",
-                        Some(ToPeer::Kill { .. }) => "éliminations",
+                        Some(ToPeer::Kill { .. } | ToPeer::KillAssist { .. }) => "éliminations",
                         Some(ToPeer::Ground { .. }) => "armes au sol",
                         Some(ToPeer::RelayPong { .. }) => "mesures du relais",
                         Some(ToPeer::Guns { .. } | ToPeer::Give { .. }) => "armes et achats",
@@ -9841,7 +9939,7 @@ mod tests {
     fn a_build_match_has_bots_and_talks_to_its_players() {
         let (world, map, spawn) = obstacle_course();
         let (link, rx) = std::sync::mpsc::channel();
-        let mut g = NetGame::build_host(link, "Op".into(), map, spawn, None, 0, 4);
+        let mut g = NetGame::build_host(link, "Op".into(), map, spawn, None, 0, 4, false);
         assert!(g.is_build() && !g.is_solo());
         assert_eq!((g.bot_count(), g.human_count()), (3, 1));
         assert_ne!(g.phase(), game::phase::WARMUP, "commencée tout de suite");
@@ -9864,6 +9962,44 @@ mod tests {
         assert!(host_of(&mut g).log.is_empty(), "pas de journal");
         g.peer_left(41);
         assert_eq!(g.human_count(), 1);
+    }
+
+    /// (v495) Ouverte en salle d'attente (`lobby`) : à l'échauffement, sans bots ; on y voit
+    /// son équipe et on la choisit (s'il y a de la place) ; complétée de bots, elle commence,
+    /// et les équipes ne bougent plus.
+    #[test]
+    fn a_build_match_opens_as_a_lobby_where_teams_are_chosen() {
+        let (mut world, mut map, spawn) = obstacle_course();
+        map.set_players(4);
+        let (link, _rx) = std::sync::mpsc::channel();
+        let mut g = NetGame::build_host(link, "Op".into(), map, spawn, None, 0, 4, true);
+        assert_eq!((g.bot_count(), g.human_count()), (0, 1));
+        assert_eq!(g.phase(), game::phase::WARMUP, "pas commencée");
+        g.peer_joined(41, "Eve".into());
+        let hello = game::encode(&ToHost::Hello { map_hash: [0; 32] });
+        g.receive(Some(41), &hello, &mut world);
+        let team_of = |g: &mut NetGame, id: u64| host_of(g).m.players[&id].team;
+        let (op, eve) = (team_of(&mut g, 0), team_of(&mut g, 41));
+        assert_ne!(op, eve, "équipes équilibrées à l'entrée");
+        // L'hôte passe dans l'équipe d'Eve (deux places par équipe).
+        g.choose_team(eve);
+        assert_eq!(team_of(&mut g, 0), eve);
+        // Complétée de bots, elle commence : deux bots dans l'autre équipe.
+        assert_eq!(g.set_bot_count(4 - g.human_count()), 2);
+        assert!(g.start_now());
+        assert_ne!(g.phase(), game::phase::WARMUP);
+        let bots_in = |g: &mut NetGame, team: u8| {
+            host_of(g)
+                .m
+                .players
+                .iter()
+                .filter(|(&id, p)| id > crate::bots::BOT_BASE && p.team == team)
+                .count()
+        };
+        assert_eq!((bots_in(&mut g, op), bots_in(&mut g, eve)), (2, 0));
+        // Commencée : on ne change plus d'équipe.
+        g.choose_team(op);
+        assert_eq!(team_of(&mut g, 0), eve);
     }
 
     /// Parcours d'obstacles : départ des T, une marche, un trou à sauter, une échelle qui
@@ -9908,6 +10044,88 @@ mod tests {
             door_list: Vec::new(),
         };
         (w, map, Vec3::new(2.5, 11.0, 2.5))
+    }
+
+    /// (v495) Un plongeon : le départ des T est 14 blocs au-dessus d'un bassin (2 blocs
+    /// d'eau), seul chemin vers le site, sur la berge d'en face (une marche plus haut que le
+    /// fond).
+    fn water_course() -> (World, FpsMap, Vec3) {
+        let mut w = World::new(0);
+        for cx in -1..=2 {
+            for cz in -1..=1 {
+                w.insert_empty(ChunkPos { x: cx, z: cz });
+            }
+        }
+        for z in -1..=5 {
+            for x in 0..=26 {
+                let edge = z == -1 || z == 5;
+                let top = match x {
+                    // Le départ, en hauteur (pieds à 30).
+                    0..=5 => 29,
+                    // Le bassin : fond en 15 (pieds à 16), eau en 16 et 17.
+                    6..=13 => 15,
+                    // La berge (pieds à 17), le site et les CT.
+                    _ => 16,
+                };
+                for y in 9..=top {
+                    w.set(x, y, z, BlockId::STONE);
+                }
+                if (6..=13).contains(&x) {
+                    for y in 16..=17 {
+                        w.set(x, y, z, if edge { BlockId::STONE } else { BlockId::WATER });
+                    }
+                }
+            }
+        }
+        let map = FpsMap {
+            ct: Some(game::Zone::new([24, 17, 1], [26, 17, 3])),
+            t: Some(game::Zone::new([1, 30, 1], [3, 30, 3])),
+            sites: [Some(game::Zone::new([17, 17, 0], [20, 17, 4])), None, None],
+            max_players: 2,
+            door_list: Vec::new(),
+        };
+        (w, map, Vec3::new(2.5, 30.0, 2.5))
+    }
+
+    /// (v495) « Les bots doivent comprendre qu'ils peuvent sauter dans l'eau sans se faire
+    /// mal » : leur relevé passe par le plongeon de 14 blocs dans le bassin (avant, une chute de
+    /// plus de 7 blocs n'en faisait pas partie, même dans l'eau), et le T qui a la bombe y
+    /// saute, traverse le bassin, monte sur la berge et la pose, sans perdre un point de vie.
+    /// (Pas un détour : sans eau, la même chute n'est pas un chemin.)
+    #[test]
+    fn bots_dive_into_water_without_fear() {
+        let (w, map, spawn) = water_course();
+        let nav = crate::bots::Nav::build(&w, &map, &[spawn]);
+        let start = nav.near(spawn).expect("départ relevé");
+        let site = nav.near(Vec3::new(18.5, 17.0, 2.5)).expect("site relevé");
+        assert!(
+            nav.path_steps(start, site).is_some(),
+            "pas de chemin par l'eau"
+        );
+        let (mut dry, _, _) = water_course();
+        for z in 0..=4 {
+            for x in 6..=13 {
+                for y in 16..=17 {
+                    dry.set(x, y, z, BlockId::AIR);
+                }
+            }
+        }
+        let dry_nav = crate::bots::Nav::build(&dry, &map, &[spawn]);
+        let dry_start = dry_nav.near(spawn).expect("départ relevé");
+        let far = dry_nav.near(Vec3::new(18.5, 17.0, 2.5));
+        assert!(
+            far.is_none_or(|f| dry_nav.path_steps(dry_start, f).is_none()),
+            "sans eau, sauter de 14 blocs n'est pas un chemin"
+        );
+        let mut g = bots_only(&w, map, spawn, true);
+        let (mut planted, mut hurt) = (false, false);
+        run_bots(&mut g, &w, 90.0, |h, _| {
+            hurt |= h.m.players.values().any(|p| p.hp < 100);
+            planted |= h.m.bomb == game::bomb::PLANTED;
+            planted
+        });
+        assert!(planted, "la bombe jamais posée de l'autre côté de l'eau");
+        assert!(!hurt, "personne ne se fait mal en plongeant");
     }
 
     /// Le relevé des bots passe la marche, le trou (en sautant) et l'échelle.
@@ -9963,6 +10181,210 @@ mod tests {
             Some((game::CT, game::reason::DEFUSED)),
             "fin de manche"
         );
+    }
+
+    /// (v495) « Moins hésiter dans les échelles » : le T qui mène la bombe monte l'échelle du
+    /// parcours (4 blocs) d'une traite, sans en redescendre ni s'en décrocher, et en sort sur
+    /// la plate-forme.
+    #[test]
+    fn a_bot_climbs_the_ladder_in_one_go() {
+        let (w, map, spawn) = obstacle_course();
+        let mut g = bots_only(&w, map, spawn, true);
+        let dt = 1.0 / 256.0;
+        let (mut t, mut on, mut top, mut lowest_after, mut offs) = (0.0f32, None, None, 99.0f32, 0);
+        let mut was = false;
+        run_bots(&mut g, &w, 120.0, |h, _| {
+            t += dt;
+            let Some(c) = h.m.carrier else {
+                return false;
+            };
+            let Some(p) = h.peers.get(&c).map(|r| &r.player) else {
+                return false;
+            };
+            if p.on_ladder && on.is_none() {
+                on = Some((t, p.pos.y));
+            }
+            if on.is_some() && top.is_none() {
+                if was && !p.on_ladder && p.pos.y < 15.9 {
+                    offs += 1;
+                }
+                if p.pos.y >= 15.99 && p.pos.x >= 22.0 {
+                    top = Some(t);
+                }
+            }
+            if top.is_some() {
+                lowest_after = lowest_after.min(p.pos.y);
+            }
+            was = p.on_ladder;
+            top.is_some_and(|tt| t - tt > 1.0)
+        });
+        let (t0, y0) = on.expect("jamais sur l'échelle");
+        let t1 = top.expect("jamais en haut");
+        println!(
+            "échelle prise à {y0:.2}, en haut {:.2} s plus tard",
+            t1 - t0
+        );
+        // Pris par le bas, au sol ou d'un saut (l'élan passe dans la montée).
+        assert!(y0 < 14.0, "pris l'échelle par le bas ({y0})");
+        assert!(t1 - t0 < 2.0, "{:.2} s sur l'échelle (4 blocs)", t1 - t0);
+        assert_eq!(offs, 0, "décroché de l'échelle avant d'en sortir");
+        assert!(lowest_after > 15.9, "redescendu après ({lowest_after})");
+    }
+
+    /// (v495) Deux T montent l'échelle l'un derrière l'autre (et les CT en descendent peut-être
+    /// à leur rencontre) : aucun ne s'en écarte pour contourner un coéquipier (avant, il s'en
+    /// décrochait ou la ratait), chacun va en haut.
+    #[test]
+    fn two_bots_go_up_the_ladder_one_behind_the_other() {
+        let (w, mut map, spawn) = obstacle_course();
+        map.set_players(4);
+        let mut g = bots_only(&w, map, spawn, true);
+        let dt = 1.0 / 256.0;
+        let mut t = 0.0f32;
+        // Par T : (première prise de l'échelle, arrivée en haut, décrochages).
+        let mut seen: BTreeMap<u64, (Option<f32>, Option<f32>, u32, bool)> = BTreeMap::new();
+        run_bots(&mut g, &w, 120.0, |h, _| {
+            t += dt;
+            if h.m.phase != game::phase::LIVE {
+                return false;
+            }
+            for (&id, p) in h.m.players.iter().filter(|(_, p)| p.team == game::T) {
+                let Some(r) = h.peers.get(&id) else {
+                    continue;
+                };
+                if !p.alive {
+                    continue;
+                }
+                let e = seen.entry(id).or_insert((None, None, 0, false));
+                let pl = &r.player;
+                if pl.on_ladder && e.0.is_none() {
+                    e.0 = Some(t);
+                }
+                if e.0.is_some() && e.1.is_none() {
+                    if e.3 && !pl.on_ladder && pl.pos.y < 15.9 {
+                        e.2 += 1;
+                    }
+                    if pl.pos.y >= 15.99 && pl.pos.x >= 22.0 {
+                        e.1 = Some(t);
+                    }
+                }
+                e.3 = pl.on_ladder;
+            }
+            seen.len() == 2 && seen.values().all(|e| e.1.is_some())
+        });
+        for (id, e) in &seen {
+            println!(
+                "T {:x} : échelle à {:?} s, en haut à {:?} s, décroché {} fois",
+                id & 0xff,
+                e.0,
+                e.1,
+                e.2
+            );
+        }
+        assert_eq!(seen.len(), 2, "deux T");
+        for e in seen.values() {
+            let (Some(t0), Some(t1)) = (e.0, e.1) else {
+                panic!("un T jamais en haut de l'échelle : {seen:?}");
+            };
+            assert!(t1 - t0 < 4.0, "{:.2} s sur l'échelle", t1 - t0);
+            assert_eq!(e.2, 0, "décroché de l'échelle : {seen:?}");
+        }
+    }
+
+    /// (v495) Une échelle au fond d'un couloir le long du mur qu'elle monte : on y arrive de
+    /// côté (le long du mur), et il faut se tourner vers elle pour monter.
+    fn corridor_ladder() -> (World, FpsMap, Vec3) {
+        let mut w = World::new(0);
+        for cx in -1..=2 {
+            for cz in -1..=1 {
+                w.insert_empty(ChunkPos { x: cx, z: cz });
+            }
+        }
+        let reg = minelib_world::registry::registry();
+        let ladder = reg.by_key("ladder:0").expect("échelle");
+        for z in -1..=13 {
+            for x in -1..=31 {
+                // Sol (pieds à 12), bords de 3 blocs.
+                w.set(x, 10, z, BlockId::STONE);
+                w.set(x, 11, z, BlockId::STONE);
+                let edge = x == -1 || x == 31 || z == -1 || z == 13;
+                // La plate-forme (pieds à 16) ; le mur du couloir en x = 17, ouvert en
+                // z = 11 et 12.
+                let top = if x >= 20 {
+                    15
+                } else if edge || (x == 17 && z <= 10) {
+                    14
+                } else {
+                    11
+                };
+                for y in 12..=top {
+                    w.set(x, y, z, BlockId::STONE);
+                }
+            }
+        }
+        for y in 12..=15 {
+            w.set(19, y, 4, ladder);
+        }
+        let map = FpsMap {
+            ct: Some(game::Zone::new([28, 16, 1], [30, 16, 3])),
+            t: Some(game::Zone::new([1, 12, 1], [3, 12, 3])),
+            sites: [Some(game::Zone::new([23, 16, 8], [26, 16, 11])), None, None],
+            max_players: 2,
+            door_list: Vec::new(),
+        };
+        (w, map, Vec3::new(2.5, 12.0, 2.5))
+    }
+
+    /// (v495) « Moins hésiter dans les échelles » : arrivé le long du mur, le T qui mène la
+    /// bombe se tourne vers l'échelle et la monte d'une traite (sans passer à côté, ni s'en
+    /// décrocher), puis pose la bombe.
+    #[test]
+    fn a_bot_turns_to_a_ladder_reached_from_the_side_and_climbs_it() {
+        let (w, map, spawn) = corridor_ladder();
+        let nav = crate::bots::Nav::build(&w, &map, &[spawn]);
+        let start = nav.near(spawn).expect("départ relevé");
+        let site = nav.near(Vec3::new(24.5, 16.0, 9.5)).expect("site relevé");
+        let steps = nav.path_steps(start, site).expect("chemin par l'échelle");
+        assert!(steps.contains(&crate::radar::Step::Ladder), "{steps:?}");
+        let mut g = bots_only(&w, map, spawn, true);
+        let dt = 1.0 / 256.0;
+        let (mut t, mut base, mut top, mut offs, mut planted) = (0.0f32, None, None, 0, false);
+        let mut was = false;
+        run_bots(&mut g, &w, 120.0, |h, _| {
+            t += dt;
+            planted |= h.m.bomb == game::bomb::PLANTED;
+            let Some(p) = h.m.carrier.and_then(|c| h.peers.get(&c)).map(|r| &r.player) else {
+                return planted;
+            };
+            // Au pied de l'échelle (à moins d'un bloc et demi), puis en haut.
+            let near = (p.pos.x - 19.5).abs() < 1.5 && (p.pos.z - 4.5).abs() < 1.5;
+            if near && p.pos.y < 12.5 && base.is_none() {
+                base = Some(t);
+            }
+            if base.is_some() && top.is_none() {
+                if was && !p.on_ladder && p.pos.y < 15.9 {
+                    offs += 1;
+                }
+                if p.pos.y >= 15.99 && p.pos.x >= 20.0 {
+                    top = Some(t);
+                }
+            }
+            was = p.on_ladder;
+            planted
+        });
+        let t0 = base.expect("jamais au pied de l'échelle");
+        let t1 = top.expect("jamais en haut");
+        println!(
+            "du pied de l'échelle en haut : {:.2} s, décroché {offs} fois",
+            t1 - t0
+        );
+        assert!(
+            t1 - t0 < 2.5,
+            "{:.2} s du pied de l'échelle en haut",
+            t1 - t0
+        );
+        assert_eq!(offs, 0, "décroché de l'échelle avant d'en sortir");
+        assert!(planted, "bombe posée");
     }
 
     /// Bots sur de vraies cartes (`BOT_MAPS` : dossiers de mondes séparés par des `;`,

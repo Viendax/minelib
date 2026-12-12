@@ -741,6 +741,13 @@ pub fn item_mesh(
         // (v216) Foudre de Zeus : rien de solide, l'éclair est dessiné à part (voir
         // `storm`).
         Item::Zeus => {}
+        // (v495) Les barrières (invisibles une fois posées) : leur icône pixel par pixel, tenue
+        // comme la baguette (`player_model::Sprite`). Avant : rien dans la main.
+        Item::Block(_) if crate::player_model::Sprite::of(item).is_some() => {
+            if let Some(sp) = crate::player_model::Sprite::of(item) {
+                crate::wand::pixel_model(&mut out, clip, light, sp.pixels().into_iter());
+            }
+        }
         Item::Block(b) => {
             let def = b.def();
             let t = def.tex;

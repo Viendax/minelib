@@ -219,12 +219,14 @@ pub enum Ev {
         id: u64,
         reset: bool,
     },
-    /// Un joueur est mort (fil des éliminations : tueur, arme, tête).
+    /// Un joueur est mort (fil des éliminations : tueur, arme, tête). (v495) `assist` : la
+    /// passe décisive (au moins 41 points de dégâts à la victime), montrée dans le fil.
     Killed {
         victim: u64,
         killer: Option<u64>,
         weapon: u8,
         head: bool,
+        assist: Option<u64>,
     },
     RoundEnd {
         winner: u8,
@@ -333,6 +335,10 @@ pub struct Match {
     pub surrendered: Option<u8>,
     #[serde(default)]
     pub pause: Option<Pause>,
+    /// (v495) Les équipes se choisissent pendant l'échauffement (`switch_team`) : la partie
+    /// d'un serveur de construction (pas de classement). Ailleurs, elles sont faites à l'entrée.
+    #[serde(default)]
+    pub free_teams: bool,
 }
 
 /// Couleurs de joueurs d'une équipe (voir `multiplayer::PLAYER_COLORS`).
@@ -442,6 +448,7 @@ impl Match {
             tech_pending: false,
             comp: Vec::new(),
             surrendered: None,
+            free_teams: false,
             pause: None,
         }
     }
@@ -772,6 +779,11 @@ impl Match {
         } else {
             MAX_MONEY
         };
+        // (v495) Dans la partie d'un serveur de construction (`free_teams`), arrivé pendant le
+        // temps de départ d'une manche : il la joue (apparu au départ de son équipe). Avant, il
+        // attendait la suivante, mort : un joueur entré juste après `/start` ne voyait pas la
+        // première manche (Viendax et Haumax, 12 décembre).
+        let late = self.started() && !(self.free_teams && self.phase == phase::FREEZE);
         self.players.insert(
             id,
             MPlayer {
@@ -784,7 +796,7 @@ impl Match {
                 team,
                 start_team: if self.swapped { other(team) } else { team },
                 present: true,
-                alive: !self.started(),
+                alive: !late,
                 hp: 100,
                 money,
                 armor: 0,
@@ -818,7 +830,7 @@ impl Match {
         self.assign_colors(team);
         let side = if team == CT { "CT" } else { "T" };
         let mut ev = vec![Ev::Say(format!("{} rejoint les {side}.", self.shown(id)))];
-        if !self.started() {
+        if !late {
             ev.push(self.spawn(id, true));
         }
         ev
@@ -953,10 +965,41 @@ impl Match {
         self.players.remove(&id);
     }
 
-    /// Changer d'équipe : refusé. Les équipes sont faites à l'entrée (matchmaking, lobby
-    /// dans la même équipe) et ne bougent plus, même pendant l'échauffement.
-    pub fn switch_team(&mut self, _id: u64, _team: u8) -> Option<Ev> {
-        None
+    /// Changer d'équipe : refusé dans une partie classée (les équipes sont faites à l'entrée :
+    /// matchmaking, lobby dans la même équipe, et ne bougent plus, même pendant
+    /// l'échauffement). (v495) Dans la partie d'un serveur de construction (`free_teams`),
+    /// permis pendant l'échauffement, tant que l'autre équipe a de la place : « en build
+    /// précisément, qu'on ait, sans que la partie soit démarrée, la possibilité de choisir son
+    /// équipe » (Viendax). Il réapparaît au départ de sa nouvelle équipe.
+    pub fn switch_team(&mut self, id: u64, team: u8) -> Vec<Ev> {
+        if !self.free_teams || self.phase != phase::WARMUP || (team != CT && team != T) {
+            return Vec::new();
+        }
+        let Some(p) = self
+            .players
+            .get(&id)
+            .filter(|p| p.present && p.team != team)
+        else {
+            return Vec::new();
+        };
+        let (pseudo, old) = (p.pseudo.clone(), p.team);
+        if self.count(team) >= self.team_max() {
+            return vec![Ev::Say(format!("{pseudo} : l'autre équipe est pleine."))];
+        }
+        if let Some(p) = self.players.get_mut(&id) {
+            p.team = team;
+        }
+        self.assign_colors(old);
+        self.assign_colors(team);
+        let side = if team == CT {
+            "antiterroristes"
+        } else {
+            "terroristes"
+        };
+        vec![
+            Ev::Say(format!("{pseudo} passe chez les {side}.")),
+            self.spawn(id, true),
+        ]
     }
 
     /// Couleur préférée d'un joueur (gardée si personne d'autre ne l'a dans l'équipe).
@@ -1176,19 +1219,28 @@ impl Match {
     /// Dégâts infligés à `victim`. Renvoie les événements (mort, points de vie).
     pub fn hurt(&mut self, attacker: Option<u64>, victim: u64, raw: u32, kind: Hurt) -> Vec<Ev> {
         let mut ev = Vec::new();
-        let frozen = matches!(
-            self.phase,
-            phase::ROUND_END | phase::HALFTIME | phase::GAME_OVER
-        );
         let Some(v) = self.players.get(&victim) else {
             return ev;
         };
-        if !v.alive || frozen || raw == 0 {
+        if !v.alive || raw == 0 {
             return ev;
         }
         let vteam = v.team;
         let ateam = attacker.and_then(|a| self.players.get(&a)).map(|a| a.team);
         let friendly = attacker.is_some_and(|a| a != victim) && ateam == Some(vteam);
+        // Manche finie : plus de dégâts entre coéquipiers, ni du monde (chute, feu, bombe) ;
+        // (v495) mais ceux d'un ennemi comptent encore, comme dans CS : « en fin de manche je
+        // ne peux plus faire de dégâts à mes amis, très bien ! mais je dois pouvoir encore en
+        // faire à l'ennemi » (Viendax). Mi-temps et partie finie : plus rien.
+        let enemy = attacker.is_some_and(|a| a != victim) && ateam.is_some_and(|t| t != vteam);
+        let frozen = match self.phase {
+            phase::ROUND_END => !enemy,
+            phase::HALFTIME | phase::GAME_OVER => true,
+            _ => false,
+        };
+        if frozen {
+            return ev;
+        }
         let mut dmg = raw as f32;
         if friendly {
             dmg *= match kind {
@@ -1275,6 +1327,7 @@ impl Match {
             killer,
             weapon: kind.code(),
             head,
+            assist: None,
         }];
         if warmup {
             return ev;
@@ -1328,6 +1381,11 @@ impl Match {
             if let Some(ap) = self.players.get_mut(&a) {
                 ap.assists += 1;
                 ap.score += 1;
+            }
+            // (v495) Montrée dans le fil des éliminations : « il manque l'affichage de
+            // l'assistance sur un kill » (Viendax).
+            if let Some(Ev::Killed { assist: shown, .. }) = ev.first_mut() {
+                *shown = Some(a);
             }
         }
         ev
@@ -2046,12 +2104,17 @@ impl Match {
         ((team == T) != self.swapped) as usize
     }
 
-    /// Joueurs qui votent : coéquipiers présents, sauf le joueur visé.
+    /// Joueurs qui votent : coéquipiers présents, sauf le joueur visé. (v495) Pas les bots :
+    /// ils ne votent jamais, et comptés, ils empêchaient tout vote qui demande tout le monde
+    /// (exclure, abandonner) dans une équipe avec des bots.
     fn voters(&self, v: &Vote) -> Vec<u64> {
         self.players
             .iter()
             .filter(|(&id, p)| {
-                p.present && p.team == v.team && !(v.kind == VOTE_KICK && id == v.target)
+                p.present
+                    && p.team == v.team
+                    && !is_bot(id)
+                    && !(v.kind == VOTE_KICK && id == v.target)
             })
             .map(|(&id, _)| id)
             .collect()
@@ -2069,7 +2132,7 @@ impl Match {
 
     /// `id` propose un vote à son équipe (`VOTE_KICK` : exclure `target`).
     pub fn call_vote(&mut self, id: u64, kind: u8, target: u64) -> Result<Vec<Ev>, String> {
-        let Some(me) = self.players.get(&id).filter(|p| p.present) else {
+        let Some(me) = self.players.get(&id).filter(|p| p.present && !is_bot(id)) else {
             return Err("Tu n'es pas dans la partie.".into());
         };
         let team = me.team;
@@ -2081,6 +2144,10 @@ impl Match {
         }
         let what = match kind {
             VOTE_KICK => {
+                // (v495) « Je ne dois pas pouvoir proposer un kick sur les bots » (Viendax).
+                if is_bot(target) {
+                    return Err("On ne vote pas l'exclusion d'un bot.".into());
+                }
                 let Some(t) = self
                     .players
                     .get(&target)
@@ -2291,6 +2358,11 @@ impl Match {
         (self.planter == Some(id) && self.plant_progress > 0.0 && self.bomb == bomb::CARRIED)
             || self.defuser == Some(id)
     }
+}
+
+/// (v495) Un bot de la partie (ses identifiants sont au-delà de `bots::BOT_BASE`).
+pub fn is_bot(id: u64) -> bool {
+    id > crate::bots::BOT_BASE
 }
 
 #[cfg(test)]
@@ -2985,5 +3057,159 @@ mod tests {
             },
         );
         assert_eq!(m.players[&2].hp, 72 - 40);
+    }
+
+    /// (v495) Manche finie : les dégâts d'un ennemi comptent encore (une élimination aussi,
+    /// sans changer qui a gagné la manche) ; pas ceux d'un coéquipier, ni du monde. Partie
+    /// (v495) Partie d'un serveur de construction (`free_teams`) : arrivé pendant le temps de
+    /// départ d'une manche, on la joue ; en pleine manche, on attend la suivante (comme dans une
+    /// partie classée, où l'on attend toujours).
+    #[test]
+    fn a_late_player_of_a_build_match_plays_from_the_freeze_time() {
+        for free in [true, false] {
+            let mut m = Match::new(FpsMap::default(), [0; 32], 7);
+            m.free_teams = free;
+            m.join(1, "Op");
+            m.start_now();
+            assert_eq!(m.phase, phase::FREEZE);
+            let ev = m.join(2, "Eve");
+            assert_eq!(m.players[&2].alive, free, "free_teams {free}");
+            assert_eq!(
+                ev.iter().any(|e| matches!(e, Ev::Spawn { id: 2, .. })),
+                free,
+                "free_teams {free}"
+            );
+            while m.phase == phase::FREEZE {
+                m.tick(1.0 / 128.0, &BTreeMap::new());
+            }
+            m.join(3, "Bob");
+            assert!(!m.players[&3].alive, "en pleine manche : à la suivante");
+        }
+    }
+
+    /// finie : plus rien.
+    #[test]
+    fn after_the_round_only_enemies_still_hurt() {
+        let mut m = full_match();
+        while m.phase == phase::FREEZE {
+            m.tick(1.0 / 128.0, &BTreeMap::new());
+        }
+        let team = |m: &Match, t: u8| -> Vec<u64> {
+            m.players
+                .iter()
+                .filter(|(_, p)| p.team == t)
+                .map(|(&i, _)| i)
+                .collect()
+        };
+        let (cts, ts) = (team(&m, CT), team(&m, T));
+        m.phase = phase::ROUND_END;
+        let shot = Hurt::Bullet {
+            weapon: 0,
+            head: false,
+            legs: false,
+        };
+        // Un coéquipier : rien.
+        assert!(m.hurt(Some(cts[0]), cts[1], 30, shot).is_empty());
+        assert_eq!(m.players[&cts[1]].hp, 100);
+        // Le monde (chute, feu) : rien.
+        assert!(m.hurt(None, cts[1], 30, Hurt::World).is_empty());
+        assert!(m.hurt(None, cts[1], 30, Hurt::Fire).is_empty());
+        assert_eq!(m.players[&cts[1]].hp, 100);
+        // Un ennemi : les dégâts, puis l'élimination, comptée ; la manche ne change pas.
+        let ev = m.hurt(Some(cts[0]), ts[0], 30, shot);
+        assert_eq!(ev, vec![Ev::Hp(ts[0])]);
+        assert_eq!(m.players[&ts[0]].hp, 70);
+        let kills = m.players[&cts[0]].kills;
+        let ev = m.hurt(Some(cts[0]), ts[0], 500, shot);
+        assert!(!m.players[&ts[0]].alive);
+        assert_eq!(m.players[&cts[0]].kills, kills + 1);
+        assert!(ev
+            .iter()
+            .any(|e| matches!(e, Ev::Killed { victim, .. } if *victim == ts[0])));
+        assert!(!ev.iter().any(|e| matches!(e, Ev::RoundEnd { .. })));
+        assert_eq!(m.phase, phase::ROUND_END);
+        // Et dans l'autre sens.
+        m.hurt(Some(ts[1]), cts[2], 40, shot);
+        assert_eq!(m.players[&cts[2]].hp, 60);
+        // Partie finie : plus rien, même d'un ennemi.
+        m.phase = phase::GAME_OVER;
+        assert!(m.hurt(Some(cts[0]), ts[1], 30, shot).is_empty());
+        assert_eq!(m.players[&ts[1]].hp, 100);
+    }
+
+    /// (v495) Un bot n'est jamais exclu par un vote, et les bots ne votent pas : dans une
+    /// équipe de joueurs et de bots, un abandon se décide entre les joueurs.
+    #[test]
+    fn bots_are_never_voted_out_and_never_vote() {
+        let mut m = Match::new(FpsMap::default(), [0; 32], 7);
+        m.join_party(1, "A", 42);
+        m.join_party(2, "B", 42);
+        for k in 1..=8u64 {
+            m.join(crate::bots::BOT_BASE + k, &format!("Bot{k}"));
+        }
+        let places = BTreeMap::new();
+        for _ in 0..(12 * 128) {
+            m.tick(1.0 / 128.0, &places);
+        }
+        assert!(m.started());
+        let team = m.players[&1].team;
+        assert_eq!(m.players[&2].team, team);
+        let bot = *m
+            .players
+            .iter()
+            .find(|(&id, p)| is_bot(id) && p.team == team)
+            .unwrap()
+            .0;
+        assert!(m.call_vote(1, VOTE_KICK, bot).is_err());
+        assert!(m.votes.is_empty());
+        // Un bot ne propose rien non plus.
+        assert!(m.call_vote(bot, VOTE_PAUSE, u64::MAX).is_err());
+        // L'abandon : les deux joueurs disent oui, les bots ne comptent pas.
+        m.call_vote(1, VOTE_SURRENDER, u64::MAX).unwrap();
+        assert_ne!(m.phase, phase::GAME_OVER);
+        m.ballot(2, true);
+        assert_eq!(m.phase, phase::GAME_OVER);
+    }
+
+    /// (v495) La passe décisive est dans l'élimination (pour le fil) : 41 points de dégâts
+    /// au moins, par un coéquipier du tueur ; pas par un coéquipier de la victime.
+    #[test]
+    fn the_assist_goes_with_the_kill() {
+        let mut m = full_match();
+        while m.phase == phase::FREEZE {
+            m.tick(1.0 / 128.0, &BTreeMap::new());
+        }
+        let ids = |m: &Match, t: u8| -> Vec<u64> {
+            m.players
+                .iter()
+                .filter(|(_, p)| p.team == t)
+                .map(|(&i, _)| i)
+                .collect()
+        };
+        let (cts, ts) = (ids(&m, CT), ids(&m, T));
+        let shot = Hurt::Bullet {
+            weapon: 0,
+            head: false,
+            legs: false,
+        };
+        let assist_of = |ev: &[Ev]| {
+            ev.iter().find_map(|e| match e {
+                Ev::Killed { assist, .. } => Some(*assist),
+                _ => None,
+            })
+        };
+        // 55 points par un CT, tué par un autre CT : passe décisive du premier.
+        m.hurt(Some(cts[0]), ts[0], 55, shot);
+        let ev = m.hurt(Some(cts[1]), ts[0], 500, shot);
+        assert_eq!(assist_of(&ev), Some(Some(cts[0])));
+        assert_eq!(m.players[&cts[0]].assists, 1);
+        // 30 points seulement : pas de passe décisive.
+        m.hurt(Some(cts[0]), ts[1], 30, shot);
+        let ev = m.hurt(Some(cts[1]), ts[1], 500, shot);
+        assert_eq!(assist_of(&ev), Some(None));
+        // Un coéquipier de la victime qui l'a blessée n'en fait pas une.
+        m.hurt(Some(ts[3]), ts[2], 60, shot);
+        let ev = m.hurt(Some(cts[1]), ts[2], 500, shot);
+        assert_eq!(assist_of(&ev), Some(None));
     }
 }

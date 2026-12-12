@@ -34,6 +34,13 @@ const MACHINE_PAGE_REACH: f32 = 9.0;
 const LYRE_SEND_EVERY: f32 = 0.3;
 /// (v226) Portée d'un coup à un PNJ de la foule d'essai (blocs, depuis les yeux).
 const NPC_REACH: f32 = 4.5;
+/// (v495) Entre deux coups de poing à un joueur (s) : le relais n'en publie pas plus de
+/// `game::PVP_RATE` par seconde.
+const PVP_COOLDOWN_S: f32 = 0.3;
+/// (v495) Recul d'un joueur frappé par un autre (blocs/s : à l'horizontale, vers le haut),
+/// comme un PNJ frappé.
+const PVP_KNOCK: f32 = 5.0;
+const PVP_KNOCK_UP: f32 = 2.25;
 /// (v227) Foule d'essai partagée en ligne : on entend crier un PNJ frappé par un autre à
 /// moins de… (blocs) ; on apprend que le personnage caché a été trouvé à moins de… (blocs).
 /// (v355) 64 blocs (24 avant), comme tous les bruits des autres (`audio::HEAR_RANGE`).
@@ -856,6 +863,12 @@ pub struct Session {
     /// places de la partie sont les mêmes chez tous.
     build_match_origin: ChunkPos,
     match_opening: bool,
+    /// (v495) La partie du serveur ouverte par `/start` (en salle d'attente) : elle commence
+    /// dans tant de secondes, le temps que les joueurs en mode FPS y entrent.
+    build_start_in: Option<f32>,
+    /// (v495) `/start` demandé avant que la partie du serveur n'existe : elle commencera
+    /// `BUILD_START_S` après s'être ouverte.
+    match_autostart: bool,
     /// Résultat de la partie à envoyer au relais (classement).
     pub match_result: Option<minelib_net::game::MatchSummary>,
     /// Tableau de fin de partie affiché (résultat, temps depuis la fin).
@@ -956,6 +969,12 @@ pub struct Session {
     break_cooldown: f32,
     /// (v247) Le clic tenu vient de frapper un PNJ : il ne casse rien tant qu'il reste tenu.
     punch_latch: bool,
+    /// (v495) PvP en construction : le temps avant notre prochain coup de poing à un joueur
+    /// (`PVP_COOLDOWN_S`), celui avant de redire que le PvP est coupé, et le rouge qui reste
+    /// aux joueurs frappés (pseudo en minuscules : secondes).
+    pvp_cd: f32,
+    pvp_note: f32,
+    pvp_hurt: HashMap<String, f32>,
     /// (v247) Construction en ligne : la météo du serveur est arrivée (le chargement l'attend).
     weather_synced: bool,
     /// (v251) Saisie du tchat pour laquelle l'aide des commandes a été faite.
@@ -1699,6 +1718,8 @@ impl Session {
             build_match: None,
             build_match_origin: ChunkPos { x: 0, z: 0 },
             match_opening: false,
+            build_start_in: None,
+            match_autostart: false,
             dir,
             workers: Workers::new(world.terrain, world.generator, world.origin()),
             streamer: Streamer::new(radius),
@@ -1728,6 +1749,9 @@ impl Session {
             daylight: crate::daytime::daylight(time_h),
             break_cooldown: 0.0,
             punch_latch: false,
+            pvp_cd: 0.0,
+            pvp_note: 0.0,
+            pvp_hurt: HashMap::new(),
             weather_synced: false,
             hint_for: String::new(),
             dig: None,
@@ -2647,6 +2671,15 @@ impl Session {
             && self.game.mode == GameMode::Fps
         {
             self.start_bots();
+        }
+        // (v495) La partie du serveur ouverte par `/start` : elle commence quand les joueurs
+        // en mode FPS y sont entrés (`BUILD_START_S` après son ouverture), complétée de bots.
+        if let Some(t) = self.build_start_in.as_mut() {
+            *t -= dt;
+            if *t <= 0.0 {
+                self.build_start_in = None;
+                self.start_build_now();
+            }
         }
         // Minimap : grille autour du joueur, sites de la carte.
         let dz_2498 = perf::detail("jeu : dont carte radar"); // (v436) à-coups de la logique
@@ -3955,6 +3988,8 @@ impl Session {
                 self.crowd = None;
             }
             self.update_shared_crowds(dt);
+            // (v495) Les coups de poing entre joueurs publiés par le relais.
+            self.apply_pvp_hits(dt);
             drop(crowd_scope);
             let dz_3721 = perf::detail("jeu : dont marches et lumière de la main"); // (v436) à-coups de la logique
             // (Avec leur pose : l'anticrénelage temporel a besoin de celle de l'image
@@ -4066,6 +4101,13 @@ impl Session {
                     // (v295) En créatif, clic molette sur un objet : une pile de cet objet.
                     if input.mouse_pressed(Mouse::Middle) {
                         self.inventory.middle_click((w as f32, h as f32), c);
+                    }
+                    // (v495) Les onglets du menu créatif, au relâcher (règle des boutons).
+                    if let Some(p) = input
+                        .mouse_pressed_at(Mouse::Left)
+                        .filter(|_| input.mouse_released(Mouse::Left))
+                    {
+                        self.inventory.release_click((w as f32, h as f32), c, p);
                     }
                 }
             }
@@ -4454,8 +4496,9 @@ impl Session {
                 .into_iter()
                 .map(|(s, owner)| (s, Some(owner))),
         );
-        // Hitbox pour la physique.
+        // Hitbox pour la physique. (v495) L'Évidé ne les traverse pas non plus.
         self.player.solids = self.shown.iter().map(|s| s.0.hitbox()).collect();
+        self.evides.solids.clone_from(&self.player.solids);
         // (v243) Le jeu est interdit aux moins de 18 ans : le web sauf les interdits (liste
         // noire), en solo comme en ligne. En ligne, une session du navigateur à part (son
         // propre compte, s'il s'y connecte) ; chacun voit ses pubs.
@@ -5661,6 +5704,7 @@ impl Session {
     /// image), enregistrement, et les joueurs proches le savent tout de suite.
     fn screens_changed(&mut self, save: bool) {
         self.player.solids = self.screens.iter().map(|s| s.hitbox()).collect();
+        self.evides.solids.clone_from(&self.player.solids);
         if save {
             crate::screen::save(&self.dir, &self.screens, self.world.origin_blocks());
         }
@@ -6002,6 +6046,135 @@ impl Session {
                     self.fps.sounds.push((crate::audio::Sfx::Pain, 0.0, 0.55));
                 }
             }
+        }
+    }
+
+    /// (v495) Les autres joueurs peuvent-ils nous blesser (le PvP du serveur, dit par le relais
+    /// du monde ; activé tant qu'il n'a rien dit, comme avant) ?
+    fn pvp_allowed(&self) -> bool {
+        self.build.as_ref().is_none_or(|b| b.pvp != Some(false))
+    }
+
+    /// (v495) Le joueur visé à portée `range` (construction en ligne : sa boîte, des pieds à la
+    /// tête), et sa distance.
+    fn player_aimed(&self, range: f32) -> Option<(String, f32)> {
+        let b = self.build.as_ref()?;
+        let (eye, dir) = (self.aim_eye(), self.player.look_dir());
+        let mut best: Option<(String, f32)> = None;
+        for o in b.others.values() {
+            let min = o.pos - Vec3::new(0.3, 0.0, 0.3);
+            let max = o.pos + Vec3::new(0.3, 1.8, 0.3);
+            if let Some(t) = crate::screen::aim_box(min, max, eye, dir, range) {
+                if best.as_ref().is_none_or(|b| t < b.1) {
+                    best = Some((o.pseudo.clone(), t));
+                }
+            }
+        }
+        best
+    }
+
+    /// (v495) Notre coup de poing au joueur `who` : au relais (`BuildNet::send_pvp_hit`), qui
+    /// le publie s'il porte. PvP coupé sur ce serveur : rien, et on le dit (pas plus d'une
+    /// fois toutes les 10 s).
+    fn punch_player(&mut self, who: &str) {
+        if self.pvp_cd > 0.0 {
+            return;
+        }
+        self.pvp_cd = PVP_COOLDOWN_S;
+        let eye = self.aim_eye();
+        let Some(b) = &self.build else {
+            return;
+        };
+        if b.pvp == Some(false) {
+            if self.pvp_note <= 0.0 {
+                self.pvp_note = 10.0;
+                self.chat.say(
+                    "PvP désactivé sur ce serveur : les joueurs ne peuvent pas se frapper (/pvp).",
+                    chat::YELLOW,
+                );
+            }
+            return;
+        }
+        b.send_pvp_hit(who, eye);
+    }
+
+    /// (v495) Les coups de poing entre joueurs que le relais publie : frappés, nous perdons
+    /// leurs points de vie (en survie ; jamais en créatif, en spectateur ni en mode FPS) et
+    /// reculons ; un autre joueur frappé rougit, et on entend le coup.
+    fn apply_pvp_hits(&mut self, dt: f32) {
+        self.pvp_cd = (self.pvp_cd - dt).max(0.0);
+        self.pvp_note = (self.pvp_note - dt).max(0.0);
+        if !self.pvp_hurt.is_empty() {
+            self.pvp_hurt.retain(|_, t| {
+                *t -= dt;
+                *t > 0.0
+            });
+        }
+        let Some(b) = self.build.as_mut() else {
+            self.pvp_hurt.clear();
+            return;
+        };
+        let hits = b.take_pvp_hits();
+        if hits.is_empty() {
+            return;
+        }
+        let me = b.pseudo().to_string();
+        let others: Vec<(String, Vec3)> = b
+            .others
+            .values()
+            .map(|o| (o.pseudo.clone(), o.pos))
+            .collect();
+        let ear = self.player.eye();
+        for (victim, by, from, damage) in hits {
+            if victim.eq_ignore_ascii_case(&me) {
+                self.struck_by(&by, from, damage);
+            } else if let Some((_, at)) =
+                others.iter().find(|(p, _)| p.eq_ignore_ascii_case(&victim))
+            {
+                self.pvp_hurt
+                    .insert(victim.to_lowercase(), crate::crowd::HURT_S);
+                if let Some(g) = npc_cry_gain((*at + Vec3::Y * 1.1).distance(ear)) {
+                    self.fps.sounds.push((crate::audio::Sfx::Pain, 0.0, g));
+                }
+            }
+        }
+    }
+
+    /// (v495) Le joueur `by` nous frappe, de ses yeux en `from` (comptés depuis l'origine de la
+    /// partie), pour `damage` points de vie : le coup se sent (le rouge, le cri, le recul) ; en
+    /// survie, il ôte ces points (et peut tuer).
+    fn struck_by(&mut self, by: &str, from: Vec3, damage: u8) {
+        let mode = self.game.mode;
+        if matches!(mode, GameMode::Spectator | GameMode::Fps) || !from.is_finite() {
+            return;
+        }
+        // (Parti juste avant qu'un OP coupe le PvP : rien.)
+        if !self.pvp_allowed() {
+            return;
+        }
+        // Venu de trop loin (le relais l'a vu de près, nous non : une téléportation entre-temps).
+        let reach = minelib_net::game::PVP_REACH + 2.0 * minelib_net::game::PVP_SLACK;
+        if from.distance(self.player.eye()) > reach {
+            return;
+        }
+        let mut away = Vec3::new(self.player.pos.x - from.x, 0.0, self.player.pos.z - from.z)
+            .normalize_or_zero();
+        if away == Vec3::ZERO {
+            away = -self.player.look_dir();
+            away.y = 0.0;
+            away = away.normalize_or_zero();
+        }
+        self.player.vel.x = away.x * PVP_KNOCK;
+        self.player.vel.z = away.z * PVP_KNOCK;
+        self.player.vel.y = self.player.vel.y.max(PVP_KNOCK_UP);
+        self.fps.sounds.push((crate::audio::Sfx::Pain, 0.0, 0.55));
+        if mode == GameMode::Survival && !self.invincible() {
+            if self.game.health <= damage {
+                self.chat.say(format!("{by} t'a frappé à mort."), chat::RED);
+            }
+            self.damage(damage);
+        } else {
+            self.hurt = 0.35;
         }
     }
 
@@ -6465,6 +6638,20 @@ impl Session {
             if let Some((target, _)) = self.npc_aimed().filter(|(_, t)| before_block(*t)) {
                 if attack {
                     self.hit_npc(target);
+                    self.punch_latch = true;
+                }
+                return;
+            }
+            // (v495) Un joueur visé à portée de coup (construction en ligne, en survie ou en
+            // créatif) : le coup de poing part au relais, qui le vérifie (PvP du serveur,
+            // portée, cadence) puis le dit à la victime ; rien n'est cassé derrière lui. « On
+            // doit pouvoir se taper, car là avec Haumax je ne pouvais pas » (Viendax).
+            let aimed = self
+                .player_aimed(minelib_net::game::PVP_REACH)
+                .filter(|(_, t)| before_block(*t));
+            if let Some((who, _)) = aimed.filter(|_| self.game.mode.has_inventory()) {
+                if attack {
+                    self.punch_player(&who);
                     self.punch_latch = true;
                 }
                 return;
@@ -8699,7 +8886,11 @@ impl Session {
                             } else if on_me {
                                 // (v249) Il éblouit, moins que la foudre du ciel.
                                 self.dazzle = self.dazzle.max(0.6);
-                                self.damage(crate::zeus::ARC_DAMAGE);
+                                // (v495) Le coup d'un autre joueur : pas quand un OP a coupé le
+                                // PvP du serveur.
+                                if self.pvp_allowed() {
+                                    self.damage(crate::zeus::ARC_DAMAGE);
+                                }
                             }
                         }
                         _ => {}
@@ -8954,6 +9145,11 @@ impl Session {
             // tendus avec une arme à feu, comme les autres nous voient).
             Some(Held::Gear(self.fps.held_weapon()))
         } else if self.game.mode.has_inventory() {
+            // (v495) La baguette, les barrières, l'œuf et le seau : leur image pixel par pixel,
+            // en F5 comme à la première personne (`player_model::Sprite`).
+            if let Some(sp) = self.held_item().and_then(crate::player_model::Sprite::of) {
+                return Some(Held::Sprite(sp));
+            }
             match self.held_item() {
                 Some(Item::Block(b)) => Some(Held::Block(b)),
                 Some(Item::Torch(chem)) => Some(Held::Torch(
@@ -9266,16 +9462,26 @@ impl Session {
             // ne va à rien d'autre (il ne lâche pas l'objet tenu hors de l'inventaire).
             // (L'éditeur de lumières a sa propre croix, sur son panneau.)
             self.touch_close = self.inventory.open || self.chat.open || self.fps.buy_open;
-            if self.touch_close
-                && input.mouse_pressed(Mouse::Left)
-                && input
-                    .cursor
-                    .is_some_and(|p| crate::tactile::sur_fermer(&self.touch_frame(size), p))
-            {
-                let mut i = input.clone();
-                i.drop_mouse_buttons();
-                i.hold(KeyCode::Escape, true);
-                return Some(i);
+            // (v495) RÈGLE DES BOUTONS DU JEU (`claude/regles-des-boutons.md`) : le ✕ ferme au
+            // relâcher, appuyé et relâché sur lui ; ce clic-là (appuyé sur lui) ne va à rien
+            // d'autre, ni à son appui ni pendant qu'il est tenu.
+            if self.touch_close {
+                let frame = self.touch_frame(size);
+                let on = |p: Option<(f32, f32)>| {
+                    p.is_some_and(|p| crate::tactile::sur_fermer(&frame, p))
+                };
+                let left = Mouse::Left;
+                let busy = input.mouse_pressed(left)
+                    || input.mouse_held(left)
+                    || input.mouse_released(left);
+                if busy && on(input.mouse_pressed_at(left)) {
+                    let mut i = input.clone();
+                    i.drop_mouse_buttons();
+                    if input.mouse_released(left) && on(input.cursor) {
+                        i.hold(KeyCode::Escape, true);
+                    }
+                    return Some(i);
+                }
             }
             return None;
         }
@@ -9836,6 +10042,17 @@ impl Session {
                         .clone()
                         .filter(|h| !h.eq_ignore_ascii_case(&self.pseudo));
                 }
+                // (v495) Un OP passe en mode FPS sans partie sur le serveur : elle s'ouvre en
+                // salle d'attente (échauffement, sans bots), où chacun voit son équipe en haut
+                // de l'écran et la choisit ; `/start` la lance.
+                if self.build_match.is_none() && !self.match_opening && self.suis_op() {
+                    self.relay_cmds.push(minelib_net::client::Cmd::ServerAdmin {
+                        action: minelib_net::proto::SERVER_MATCH,
+                        pseudo: String::new(),
+                        reason: format!("open {} {}", self.world.origin().x, self.world.origin().z),
+                    });
+                    self.match_opening = true;
+                }
             } else if self.in_build_match() {
                 let host = self.net.as_ref().is_some_and(|n| n.is_host());
                 self.relay_cmds.push(minelib_net::client::Cmd::ServerAdmin {
@@ -9924,6 +10141,20 @@ impl Session {
                 if !self.in_build_match() {
                     if self.match_opening && self.game.mode == GameMode::Fps {
                         self.start_build_match();
+                        // (v495) Ouverte par `/start` : elle commence quand les joueurs en mode
+                        // FPS y sont entrés (avant, tout de suite : un joueur qui entrait pendant
+                        // la première manche ne la jouait pas).
+                        if std::mem::take(&mut self.match_autostart) {
+                            self.build_start_in = Some(BUILD_START_S);
+                            if let Some(n) = self.net.as_mut() {
+                                let out = n.announce(format!(
+                                    "La partie commence dans {} s (/team ct ou /team t : choisir \
+                                     son équipe d'ici là).",
+                                    BUILD_START_S as u32
+                                ));
+                                self.apply_net(out);
+                            }
+                        }
                     } else {
                         // Sorti du mode FPS entre-temps, ou une partie à son nom que ce jeu
                         // ne mène plus (reconnexion) : elle se referme.
@@ -9936,10 +10167,16 @@ impl Session {
                 }
                 self.match_opening = false;
             } else if self.game.mode == GameMode::Fps {
+                // (v495) Celle d'un autre OP, ouverte avant la nôtre : on y entre (la nôtre ne
+                // s'ouvrira pas).
+                self.match_opening = false;
+                self.match_autostart = false;
                 if !self.in_build_match() {
                     self.join_build_match(host);
                 }
             } else {
+                self.match_opening = false;
+                self.match_autostart = false;
                 self.chat.say(
                     format!(
                         "{host} mène une partie FPS sur ce serveur : les joueurs en mode FPS la \
@@ -10187,6 +10424,7 @@ impl Session {
         } else {
             self.pseudo.clone()
         };
+        // (v495) En salle d'attente : à l'échauffement, sans bots ; `/start` la lance.
         self.net = Some(crate::netgame::NetGame::build_host(
             link,
             pseudo,
@@ -10195,6 +10433,7 @@ impl Session {
             Some(nav),
             level,
             players,
+            true,
         ));
         self.net_dead = false;
         self.player.flying = false;
@@ -10206,13 +10445,33 @@ impl Session {
         );
         self.chat.say(
             format!(
-                "Partie FPS ouverte sur le serveur ({players} joueurs, bots {}) : les joueurs en \
-                 mode FPS la rejoignent. /restart : la recommencer, /bot maxbot <2-20> : joueurs \
-                 de la partie, /bot facile|normal|difficile : leur niveau, /bot off : la fermer.",
+                "Partie FPS ouverte sur le serveur, en échauffement ({players} joueurs, bots {}) : \
+                 les joueurs en mode FPS la rejoignent et choisissent leur équipe (/team ct ou /team \
+                 t). /start : la lancer (les bots complètent), /restart : la recommencer, /bot \
+                 maxbot <2-20> : joueurs de la partie, /bot facile|normal|difficile : leur niveau, \
+                 /bot off : retirer les bots.",
                 crate::bots::LEVELS[level as usize]
             ),
             chat::YELLOW,
         );
+    }
+
+    /// (v495) Lance la partie du serveur dont ce jeu est l'hôte (encore à l'échauffement) :
+    /// complétée de bots jusqu'au nombre de joueurs choisi, elle commence, avec tous ceux qui y
+    /// sont entrés.
+    fn start_build_now(&mut self) {
+        let players = crate::bots::saved_players()
+            .unwrap_or_else(|| fps_map_of(&self.dir, &self.world).players() as usize);
+        let Some(n) = self.net.as_mut().filter(|n| n.is_build() && n.is_host()) else {
+            return;
+        };
+        n.set_bot_count(players.saturating_sub(n.human_count()));
+        let t = if n.start_now() {
+            "La partie commence."
+        } else {
+            "La partie est déjà commencée (/restart : la recommencer)."
+        };
+        self.chat.say(t, chat::YELLOW);
     }
 
     /// (v243) Entre dans la partie FPS du serveur de construction ouverte par `host` (ce joueur
@@ -10257,6 +10516,7 @@ impl Session {
     fn end_build_match(&mut self) {
         log::info!("partie FPS du serveur quittée");
         self.net = None;
+        self.build_start_in = None;
         self.net_dead = false;
         self.fps.online = None;
         // (v264) La partie quittée : plus de plaies.
@@ -10354,19 +10614,39 @@ impl Session {
         }
         if off {
             if host_me {
-                self.relay_cmds.push(ask("close"));
-                self.end_build_match();
-                self.chat.say("Partie FPS du serveur fermée.", chat::YELLOW);
+                // (v495) « /bot off ne doit pas annuler la partie en cours s'il y a au moins un
+                // joueur ou bot par équipe » (Viendax) : les bots s'en vont, et la partie
+                // continue entre joueurs tant que chaque équipe en garde un (ou qu'elle n'a pas
+                // commencé). Une équipe vide : elle se ferme, comme avant.
+                let n = self.net.as_mut().expect("partie");
+                n.set_bot_count(0);
+                let (ct, t) = n.human_teams();
+                let waiting = n.phase() == minelib_net::game::phase::WARMUP;
+                if waiting || (ct > 0 && t > 0) {
+                    self.chat.say(
+                        "Bots retirés : la partie continue entre joueurs.",
+                        chat::YELLOW,
+                    );
+                } else {
+                    self.relay_cmds.push(ask("close"));
+                    self.end_build_match();
+                    self.chat.say(
+                        "Bots retirés : une équipe n'a plus personne, la partie FPS du serveur est fermée.",
+                        chat::YELLOW,
+                    );
+                }
             }
             return;
         }
         if cmd == "restart" {
             if host_me {
-                // Fermée puis rouverte : ses joueurs la rejoignent de nouveau.
+                // Fermée puis rouverte : ses joueurs la rejoignent de nouveau. (v495) Elle
+                // recommence quand ils y sont entrés (`match_autostart`).
                 self.relay_cmds.push(ask("close"));
                 self.end_build_match();
                 self.relay_cmds.push(ask(&open));
                 self.match_opening = true;
+                self.match_autostart = true;
                 self.chat.say("La partie recommence.", chat::YELLOW);
             } else {
                 self.chat
@@ -10374,15 +10654,15 @@ impl Session {
             }
             return;
         }
+        if host_me && cmd == "start" {
+            // (v495) Complétée de bots, puis lancée (avant : les bots y étaient déjà).
+            self.build_start_in = None;
+            self.start_build_now();
+            return;
+        }
         if host_me {
             let n = self.net.as_mut().expect("partie");
-            let t = if cmd == "start" {
-                if n.start_now() {
-                    "La partie commence.".to_string()
-                } else {
-                    "La partie est déjà commencée (/restart : la recommencer).".to_string()
-                }
-            } else {
+            let t = {
                 let players = crate::bots::saved_players()
                     .unwrap_or_else(|| fps_map_of(&self.dir, &self.world).players() as usize);
                 let before = n.bot_count();
@@ -10397,9 +10677,33 @@ impl Session {
             return;
         }
         // Pas encore de partie : le relais vérifie qu'on est OP, puis l'ouvre (voir
-        // `Event::BuildMatch`).
+        // `Event::BuildMatch`). (v495) Elle commence `BUILD_START_S` après (`match_autostart`).
         self.relay_cmds.push(ask(&open));
         self.match_opening = true;
+        self.match_autostart = true;
+    }
+
+    /// (v495) Partie du serveur à l'échauffement, ce jeu dedans : son équipe (Échap → changer
+    /// d'équipe).
+    pub fn team_choice(&self) -> Option<u8> {
+        let n = self.net.as_ref()?;
+        (self.in_build_match() && n.phase() == minelib_net::game::phase::WARMUP)
+            .then(|| n.hud().team)
+    }
+
+    /// (v495) Choisir son équipe dans la partie du serveur, avant son départ (`/team`, Échap).
+    pub fn choose_team(&mut self, team: u8) {
+        if self.team_choice().is_none() {
+            self.chat.say(
+                "On choisit son équipe dans la partie FPS du serveur, avant son départ (échauffement).",
+                chat::RED,
+            );
+            return;
+        }
+        if let Some(n) = self.net.as_mut() {
+            let out = n.choose_team(team);
+            self.apply_net(out);
+        }
     }
 
     /// (v172) Partie contre des bots (mode FPS dans un monde solo) : la carte se remplit de
@@ -11656,10 +11960,11 @@ impl Session {
         let n = self.net.as_ref()?;
         let hud = n.hud();
         let me = n.me();
+        // (v495) Pas les bots : on ne vote pas leur exclusion (`cs::is_bot`).
         let mates = n
             .rows()
             .into_iter()
-            .filter(|r| r.team == hud.team && r.id != me)
+            .filter(|r| r.team == hud.team && r.id != me && !crate::cs::is_bot(r.id))
             .map(|r| (r.id, r.pseudo))
             .collect();
         let started = hud.phase != minelib_net::game::phase::WARMUP;
@@ -12721,6 +13026,36 @@ impl Session {
                 });
                 true
             }
+            // (v495) Le PvP d'un serveur de construction (activé par défaut) : `/pvp` dit son
+            // état, `/pvp on|off` le change (OP ; le relais le vérifie et le dit à tous).
+            "pvp" => {
+                if self.build.is_none() {
+                    self.chat.say(
+                        "/pvp : sur un serveur de construction en ligne (ses OP l'activent ou le coupent).",
+                        chat::RED,
+                    );
+                    return true;
+                }
+                let sub = words.get(1).map(|w| w.to_lowercase()).unwrap_or_default();
+                let reason = match chat::switch(&sub) {
+                    _ if sub.is_empty() => "",
+                    Some(true) => "on",
+                    Some(false) => "off",
+                    None => {
+                        self.chat.say(
+                            "Usage : /pvp (son état), /pvp on|off (OP : les joueurs peuvent se frapper ou non).",
+                            chat::GREY,
+                        );
+                        return true;
+                    }
+                };
+                self.relay_cmds.push(minelib_net::client::Cmd::ServerAdmin {
+                    action: minelib_net::proto::SERVER_PVP,
+                    pseudo: String::new(),
+                    reason: reason.into(),
+                });
+                true
+            }
             // Liste blanche d'un serveur de construction (OP) : comme dans Minecraft.
             "whitelist" | "withlist" | "whitlist" | "whithlist" | "wl" | "listeblanche" => {
                 use minelib_net::proto;
@@ -12866,10 +13201,35 @@ impl Session {
                 true
             }
             "equipe" | "équipe" | "team" => {
-                self.chat.say(
-                    "On ne change pas d'équipe : elles sont faites au lancement de la partie.",
-                    chat::GREY,
-                );
+                // (v495) Dans la partie FPS d'un serveur de construction, avant son départ : on
+                // choisit son équipe (`choose_team`). Ailleurs, elles sont faites au lancement.
+                if !self.in_build_match() {
+                    self.chat.say(
+                        "On ne change pas d'équipe : elles sont faites au lancement de la partie.",
+                        chat::GREY,
+                    );
+                    return true;
+                }
+                let me = self.team_choice();
+                let want = match words.get(1).map(|w| w.to_lowercase()).as_deref() {
+                    Some("ct" | "anti" | "antiterroristes" | "antiterroriste") => {
+                        Some(minelib_net::game::CT)
+                    }
+                    Some("t" | "terro" | "terroristes" | "terroriste") => {
+                        Some(minelib_net::game::T)
+                    }
+                    None | Some("autre" | "other" | "swap") => me.map(|t| 1 - t),
+                    _ => None,
+                };
+                match want {
+                    Some(t) => self.choose_team(t),
+                    // Déjà commencée (`choose_team` le dit) ou mot inconnu.
+                    None if me.is_none() => self.choose_team(minelib_net::game::CT),
+                    None => self.chat.say(
+                        "Utilisation : /team ct|t (sans rien : l'autre équipe).",
+                        chat::RED,
+                    ),
+                }
                 true
             }
             "fps" => {
@@ -14280,7 +14640,10 @@ impl Session {
     /// Partie en ligne : pseudos au-dessus des joueurs visibles, scores (Tab maintenu).
     fn draw_net(&self, ui: &mut Ui, size: (f32, f32), input: &Input, s: f32) {
         use minelib_net::game::{bomb, phase, CT};
-        let Some(n) = &self.net else { return };
+        let Some(n) = &self.net else {
+            self.draw_waiting_banner(ui, size, s);
+            return;
+        };
         let hud = n.hud();
         let my_team = hud.team;
         let eye = self.player.eye();
@@ -14378,6 +14741,13 @@ impl Session {
             phase::WARMUP => {
                 if hud.time > 0.0 {
                     (format!("Début dans {time} s"), [1.0, 0.9, 0.35, 1.0])
+                } else if let Some(t) = self.build_start_in.filter(|_| n.is_build()) {
+                    // (v495) La partie du serveur lancée par `/start` (ou `/bot`).
+                    let t = t.ceil().max(1.0) as u32;
+                    (format!("Début dans {t} s"), [1.0, 0.9, 0.35, 1.0])
+                } else if n.is_build() {
+                    // (v495) La partie du serveur en salle d'attente : on y choisit son équipe.
+                    ("Échauffement (/team)".to_string(), [0.85, 0.85, 0.85, 1.0])
                 } else {
                     (
                         format!("Échauffement {} / 10", hud.players),
@@ -14786,6 +15156,9 @@ impl Session {
             }
             let blind = k.flags & KILL_BLIND != 0;
             let gap = 4.0 * s;
+            // (v495) La passe décisive après le tueur, comme dans CS : « tueur + passeur ».
+            let assist = (!k.assist.is_empty()).then(|| format!("+ {}", k.assist));
+            let aw = assist.as_ref().map_or(0.0, |a| Ui::text_width(a, s));
             let (kw, ww, vw) = (
                 Ui::text_width(&k.killer, s),
                 Ui::text_width(weapon, s),
@@ -14793,6 +15166,7 @@ impl Session {
             );
             let total = kw
                 + if k.killer.is_empty() { 0.0 } else { gap }
+                + if assist.is_some() { aw + gap } else { 0.0 }
                 + if blind { icon + gap } else { 0.0 }
                 + ww
                 + gap
@@ -14809,6 +15183,10 @@ impl Session {
             if !k.killer.is_empty() {
                 ui.text(x, fy, s, fade(team_color(k.teams[0])), k.killer.clone());
                 x += kw + gap;
+            }
+            if let Some(a) = assist {
+                ui.text(x, fy, s, fade(team_color(k.assist_team)), a);
+                x += aw + gap;
             }
             if blind {
                 draw_icon(ui, x, fy, s, &ICON_BLIND, fade([1.0, 1.0, 1.0, 1.0]));
@@ -14845,6 +15223,67 @@ impl Session {
         if over.is_some() || (!self.chat.open && input.held(KeyCode::Tab)) {
             self.draw_scoreboard(ui, size, s, n, over.map(|o| &o.0));
         }
+    }
+
+    /// (v495) En mode FPS sur un serveur de construction, sans partie : sa tête en haut de
+    /// l'écran, à sa couleur, et ce qui l'ouvrira. « Dès qu'on est en gm fps, on voit notre tête
+    /// en haut avec notre couleur, même si la partie n'a pas encore démarré » (Viendax) ; dans
+    /// la partie, à l'échauffement, le bandeau des têtes dit les équipes.
+    fn draw_waiting_banner(&self, ui: &mut Ui, size: (f32, f32), s: f32) {
+        if self.build.is_none() || self.game.mode != GameMode::Fps {
+            return;
+        }
+        let text = if self.build_match.is_some() {
+            "Entrée dans la partie FPS du serveur…"
+        } else if self.suis_op() && self.match_opening {
+            "Ouverture de la partie FPS du serveur…"
+        } else if self.suis_op() {
+            "Pas encore de partie : /start pour l'ouvrir."
+        } else {
+            "Pas encore de partie : un OP du serveur l'ouvre (/start)."
+        };
+        let (cx, top) = (size.0 / 2.0, 4.0 * s);
+        let tw = Ui::text_width(text, s);
+        let w = tw + 16.0 * s;
+        ui.rect(cx - w / 2.0, top, w, 22.0 * s, [0.0, 0.0, 0.0, 0.5]);
+        ui.text(
+            cx - tw / 2.0,
+            top + 7.0 * s,
+            s,
+            [0.85, 0.85, 0.85, 1.0],
+            text,
+        );
+        // Sa tête : son visage, sur sa couleur (celle qu'il a choisie, sinon la première).
+        let head = 14.0 * s;
+        let x = cx - w / 2.0 - 4.0 * s - head;
+        let col = mate_color(
+            if (self.fps_color as usize) < crate::multiplayer::PLAYER_COLORS.len() {
+                self.fps_color as usize
+            } else {
+                0
+            },
+        );
+        ui.rect(x, top, head, head + 4.0 * s, [0.0, 0.0, 0.0, 0.55]);
+        ui.rect(
+            x + s,
+            top + s,
+            head - 2.0 * s,
+            head - 2.0 * s,
+            [col[0], col[1], col[2], 0.95],
+        );
+        if let Some(sk) = self.skins.mine() {
+            let inner = head - 4.0 * s;
+            crate::skin::draw_face_gray(
+                ui,
+                &sk.face(),
+                x + 2.0 * s,
+                top + 2.0 * s,
+                inner,
+                1.0,
+                0.0,
+            );
+        }
+        ui.rect(x + s, top + head, head - 2.0 * s, 3.0 * s, col);
     }
 
     /// Pseudo d'un joueur qui parle, et sa distance (construction seulement).
@@ -15195,14 +15634,29 @@ impl Session {
         };
         self.cursor_free = true;
         self.machine_cursor = true;
-        if !input.mouse_pressed(Mouse::Left) {
+        let page = crate::machines::Page::new(self.screen_size, m.kind);
+        // (v495) Un appui hors de la page la referme tout de suite ; ses boutons, eux, agissent
+        // au relâcher, sur le même bouton que l'appui (règle des boutons du jeu).
+        if input.mouse_pressed(Mouse::Left) {
+            if let Some(c) = input.cursor {
+                if page.pick(c, self.machine_list).is_none() && !page.over(c) {
+                    self.machine_page = None;
+                }
+            }
             return;
         }
-        let Some(cursor) = input.cursor else {
+        if !input.mouse_released(Mouse::Left) {
+            return;
+        }
+        let (Some(cursor), Some(pressed)) = (input.cursor, input.mouse_pressed_at(Mouse::Left))
+        else {
             return;
         };
-        let page = crate::machines::Page::new(self.screen_size, m.kind);
-        let change = match page.pick(cursor, self.machine_list) {
+        let pick = page.pick(cursor, self.machine_list);
+        if pick != page.pick(pressed, self.machine_list) {
+            return;
+        }
+        let change = match pick {
             Some(crate::machines::Pick::Preset(preset)) => Some(minelib_world::registry::Machine { preset, ..m }),
             // (v447) Une lyre : « < » et « > » passent au programme d'avant ou d'après (les
             // « … sync » d'abord) ; son programme ou « Liste » ouvrent ou ferment la liste.
@@ -15227,12 +15681,7 @@ impl Session {
                 }
                 None
             }
-            None => {
-                if !page.over(cursor) {
-                    self.machine_page = None;
-                }
-                None
-            }
+            None => None,
         };
         if let Some(to) = change.map(minelib_world::registry::machine_block).filter(|b| *b != id) {
             self.dirty.extend(self.world.set(at[0], at[1], at[2], to));
@@ -16899,6 +17348,7 @@ impl Session {
                 in_match.is_empty() || !in_match.contains(&o.pseudo.to_lowercase())
             };
             let bitten = !self.flesh.is_empty();
+            let struck = !self.pvp_hurt.is_empty();
             others.extend(b.others.values().filter(shown).map(|o| {
                 Other {
                     pseudo: &o.pseudo,
@@ -16913,7 +17363,15 @@ impl Session {
                         .of_near(&o.pseudo, (o.pos - self.player.pos).length()),
                     covered: None,
                     held: o.held,
-                    hurt: 0.0,
+                    // (v495) Frappé par un joueur (PvP) : il rougit.
+                    hurt: if struck {
+                        self.pvp_hurt
+                            .get(&o.pseudo.to_lowercase())
+                            .copied()
+                            .unwrap_or(0.0)
+                    } else {
+                        0.0
+                    },
                     flesh: bitten
                         .then(|| self.flesh.get(&o.pseudo.to_lowercase()))
                         .flatten(),
@@ -17215,6 +17673,7 @@ impl Session {
                 | Held::Block(_)
                 | Held::Torch(_)
                 | Held::Wand(_)
+                | Held::Sprite(_)
                 | Held::Mic(_)
                 | Held::Zeus),
             ) => Some((h, true)),
@@ -19729,6 +20188,12 @@ fn scoreboard_lines(
     }
     out
 }
+
+/// (v495) Secondes entre l'ouverture de la partie d'un serveur par `/start` et son départ : le
+/// temps que les joueurs en mode FPS y entrent (ceux qui doivent d'abord rouvrir le monde depuis
+/// l'origine de son hôte compris ; un joueur encore en route la rejoint pendant le temps de
+/// départ de la première manche et la joue, voir `cs::Match::join_party`).
+const BUILD_START_S: f32 = 8.0;
 
 /// Couleur d'un coéquipier (comme dans CS : vert, jaune, orange, bleu, violet, puis cinq
 /// de plus pour les cartes à 10 contre 10).

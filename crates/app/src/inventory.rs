@@ -1545,6 +1545,23 @@ impl Inventory {
         self.press_slot(i, right, pick);
     }
 
+    /// (v495) Le clic gauche relâché en `cursor` (appuyé en `pressed_at`) : les onglets du
+    /// menu créatif sont des boutons (règle des boutons du jeu) : choisi au relâcher, s'il a
+    /// été appuyé et relâché sur le même onglet. Les cases, elles, se prennent à l'appui.
+    pub fn release_click(&mut self, size: (f32, f32), cursor: (f32, f32), pressed_at: (f32, f32)) {
+        if !(self.open && self.creative) || self.chest.is_some() {
+            return;
+        }
+        let c = Creative::new(size.0, size.1);
+        if let Some(t) = c
+            .tab_at(cursor.0, cursor.1)
+            .filter(|&t| c.tab_at(pressed_at.0, pressed_at.1) == Some(t))
+        {
+            self.tab = t;
+            self.scroll_row = 0;
+        }
+    }
+
     /// Maj + clic sur un emplacement (rien en main) : sa pile passe de la barre rapide à
     /// l'inventaire, ou l'inverse, comme dans Minecraft (d'abord sur les piles du même
     /// objet, puis dans les cases libres). Ce qui ne trouve pas de place reste où il était.
@@ -1588,9 +1605,8 @@ impl Inventory {
     ) {
         let c = Creative::new(size.0, size.1);
         let (x, y) = cursor;
-        if let Some(t) = c.tab_at(x, y) {
-            self.tab = t;
-            self.scroll_row = 0;
+        // (v495) Un onglet est un bouton : il se choisit au relâcher (`release_click`).
+        if c.tab_at(x, y).is_some() {
             return;
         }
         // Poubelle : détruit l'objet tenu ; Maj + clic : vide tout l'inventaire.

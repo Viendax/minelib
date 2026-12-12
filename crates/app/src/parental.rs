@@ -131,6 +131,18 @@ impl Palier {
     fn from_u8(v: u8) -> Option<Palier> {
         Palier::TOUS.get(usize::from(v)).copied()
     }
+
+    /// (v495) Le palier d'un joueur de cet âge (la question du premier lancement) : tout
+    /// public avant 12 ans, puis 12 ans et plus, puis 18 ans et plus.
+    pub fn pour_age(age: u32) -> Palier {
+        if age >= 18 {
+            Palier::DixHuit
+        } else if age >= 12 {
+            Palier::Douze
+        } else {
+            Palier::ToutPublic
+        }
+    }
 }
 
 /// Le palier en vigueur (celui choisi, borné par le verrou) : lu partout dans le jeu. (v379) 12
@@ -913,6 +925,26 @@ mod fichier {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (v495) La question du premier lancement : l'âge tapé choisit le palier.
+    #[test]
+    fn the_age_typed_at_the_first_launch_picks_the_content() {
+        assert_eq!(Palier::pour_age(8), Palier::ToutPublic);
+        assert_eq!(Palier::pour_age(11), Palier::ToutPublic);
+        assert_eq!(Palier::pour_age(12), Palier::Douze);
+        assert_eq!(Palier::pour_age(17), Palier::Douze);
+        assert_eq!(Palier::pour_age(18), Palier::DixHuit);
+        assert_eq!(Palier::pour_age(45), Palier::DixHuit);
+        // Toujours borné par le contrôle parental de ce PC.
+        let parent = Verrous {
+            compte: Some(Verrou {
+                code: Some("x".into()),
+                max: Palier::Douze,
+            }),
+            ..Verrous::default()
+        };
+        assert_eq!(borne(Palier::pour_age(30), &parent), Palier::Douze);
+    }
 
     #[test]
     fn pbkdf2_matches_the_reference() {

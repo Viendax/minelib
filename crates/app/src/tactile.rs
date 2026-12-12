@@ -230,6 +230,9 @@ pub struct Tactile {
     joueurs: bool,
     /// (v491) Le menu « … » est ouvert.
     plus: bool,
+    /// (v495) Le doigt posé sur une ligne du menu « … », et laquelle : elle agit au doigt levé
+    /// sur elle (la règle des boutons du jeu).
+    ligne: Option<(u64, Ligne)>,
     /// Un doigt a déjà touché l'écran : les commandes se dessinent.
     vu: bool,
 }
@@ -265,6 +268,7 @@ impl Tactile {
         self.zoom = false;
         self.joueurs = false;
         self.plus = false;
+        self.ligne = None;
     }
 
     /// Plus aucun doigt ne commande (un menu s'ouvre, la partie est quittée) ; les bascules
@@ -274,6 +278,7 @@ impl Tactile {
         self.pouce = None;
         self.tenus.clear();
         self.plus = false;
+        self.ligne = None;
         self.zoom = false;
         self.joueurs = false;
     }
@@ -289,15 +294,17 @@ impl Tactile {
                 FingerPhase::Down => {
                     self.vu = true;
                     // Le menu « … » ouvert prend le doigt : une ligne touchée fait son action,
-                    // un doigt ailleurs le referme (sans rien faire d'autre).
+                    // un doigt ailleurs le referme (sans rien faire d'autre). (v495) La règle des
+                    // boutons du jeu : l'action d'une ligne part au doigt levé sur elle (plus bas).
                     if self.plus {
                         match ligne_sous(c, d.pos) {
-                            Some(Ligne::Une(a)) => s.pressees.push(a),
-                            Some(Ligne::Zoom) => self.zoom = !self.zoom,
-                            Some(Ligne::Joueurs) => self.joueurs = !self.joueurs,
-                            None => {}
+                            Some(l) if self.ligne.is_none() => self.ligne = Some((d.id, l)),
+                            Some(_) => {}
+                            None => {
+                                self.plus = false;
+                                self.ligne = None;
+                            }
                         }
-                        self.plus = false;
                         continue;
                     }
                     if let Some(b) = bouton_sous(&boutons, d.pos, c.dp) {
@@ -311,18 +318,19 @@ impl Tactile {
                                 }
                                 s.accroupi_presse = c.vol || self.accroupi;
                             }
+                            // Les commandes du jeu (tirer, viser, recharger, changer d'arme,
+                            // utiliser, signaler) partent au doigt posé, comme leur touche.
                             Bouton::Tir => s.pressees.push(Action::FpsFire),
                             Bouton::Lunette => s.pressees.push(Action::FpsScope),
                             Bouton::Recharge => s.pressees.push(Action::FpsReload),
                             Bouton::Arme => s.pressees.push(Action::FpsLastWeapon),
                             Bouton::Utiliser => s.pressees.push(Action::FpsUse),
                             Bouton::Ping => s.pressees.push(Action::FpsPing),
-                            Bouton::Oui => s.pressees.push(Action::FpsVoteYes),
-                            Bouton::Non => s.pressees.push(Action::FpsVoteNo),
-                            Bouton::Micro => self.micro = !self.micro,
-                            Bouton::Plus => self.plus = true,
                             Bouton::Scores => {}
-                            autre => s.boutons.push(autre),
+                            // (v495) Les boutons d'action (pause, tchat, infos, caméra, sac,
+                            // achat, « … », micro, oui, non) : au doigt levé, sur eux (la règle
+                            // des boutons du jeu, plus bas).
+                            _ => {}
                         }
                     } else if let Some(z) = c.zones.iter().find(|z| dans_rect(z.rect, d.pos)) {
                         s.pressees.push(z.action);
@@ -379,6 +387,37 @@ impl Tactile {
                     }
                 }
                 FingerPhase::Up | FingerPhase::Cancel => {
+                    // (v495) RÈGLE DES BOUTONS DU JEU (`claude/regles-des-boutons.md`) : un
+                    // bouton qui fait une action (pause, tchat, infos, caméra, sac, achat) ne la
+                    // fait qu'au doigt levé, posé sur lui et levé sur lui ; sauter et
+                    // s'accroupir se tiennent, ils partent au doigt posé.
+                    let sous = bouton_sous(&boutons, d.pos, c.dp);
+                    if let Some(&(_, b, _)) = self.tenus.iter().find(|t| t.0 == d.id) {
+                        if d.phase == FingerPhase::Up && au_relacher(b) && sous == Some(b) {
+                            match b {
+                                Bouton::Oui => s.pressees.push(Action::FpsVoteYes),
+                                Bouton::Non => s.pressees.push(Action::FpsVoteNo),
+                                Bouton::Micro => self.micro = !self.micro,
+                                Bouton::Plus => self.plus = true,
+                                autre => s.boutons.push(autre),
+                            }
+                        }
+                    }
+                    // (v495) Une ligne du menu « … » : son action au doigt levé sur elle ; le
+                    // menu se referme (levé ailleurs : rien d'autre).
+                    if let Some((id, l)) = self.ligne {
+                        if id == d.id {
+                            if d.phase == FingerPhase::Up && ligne_sous(c, d.pos) == Some(l) {
+                                match l {
+                                    Ligne::Une(a) => s.pressees.push(a),
+                                    Ligne::Zoom => self.zoom = !self.zoom,
+                                    Ligne::Joueurs => self.joueurs = !self.joueurs,
+                                }
+                            }
+                            self.ligne = None;
+                            self.plus = false;
+                        }
+                    }
                     self.tenus.retain(|t| t.0 != d.id);
                     if self.manche.is_some_and(|m| m.0 == d.id) {
                         self.manche = None;
@@ -911,6 +950,26 @@ pub fn dessine_fermer(ui: &mut Ui, c: &Cadre) {
 }
 
 /// Le bouton sous le doigt (avec 6 dp de marge autour : un pouce est large).
+/// (v495) RÈGLE DES BOUTONS DU JEU (`claude/regles-des-boutons.md`) : ce bouton fait-il son
+/// action au doigt levé (posé et levé sur lui) ? Oui pour les boutons d'action (pause, tchat,
+/// infos, caméra, sac, achat, « … », micro, oui, non) ; non pour les commandes du jeu, qui
+/// partent au doigt posé comme leur touche ou se tiennent (sauter, s'accroupir, tirer, viser,
+/// recharger, changer d'arme, utiliser, signaler, les scores).
+fn au_relacher(b: Bouton) -> bool {
+    !matches!(
+        b,
+        Bouton::Saut
+            | Bouton::Accroupi
+            | Bouton::Tir
+            | Bouton::Lunette
+            | Bouton::Recharge
+            | Bouton::Arme
+            | Bouton::Utiliser
+            | Bouton::Ping
+            | Bouton::Scores
+    )
+}
+
 fn bouton_sous(boutons: &[(Bouton, (f32, f32), f32)], pos: (f32, f32), dp: f32) -> Option<Bouton> {
     boutons
         .iter()
@@ -1577,12 +1636,30 @@ mod tests {
             (Bouton::Tchat, Action::Chat),
         ] {
             let (x, y) = ou(&build, q);
+            // (v495) La règle des boutons : rien au doigt posé, l'action au doigt levé dessus.
             let s = t.image(&[doigt(9, FingerPhase::Down, x, y)], &build, 0.016);
+            assert!(s.boutons.is_empty(), "{q:?} : rien au doigt posé");
+            let i = Tactile::entrees(&s, &Input::default(), &keys, false);
+            assert!(!keys.pressed(&i, a), "{q:?}");
+            let s = t.image(&[doigt(9, FingerPhase::Up, x + 2.0, y)], &build, 0.016);
             assert_eq!(s.boutons, vec![q]);
+            assert!(s.tape.is_none());
             let i = Tactile::entrees(&s, &Input::default(), &keys, false);
             assert!(keys.pressed(&i, a), "{q:?}");
-            let s = t.image(&[doigt(9, FingerPhase::Up, x, y)], &build, 0.016);
-            assert!(s.boutons.is_empty() && s.tape.is_none());
+            // Posé dessus, levé ailleurs : rien. Une tape brève (posé et levé dans la même
+            // image) : l'action.
+            t.image(&[doigt(9, FingerPhase::Down, x, y)], &build, 0.016);
+            let s = t.image(&[doigt(9, FingerPhase::Up, 500.0, 700.0)], &build, 0.016);
+            assert!(s.boutons.is_empty(), "{q:?} : levé ailleurs");
+            let s = t.image(
+                &[
+                    doigt(9, FingerPhase::Down, x, y),
+                    doigt(9, FingerPhase::Up, x, y),
+                ],
+                &build,
+                0.016,
+            );
+            assert_eq!(s.boutons, vec![q]);
         }
         let s = Sortie {
             boutons: vec![Bouton::Pause, Bouton::Achat],
@@ -1593,9 +1670,9 @@ mod tests {
     }
 
     /// (v491) Le FPS au doigt : tirer se tient (pressé une fois), et glisser dessus vise ; la
-    /// lunette, recharger, changer d'arme, signaler, voter : une pression ; les scores : tant
-    /// que le doigt reste ; une tape dans le monde ne tire pas, un doigt posé pour viser non
-    /// plus.
+    /// lunette, recharger, changer d'arme, signaler : une pression ; (v495) voter : au doigt
+    /// levé sur le bouton ; les scores : tant que le doigt reste ; une tape dans le monde ne
+    /// tire pas, un doigt posé pour viser non plus.
     #[test]
     fn le_fps_se_joue_au_doigt() {
         let mut c = cadre_essai(true);
@@ -1632,13 +1709,26 @@ mod tests {
             (Bouton::Recharge, Action::FpsReload),
             (Bouton::Arme, Action::FpsLastWeapon),
             (Bouton::Ping, Action::FpsPing),
-            (Bouton::Oui, Action::FpsVoteYes),
-            (Bouton::Non, Action::FpsVoteNo),
         ] {
             let (x, y) = ou(&c, q);
             let s = t.image(&[doigt(2, FingerPhase::Down, x, y)], &c, 0.016);
             assert_eq!(s.pressees, vec![a], "{q:?}");
             t.image(&[doigt(2, FingerPhase::Up, x, y)], &c, 0.016);
+        }
+        // (v495) Voter : au doigt levé sur le bouton (la règle des boutons du jeu) ; levé
+        // ailleurs, rien.
+        for (q, a) in [
+            (Bouton::Oui, Action::FpsVoteYes),
+            (Bouton::Non, Action::FpsVoteNo),
+        ] {
+            let (x, y) = ou(&c, q);
+            let s = t.image(&[doigt(2, FingerPhase::Down, x, y)], &c, 0.016);
+            assert!(s.pressees.is_empty(), "{q:?} : rien au doigt posé");
+            let s = t.image(&[doigt(2, FingerPhase::Up, x, y)], &c, 0.016);
+            assert_eq!(s.pressees, vec![a], "{q:?}");
+            t.image(&[doigt(2, FingerPhase::Down, x, y)], &c, 0.016);
+            let s = t.image(&[doigt(2, FingerPhase::Up, 1500.0, 400.0)], &c, 0.016);
+            assert!(s.pressees.is_empty(), "{q:?} : levé ailleurs");
         }
         // La lunette, et « utiliser » (désamorcer se tient) : pressés, et tenus tant que le
         // doigt reste.
@@ -1697,19 +1787,22 @@ mod tests {
 
     /// (v491) Le micro : une tape l'ouvre (l'action « parler » est tenue), une tape le ferme.
     /// Le menu « … » : ses lignes font leur action et le referment ; un doigt ailleurs le
-    /// referme sans rien faire ; le zoom et la liste des joueurs sont des bascules.
+    /// referme sans rien faire ; le zoom et la liste des joueurs sont des bascules. (v495) Le
+    /// micro et les lignes agissent au doigt levé sur eux (la règle des boutons du jeu).
     #[test]
     fn le_micro_bascule_et_le_menu_des_actions_rares() {
         let c = cadre_essai(false);
         let mut t = Tactile::default();
         let m = ou(&c, Bouton::Micro);
+        // (v495) La règle des boutons du jeu : rien au doigt posé, il s'ouvre au doigt levé.
         let s = t.image(&[doigt(1, FingerPhase::Down, m.0, m.1)], &c, 0.016);
-        assert!(s.tenues.contains(&Action::Talk));
+        assert!(!s.tenues.contains(&Action::Talk), "rien au doigt posé");
         let s = t.image(&[doigt(1, FingerPhase::Up, m.0, m.1)], &c, 0.016);
         assert!(
             s.tenues.contains(&Action::Talk),
-            "doigt levé : le micro reste ouvert"
+            "doigt levé dessus : le micro s'ouvre et reste ouvert"
         );
+        assert!(t.image(&[], &c, 0.016).tenues.contains(&Action::Talk));
         t.image(&[doigt(1, FingerPhase::Down, m.0, m.1)], &c, 0.016);
         let s = t.image(&[doigt(1, FingerPhase::Up, m.0, m.1)], &c, 0.016);
         assert!(!s.tenues.contains(&Action::Talk));
@@ -1726,10 +1819,17 @@ mod tests {
         ouvre(&mut t);
         assert!(t.plus);
         let (x, y) = milieu(Ligne::Une(Action::Pick));
+        // (v495) La règle des boutons du jeu : l'action d'une ligne part au doigt levé sur elle.
         let s = t.image(&[doigt(3, FingerPhase::Down, x, y)], &c, 0.016);
+        assert!(s.pressees.is_empty() && t.plus, "rien au doigt posé");
+        let s = t.image(&[doigt(3, FingerPhase::Up, x, y)], &c, 0.016);
         assert_eq!(s.pressees, vec![Action::Pick]);
         assert!(!t.plus, "une ligne touchée referme le menu");
-        t.image(&[doigt(3, FingerPhase::Up, x, y)], &c, 0.016);
+        // Posé sur une ligne, levé ailleurs : rien, et le menu se referme.
+        ouvre(&mut t);
+        t.image(&[doigt(3, FingerPhase::Down, x, y)], &c, 0.016);
+        let s = t.image(&[doigt(3, FingerPhase::Up, 600.0, 600.0)], &c, 0.016);
+        assert!(s.pressees.is_empty() && !t.plus, "levé ailleurs");
         // Un doigt ailleurs : refermé, et ni tape ni joystick.
         ouvre(&mut t);
         let s = t.image(&[doigt(4, FingerPhase::Down, 600.0, 600.0)], &c, 0.016);

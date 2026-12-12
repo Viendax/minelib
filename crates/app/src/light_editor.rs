@@ -467,6 +467,10 @@ struct P<'a> {
     ui: &'a mut Ui,
     cursor: Option<(f32, f32)>,
     click: bool,
+    /// (v495) Le clic gauche relâché à cette image, et où il avait été appuyé : les boutons
+    /// n'agissent qu'à ce moment (règle des boutons du jeu).
+    release: bool,
+    press_at: Option<(f32, f32)>,
     held: bool,
     wheel: f32,
     ctrl: bool,
@@ -485,6 +489,15 @@ impl P<'_> {
     fn hovered(&self, x: f32, y: f32, w: f32, h: f32) -> bool {
         self.cursor
             .is_some_and(|(cx, cy)| cx >= x && cx < x + w && cy >= y && cy < y + h)
+    }
+
+    /// (v495) Le rectangle a été cliqué : relâché sur lui, d'un clic appuyé sur lui (règle des
+    /// boutons du jeu, `claude/regles-des-boutons.md`).
+    fn clicked(&self, x: f32, y: f32, w: f32, h: f32) -> bool {
+        let inside = |q: Option<(f32, f32)>| {
+            q.is_some_and(|(qx, qy)| qx >= x && qx < x + w && qy >= y && qy < y + h)
+        };
+        self.release && inside(self.cursor) && inside(self.press_at)
     }
 
     fn visible(&self, h: f32) -> bool {
@@ -555,7 +568,8 @@ impl P<'_> {
             color,
             label,
         );
-        hover && self.click
+        // (v495) Au relâcher, sur lui, d'un clic appuyé sur lui (règle des boutons du jeu).
+        hover && self.clicked(x, y, w, h)
     }
 
     /// Rangée de boutons ; renvoie l'indice cliqué. Chacun a la largeur de son texte, plus
@@ -599,6 +613,8 @@ fn page_panel<'a>(ui: &'a mut Ui, input: &Input, area: (f32, f32, f32, f32), s: 
         ui,
         cursor,
         click: input.mouse_pressed(Mouse::Left) && !input.grabbed,
+        release: input.mouse_released(Mouse::Left) && !input.grabbed,
+        press_at: input.mouse_pressed_at(Mouse::Left),
         held: input.mouse_held(Mouse::Left),
         wheel: if cursor.is_some_and(|(cx, cy)| cx >= x && cx < x + w && cy >= y && cy < y + h) {
             input.scroll
@@ -1402,6 +1418,8 @@ impl Editor {
             ui,
             cursor,
             click: input.mouse_pressed(Mouse::Left) && !input.grabbed,
+            release: input.mouse_released(Mouse::Left) && !input.grabbed,
+            press_at: input.mouse_pressed_at(Mouse::Left),
             held: input.mouse_held(Mouse::Left),
             wheel: if cursor.is_some() { input.scroll } else { 0.0 },
             ctrl: input.held(KeyCode::ControlLeft) || input.held(KeyCode::ControlRight),
@@ -1526,9 +1544,10 @@ impl Editor {
                 },
                 if l.on { "*" } else { "-" },
             );
-            if p.click && eye_hover {
+            // (v495) Au relâcher (règle des boutons du jeu).
+            if p.clicked(ex, y, eye_w, row) {
                 toggle_on = Some(k);
-            } else if p.click && hover {
+            } else if !eye_hover && p.clicked(p.x, y, w, row) {
                 self.selected = Some(k);
                 self.editing_name = false;
             }
@@ -1724,7 +1743,8 @@ impl Editor {
                     FILL,
                 );
             }
-            if hover && p.click {
+            // (v495) Au relâcher (règle des boutons du jeu).
+            if p.clicked(p.x, p.y, p.w, p.row) {
                 *v = !*v;
                 changed = true;
             }
@@ -2006,7 +2026,8 @@ impl Editor {
                         if hover {
                             p.ui.rect(sx, sy + row - p.pad - ts, sw, ts, WHITE);
                         }
-                        if hover && p.click {
+                        // (v495) Au relâcher (règle des boutons du jeu).
+                        if p.clicked(sx, sy, sw, row - p.pad) {
                             l.color = *c;
                             changed = true;
                         }
@@ -2430,6 +2451,8 @@ impl Editor {
             ui,
             cursor,
             click: input.mouse_pressed(Mouse::Left) && !input.grabbed,
+            release: input.mouse_released(Mouse::Left) && !input.grabbed,
+            press_at: input.mouse_pressed_at(Mouse::Left),
             held: input.mouse_held(Mouse::Left),
             wheel: if cursor.is_some() { input.scroll } else { 0.0 },
             ctrl: input.held(KeyCode::ControlLeft) || input.held(KeyCode::ControlRight),
@@ -3002,6 +3025,8 @@ impl Editor {
             ui,
             cursor: input.cursor,
             click: input.mouse_pressed(Mouse::Left),
+            release: input.mouse_released(Mouse::Left),
+            press_at: input.mouse_pressed_at(Mouse::Left),
             held: input.mouse_held(Mouse::Left),
             wheel: 0.0,
             ctrl: false,
@@ -3392,10 +3417,13 @@ mod tests {
         let row = 12.0 * s;
         let defaults = crate::machines::LyreLight::default().to_placed();
         let mut l = defaults.clone();
+        // (v495) Un clic entier (appuyé puis relâché au même endroit) : les boutons n'agissent
+        // qu'au relâcher.
         let click = |at: (f32, f32)| {
             let mut input = Input::default();
             input.cursor = Some(at);
             input.press_mouse(Mouse::Left);
+            input.release_mouse(Mouse::Left);
             input
         };
         let mut ui = Ui::default();
@@ -3416,10 +3444,19 @@ mod tests {
         let end = area.0 + area.2 - 1.0;
         let middle = area.0 + area.2 * (LABEL + (1.0 - LABEL) / 2.0);
         let three_quarters = area.0 + area.2 * (LABEL + (1.0 - LABEL) * 0.75);
+        // (v495) Appuyé (un curseur se prend là), puis relâché au même endroit à l'image
+        // suivante (un bouton n'agit qu'à ce moment).
         let mut press =
             |ed: &mut Editor, at: (f32, f32), l: &mut PlacedLight, extra: &mut LyreExtra| {
                 ed.drag = None;
-                ed.lyre_panel(&mut ui, &click(at), area, s, l, &defaults, extra)
+                let mut input = Input::default();
+                input.cursor = Some(at);
+                input.press_mouse(Mouse::Left);
+                let down = ed.lyre_panel(&mut ui, &input, area, s, l, &defaults, extra);
+                input.next_frame();
+                input.release_mouse(Mouse::Left);
+                let up = ed.lyre_panel(&mut ui, &input, area, s, l, &defaults, extra);
+                down || up
             };
         // (v453) La première ligne sous les onglets : « Amplitude des mouvements » (le bas de
         // sa barre : 0 % ; le bout : 100 % ; le milieu : 50 %).
@@ -3491,9 +3528,14 @@ mod tests {
         assert_eq!(sound_angle_text(true, 30.0, 0.1), "10 % (6° → 30°)");
         assert_eq!(sound_angle_text(false, 360.0, 0.0), "0 %");
         // L'onglet Rayons (le deuxième) : sa première ligne coupe les rayons.
+        // (v495) Appuyé seulement : rien encore (la règle des boutons) ; relâché dessus : choisi.
         let mut input = Input::default();
         input.cursor = Some((area.0 + area.2 * 0.22, area.1 + row / 2.0));
         input.press_mouse(Mouse::Left);
+        ed.lyre_panel(&mut ui, &input, area, s, &mut l, &defaults, &mut extra);
+        assert_ne!(ed.tab, Tab::Volume, "pas à l'appui");
+        input.next_frame();
+        input.release_mouse(Mouse::Left);
         ed.lyre_panel(&mut ui, &input, area, s, &mut l, &defaults, &mut extra);
         assert_eq!(ed.tab, Tab::Volume);
         assert!(l.volumetric);

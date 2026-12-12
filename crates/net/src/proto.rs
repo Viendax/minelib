@@ -84,6 +84,8 @@ use serde::{Deserialize, Serialize};
 /// (v326, toujours 75) `Host::replace`, `Host::code` et `Response::WorldLimit`.
 /// (v328, toujours 75) La graine du monde verrouillée (`SERVER_SEED`, `Response::SeedLock`,
 /// `ProvinceSettings::seed_open`).
+/// (v495, toujours 75) Le PvP en construction (`SERVER_PVP`, `game::BuildMsg::PvpHit` et
+/// `Pvp`, en fin d'énumération : un jeu ou un relais d'avant ne les lit pas et les laisse).
 /// (v329, toujours 75) `TunnelWant::turn`, `TunnelWay::turn` et `Request::TurnAt`.
 /// (v330, toujours 75) La graine d'un monde de construction n'est plus dans sa carte, et ses
 /// joueurs qui ne sont pas OP ne la reçoivent plus : `Request::Host::seed` et `terrain`,
@@ -345,6 +347,13 @@ pub const PASSEUR_TRUSTED: &str = "confiance";
 /// (v345) Durée d'une invitation de passeurs, et passeurs par invitation au plus.
 pub const PASSEUR_INVITE_DAYS: u64 = 7;
 pub const PASSEUR_INVITE_MAX: u8 = 16;
+/// (v495) Le PvP d'un serveur de construction (`/pvp`) : `reason` = « on » ou « off » (OP :
+/// les joueurs peuvent se frapper ou non ; activé par défaut), vide (tout joueur du serveur :
+/// son état, rien ne change). Le relais du monde le dit (`game::BuildMsg::Pvp`) à l'arrivée,
+/// à tous quand un OP le change, et à qui le demande ; il ne publie les coups entre joueurs
+/// (`game::BuildMsg::PvpHit`) que s'il est activé. Gardé par le relais du monde (fichier
+/// `….pvp`), comme la liste blanche. Un relais d'avant répond qu'il ne connaît pas l'action.
+pub const SERVER_PVP: u8 = 27;
 
 /// (v348) Début d'un skin au format compact (`Request::SkinPut`, `Response::Skin`) : seulement
 /// les pixels dont le modèle se sert, par une palette, compressés ; un octet de format (bit 0 :

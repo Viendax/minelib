@@ -339,7 +339,12 @@ impl Items {
 
     /// Lâche `pile` (déjà retirée de l'inventaire) de `from` vers `to` ; rend son numéro.
     pub fn drop_item(&mut self, from: Vec3, to: Vec3, pile: Pile) -> u64 {
-        let id: u64 = rand::random();
+        // (v495) Sans `BROKEN_BIT` : c'est un objet lâché (il part de notre main chez tous).
+        let id = rand::random::<u64>() & !minelib_net::items::BROKEN_BIT;
+        self.drop_as(id, from, to, pile)
+    }
+
+    fn drop_as(&mut self, id: u64, from: Vec3, to: Vec3, pile: Pile) -> u64 {
         self.born.insert(id, (Instant::now(), Some(from), true));
         let req = self.ledger.drop_item(id, to.to_array().map(f64::from), pile);
         self.outbox.push((chunk_at(to.x, to.z), req));
@@ -352,8 +357,11 @@ impl Items {
     /// ramasse comme celui d'un autre (`PICK_DELAY`), pas après le long délai de ce qu'on lâche
     /// soi-même : on ne s'en éloigne pas. Refusé par l'arbitre (relais pas prêt), il va dans
     /// l'inventaire (règle du `Ledger` : rendu sur un refus) : rien n'est perdu.
+    /// (v495) Son numéro porte `BROKEN_BIT` : chez les autres aussi, il apparaît là où était le
+    /// bloc (`hear`), pas dans notre main.
     pub fn drop_broken(&mut self, from: Vec3, to: Vec3, pile: Pile) -> u64 {
-        let id = self.drop_item(from, to, pile);
+        let id = rand::random::<u64>() | minelib_net::items::BROKEN_BIT;
+        let id = self.drop_as(id, from, to, pile);
         if let Some(b) = self.born.get_mut(&id) {
             b.2 = false;
         }
@@ -451,14 +459,21 @@ impl Items {
     }
 
     /// État publié par l'arbitre (ou refus). `thrower` : position du joueur nommé par le
-    /// message, si on le voit (l'objet part de lui).
+    /// message, si on le voit (l'objet part de lui). (v495) Sorti d'un bloc cassé
+    /// (`BROKEN_BIT`) : il part de là où était le bloc (juste au-dessus de sa place au sol),
+    /// pas de la main de qui l'a cassé.
     pub fn hear(&mut self, m: &BuildMsg, me: &str, thrower: Option<Vec3>) {
         match m {
-            BuildMsg::Item { id, drop, .. } => {
+            BuildMsg::Item { id, at, drop, .. } => {
                 if drop.is_some() {
+                    let from = if id & minelib_net::items::BROKEN_BIT != 0 {
+                        Some(v3(*at) + Vec3::Y * 0.5)
+                    } else {
+                        thrower
+                    };
                     self.born
                         .entry(*id)
-                        .or_insert((Instant::now(), thrower, false));
+                        .or_insert((Instant::now(), from, false));
                 } else {
                     self.born.remove(id);
                     self.asked.remove(id);
@@ -857,6 +872,38 @@ mod tests {
     /// qu'elle connaît (ce qu'a publié l'arbitre), les coffres et les demandes pas encore
     /// parties passent à leur place depuis la nouvelle origine (de part et d'autre de la
     /// limite de la carte bouclée aussi), sans rien perdre.
+    /// (v495) Un objet sorti d'un bloc cassé (`BROKEN_BIT`) part, chez les autres, de là où
+    /// était le bloc ; un objet lâché, de la main de qui l'a lâché. Les nôtres portent le bon
+    /// numéro.
+    #[test]
+    fn broken_blocks_drop_where_they_were_for_everyone() {
+        use minelib_net::items::BROKEN_BIT;
+        let mut it = Items::new(false);
+        let hand = Vec3::new(9.0, 71.3, -3.0);
+        let item = |id: u64| BuildMsg::Item {
+            id,
+            at: [12.5, 64.0, 5.5],
+            drop: Some(stone(1)),
+            to: "Eve".into(),
+            seq: 0,
+            got: None,
+        };
+        it.hear(&item(7 | BROKEN_BIT), "moi", Some(hand));
+        it.hear(&item(8), "moi", Some(hand));
+        assert_eq!(
+            it.born[&(7 | BROKEN_BIT)].1,
+            Some(Vec3::new(12.5, 64.5, 5.5))
+        );
+        assert_eq!(it.born[&8].1, Some(hand));
+        let broken = it.drop_broken(
+            Vec3::new(3.5, 70.5, 3.5),
+            Vec3::new(3.5, 70.0, 3.5),
+            stone(1),
+        );
+        let thrown = it.drop_item(hand, Vec3::new(10.0, 70.0, -3.0), stone(1));
+        assert!(broken & BROKEN_BIT != 0 && thrown & BROKEN_BIT == 0);
+    }
+
     #[test]
     fn online_items_follow_a_new_origin() {
         let mut it = Items::new(false);

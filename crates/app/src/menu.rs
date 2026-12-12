@@ -30,10 +30,23 @@ pub fn logo_color(i: usize, n: usize) -> [f32; 4] {
     [c(0), c(1), c(2), 1.0]
 }
 
+thread_local! {
+    /// (v495) Le clic gauche en cours a déjà servi à son appui (pris par une barre de
+    /// défilement, une touche à régler…) : son relâcher n'actionne aucun bouton. Remis à faux à
+    /// chaque nouvel appui.
+    static PRESS_USED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub struct Ctx<'a> {
     pub ui: &'a mut Ui,
     pub cursor: Option<(f32, f32)>,
+    /// Le clic gauche vient d'être appuyé (cette image) : ce qui se prend à l'appui (un champ
+    /// de texte, un curseur ou une barre qu'on tire, un clic ailleurs qui referme une liste).
     pub click: bool,
+    /// (v495) Le clic gauche vient d'être relâché (cette image), et où il avait été appuyé :
+    /// les boutons n'agissent qu'à ce moment (`clicked`, règle des boutons du jeu).
+    pub release: bool,
+    pub press_at: Option<(f32, f32)>,
     pub held: bool,
     pub w: f32,
     pub h: f32,
@@ -44,10 +57,15 @@ pub struct Ctx<'a> {
 impl<'a> Ctx<'a> {
     pub fn new(ui: &'a mut Ui, input: &Input, size: (u32, u32)) -> Self {
         let (w, h) = (size.0 as f32, size.1 as f32);
+        if input.mouse_pressed(Mouse::Left) {
+            PRESS_USED.with(|u| u.set(false));
+        }
         Self {
             ui,
             cursor: input.cursor,
             click: input.mouse_pressed(Mouse::Left),
+            release: input.mouse_released(Mouse::Left),
+            press_at: input.mouse_pressed_at(Mouse::Left),
             held: input.mouse_held(Mouse::Left),
             w,
             h,
@@ -58,6 +76,27 @@ impl<'a> Ctx<'a> {
     pub fn hovered(&self, x: f32, y: f32, w: f32, h: f32) -> bool {
         self.cursor
             .is_some_and(|(cx, cy)| cx >= x && cx < x + w && cy >= y && cy < y + h)
+    }
+
+    /// (v495) RÈGLE DES BOUTONS DU JEU (`claude/regles-des-boutons.md`) : le bouton du
+    /// rectangle donné agit au relâcher du clic gauche, et seulement si ce clic a été appuyé sur
+    /// lui et relâché sur lui (et n'a pas déjà servi à son appui, `use_press`). Tant que le clic
+    /// est tenu, rien ; relâché ailleurs, rien.
+    pub fn clicked(&self, x: f32, y: f32, w: f32, h: f32) -> bool {
+        let inside = |p: Option<(f32, f32)>| {
+            p.is_some_and(|(px, py)| px >= x && px < x + w && py >= y && py < y + h)
+        };
+        self.release
+            && !PRESS_USED.with(|u| u.get())
+            && inside(self.cursor)
+            && inside(self.press_at)
+    }
+
+    /// (v495) Le clic gauche qui vient d'être appuyé sert ici (une barre qu'on tire, une touche
+    /// à régler) : plus rien d'autre ne le prend, ni à l'appui ni à son relâcher.
+    pub fn use_press(&mut self) {
+        self.click = false;
+        PRESS_USED.with(|u| u.set(true));
     }
 
     /// Fond de menu du pack, en mosaïque. (v490) Sur tout l'écran, bords compris (sous
@@ -89,8 +128,42 @@ impl<'a> Ctx<'a> {
     }
 
     pub fn text_center(&mut self, text: &str, y: f32, scale: f32, color: [f32; 4]) {
-        let tw = Ui::text_width(text, scale);
-        self.ui.text((self.w - tw) / 2.0, y, scale, color, text);
+        // (v495) Jamais de texte qui sort de l'écran (« le texte sort de la zone affichée,
+        // corrige », Viendax) : plus petit, puis coupé, comme les boutons. Un texte qui doit
+        // rester lisible en entier passe par `text_center_wrapped`.
+        let max_w = self.w - 4.0 * self.s;
+        let mut ts = scale;
+        while ts > 1.0 && Ui::text_width(text, ts) > max_w {
+            ts = (ts - 1.0).max(1.0);
+        }
+        let text = fit(text, max_w, ts);
+        let tw = Ui::text_width(&text, ts);
+        self.ui.text((self.w - tw) / 2.0, y, ts, color, text);
+    }
+
+    /// (v495) Texte centré coupé en lignes (par mots) à la largeur de l'écran, l'une sous
+    /// l'autre tous les `line_h` pixels : il ne sort jamais de l'écran et se lit en entier.
+    /// Coupé dans la langue affichée. Renvoie le nombre de lignes.
+    pub fn text_center_wrapped(
+        &mut self,
+        text: &str,
+        y: f32,
+        scale: f32,
+        line_h: f32,
+        color: [f32; 4],
+    ) -> usize {
+        let lines = crate::friends::wrap(&minelib_render::tr(text), self.w - 8.0 * self.s, scale);
+        for (i, line) in lines.iter().enumerate() {
+            let tw = Ui::text_width(line, scale);
+            self.ui.text(
+                (self.w - tw) / 2.0,
+                y + i as f32 * line_h,
+                scale,
+                color,
+                line,
+            );
+        }
+        lines.len()
     }
 
     /// (v414) Le nom du jeu aux couleurs du logo (`logo_color`), lettre par lettre, centré
@@ -135,7 +208,7 @@ impl<'a> Ctx<'a> {
         if let Some((mx, my)) = self.cursor {
             if self.click && mx >= x - 3.0 * s && mx <= x + bw + 3.0 * s && my >= y && my <= y + h {
                 *drag = true;
-                self.click = false;
+                self.use_press();
             }
             if *drag {
                 let frac = ((my - y) / h).clamp(0.0, 1.0);
@@ -201,7 +274,78 @@ impl<'a> Ctx<'a> {
             color,
             label,
         );
-        hover && self.click
+        // (v495) Au relâcher, sur lui, d'un clic appuyé sur lui (avant : dès l'appui).
+        hover && self.clicked(x, y, w, h)
+    }
+
+    /// (v495) « Une option qui nécessite un redémarrage du jeu, comme changer de carte
+    /// graphique : scinde le bouton en deux parties, à droite un bouton pour redémarrer, juste
+    /// l'icône » (Viendax, 12 décembre). Le bouton de l'option (centré en `cx`, `width` en
+    /// tout), coupé en deux : l'option à gauche, et à droite un bouton carré avec la flèche
+    /// qui tourne (↻), actif seulement quand le changement attend un redémarrage
+    /// (`pending`). Rend (option cliquée, redémarrer cliqué), au relâcher comme tout bouton.
+    pub fn button_with_restart(
+        &mut self,
+        label: &str,
+        cx: f32,
+        y: f32,
+        width: f32,
+        enabled: bool,
+        pending: bool,
+    ) -> (bool, bool) {
+        let s = self.s;
+        let (w, h) = (width * s, 20.0 * s);
+        let x = cx - w / 2.0;
+        // L'option : toute la largeur, moins le carré de droite et un petit écart.
+        let left_w = width - 22.0;
+        let option = self.button(label, x + left_w * s / 2.0, y, left_w, enabled);
+        let restart = self.restart_button(x + w - h, y, h, enabled && pending);
+        (option, restart)
+    }
+
+    /// (v495) Le bouton carré « redémarrer le jeu » (côté `size` pixels, coin en `x`, `y`) :
+    /// juste l'icône, une flèche qui tourne (↻). Gris quand il n'y a rien à redémarrer.
+    pub fn restart_button(&mut self, x: f32, y: f32, size: f32, enabled: bool) -> bool {
+        let s = self.s;
+        let hover = enabled && self.hovered(x, y, size, size);
+        let sprite = if !enabled {
+            "gui/button_disabled"
+        } else if hover {
+            "gui/button_hover"
+        } else {
+            "gui/button"
+        };
+        self.ui.nine_slice(sprite, x, y, size, size, 3.0, s);
+        let color = if enabled { WHITE } else { GREY };
+        let (cx, cy) = (x + size / 2.0, y + size / 2.0);
+        let r = size * 0.28;
+        let t = (size * 0.09).max(1.0);
+        // L'arc : de 40° à 320° (ouvert en haut à droite), en petits traits.
+        let steps = 14;
+        let (a0, a1) = (40f32.to_radians(), 320f32.to_radians());
+        let at = |a: f32| (cx + r * a.cos(), cy - r * a.sin());
+        for k in 0..steps {
+            let (p, q) = (
+                a0 + (a1 - a0) * k as f32 / steps as f32,
+                a0 + (a1 - a0) * (k + 1) as f32 / steps as f32,
+            );
+            let (p, q) = (at(p), at(q));
+            self.ui.line(p.0, p.1, q.0, q.1, t, color);
+        }
+        // La pointe de la flèche, au bout de l'arc (à 40°), dans le sens des aiguilles d'une
+        // montre (l'arc parcouru de 320° à 40° en passant par le bas, la gauche et le haut).
+        let tip = at(a0);
+        let dir = (a0.sin(), a0.cos());
+        let (back, side) = ((-dir.0, -dir.1), (dir.1, -dir.0));
+        let k = r * 0.6;
+        for sign in [1.0f32, -1.0] {
+            let e = (
+                tip.0 + k * (back.0 * 0.8 + side.0 * 0.6 * sign),
+                tip.1 + k * (back.1 * 0.8 + side.1 * 0.6 * sign),
+            );
+            self.ui.line(tip.0, tip.1, e.0, e.1, t, color);
+        }
+        hover && self.clicked(x, y, size, size)
     }
 
     /// Curseur horizontal centré en `cx`. `frac` = position actuelle (0..1).
@@ -345,7 +489,8 @@ impl<'a> Ctx<'a> {
         let ds = (s / 2.0).floor().max(1.0);
         self.ui
             .text(x + 6.0 * s, y + 15.0 * s, ds, GREY, fit(detail, room, ds));
-        hover && self.click
+        // (v495) Comme les boutons : au relâcher, sur la même ligne que l'appui.
+        hover && self.clicked(x, y, w, h)
     }
 }
 

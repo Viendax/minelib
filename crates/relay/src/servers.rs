@@ -108,6 +108,9 @@ pub struct Store {
     /// (v467) Mondes neufs fermés dès leur création (`close_at_creation`), dont le créateur n'a
     /// pas encore appris qu'ils le sont (`whitelist_first`). En mémoire seulement.
     closed_fresh: std::collections::HashSet<String>,
+    /// (v495) Serveurs dont un OP a coupé le PvP (`/pvp off`, fichier `….pvp`) ; les autres
+    /// l'ont (par défaut).
+    pvp_off: std::collections::BTreeSet<String>,
 }
 
 /// (v330) Graine d'un monde (`minelib_net::graine` ; celle d'un monde d'avant la v330 tient
@@ -176,6 +179,8 @@ pub enum Action {
     SetSpawn,
     /// (v328) Verrouiller la graine du monde ou non (OP) : `reason` = « lock » ou « unlock ».
     Seed,
+    /// (v495) Le PvP du serveur (OP) : `reason` = « on » ou « off ».
+    Pvp,
 }
 
 /// Le relais s'arrête : les dernières positions sont écrites.
@@ -246,6 +251,10 @@ impl Store {
             .ok()
             .and_then(|b| postcard::from_bytes(&b).ok())
             .unwrap_or_default();
+        let pvp_off = std::fs::read(path.with_extension("pvp"))
+            .ok()
+            .and_then(|b| postcard::from_bytes(&b).ok())
+            .unwrap_or_default();
         Self {
             path,
             servers,
@@ -265,6 +274,24 @@ impl Store {
             world_seeds,
             evides,
             closed_fresh: Default::default(),
+            pvp_off,
+        }
+    }
+
+    /// (v495) Les joueurs du serveur peuvent-ils se frapper (par défaut, oui) ?
+    pub fn pvp_on(&self, server: &str) -> bool {
+        !self.pvp_off.contains(server)
+    }
+
+    /// (v495) Le PvP du serveur, activé ou non : gardé dans le fichier.
+    fn set_pvp(&mut self, server: &str, on: bool) {
+        if on {
+            self.pvp_off.remove(server);
+        } else {
+            self.pvp_off.insert(server.to_string());
+        }
+        if let Ok(b) = postcard::to_allocvec(&self.pvp_off) {
+            let _ = crate::accounts::write_atomic(&self.path.with_extension("pvp"), &b);
         }
     }
 
@@ -944,6 +971,20 @@ impl Store {
                 return Ok(format!("Serveur renommé : {}.", reason.trim()));
             }
             Action::Weather => return self.set_weather(server, reason, rand::random::<f32>()),
+            // (v495) `/pvp on|off`.
+            Action::Pvp => {
+                let on = match reason.trim().to_ascii_lowercase().as_str() {
+                    "on" | "true" | "oui" | "1" => true,
+                    "off" | "false" | "non" | "0" => false,
+                    _ => return Err("Usage : /pvp on|off.".into()),
+                };
+                self.set_pvp(server, on);
+                return Ok(if on {
+                    "PvP activé : les joueurs du serveur peuvent se frapper.".into()
+                } else {
+                    "PvP désactivé : les joueurs du serveur ne peuvent plus se frapper.".into()
+                });
+            }
             Action::Seed => {
                 let locked = match reason.trim() {
                     "lock" => true,
@@ -1101,6 +1142,7 @@ impl Store {
             | Action::Teleport
             | Action::SetSpawn
             | Action::Seed
+            | Action::Pvp
             | Action::DefaultGamemode => unreachable!("traité plus haut"),
             Action::Ban if is_creator => return Err("On ne bannit pas le créateur.".into()),
             Action::Ban if by.eq_ignore_ascii_case(target) => {

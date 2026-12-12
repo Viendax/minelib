@@ -1792,6 +1792,8 @@ struct Conn {
     /// (`EVIDE_RATE`, `EVIDE_ACT_RATE`).
     evide_rate: (Instant, u32),
     evide_act_rate: (Instant, u32),
+    /// (v495) Ses coups de poing à d'autres joueurs dans la seconde en cours (`PVP_RATE`).
+    pvp_rate: (Instant, u32),
     /// (v462) La partie à laquelle ce relais a dit qu'il y garde les Évidés
     /// (`BuildMsg::EvideTake` vide).
     evides_said: Option<u64>,
@@ -1880,6 +1882,7 @@ impl Conn {
             crowd_hit_rate: (Instant::now(), 0),
             evide_rate: (Instant::now(), 0),
             evide_act_rate: (Instant::now(), 0),
+            pvp_rate: (Instant::now(), 0),
             evides_said: None,
             hidden_presence: false,
             passkey_challenge: None,
@@ -4702,6 +4705,29 @@ fn push_seed_lock(st: &State, server: &str, creator: &str, id: u64) {
     );
 }
 
+/// (v495) Le PvP du serveur `server` (salle `rid`), au joueur `id` (`game::BuildMsg::Pvp` :
+/// un jeu d'avant ne le lit pas et le laisse). Pas sur un relais de province : il ne le tient
+/// pas.
+fn push_pvp(st: &State, rid: u64, server: &str, id: u64) {
+    if st.rooms.get(&rid).is_none_or(|r| r.province.is_some()) {
+        return;
+    }
+    let Some(c) = st.conns.get(&id) else {
+        return;
+    };
+    let data = game::encode(&game::BuildMsg::Pvp {
+        on: st.servers.pvp_on(server),
+    });
+    transport::push(
+        &c.tx,
+        &Response::FromZone {
+            peer: 0,
+            chunk: [0, 0],
+            data,
+        },
+    );
+}
+
 /// (v353) Les OP du serveur `server` (de `creator`), au joueur `id` s'il sait les lire
 /// (`proto::OPS_SINCE`) : son créateur d'abord, en minuscules. À l'arrivée, et quand ils
 /// changent (à tous ceux du serveur) : un OP se sert de tous les écrans vidéo, et le jeu de
@@ -5784,6 +5810,95 @@ pub(crate) fn evide_request(
     };
     let mut to = room.build.within(chunk, evide::CHUNKS, id);
     for m in extra {
+        if !to.contains(&m) {
+            to.push(m);
+        }
+    }
+    for m in to {
+        if let Some(c) = st.conns.get(&m) {
+            push_zone(&c.tx, chunk, out.clone());
+        }
+    }
+}
+
+/// (v495) Un coup de poing du joueur `id` (pseudo de sa session `pseudo`, à son chunk `chunk`)
+/// à un autre joueur de la partie `rid` (`BuildMsg::PvpHit`) : publié (à la victime, à lui et
+/// aux joueurs proches) seulement par le relais du monde d'un serveur de construction dont le
+/// PvP est activé (`/pvp`), la victime là, à portée de lui là où ce relais les voit tous les
+/// deux (`evide_seen` : leurs positions, pas ce qu'en dit le jeu), et sans coups trop
+/// rapprochés (`PVP_RATE`). Ce qui est publié vient du relais : le pseudo de sa session, sa
+/// place telle que le relais la voit, ses yeux, et les dégâts (`PVP_PUNCH`). Sinon : rien.
+pub(crate) fn pvp_request(
+    st: &mut State,
+    rid: u64,
+    id: u64,
+    pseudo: &str,
+    chunk: [i32; 2],
+    m: game::BuildMsg,
+) {
+    let game::BuildMsg::PvpHit { victim, .. } = m else {
+        return;
+    };
+    let Some(server) = st
+        .rooms
+        .get(&rid)
+        .filter(|r| r.kind == 1 && r.province.is_none())
+        .map(|r| r.server.clone())
+    else {
+        return;
+    };
+    if !st.servers.pvp_on(&server) {
+        return;
+    }
+    let calm = st
+        .conns
+        .get_mut(&id)
+        .is_some_and(|c| within_rate(&mut c.pvp_rate, game::PVP_RATE));
+    if !calm {
+        return;
+    }
+    let Some(here) = st.evide_seen.get(&id).copied() else {
+        return;
+    };
+    // La victime : le joueur de cette salle qui porte ce pseudo (pas lui-même).
+    let target = st.rooms.get(&rid).and_then(|r| {
+        r.everyone().find(|&m| {
+            m != id
+                && st
+                    .conns
+                    .get(&m)
+                    .and_then(|c| c.pseudo.as_deref())
+                    .is_some_and(|p| p.eq_ignore_ascii_case(&victim))
+        })
+    });
+    let Some(target) = target else {
+        return;
+    };
+    let Some(at) = st.evide_seen.get(&target).copied() else {
+        return;
+    };
+    let reach = game::PVP_REACH + game::PVP_SLACK;
+    let close =
+        minelib_net::evide::flat(here, at) <= reach && (at[1] - here[1]).abs() <= f64::from(reach);
+    if !close {
+        return;
+    }
+    let victim = st
+        .conns
+        .get(&target)
+        .and_then(|c| c.pseudo.clone())
+        .unwrap_or(victim);
+    let out = game::encode(&game::BuildMsg::PvpHit {
+        victim: victim.chars().take(32).collect(),
+        by: pseudo.chars().take(32).collect(),
+        from: [here[0], here[1] + game::PVP_EYE, here[2]],
+        damage: game::PVP_PUNCH,
+    });
+    let Some(room) = st.rooms.get_mut(&rid) else {
+        return;
+    };
+    let mut to = room.build.within(chunk, 2, id);
+    for m in [id, target] {
         if !to.contains(&m) {
             to.push(m);
         }
@@ -12263,9 +12378,36 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
                 push_seed_lock(st, &server, &creator, id);
                 // (v353) Et qui est OP (les écrans vidéo).
                 push_ops(st, &server, &creator, id);
+                // (v495) Et le PvP du serveur.
+                push_pvp(st, rid, &server, id);
                 return Some(Response::ServerAdmin {
                     text: String::new(),
                 });
+            }
+            // (v495) Le PvP du serveur demandé (`reason` vide, tout joueur) : son état. Le
+            // changer (`/pvp on|off`, OP) : plus bas, comme les autres réglages. Seulement sur
+            // le relais du monde, qui le garde.
+            if action == proto::SERVER_PVP {
+                if st.rooms.get(&rid).is_some_and(|r| r.province.is_some()) {
+                    return Some(err(
+                        ErrorCode::Refused,
+                        "Le PvP se règle sur le relais du monde.",
+                    ));
+                }
+                if reason.trim().is_empty() {
+                    push_pvp(st, rid, &server, id);
+                    return Some(Response::ServerAdmin {
+                        text: if st.servers.pvp_on(&server) {
+                            "PvP activé : les joueurs du serveur peuvent se frapper (/pvp off : \
+                             le couper, OP)."
+                                .to_string()
+                        } else {
+                            "PvP désactivé : les joueurs du serveur ne peuvent pas se frapper \
+                             (/pvp on : l'activer, OP)."
+                                .to_string()
+                        },
+                    });
+                }
             }
             let act = match action {
                 proto::SERVER_BAN => servers::Action::Ban,
@@ -12287,6 +12429,7 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
                 proto::SERVER_TELEPORT => servers::Action::Teleport,
                 proto::SERVER_SETSPAWN => servers::Action::SetSpawn,
                 proto::SERVER_SEED => servers::Action::Seed,
+                proto::SERVER_PVP => servers::Action::Pvp,
                 _ => servers::Action::List,
             };
             // Nouveau nom : vide ou trop long refusé avant de vérifier qu'on est OP.
@@ -12376,6 +12519,26 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
                         for k in who {
                             push_seed_lock(st, &server, &creator, k);
                         }
+                    }
+                    // (v495) PvP activé ou coupé : chacun des joueurs du serveur l'apprend.
+                    if act == servers::Action::Pvp {
+                        let here: Vec<u64> = st
+                            .conns
+                            .iter()
+                            .filter(|(_, c)| c.room == Some(rid))
+                            .map(|(&k, _)| k)
+                            .collect();
+                        for k in here {
+                            push_pvp(st, rid, &server, k);
+                        }
+                        log::info!(
+                            "PvP du serveur « {server} » {} par « {pseudo} »",
+                            if st.servers.pvp_on(&server) {
+                                "activé"
+                            } else {
+                                "coupé"
+                            }
+                        );
                     }
                     // (v229) Météo changée : de même, à tous les joueurs du serveur.
                     if act == servers::Action::Weather {
@@ -13519,6 +13682,13 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
             // (v435) Les positions des PNJ connectés d'un OP (`pnj`).
             if let Some(game::BuildMsg::CrowdLink { normal, close }) = msg {
                 pnj::request(st, my_room, id, pseudo, normal, close);
+                return None;
+            }
+            // (v495) Un coup de poing à un autre joueur (`/pvp`) : vérifié avant d'être publié.
+            if let Some(m @ game::BuildMsg::PvpHit { .. }) = msg {
+                if let Some(rid) = my_room {
+                    pvp_request(st, rid, id, pseudo, chunk, m);
+                }
                 return None;
             }
             // (v312) Ses Évidés, une morsure, une bouchée : surveillés avant d'être publiés.
@@ -24441,6 +24611,172 @@ mod tests {
         assert_eq!(lock_of(&eve), (true, true, graine));
         admin(&createur, proto::SERVER_DEOP, "Eve", "");
         assert_eq!(lock_of(&eve), (true, false, 0));
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (v495) `/pvp` : activé par défaut ; un coup de poing à portée est publié à la victime au
+    /// nom de la session de celui qui frappe, avec les dégâts du relais ; pas plus loin que la
+    /// portée, pas plus de `PVP_RATE` par seconde, rien quand un OP l'a coupé (gardé dans le
+    /// fichier du relais) ; un joueur qui n'est pas OP ne le change pas. Chacun apprend l'état
+    /// (à l'arrivée avec la graine, et quand il change).
+    #[test]
+    fn players_hit_each_other_only_when_pvp_is_on_and_in_reach() {
+        let dir = std::env::temp_dir().join(format!("minelib-pvp-{}", rand::random::<u32>()));
+        ONE_FPS_PER_MACHINE.store(false, std::sync::atomic::Ordering::Relaxed);
+        let h = start(Config {
+            dir: dir.clone(),
+            bind: "127.0.0.1:0".into(),
+            pow_bits: 4,
+            name: "essai".into(),
+        })
+        .unwrap();
+        let addr = h.addr.to_string();
+        let login = |pseudo: &str| {
+            let c = Client::spawn(addr.clone(), Some(h.public));
+            c.send(Cmd::Register {
+                pseudo: pseudo.into(),
+                password: "motdepasse".into(),
+            });
+            let link = match wait(&c, |e| matches!(e, Event::Link(_))) {
+                Event::Link(l) => l,
+                _ => unreachable!(),
+            };
+            wait(&c, |e| matches!(e, Event::LoggedIn { .. }));
+            (c, link)
+        };
+        let admin = |c: &Client, reason: &str| {
+            c.send(Cmd::ServerAdmin {
+                action: proto::SERVER_PVP,
+                pseudo: String::new(),
+                reason: reason.into(),
+            });
+        };
+        // Le prochain message du PvP, ou rien dans le délai.
+        let next = |c: &Client, ms: u64| -> Option<game::BuildMsg> {
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_millis(ms) {
+                match c.poll() {
+                    Some(Event::FromZone { peer, data, .. }) => {
+                        if let Some(
+                            m @ (game::BuildMsg::PvpHit { .. } | game::BuildMsg::Pvp { .. }),
+                        ) = game::decode::<game::BuildMsg>(&data)
+                        {
+                            assert_eq!(peer, 0, "remis par le relais");
+                            return Some(m);
+                        }
+                    }
+                    Some(_) => {}
+                    None => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+            None
+        };
+        let near = |chunk: [i32; 2], m: game::BuildMsg| Request::Nearby {
+            chunk,
+            data: game::encode(&m),
+        };
+        let stand = |pseudo: &str, pos: [f64; 3]| game::BuildMsg::Player {
+            pseudo: pseudo.into(),
+            pos,
+            yaw: 0.0,
+            pitch: 0.0,
+            crouch: 0.0,
+            speed: 0.0,
+            ping: 0,
+            held: 0,
+        };
+        let punch = |victim: &str| game::BuildMsg::PvpHit {
+            victim: victim.into(),
+            by: "Quelqu'un".into(),
+            from: [0.0; 3],
+            damage: 200,
+        };
+        let (createur, clink) = login("Createur");
+        createur.send(Cmd::Host {
+            kind: 1,
+            name: "Monde".into(),
+            map: "monde".into(),
+            map_sig: [6; 32],
+            max_players: 0,
+            seed: 0,
+            terrain: 0,
+        });
+        let room = match wait(&createur, |e| matches!(e, Event::Hosted(_))) {
+            Event::Hosted(r) => r,
+            _ => unreachable!(),
+        };
+        transport::push(&clink, &Request::Position { chunk: [0, 0] });
+        let (eve, elink) = login("Eve");
+        eve.send(Cmd::Join(room));
+        wait(&eve, |e| matches!(e, Event::Joined { .. }));
+        transport::push(&elink, &Request::Position { chunk: [0, 0] });
+        std::thread::sleep(Duration::from_millis(100));
+        transport::push(&clink, &near([0, 0], stand("Createur", [8.0, 70.0, 8.0])));
+        transport::push(&elink, &near([0, 0], stand("Eve", [10.5, 70.0, 8.0])));
+        std::thread::sleep(Duration::from_millis(100));
+        // À l'arrivée (avec la graine) : activé.
+        eve.send(Cmd::ServerAdmin {
+            action: proto::SERVER_SEED,
+            pseudo: String::new(),
+            reason: String::new(),
+        });
+        assert_eq!(next(&eve, 2000), Some(game::BuildMsg::Pvp { on: true }));
+        // Le créateur frappe Eve, à portée : elle le reçoit à son nom à lui, avec les dégâts du
+        // relais, depuis là où il le voit ; lui aussi (le bruit du coup).
+        transport::push(&clink, &near([0, 0], punch("eve")));
+        let hit = game::BuildMsg::PvpHit {
+            victim: "Eve".into(),
+            by: "Createur".into(),
+            from: [8.0, 70.0 + game::PVP_EYE, 8.0],
+            damage: game::PVP_PUNCH,
+        };
+        assert_eq!(next(&eve, 2000), Some(hit.clone()));
+        assert_eq!(next(&createur, 2000), Some(hit));
+        // Pas plus de `PVP_RATE` coups par seconde.
+        std::thread::sleep(Duration::from_millis(1100));
+        for _ in 0..game::PVP_RATE + 3 {
+            transport::push(&clink, &near([0, 0], punch("Eve")));
+        }
+        let mut got = 0;
+        while next(&eve, 400).is_some() {
+            got += 1;
+        }
+        assert_eq!(got, game::PVP_RATE, "coups publiés dans la seconde");
+        // Lui aussi les a reçus (le bruit de ses coups) : autant.
+        let mut his = 0;
+        while next(&createur, 400).is_some() {
+            his += 1;
+        }
+        assert_eq!(his, game::PVP_RATE, "et chez lui");
+        // Eve trop loin : rien.
+        transport::push(&elink, &near([0, 0], stand("Eve", [20.0, 70.0, 8.0])));
+        std::thread::sleep(Duration::from_millis(1100));
+        transport::push(&clink, &near([0, 0], punch("Eve")));
+        assert_eq!(next(&eve, 400), None, "hors de portée");
+        transport::push(&elink, &near([0, 0], stand("Eve", [10.5, 70.0, 8.0])));
+        std::thread::sleep(Duration::from_millis(100));
+        // Se frapper soi-même : rien.
+        transport::push(&clink, &near([0, 0], punch("Createur")));
+        assert_eq!(next(&createur, 400), None, "pas soi-même");
+        // Eve n'est pas OP : refusé, rien ne change.
+        admin(&eve, "off");
+        assert!(wait_error(&eve).contains("OP"));
+        // Le créateur le coupe : tous l'apprennent, et plus aucun coup n'est publié.
+        admin(&createur, "off");
+        assert_eq!(next(&eve, 2000), Some(game::BuildMsg::Pvp { on: false }));
+        assert_eq!(
+            next(&createur, 2000),
+            Some(game::BuildMsg::Pvp { on: false })
+        );
+        transport::push(&clink, &near([0, 0], punch("Eve")));
+        assert_eq!(next(&eve, 400), None, "PvP coupé");
+        // Gardé par le relais (son fichier) : relu tel quel.
+        let kept = servers::Store::open(dir.join("serveurs.bin"));
+        let server = h.state.lock().unwrap().rooms[&room].server.clone();
+        assert!(!kept.pvp_on(&server));
+        admin(&createur, "on");
+        assert_eq!(next(&eve, 2000), Some(game::BuildMsg::Pvp { on: true }));
         drop(h);
         let _ = std::fs::remove_dir_all(&dir);
     }

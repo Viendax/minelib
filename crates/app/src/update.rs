@@ -70,7 +70,7 @@ pub fn clear_match_lock(root: &std::path::Path) {
 }
 
 /// Numéro de cette version (l'étiquette GitHub est `v` suivi de ce nombre).
-pub const VERSION: u32 = 494;
+pub const VERSION: u32 = 495;
 const REPO: &str = "https://api.github.com/repos/Viendax/minelib/releases";
 const EVERY: Duration = Duration::from_secs(120);
 
@@ -415,6 +415,30 @@ fn restart() -> Result<()> {
     std::process::exit(0);
 }
 
+/// (v495) Le jeu redémarre, à la demande du joueur (le bouton ↻ d'une option qui ne compte
+/// qu'au prochain lancement, comme la carte graphique) : le même exécutable, relancé avec les
+/// mêmes arguments, prend le verrou du jeu ; celui-ci s'arrête. Après la fermeture habituelle
+/// (`Closing` : la partie enregistrée, les mondes rangés). Rend une erreur si le lancement
+/// échoue (le jeu reste alors ouvert).
+pub fn relaunch() -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    release_instance_lock();
+    if let Err(e) = std::process::Command::new(&exe).args(args).spawn() {
+        // (Le verrou repris : ce jeu reste ouvert, seul sur son dossier.)
+        if let Some(root) = INSTANCE_ROOT.lock().unwrap().clone() {
+            hold_instance_lock(&root);
+        }
+        return Err(e).context("relance du jeu");
+    }
+    log::info!("redémarrage du jeu demandé par le joueur");
+    std::process::exit(0);
+}
+
+/// (v495) Le dossier du jeu dont ce jeu tient le verrou (pour le reprendre si une relance
+/// échoue).
+static INSTANCE_ROOT: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
 /// (v344) Verrou du jeu (`<dossier du jeu>/jeu.lock`), tenu tant que le jeu tourne.
 static INSTANCE_LOCK: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
 
@@ -435,6 +459,7 @@ pub fn hold_instance_lock(root: &std::path::Path) -> bool {
     match f.try_lock() {
         Ok(()) => {
             *INSTANCE_LOCK.lock().unwrap() = Some(f);
+            *INSTANCE_ROOT.lock().unwrap() = Some(root.to_path_buf());
             true
         }
         Err(std::fs::TryLockError::WouldBlock) => false,
@@ -825,7 +850,13 @@ impl Updater {
 
     /// Ligne « version » à afficher (accueil, pause) et sa couleur.
     pub fn line(&self) -> (String, [f32; 4]) {
-        if let Some(v) = self.hold.filter(|&v| v == VERSION) {
+        // (v495) Seulement quand une version plus récente attend la fin de la partie : « bonne
+        // version pour finir ma partie en cours n'a pas besoin de s'afficher si on n'a pas
+        // changé de version » (Viendax). Sinon, la ligne de toujours (« à jour »…).
+        if let Some(v) = self
+            .hold
+            .filter(|&v| v == VERSION && self.available.as_ref().is_some_and(|r| r.version > v))
+        {
             return (
                 format!("Minelib v{v} - bonne version pour finir ta partie en cours"),
                 [0.4, 1.0, 0.4, 1.0],

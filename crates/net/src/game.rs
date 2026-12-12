@@ -930,7 +930,39 @@ pub enum BuildMsg {
     /// (son joueur est près d'eux). Vide : ce monde garde les Évidés (le jeu lui lâche les
     /// siens en partant au lieu de les enregistrer dans sa copie).
     EvideTake { mobs: Vec<crate::evide::Repos> },
+    /// (v495) Coup de poing d'un joueur à un autre en construction en ligne (`/pvp`, activé par
+    /// défaut). Demandé par celui qui frappe (`by` et `damage` sans effet ; `from` : ses yeux,
+    /// en place absolue) au relais qui suit ses positions. Le relais du monde ne le publie (à
+    /// la victime, à celui qui frappe et aux joueurs proches) que si le PvP est activé sur ce
+    /// serveur, celui qui frappe à portée de la victime là où il les voit tous les deux, et
+    /// sans coups trop rapprochés (`PVP_RATE`) ; avec le pseudo de sa session (`by`), là où il
+    /// le voit (`from`) et les dégâts qu'il retient (`damage`, en points de vie :
+    /// `PVP_PUNCH`). La victime s'ôte ces points chez elle (en survie) et recule. (Un relais
+    /// de province ne le publie pas : il ne tient pas ce réglage.)
+    PvpHit {
+        victim: String,
+        by: String,
+        from: [f64; 3],
+        damage: u8,
+    },
+    /// (v495) Le PvP du serveur (`proto::SERVER_PVP`) : dit par le relais du monde à l'arrivée
+    /// (avec la graine), à tous quand un OP le change, et à qui le demande.
+    Pvp { on: bool },
 }
+
+/// (v495) Dégâts d'un coup de poing entre joueurs (`BuildMsg::PvpHit`), en points de vie sur
+/// 20 : un demi-cœur, comme un coup de poing à un PNJ.
+pub const PVP_PUNCH: u8 = 1;
+/// (v495) Portée d'un coup de poing entre joueurs (blocs, des yeux de celui qui frappe au corps
+/// de la victime), comme pour les PNJ. Le relais compte large (`PVP_SLACK` de plus, entre les
+/// pieds) : les deux positions qu'il voit ont un peu de retard.
+pub const PVP_REACH: f32 = 4.5;
+pub const PVP_SLACK: f32 = 2.0;
+/// (v495) Coups de poing d'un joueur à d'autres joueurs par seconde, au plus (le relais ne
+/// publie pas les suivants).
+pub const PVP_RATE: u32 = 4;
+/// (v495) Hauteur des yeux au-dessus des pieds (blocs) : d'où part le coup que publie le relais.
+pub const PVP_EYE: f64 = 1.62;
 
 /// (v461) Un écran vidéo sensé (`BuildMsg::ScreenPut`, `Screen`) : sur une face d'un bloc du
 /// monde (normale : un seul axe, ±1), tourné sur un axe horizontal (sur un mur, hors du mur),
@@ -1317,6 +1349,22 @@ pub enum ToPeer {
         first: u32,
         msgs: Vec<Vec<u8>>,
     },
+    /// (v495) Une élimination avec sa passe décisive (au moins 41 points de dégâts à la
+    /// victime, par un autre que le tueur) : comme `Kill`, plus le nom de qui l'a faite et son
+    /// équipe. Envoyée à la place de `Kill` quand il y en a une (les joueurs d'une partie ont
+    /// la même version du jeu). Message sûr de la voie, comme `Kill`.
+    KillAssist {
+        killer: String,
+        victim: String,
+        weapon: u8,
+        head: bool,
+        /// `KILL_WALL`, `KILL_SMOKE`, `KILL_BLIND`.
+        flags: u8,
+        /// Équipes du tueur (255 : personne) et du mort.
+        teams: [u8; 2],
+        assist: String,
+        assist_team: u8,
+    },
 }
 
 /// (v338) La différence `d` (de `delta`), pour la voie rapide.
@@ -1332,11 +1380,17 @@ pub fn fast_delta(d: ToPeer) -> ToPeer {
 pub const KNOWS_BACKUP_LOG: u32 = 1;
 
 /// (v485) Ce qui part en messages sûrs dans les datagrammes de la voie iroh (`ToPeer::Way`) :
-/// tirs, pas, touches, éliminations. Rien d'autre n'en est cru.
+/// tirs, pas, touches, éliminations (v495, avec leur passe décisive). Rien d'autre n'en est cru.
 pub fn way_event_ok(data: &[u8]) -> bool {
     matches!(
         decode::<ToPeer>(data),
-        Some(ToPeer::Shot { .. } | ToPeer::Step { .. } | ToPeer::Hit { .. } | ToPeer::Kill { .. })
+        Some(
+            ToPeer::Shot { .. }
+                | ToPeer::Step { .. }
+                | ToPeer::Hit { .. }
+                | ToPeer::Kill { .. }
+                | ToPeer::KillAssist { .. }
+        )
     )
 }
 

@@ -398,7 +398,9 @@ fn shade(world: &World, x: i32, feet: i32, z: i32) -> u8 {
 const SURVEY_FILE: &str = "radar.bin";
 
 /// Révision de la méthode de relevé : la changer refait les relevés déjà enregistrés.
-const SURVEY_REV: u64 = 2;
+/// (v495) 3 : une chute qui finit dans l'eau, de toute hauteur (`WATER_FALL`), fait partie
+/// de la carte.
+const SURVEY_REV: u64 = 3;
 
 /// Empreinte attendue d'un relevé à jour de la carte `dir`.
 fn survey_stamp(dir: &std::path::Path) -> u64 {
@@ -424,6 +426,9 @@ pub struct Survey {
 
 /// Plus longue chute qui fait encore partie de la carte (blocs).
 const SURVEY_FALL: i32 = 7;
+/// (v495) Plus longue chute dans l'eau qui fait partie de la carte (blocs) : l'eau amortit la
+/// chute, sans dégâts (`netgame::fall_check`), de toute hauteur ; au-delà, c'est le dehors.
+const WATER_FALL: i32 = 64;
 
 /// Cases explorées au plus (carte immense ou ouverte sur un terrain sans fin).
 const SURVEY_MAX: usize = 3_000_000;
@@ -643,6 +648,17 @@ impl<'a> Reach<'a> {
             .starts_with("ladder")
     }
 
+    /// (v495) De l'eau (source ou qui coule) : une chute qui y finit ne fait pas mal
+    /// (`netgame::fall_check`). (En mode FPS on n'y nage pas : on y coule jusqu'au fond, où
+    /// l'on marche et saute comme ailleurs.)
+    pub fn water(&self, c: Cell) -> bool {
+        if c[1] < 0 || c[1] >= minelib_world::CHUNK_HEIGHT as i32 {
+            return false;
+        }
+        minelib_world::registry::fluid(self.world.get(c[0], c[1], c[2]))
+            .is_some_and(|(f, _)| f == minelib_world::registry::Fluid::Water)
+    }
+
     /// Place pour le corps (deux cases de haut).
     pub fn room(&self, c: Cell) -> bool {
         self.loaded(c) && self.pass(c) && self.pass(up(c, 1))
@@ -663,12 +679,16 @@ impl<'a> Reach<'a> {
         while !self.stand(c) {
             c = up(c, -1);
             // Une chute de plus de `SURVEY_FALL` blocs ne fait pas partie de la carte
-            // (on en meurt, ou c'est le dehors) ; de même le vide.
-            if c[1] < 0 || from - c[1] > SURVEY_FALL || !self.pass(c) {
+            // (on en meurt, ou c'est le dehors) ; de même le vide. (v495) Sauf si elle finit
+            // dans l'eau (jusqu'à `WATER_FALL` blocs) : l'eau amortit la chute, sans dégâts
+            // (« les bots doivent comprendre qu'ils peuvent sauter dans l'eau sans se faire
+            // mal », Viendax).
+            if c[1] < 0 || from - c[1] > WATER_FALL || !self.pass(c) {
                 return None;
             }
         }
-        Some(c)
+        let soft = self.water(c) || self.water(up(c, 1));
+        (from - c[1] <= SURVEY_FALL || soft).then_some(c)
     }
 
     /// Les cases où l'on peut aller depuis `c` (où l'on se tient), et comment.

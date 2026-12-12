@@ -47,6 +47,29 @@ fn pixels() -> impl Iterator<Item = (usize, usize, [f32; 3])> {
     })
 }
 
+/// (v495) Les pixels du logo de la baguette (pour son modèle tenu en F5).
+pub fn logo_pixels() -> impl Iterator<Item = (usize, usize, [f32; 3])> {
+    pixels()
+}
+
+/// (v495) L'image 16 × 16 d'une barrière : le panneau « interdit » de son icône d'inventaire
+/// (un carré de 12 pixels au trait de 2, barré d'une diagonale), rouge, ou bleu pour celle à
+/// fluides. Pour la tenir en main (première personne et F5), comme la baguette.
+pub fn barrier_pixels(fluid: bool) -> Vec<(usize, usize, [f32; 3])> {
+    let c = lin(if fluid { [60, 120, 230] } else { [210, 45, 40] });
+    let mut out = Vec::new();
+    for y in 2..14usize {
+        for x in 2..14usize {
+            let frame = !(4..12).contains(&x) || !(4..12).contains(&y);
+            let diagonal = x / 2 == y / 2;
+            if frame || diagonal {
+                out.push((x, y, c));
+            }
+        }
+    }
+    out
+}
+
 /// Icône dans un emplacement d'inventaire : `size` pixels de côté, centrée.
 pub fn icon(ui: &mut Ui, cx: f32, cy: f32, size: f32) {
     pixel_icon(ui, cx, cy, size, pixels());

@@ -262,7 +262,8 @@ fn card(
         if hover { GOLD } else { WHITE },
         title,
     );
-    hover && c.click
+    // (v495) Au relâcher, sur la même carte que l'appui (règle des boutons).
+    hover && c.clicked(x, y, size, size)
 }
 
 /// Choix du mode : FPS à gauche (AK blanche), construction à droite (bloc blanc en 3D).
@@ -619,17 +620,25 @@ pub fn map_family(name: &str) -> (String, Vec<u32>) {
     (words.join(" "), version)
 }
 
-/// Anciennes versions d'une carte (même auteur, même nom à la version près) qui n'ont
-/// jamais fini une partie en ligne : retirées de la liste. On garde de chaque carte sa
-/// version la plus récente (à version égale : celle de ce PC, puis la plus jouée), toute
-/// version qui a fini au moins une partie, celles où des joueurs attendent une partie, et
-/// (v340) celles qui sont certifiées.
+/// Anciennes versions d'une carte (même auteur, même nom à la version près, (v495) même
+/// format) qui n'ont jamais fini une partie en ligne : retirées de la liste. On garde de
+/// chaque carte sa version la plus récente (à version égale : celle de ce PC, puis la plus
+/// jouée), toute version qui a fini au moins une partie, celles où des joueurs attendent une
+/// partie, et (v340) celles qui sont certifiées.
+///
+/// (v495) Le format (joueurs d'une partie) compte : la même carte en 5v5 et en 2v2, ce sont
+/// deux cartes. Avant, l'une cachait l'autre, et la liste d'un format pouvait perdre une carte
+/// (« Anubis, Cache, dans mes cartes, ça m'est arrivé de ne pas les voir », Viendax).
 pub fn hide_old_versions(rows: &mut Vec<MapRow>) {
     let keys: Vec<(String, String, Vec<u32>)> = rows
         .iter()
         .map(|r| {
             let (family, version) = map_family(&r.name);
-            (r.author.to_lowercase(), family, version)
+            (
+                format!("{}\u{1f}{}", r.author.to_lowercase(), r.players),
+                family,
+                version,
+            )
         })
         .collect();
     let rank = |i: usize| {
@@ -1298,15 +1307,23 @@ fn team_drop(c: &mut Ctx, st: &mut FpsHome, d: &TeamDrop, esc: bool) -> Option<u
                 label += " (classé)";
             }
             c.ui.text(d.x + 6.0 * s, ry + (d.row - 8.0 * s) / 2.0, s, col, label);
-            if over && c.click {
+            // (v495) Au relâcher, sur la même ligne que l'appui (règle des boutons).
+            if over && c.clicked(d.x, ry, d.w, d.row) {
                 picked = Some(n);
             }
         }
     }
-    if c.click {
-        // Le cadre ouvre ou ferme ; un format choisi, ou un clic ailleurs, ferme.
-        st.team_open = hover && !st.team_open;
-    } else if esc {
+    // Le cadre ouvre ou ferme (v495, au relâcher, sur lui : c'est un bouton) ; un format
+    // choisi ferme ; un appui ailleurs (hors du cadre et de la liste) ferme.
+    let on_list = st.team_open && c.hovered(d.x, d.y + d.h, d.w, d.list_h());
+    if c.clicked(d.x, d.y, d.w, d.h) {
+        st.team_open = !st.team_open;
+    } else if st.team_open && c.click && !hover && !on_list {
+        // (v495) Le clic qui la referme ne fait rien d'autre (son relâcher n'actionne pas le
+        // bouton d'en dessous).
+        st.team_open = false;
+        c.use_press();
+    } else if picked.is_some() || esc {
         st.team_open = false;
     }
     picked
@@ -1326,13 +1343,25 @@ fn add_screen(
 ) -> FpsAction {
     let s = c.s;
     let ds = (s / 2.0).floor().max(1.0);
-    c.text_center("Ajouter une carte", 10.0 * s, s * 1.5, WHITE);
+    // (v495) Dans le format choisi sur l'écran FPS (« Équipe ») : une carte déjà en 5v5 peut
+    // aussi être ajoutée en 2v2.
+    let team = st.team();
+    c.text_center(
+        &format!("Ajouter une carte en {}", team_label(team)),
+        10.0 * s,
+        s * 1.5,
+        WHITE,
+    );
     let w = (c.w - 40.0 * s).min(400.0 * s);
     let x = (c.w - w) / 2.0;
     // Ce qu'on fait ici, sur autant de lignes qu'il faut.
-    let note = "Choisis un de tes mondes dont les départs sont réglés (/fps set spawn ct et \
-                /fps set spawn t) : il part au relais, et tous les joueurs le voient dans la \
-                liste des cartes FPS.";
+    let note = format!(
+        "Choisis un de tes mondes dont les départs sont réglés (/fps set spawn ct et /fps set \
+         spawn t) : il part au relais, et tous les joueurs le voient dans la liste des cartes \
+         FPS en {} (le format se choisit en haut à gauche de l'écran FPS).",
+        team_label(team)
+    );
+    let note = note.as_str();
     let lines = crate::friends::wrap(note, w, ds);
     for (k, l) in lines.iter().enumerate() {
         let lw = Ui::text_width(l, ds);
@@ -1389,13 +1418,13 @@ fn add_screen(
         let y = list_y + 2.0 * s + (k - st.add_scroll) as f32 * row_h;
         let n = a.players.max(2) / 2;
         let state = if a.listed {
-            "déjà dans la liste FPS"
+            format!("déjà dans la liste FPS en {}", team_label(team))
         } else if !a.configured {
-            "départs non réglés (/fps set spawn)"
+            "départs non réglés (/fps set spawn)".to_string()
         } else {
-            "prête à ajouter"
+            format!("prête à ajouter en {}", team_label(team))
         };
-        let detail = format!("{} - {state}", team_label(n));
+        let detail = format!("monde en {} - {state}", team_label(n));
         if c.list_row(
             x + 2.0 * s,
             y,
@@ -1544,7 +1573,7 @@ fn lobby_panel(
             c.ui.rect(bx - s, cy - s, sq + 2.0 * s, sq + 2.0 * s, GOLD);
         }
         c.ui.rect(bx, cy, sq, sq, *col);
-        if c.hovered(bx, cy, sq, sq) && c.click {
+        if c.clicked(bx, cy, sq, sq) {
             out = FpsAction::Color(if chosen { 255 } else { k as u8 });
         }
     }
@@ -1649,7 +1678,7 @@ fn lobby_panel(
         if !hint.is_empty() {
             c.ui.text(lx + inner_f - hw - 2.0 * s, ry + 4.0 * s, ds, GOLD, hint);
         }
-        if hover && can && c.click {
+        if hover && can && c.clicked(lx, ry, inner_f, row) {
             out = FpsAction::Party(proto::PARTY_INVITE, p.clone());
         }
     }
@@ -1749,6 +1778,10 @@ fn lobby_panel(
             && (!right || !c.hovered(lx, members_y, inner, members_h))
         {
             st.member_menu = None;
+            // (v495) Le clic qui le referme ne fait rien d'autre.
+            if c.click {
+                c.use_press();
+            }
         }
     }
     out
@@ -1964,6 +1997,29 @@ mod tests {
             "certifiée : {names:?}"
         );
         assert_eq!(rows.len(), 8, "{names:?}");
+    }
+
+    /// (v495) La même carte en 5v5 et en 2v2 : deux cartes, chacune reste dans la liste de son
+    /// format ; dans un même format, une ancienne version s'en va toujours.
+    #[test]
+    fn the_same_map_in_two_formats_stays_in_both_lists() {
+        let five = row("Anubis v.0.2", "viendax", false, 0);
+        let mut two = row("Anubis v.0.2", "viendax", true, 0);
+        two.sig = [77; 32];
+        two.players = 4;
+        let mut old_two = row("Anubis v.0.1", "viendax", false, 0);
+        old_two.sig = [78; 32];
+        old_two.players = 4;
+        let mut rows = vec![five, two, old_two];
+        hide_old_versions(&mut rows);
+        let left: Vec<(String, u8)> = rows.iter().map(|r| (r.name.clone(), r.players)).collect();
+        assert_eq!(
+            left,
+            vec![
+                ("Anubis v.0.2".to_string(), 10),
+                ("Anubis v.0.2".to_string(), 4)
+            ]
+        );
     }
 
     /// (v340) « Équipe : 2v2 » : les cartes pour 4 joueurs seulement ; la recherche filtre

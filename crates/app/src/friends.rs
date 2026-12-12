@@ -430,7 +430,8 @@ pub fn panel(
         if !shown_hint.is_empty() {
             c.ui.text(lx + inner_f - hw - 2.0 * s, ry + 4.0 * s, ds, GOLD, shown_hint);
         }
-        if hover && c.click {
+        // (v495) Au relâcher, sur la même ligne que l'appui (règle des boutons du jeu).
+        if hover && c.clicked(lx, ry, inner_f, row) {
             match click {
                 Click::Join(room) => out = FriendsAction::Join(room),
                 Click::Options => {
@@ -495,6 +496,10 @@ pub fn panel(
             st.menu = None;
         } else if ((c.click || right) && !c.hovered(mx, my, mw, mh)) || i.is_none() {
             st.menu = None;
+            // (v495) Le clic qui le referme ne fait rien d'autre.
+            if c.click && i.is_some() {
+                c.use_press();
+            }
         }
     }
     out

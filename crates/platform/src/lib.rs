@@ -350,6 +350,11 @@ pub struct Input {
     raw_warned: HashSet<KeyCode>,
     mouse_held: [bool; 3],
     mouse_pressed: [bool; 3],
+    /// (v495) Boutons de la souris relâchés pendant cette image, et où était le curseur au
+    /// dernier appui de chacun : la règle des boutons du jeu (un bouton n'agit qu'au relâcher,
+    /// sur lui-même, d'un clic appuyé sur lui ; `released_on`).
+    mouse_released: [bool; 3],
+    press_cursor: [Option<(f32, f32)>; 3],
     /// Déplacement souris brut accumulé depuis l'image précédente (seulement si capturée).
     pub mouse_delta: (f64, f64),
     /// Molette : crans accumulés depuis l'image précédente (positif = vers le haut).
@@ -430,8 +435,12 @@ impl Input {
     /// (v490) Les mêmes entrées, vues d'une interface dessinée décalée de (`dx`, `dy`) pixels
     /// (dans les bords sûrs de l'écran, voir `safe_insets`) : son curseur compte depuis là.
     pub fn shifted(&self, dx: f32, dy: f32) -> Input {
+        let shift = |p: Option<(f32, f32)>| p.map(|(x, y)| (x - dx, y - dy));
         Input {
-            cursor: self.cursor.map(|(x, y)| (x - dx, y - dy)),
+            cursor: shift(self.cursor),
+            // (v495) Où a commencé chaque clic, décalé pareil : la règle des boutons compare
+            // les deux (`released_on`).
+            press_cursor: self.press_cursor.map(shift),
             ..self.clone()
         }
     }
@@ -458,6 +467,7 @@ impl Input {
         self.fingers.clear();
         self.text.clear();
         self.mouse_pressed = [false; 3];
+        self.mouse_released = [false; 3];
         self.scroll = 0.0;
     }
 
@@ -493,6 +503,8 @@ impl Input {
     pub fn drop_mouse_buttons(&mut self) {
         self.mouse_held = [false; 3];
         self.mouse_pressed = [false; 3];
+        // (v495) Ni son relâcher (la règle des boutons agit au relâcher).
+        self.mouse_released = [false; 3];
     }
 
     /// (v490) Une touche, un bouton ou un mouvement de la souris à cette image ? (Le joueur
@@ -508,6 +520,8 @@ impl Input {
         self.mouse_held[b as usize] = true;
         if presse {
             self.mouse_pressed[b as usize] = true;
+            // (v495) Où commence ce clic (la règle des boutons, `released_on`).
+            self.press_cursor[b as usize] = self.cursor;
         }
     }
 
@@ -515,11 +529,36 @@ impl Input {
     pub fn press_mouse(&mut self, b: Mouse) {
         self.mouse_pressed[b as usize] = true;
         self.mouse_held[b as usize] = true;
+        self.press_cursor[b as usize] = self.cursor;
     }
 
     /// (v236) Essais : relâche un bouton de la souris.
     pub fn release_mouse(&mut self, b: Mouse) {
         self.mouse_held[b as usize] = false;
+        self.mouse_released[b as usize] = true;
+    }
+
+    /// (v495) Le bouton `b` de la souris a été relâché pendant cette image.
+    pub fn mouse_released(&self, b: Mouse) -> bool {
+        self.mouse_released[b as usize]
+    }
+
+    /// (v495) Où était le curseur au dernier appui du bouton `b` (pixels de la fenêtre).
+    pub fn mouse_pressed_at(&self, b: Mouse) -> Option<(f32, f32)> {
+        self.press_cursor[b as usize]
+    }
+
+    /// (v495) RÈGLE DES BOUTONS DU JEU (`claude/regles-des-boutons.md`) : un bouton (le
+    /// rectangle `x`, `y`, `w`, `h`) n'agit qu'au relâcher du bouton `b` de la souris, et
+    /// seulement si ce clic a été appuyé sur lui et relâché sur lui. « Si je clique sur un
+    /// bouton, peu importe où dans le jeu, tant que je n'ai pas relâché le clic, tu ne valides
+    /// pas l'action, et si le clic n'est pas relâché aussi sur le même bouton, tu ne valides
+    /// pas l'action non plus » (Viendax, 12 décembre).
+    pub fn released_on(&self, b: Mouse, x: f32, y: f32, w: f32, h: f32) -> bool {
+        let inside = |p: Option<(f32, f32)>| {
+            p.is_some_and(|(px, py)| px >= x && px < x + w && py >= y && py < y + h)
+        };
+        self.mouse_released(b) && inside(self.cursor) && inside(self.mouse_pressed_at(b))
     }
 
     pub fn held(&self, k: KeyCode) -> bool {
@@ -785,6 +824,7 @@ impl Input {
         }
         self.pressed.clear();
         self.mouse_pressed = [false; 3];
+        self.mouse_released = [false; 3];
         self.mouse_delta = (0.0, 0.0);
         self.scroll = 0.0;
         self.text.clear();
@@ -1497,6 +1537,9 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
                 }
                 if down {
                     self.input.mouse_pressed[idx] = true;
+                    self.input.press_cursor[idx] = self.input.cursor;
+                } else if self.input.mouse_held[idx] {
+                    self.input.mouse_released[idx] = true;
                 }
                 self.input.mouse_held[idx] = down;
             }
@@ -1554,9 +1597,11 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
                     if out.press {
                         self.input.mouse_held[left] = true;
                         self.input.mouse_pressed[left] = true;
+                        self.input.press_cursor[left] = self.input.cursor;
                     }
                     if out.release {
                         self.input.mouse_held[left] = false;
+                        self.input.mouse_released[left] = true;
                     }
                     self.input.scroll += out.scroll;
                 } else {

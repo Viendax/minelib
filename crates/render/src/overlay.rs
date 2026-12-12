@@ -957,7 +957,18 @@ impl OverlayRenderer {
                         color,
                         text,
                         shadow,
-                    } => b.text(*x, *y, *scale, *color, text, *shadow),
+                    } => {
+                        // (v495) Aucun texte ne sort de l'écran (`fit_on_screen`) ; celui qui
+                        // tient est dessiné tel quel, sans rien de plus.
+                        let tw = text.chars().count() as f32 * 8.0 * scale;
+                        if *x >= -0.5 && x + tw <= w + 0.5 {
+                            b.text(*x, *y, *scale, *color, text, *shadow);
+                        } else {
+                            for (lx, ly, line) in fit_on_screen(*x, *y, *scale, text, w) {
+                                b.text(lx, ly, *scale, *color, &line, *shadow);
+                            }
+                        }
+                    }
                     UiCmd::Image {
                         name,
                         x,
@@ -1061,9 +1072,137 @@ impl OverlayRenderer {
     }
 }
 
+/// (v495) « Message qui sort de l'écran : fais en sorte qu'ils ne puissent pas » (Viendax,
+/// 12 décembre, capture de l'écran de fermeture du jeu : sa phrase dépassait des deux côtés).
+/// Le dernier garde-fou, pour tout texte de l'interface, même ceux qu'on n'a pas encore vus :
+/// un texte (en `x`, `y`, police 8 × 8 agrandie `scale` fois) qui dépasserait d'un bord de
+/// l'écran (`screen_w` pixels de large) y est ramené. Plus étroit que l'écran : décalé juste
+/// ce qu'il faut pour y tenir. Plus large : coupé en lignes aux espaces (un mot trop long est
+/// coupé où il faut), l'une sous l'autre, chacune centrée si le texte l'était (centré sur
+/// l'écran), sinon partant du bord gauche. Rend les lignes à dessiner et leur place.
+pub(crate) fn fit_on_screen(
+    x: f32,
+    y: f32,
+    scale: f32,
+    text: &str,
+    screen_w: f32,
+) -> Vec<(f32, f32, String)> {
+    let adv = 8.0 * scale;
+    let width = |t: &str| t.chars().count() as f32 * adv;
+    let tw = width(text);
+    if x >= -0.5 && x + tw <= screen_w + 0.5 {
+        return vec![(x, y, text.to_string())];
+    }
+    // Une petite marge (l'ombre du texte, un pixel de police), jamais plus d'un huitième.
+    let m = (2.0 * scale).min(screen_w / 8.0).max(0.0);
+    let room = (screen_w - 2.0 * m).max(adv);
+    if tw <= room {
+        return vec![(x.clamp(m, screen_w - m - tw), y, text.to_string())];
+    }
+    let centered = (x + tw / 2.0 - screen_w / 2.0).abs() <= adv;
+    let max_chars = ((room / adv).floor() as usize).max(1);
+    wrap_chars(text, max_chars)
+        .into_iter()
+        .enumerate()
+        .map(|(k, line)| {
+            let lx = if centered {
+                ((screen_w - width(&line)) / 2.0).max(0.0)
+            } else {
+                m
+            };
+            (lx, y + k as f32 * 10.0 * scale, line)
+        })
+        .collect()
+}
+
+/// (v495) Le texte coupé en lignes d'au plus `max` caractères, aux espaces (un mot plus long
+/// qu'une ligne est coupé où il faut ; un saut de ligne en commence une autre).
+fn wrap_chars(text: &str, max: usize) -> Vec<String> {
+    let max = max.max(1);
+    let mut lines = Vec::new();
+    for para in text.split('\n') {
+        let mut line = String::new();
+        let mut n = 0usize;
+        for word in para.split_whitespace() {
+            let mut w: Vec<char> = word.chars().collect();
+            while w.len() > max {
+                if n > 0 {
+                    lines.push(std::mem::take(&mut line));
+                    n = 0;
+                }
+                lines.push(w.drain(..max).collect());
+            }
+            if w.is_empty() {
+                continue;
+            }
+            if n > 0 && n + 1 + w.len() > max {
+                lines.push(std::mem::take(&mut line));
+                n = 0;
+            }
+            if n > 0 {
+                line.push(' ');
+                n += 1;
+            }
+            n += w.len();
+            line.extend(w);
+        }
+        if !line.is_empty() || lines.is_empty() {
+            lines.push(line);
+        }
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (v495) Aucun texte ne sort de l'écran : celui qui tient ne bouge pas ; un texte plus
+    /// étroit que l'écran mais qui en dépasse y est ramené ; un texte plus large (la phrase de
+    /// l'écran de fermeture, sur 1 600 pixels à l'échelle 2) passe à la ligne, centré s'il
+    /// l'était, sans perdre un mot, chaque ligne dans l'écran.
+    #[test]
+    fn no_text_ever_leaves_the_screen() {
+        let w = 1600.0;
+        assert_eq!(
+            fit_on_screen(100.0, 50.0, 2.0, "Bonjour", w),
+            vec![(100.0, 50.0, "Bonjour".to_string())]
+        );
+        // Plus étroit que l'écran : décalé (une étiquette au bord, un texte poussé dehors).
+        let v = fit_on_screen(1500.0, 50.0, 2.0, "Haumax", w);
+        assert_eq!(v.len(), 1);
+        let (x, y, t) = &v[0];
+        assert!(x + 6.0 * 16.0 <= w && *y == 50.0 && t == "Haumax", "{x}");
+        let v = fit_on_screen(-40.0, 50.0, 2.0, "Haumax", w);
+        assert_eq!(v.len(), 1);
+        assert!(v[0].0 >= 0.0, "{}", v[0].0);
+        // Plus large que l'écran, centré : en lignes centrées.
+        let phrase = "Le monde part au dépôt, pour se rouvrir ailleurs avec ce qui y a été fait.";
+        let scale = 3.0;
+        let tw = phrase.chars().count() as f32 * 8.0 * scale;
+        assert!(tw > w);
+        let lines = fit_on_screen((w - tw) / 2.0, 400.0, scale, phrase, w);
+        assert!(lines.len() >= 2, "{lines:?}");
+        for (k, (x, y, line)) in lines.iter().enumerate() {
+            let lw = line.chars().count() as f32 * 8.0 * scale;
+            assert!(*x >= 0.0 && x + lw <= w, "{line:?} à {x}");
+            assert!(
+                ((x + lw / 2.0) - w / 2.0).abs() <= 8.0 * scale,
+                "centrée : {line:?}"
+            );
+            assert_eq!(*y, 400.0 + k as f32 * 10.0 * scale);
+        }
+        let joined: Vec<String> = lines.iter().map(|l| l.2.clone()).collect();
+        assert_eq!(joined.join(" "), phrase, "aucun mot perdu");
+        // Plus large, à gauche : depuis le bord gauche ; un mot plus long qu'une ligne coupé.
+        let long = "x".repeat(300);
+        let lines = fit_on_screen(10.0, 0.0, 1.0, &long, 400.0);
+        assert!(lines.len() >= 6);
+        for (x, _, line) in &lines {
+            assert!(*x >= 0.0 && x + line.chars().count() as f32 * 8.0 <= 400.0);
+        }
+        assert_eq!(lines.iter().map(|l| l.2.len()).sum::<usize>(), 300);
+    }
 
     /// (v281) Les objets 3D de l'interface (icônes de la barre d'objets) passent devant le bras
     /// et le corps de la première personne (profondeur inversée, plan proche à 0,05 bloc),

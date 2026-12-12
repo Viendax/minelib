@@ -268,8 +268,26 @@ pub struct Player {
 pub struct Other {
     /// Ses pieds.
     pub feet: Vec3,
-    /// Il est lui-même debout sur la tête d'un joueur : personne ne tient sur la sienne.
+    /// Il est lui-même sur la tête d'un joueur (debout dessus, ou en l'air juste au-dessus) :
+    /// personne ne tient sur la sienne.
     pub stacked: bool,
+}
+
+/// (v495) Jusqu'où au-dessus de la tête d'un joueur on compte encore comme « perché » sur
+/// lui (blocs) : un saut depuis sa tête (1,5 bloc avec les jambes repliées), et un peu de
+/// marge.
+const PERCH_ABOVE: f32 = 1.6;
+
+/// Les pieds `f` sont sur la tête du joueur aux pieds `g` : posés dessus (à 5 cm près), ou
+/// (v495) en l'air juste au-dessus, comme pendant un saut depuis sa tête. Avant, seulement
+/// posés dessus : un troisième qui tombait sur un deuxième en plein saut (au-dessus de la
+/// tête du premier) y tenait debout, et pouvait sauter de là.
+fn perched(f: Vec3, g: Vec3) -> bool {
+    let up = f.y - (g.y + HEIGHT);
+    up > -0.05
+        && up < PERCH_ABOVE
+        && (f.x - g.x).abs() < 2.0 * HALF_WIDTH
+        && (f.z - g.z).abs() < 2.0 * HALF_WIDTH
 }
 
 /// Obstacles que forment les joueurs aux pieds `feet` (les autres que soi, vivants).
@@ -278,12 +296,10 @@ pub fn others_from(feet: &[Vec3]) -> Vec<Other> {
         .enumerate()
         .map(|(i, &f)| Other {
             feet: f,
-            stacked: feet.iter().enumerate().any(|(j, &g)| {
-                j != i
-                    && (f.y - (g.y + HEIGHT)).abs() < 0.05
-                    && (f.x - g.x).abs() < 2.0 * HALF_WIDTH
-                    && (f.z - g.z).abs() < 2.0 * HALF_WIDTH
-            }),
+            stacked: feet
+                .iter()
+                .enumerate()
+                .any(|(j, &g)| j != i && perched(f, g)),
         })
         .collect()
 }
@@ -2602,6 +2618,51 @@ mod tests {
             d.update(&w, &run, TICK);
         }
         assert!(d.pos.x > a.x + 1.0, "{:?}", d.pos);
+    }
+
+    /// (v495) « Quand un 3e joueur monte sur la tête de deux autres déjà empilés, il doit
+    /// glisser […] et il ne doit pas pouvoir sauter » (Viendax) : en appuyant sur saut sans
+    /// arrêt, il ne monte jamais plus haut que la tête du deuxième et finit au sol ; et c'est
+    /// pareil quand le deuxième est en plein saut au-dessus du premier.
+    #[test]
+    fn the_third_on_a_stack_never_jumps_from_it() {
+        let w = flat_world();
+        let a = Vec3::new(8.5, 11.0, 8.5);
+        for lift in [0.0, 0.8, 1.4] {
+            // B sur la tête de A, debout (0) ou en l'air au-dessus (saut depuis sa tête).
+            let b = a + Vec3::Y * (HEIGHT + lift);
+            let head = b.y + HEIGHT;
+            let mut c = Player::new(b + Vec3::new(0.05, 2.5, 0.0));
+            c.others = others_from(&[a, b]);
+            assert!(c.others[1].stacked, "B perché (en l'air de {lift})");
+            let (mut touched, mut top) = (false, f32::MIN);
+            for i in 0..ticks(1024) {
+                let m = MoveInput {
+                    jump: true,
+                    jump_pressed: i % 2 == 0,
+                    ..fps_input()
+                };
+                c.update(&w, &m, TICK);
+                touched |= (c.pos.y - head).abs() < 1e-3;
+                if touched {
+                    top = top.max(c.pos.y);
+                    assert!(
+                        !(c.on_ground && c.pos.y > head - 0.5),
+                        "debout sur B (en l'air de {lift}) : {:?}",
+                        c.pos
+                    );
+                }
+            }
+            assert!(
+                touched,
+                "C est bien passé sur la tête de B (en l'air de {lift})"
+            );
+            assert!(
+                top < head + 0.01,
+                "C a sauté de la tête de B (en l'air de {lift}) : {top} > {head}"
+            );
+            assert!(c.pos.y < a.y + 1.6, "C finit en bas : {:?}", c.pos);
+        }
     }
 
     #[test]

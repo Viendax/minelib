@@ -541,6 +541,13 @@ struct Game {
     /// d'envoi au relais (signature, nom).
     add_rows: Vec<multiplayer::AddRow>,
     map_adding: Option<([u8; 32], String)>,
+    /// (v495) Monde Minecraft choisi pour un serveur : converti à l'image suivante (dossier,
+    /// nom), une fois « Conversion… » affiché (`host_convert_shown`).
+    host_converting: Option<(PathBuf, String)>,
+    host_convert_shown: bool,
+    /// (v495) Premier lancement : l'âge est demandé (`age_ask_screen`), en chiffres tapés là.
+    ask_age: bool,
+    age_text: String,
     /// (v340) `/fps certif` envoyé au relais (horloge) : sa réponse, même un refus, est dite
     /// dans le tchat.
     certif_asked: Option<f32>,
@@ -733,6 +740,12 @@ struct Game {
     /// (v228) Partie graphique intégrée voulue au lancement (`Options::igpu`) : le choix
     /// changé depuis ne compte qu'au prochain lancement.
     igpu_at_start: bool,
+    /// (v495) « PC de la maison » au lancement (`Options::local_network`) : changé depuis, il ne
+    /// compte qu'au prochain lancement (le bouton ↻ le relance).
+    lan_at_start: bool,
+    /// (v495) Le joueur a demandé de redémarrer le jeu (`request_restart`) : la fermeture qui
+    /// commence relancera le jeu (`Closing::relaunch`).
+    relaunch_asked: bool,
     /// Shaders des lumières à lancer dès que possible (lumières utilisées ces derniers
     /// jours).
     warm_lights: bool,
@@ -781,6 +794,9 @@ struct Closing {
     since: Instant,
     /// Une mise à jour attend de redémarrer le jeu (sinon, il se ferme).
     update: bool,
+    /// (v495) Le joueur a demandé de redémarrer le jeu (le bouton ↻ d'une option qui ne compte
+    /// qu'au prochain lancement) : relancé une fois les mondes rangés (`update::relaunch`).
+    relaunch: bool,
     /// Mondes encore à poser au dépôt (dernier compte).
     left: usize,
     /// Au moins ce temps (des mondes confiés à leur relais de secours : que leurs messages
@@ -869,6 +885,11 @@ impl Game {
         // (v325) Copies en ligne sans monde, ou à moitié faites.
         online_copies::tidy(&paths.root);
         let keys = keys::Bindings::load(&paths.root.join("keys.txt"));
+        // (v495) Premier lancement (pas encore de fichier d'options) : l'âge du joueur est
+        // demandé avant tout (`age_ask_screen`). Pas pour un lancement d'essai qui ouvre un
+        // monde tout seul ; `MINELIB_AGE=1` la montre quand même.
+        let ask_age = (!paths.options.exists() && std::env::var("MINELIB_WORLD").is_err())
+            || std::env::var("MINELIB_AGE").is_ok();
         let mut options = Options::load(&paths.options);
         // (v379) Le palier par défaut passe à 12 ans : l'ancien défaut (tout public) aussi, une
         // fois (`parental::migrer_v379`).
@@ -973,6 +994,10 @@ impl Game {
             map_rows: Vec::new(),
             add_rows: Vec::new(),
             map_adding: None,
+            host_converting: None,
+            host_convert_shown: false,
+            ask_age,
+            age_text: String::new(),
             certif_asked: None,
             sig_cache: fpsmap::SigCache::default(),
             searching: None,
@@ -1099,10 +1124,14 @@ impl Game {
             closing: None,
             optimus: None,
             igpu_at_start: false,
+            lan_at_start: false,
+            relaunch_asked: false,
             warm_lights: false,
             vram: None,
         })
         .map(|mut g| {
+            // (v495) « PC de la maison » tel qu'il est pris à ce lancement.
+            g.lan_at_start = g.options.local_network;
             minelib_render::set_translator(i18n::translate);
             i18n::set(&g.options.language);
             // Connexion au compte dès le démarrage, pendant que le lanceur est encore affiché
@@ -1943,6 +1972,8 @@ impl Game {
     /// leur nouvelle version part au dépôt avec le bail rendu (`Closing`). Sans rien à
     /// attendre, le jeu se ferme tout de suite, comme avant.
     fn request_quit(&mut self, update: bool) {
+        // (v495) Le redémarrage demandé par le joueur (`request_restart`), pour cette fermeture.
+        let relaunch = std::mem::take(&mut self.relaunch_asked) && !update;
         if self.closing.is_some() {
             return;
         }
@@ -1972,6 +2003,7 @@ impl Game {
         self.closing = Some(Closing {
             since: Instant::now(),
             update,
+            relaunch,
             left: away.left,
             min,
             done: false,
@@ -1980,6 +2012,18 @@ impl Game {
             minimized: false,
         });
         self.closing_tick();
+    }
+
+    /// (v495) Le joueur redémarre le jeu (le bouton ↻ d'une option qui ne compte qu'au prochain
+    /// lancement, comme la carte graphique) : ses options enregistrées, puis la même fermeture
+    /// que d'habitude (la partie enregistrée, les mondes rangés), et le jeu se relance.
+    fn request_restart(&mut self) {
+        if let Err(e) = self.options.save(&self.paths.options) {
+            log::error!("options : {e:#}");
+        }
+        log::info!("redémarrage du jeu demandé (une option qui compte au prochain lancement)");
+        self.relaunch_asked = true;
+        self.request_quit(false);
     }
 
     /// (v459) À chaque image pendant la fermeture : fini quand le relais a tout rangé (ou au
@@ -2009,7 +2053,7 @@ impl Game {
                     if c.hidden { " (fenêtre déjà fermée)" } else { "" }
                 );
             }
-            if !c.update {
+            if !c.update && !c.relaunch {
                 self.quit = true;
             }
         }
@@ -2020,12 +2064,14 @@ impl Game {
         let Some(cl) = &self.closing else {
             return;
         };
-        let (update, left) = (cl.update, cl.left);
+        let (update, left, relaunch) = (cl.update, cl.left, cl.relaunch);
         let mut c = Ctx::new(&mut self.ui, input, size);
         c.background();
         let s = c.s;
         let title = if update {
             "Mise à jour : redémarrage…"
+        } else if relaunch {
+            "Redémarrage du jeu…"
         } else {
             "Fermeture du jeu…"
         };
@@ -2039,13 +2085,18 @@ impl Game {
                     "{left} mondes partent au dépôt, pour se rouvrir ailleurs avec ce qui y a été fait."
                 )
             };
-            c.text_center(&what, c.h * 0.42 + 22.0 * s, s, GREY);
-            if !update {
-                c.text_center(
+            // (v495) Coupées en lignes à la largeur de la fenêtre : la seconde phrase sortait
+            // de l'écran (capture de Viendax, 1 920 pixels de large).
+            let line_h = 12.0 * s;
+            let mut y = c.h * 0.42 + 22.0 * s;
+            y += c.text_center_wrapped(&what, y, s, line_h, GREY) as f32 * line_h + 2.0 * s;
+            if !update && !relaunch {
+                c.text_center_wrapped(
                     "Clique encore sur la croix pour fermer tout de suite : le monde finit de \
                      partir sans la fenêtre.",
-                    c.h * 0.42 + 36.0 * s,
+                    y,
                     s,
+                    line_h,
                     GREY,
                 );
             }
@@ -2083,15 +2134,16 @@ impl Game {
         );
         let visible = ((list_h - 4.0 * s) / row_h).floor() as usize;
         let mut chosen = None;
-        for (i, w) in self
-            .worlds
-            .iter()
-            .filter(|w| !w.minecraft)
-            .take(visible)
-            .enumerate()
-        {
+        // (v495) Les mondes Minecraft aussi (même gardés en zip, décompressés par la liste) :
+        // convertis au lancement, puis ouverts en serveur comme les autres.
+        let converting = self.host_converting.is_some();
+        for (i, w) in self.worlds.iter().take(visible).enumerate() {
             let y = list_y + 2.0 * s + i as f32 * row_h;
-            let detail = format!("graine {}", w.meta.seed_label());
+            let detail = if w.minecraft {
+                "Monde Minecraft   -   converti au lancement (originaux conservés)".to_string()
+            } else {
+                format!("graine {}", w.meta.seed_label())
+            };
             if c.list_row(
                 list_x + 2.0 * s,
                 y,
@@ -2100,15 +2152,46 @@ impl Game {
                 &w.meta.name,
                 &detail,
                 false,
-            ) {
-                chosen = Some(w.dir.clone());
+            ) && !converting
+            {
+                chosen = Some((w.dir.clone(), w.minecraft, w.meta.name.clone()));
             }
         }
-        let back = c.button("Retour", c.w / 2.0, c.h - 28.0 * s, 150.0, true);
-        if let Some(dir) = chosen {
-            self.host_build(dir);
-        } else if back || input.pressed(KeyCode::Escape) {
-            self.screen = Screen::Servers(multiplayer::Kind::Build);
+        if let Some((_, name)) = &self.host_converting {
+            c.dim(0.6);
+            c.text_center(
+                &format!("Conversion de « {name} » (monde Minecraft)…"),
+                c.h * 0.45,
+                s,
+                WHITE,
+            );
+        }
+        let back = c.button("Retour", c.w / 2.0, c.h - 28.0 * s, 150.0, !converting);
+        // La conversion se fait à l'image suivante : le mot « Conversion… » est déjà affiché.
+        if self.host_converting.is_some() {
+            if !self.host_convert_shown {
+                self.host_convert_shown = true;
+                return;
+            }
+            self.host_convert_shown = false;
+            if let Some((dir, name)) = self.host_converting.take() {
+                match save::convert_minecraft(&dir) {
+                    Ok(()) => {
+                        self.refresh_worlds();
+                        self.host_build(dir);
+                    }
+                    Err(e) => self.notify(format!("Conversion de « {name} » impossible : {e:#}")),
+                }
+            }
+            return;
+        }
+        match chosen {
+            Some((dir, true, name)) => self.host_converting = Some((dir, name)),
+            Some((dir, false, _)) => self.host_build(dir),
+            None if back || input.pressed(KeyCode::Escape) => {
+                self.screen = Screen::Servers(multiplayer::Kind::Build);
+            }
+            None => {}
         }
     }
 
@@ -3561,6 +3644,12 @@ impl Game {
             .and_then(|i| self.add_rows.get(i))
             .map(|a| a.sig);
         let mut rows: Vec<multiplayer::AddRow> = Vec::new();
+        // (v495) Ajoutée dans le format choisi (« Équipe », en haut à gauche) : « c'est pas
+        // parce qu'une carte est déjà en 5v5 que je n'ai pas le droit de l'ajouter en 2v2 »
+        // (Viendax). Dans un autre format que le sien, elle y est déjà si le relais a une carte
+        // de ce nom, de ce joueur, dans ce format (sa signature exacte n'est faite qu'à l'envoi).
+        let players = self.fps_home.team() * 2;
+        let me = self.accounts.pseudo();
         for w in save::list_worlds(&self.paths.saves) {
             if w.minecraft {
                 continue;
@@ -3569,8 +3658,18 @@ impl Game {
                 continue;
             };
             let fps = fpsmap::load(&w.dir);
+            let listed = if fps.players() == players {
+                self.accounts.maps.iter().any(|m| m.sig == sig && m.stored)
+            } else {
+                self.accounts.maps.iter().any(|m| {
+                    m.stored
+                        && m.players == players
+                        && m.name == w.meta.name
+                        && m.author.eq_ignore_ascii_case(&me)
+                })
+            };
             rows.push(multiplayer::AddRow {
-                listed: self.accounts.maps.iter().any(|m| m.sig == sig && m.stored),
+                listed,
                 configured: fps.ct.is_some() && fps.t.is_some(),
                 players: fps.players(),
                 dir: w.dir,
@@ -3599,12 +3698,33 @@ impl Game {
             return;
         }
         match fpsmap::package(&a.dir) {
-            Ok(p) if p.signature() == a.sig => {
-                self.mark_shared(a.sig);
-                self.map_adding = Some((a.sig, a.name.clone()));
-                self.fps_status = Some(format!("Envoi de « {} » au relais…", a.name));
+            Ok(mut p) if p.signature() == a.sig => {
+                // CHANGEMENT DE CARTE (v495) : ajoutée dans le format choisi (« Équipe »),
+                // même si le monde est réglé pour un autre : la carte envoyée porte ce nombre de
+                // joueurs (une autre signature : une carte à part dans la liste de ce format).
+                // Dans le format du monde, la même carte qu'avant.
+                let team = self.fps_home.team();
+                if p.fps.players() != team * 2 {
+                    p.fps.set_players(team * 2);
+                }
+                let sig = p.signature();
+                if self.accounts.maps.iter().any(|m| m.sig == sig && m.stored) {
+                    self.fps_status = Some(format!(
+                        "« {} » est déjà dans la liste FPS en {}.",
+                        a.name,
+                        multiplayer::team_label(team)
+                    ));
+                    return;
+                }
+                self.mark_shared(sig);
+                self.map_adding = Some((sig, a.name.clone()));
+                self.fps_status = Some(format!(
+                    "Envoi de « {} » au relais, en {}…",
+                    a.name,
+                    multiplayer::team_label(team)
+                ));
                 self.accounts.room(Cmd::UploadMap {
-                    sig: a.sig,
+                    sig,
                     name: a.name,
                     bytes: p.to_bytes(),
                     fps: true,
@@ -5191,6 +5311,19 @@ impl Game {
                 vote = Some((minelib_net::game::VOTE_SURRENDER, u64::MAX));
             }
         }
+        // (v495) Partie FPS d'un serveur de construction, avant son départ : changer d'équipe.
+        let mut switch_team = None;
+        if let Some(t) = self.session.as_ref().and_then(|s| s.team_choice()) {
+            y += 24.0 * s;
+            let label = if t == minelib_net::game::CT {
+                "Passer chez les terroristes"
+            } else {
+                "Passer chez les antiterroristes"
+            };
+            if c.button(label, cx, y, 240.0, true) {
+                switch_team = Some(1 - t);
+            }
+        }
         let online = self
             .session
             .as_ref()
@@ -5207,6 +5340,13 @@ impl Game {
             self.kick_pick = false;
             if let Some(sess) = &mut self.session {
                 sess.call_vote(kind, target);
+                sess.keys.mouse_muted = true;
+            }
+            self.screen = Screen::Playing;
+        }
+        if let Some(team) = switch_team {
+            if let Some(sess) = &mut self.session {
+                sess.choose_team(team);
                 sess.keys.mouse_muted = true;
             }
             self.screen = Screen::Playing;
@@ -5660,7 +5800,15 @@ impl Game {
         } else {
             "PC de la maison : par le réseau"
         };
-        let flip_lan = c.button(label, cx, y, 300.0, true);
+        // (v495) Il ne compte qu'au prochain lancement : coupé en deux, l'option et ↻.
+        let lan_pending = lan != self.lan_at_start;
+        let label = if lan_pending {
+            format!("{label} (au prochain lancement)")
+        } else {
+            label.to_string()
+        };
+        let (flip_lan, restart_lan) =
+            c.button_with_restart(&label, cx, y, 300.0, true, lan_pending);
         y += 23.0 * s;
         for line in [
             "Par le réseau : tes PC se joignent comme des joueurs du dehors, sans voir leurs adresses IP.",
@@ -5674,6 +5822,11 @@ impl Game {
         if open_parental {
             self.parental.page = true;
             self.parental.mot = None;
+            return;
+        }
+        // (v495) ↻ : le jeu redémarre pour prendre le réglage « PC de la maison ».
+        if restart_lan {
+            self.request_restart();
             return;
         }
         // (v427) Passer en local se confirme (ce que ça montre) ; revenir au réseau, non.
@@ -6205,6 +6358,87 @@ impl Game {
         }
     }
 
+    /// (v495) Premier lancement : « demande l'âge en chiffres (18 (ans)) de l'utilisateur à sa
+    /// première connexion pour que ça choisisse automatiquement le contenu du jeu » (Viendax).
+    /// L'âge tapé choisit le palier (`Palier::pour_age`) ; il n'est gardé nulle part (seulement
+    /// le palier, dans les options). 18 ans et plus : choisi tout de suite si ce compte Windows
+    /// le permet (l'âge tapé vaut la confirmation de « Contenu du jeu ») ; sinon 12 ans, et le
+    /// mot dit qu'un administrateur doit le permettre. Un contrôle parental borne toujours le
+    /// palier.
+    fn age_ask_screen(&mut self, input: &Input, size: (u32, u32)) {
+        use parental::Palier;
+        for ch in input.text.chars() {
+            if ch.is_ascii_digit() && self.age_text.len() < 3 {
+                self.age_text.push(ch);
+            }
+        }
+        if input.pressed(KeyCode::Backspace) {
+            self.age_text.pop();
+        }
+        let age = self
+            .age_text
+            .parse::<u32>()
+            .ok()
+            .filter(|a| (1..=120).contains(a));
+        let time = self.time;
+        let mut c = Ctx::new(&mut self.ui, input, size);
+        c.background();
+        let s = c.s;
+        let ds = (s / 2.0).floor().max(1.0);
+        let cx = c.w / 2.0;
+        c.text_center("Bienvenue dans Minelib", c.h * 0.18, s * 2.0, WHITE);
+        let mut y = c.h * 0.30;
+        c.text_center("Quel âge as-tu ?", y, s, WHITE);
+        y += 16.0 * s;
+        // Le champ, puis « ans » à sa droite.
+        let field_w = 44.0;
+        c.text_field("", &self.age_text, "", cx, y, field_w, true, time);
+        c.ui.text(cx + (field_w / 2.0 + 4.0) * s, y + 6.0 * s, s, WHITE, "ans");
+        y += 30.0 * s;
+        let tier = age.map(Palier::pour_age);
+        let note = match tier {
+            Some(t) => format!("Contenu du jeu : {}.", t.libelle()),
+            None => "Tape ton âge en chiffres.".to_string(),
+        };
+        c.text_center(&note, y, ds, GREY);
+        y += 9.0 * ds;
+        c.text_center(
+            "Tout public avant 12 ans ; 12 ans et plus (le mode FPS, sans sang) ; 18 ans et plus (tout).",
+            y,
+            ds,
+            GREY,
+        );
+        y += 9.0 * ds;
+        c.text_center(
+            "Ton âge n'est gardé nulle part. Le contenu se change dans Paramètres → Paramètres avancés → Contenu du jeu.",
+            y,
+            ds,
+            GREY,
+        );
+        y += 9.0 * ds + 14.0 * s;
+        let enter = input.pressed(KeyCode::Enter) || input.pressed(KeyCode::NumpadEnter);
+        let ok = c.button("Valider", cx, y, 160.0, age.is_some()) || (enter && age.is_some());
+        let Some(tier) = tier.filter(|_| ok) else {
+            return;
+        };
+        let permis = self.parental.verrous.max().is_none_or(|m| m >= tier);
+        let chosen = if tier == Palier::DixHuit && !permis {
+            Palier::Douze
+        } else {
+            tier
+        };
+        self.ask_age = false;
+        self.age_text.clear();
+        self.set_palier(chosen);
+        log::info!(
+            "premier lancement : contenu du jeu choisi d'après l'âge tapé ({})",
+            chosen.libelle()
+        );
+        if chosen != tier {
+            self.notify(parental::refus("18 ans et plus", Palier::DixHuit));
+        }
+    }
+
     /// (v449) Liaison directe ami par ami : la question, pour l'ami `direct_ask`. Ce qu'elle
     /// montre, puis « Autoriser » ou « Non » (Échap aussi). Rien ne change sans « Autoriser ».
     fn direct_ask_screen(&mut self, input: &Input, size: (u32, u32), over_game: bool) {
@@ -6399,7 +6633,8 @@ impl Game {
                 let color = if selected { GOLD } else { WHITE };
                 let text = crate::menu::fit(&label, inner_w - 6.0 * s, s);
                 c.ui.text(rx + 3.0 * s, ry + (row_h - 8.0 * s) / 2.0, s, color, text);
-                if hover && c.click && !selected {
+                // (v495) Au relâcher, sur la même ligne (règle des boutons).
+                if hover && c.clicked(rx, ry, inner_w, row_h) && !selected {
                     chosen[k] = Some(name.to_string());
                 }
             }
@@ -6686,7 +6921,8 @@ impl Game {
             } else if let Some(b) = input.mouse_pressed_any() {
                 self.keys.bind(action, keys::Bind::Mouse(b));
                 self.binding = None;
-                c.click = false;
+                // (v495) Ce clic a servi : son relâcher n'actionne aucun bouton.
+                c.use_press();
             }
         }
 
@@ -6739,7 +6975,7 @@ impl Game {
                     && my <= by + bh
                 {
                     self.keys_drag = true;
-                    c.click = false;
+                    c.use_press();
                 }
                 if self.keys_drag {
                     let frac = ((my - by) / bh).clamp(0.0, 1.0);
@@ -7071,11 +7307,18 @@ impl Game {
                 } else {
                     "Carte graphique : la plus puissante".to_string()
                 };
-                if self.options.igpu != self.igpu_at_start {
+                let pending = self.options.igpu != self.igpu_at_start;
+                if pending {
                     gpu_label.push_str(" (au prochain lancement)");
                 }
-                if c.button(&gpu_label, x, y, bw, true) {
+                // (v495) Coupé en deux : l'option, et ↻ pour redémarrer tout de suite.
+                let (flip, restart) = c.button_with_restart(&gpu_label, x, y, bw, true, pending);
+                if flip {
                     self.options.igpu = !self.options.igpu;
+                }
+                if restart {
+                    self.request_restart();
+                    return;
                 }
             }
         }
@@ -7113,12 +7356,17 @@ impl Game {
         );
         let mut hint_y = y + 4.0 * s + ds * 10.0;
         if self.options.point_torches {
-            c.text_center(
-                "Torches ponctuelles : réglages dans « Lumières », onglet Auto.",
-                hint_y,
-                ds,
-                GREY,
-            );
+            // (v495) En mode FPS, elles ne s'allument pas (les mêmes ombres pour tous).
+            let fps = self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.game.mode == save::GameMode::Fps);
+            let hint = if fps {
+                "Torches ponctuelles : jamais en mode FPS (les mêmes ombres pour tous)."
+            } else {
+                "Torches ponctuelles : réglages dans « Lumières », onglet Auto."
+            };
+            c.text_center(hint, hint_y, ds, GREY);
             hint_y += ds * 10.0;
         }
         if let Some(shown) = &self.optimus {
@@ -7735,6 +7983,16 @@ impl GameLoop for Game {
             self.closing = None;
             self.accounts.cancel_put_away();
         }
+        // (v495) Le redémarrage demandé par le joueur (bouton ↻) : une fois les mondes rangés.
+        // Raté (le lancement refusé) : le jeu reste ouvert, son relais repart comme avant.
+        if self.closing.as_ref().is_some_and(|c| c.relaunch && c.done) {
+            if let Err(e) = update::relaunch() {
+                log::error!("redémarrage du jeu impossible : {e:#}");
+                self.closing = None;
+                self.accounts.cancel_put_away();
+                self.notify(format!("Redémarrage impossible : {e:#}"));
+            }
+        }
         // (v314) Une version est sortie pendant qu'on joue : dit une fois dans le tchat.
         // Le joueur dont le PC sert de relais ne passe pas par l'accueil, où est le bouton ;
         // or les joueurs déjà à jour ne peuvent plus le rejoindre si le protocole a changé.
@@ -7754,15 +8012,15 @@ impl GameLoop for Game {
             }
         }
         // Partie FPS en ligne commencée : notée (pas de mise à jour, ni par le jeu ni par
-        // le lanceur, avant sa fin) ; finie : oubliée.
+        // le lanceur, avant sa fin) ; finie : oubliée. (v495) Finie, ou plus commencée (une
+        // partie refaite, revenue à l'échauffement) : « le message doit être mis à jour en fin
+        // de partie » (Viendax) ; avant, seulement à la fin vue en direct.
         let net = self.session.as_ref().and_then(|s| s.net.as_ref());
         if let Some(n) = net.filter(|n| !n.is_solo()) {
             if n.in_progress() && self.updater.hold.is_none() {
                 update::write_match_lock(&self.paths.root);
                 self.updater.hold = Some(update::VERSION);
-            } else if n.phase() == minelib_net::game::phase::GAME_OVER
-                && self.updater.hold.is_some()
-            {
+            } else if !n.in_progress() && self.updater.hold.is_some() {
                 update::clear_match_lock(&self.paths.root);
                 self.updater.hold = None;
             }
@@ -7797,7 +8055,11 @@ impl GameLoop for Game {
         // est ouvert par-dessus la partie (pause, paramètres…), et revient ensuite.
         // (v201) Réglage vidéo des torches en lumières ponctuelles.
         if let Some(s) = &mut self.session {
-            s.lights.point_torches = self.options.point_torches;
+            // (v495) Jamais en mode FPS, même avec l'option : « des gens qui l'ont activée ou
+            // non n'ont pas les mêmes ombres, ça peut apporter un avantage inéquitable »
+            // (Viendax). En construction, comme avant.
+            s.lights.point_torches =
+                self.options.point_torches && s.game.mode != save::GameMode::Fps;
             // (v443) Réglage vidéo des rayons de lumière.
             s.lights.rays_on = self.options.light_rays;
         }
@@ -7993,13 +8255,17 @@ impl GameLoop for Game {
             // (v459) La fermeture du jeu : son écran, à la place de tout autre.
             let closing = self.closing.is_some();
             self.ui.set_safe(bords);
+            // (v495) Premier lancement : l'âge d'abord, à la place de tout autre écran.
+            let asking = self.ask_age && !closing;
             if closing {
                 self.closing_screen(input_m, size_m);
+            } else if asking {
+                self.age_ask_screen(input_m, size_m);
             } else if joining {
                 self.joining_screen(input_m, size_m);
             }
             match self.screen {
-                _ if joining || closing => {}
+                _ if joining || closing || asking => {}
                 Screen::Title => self.title_screen(input_m, size_m),
                 Screen::Solo => self.solo_screen(input_m, size_m),
                 Screen::NewWorld => self.new_world_screen(input_m, size_m),
@@ -8937,7 +9203,8 @@ mod joining_tests {
         let frame = body("fn on_frame(&mut self");
         // (v490 : dans les bords sûrs de l'écran, voir `on_frame`.)
         assert!(frame.contains("self.joining_screen(input_m, size_m);"));
-        assert!(frame.contains("_ if joining || closing => {}"));
+        // (v495) Et à la place de l'écran de l'âge du premier lancement (`asking`).
+        assert!(frame.contains("_ if joining || closing || asking => {}"));
         assert!(frame.contains("self.joining.as_ref(),"));
     }
 

@@ -893,6 +893,53 @@ pub enum Held {
     /// (v388) Micro (allumé ou non : son voyant), debout dans le poing, la grille en haut,
     /// penché vers la bouche (`mic_frame`).
     Mic(bool),
+    /// (v495) Objet plat dessiné pixel par pixel (son image 16 × 16), là où la baguette est
+    /// tenue : en F5 comme à la première personne, la même image (avant, en F5, une plaque
+    /// d'une seule couleur ; un bloc noir pour les barrières, rien à la première personne).
+    Sprite(Sprite),
+}
+
+/// (v495) Les objets plats tenus dessinés pixel par pixel (`Held::Sprite`) : « corrige la vue
+/// à la première personne et F5 pour le bloc barrière et la barrière à liquides, et la vue F5
+/// seulement pour la baguette » (Viendax, trois captures).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Sprite {
+    /// La baguette de sélection (son logo bleu).
+    Wand,
+    /// Une barrière : le panneau « interdit » de son icône, rouge ; bleu pour celle à fluides.
+    Barrier { fluid: bool },
+    /// L'œuf de L'Évidé.
+    Egg,
+    /// Le seau, et ce qu'il contient.
+    Bucket(Option<minelib_world::registry::Fluid>),
+}
+
+impl Sprite {
+    /// Pixels pleins : (colonne, ligne depuis le haut, couleur linéaire).
+    pub fn pixels(self) -> Vec<(usize, usize, [f32; 3])> {
+        match self {
+            Sprite::Wand => crate::wand::logo_pixels().collect(),
+            Sprite::Barrier { fluid } => crate::wand::barrier_pixels(fluid),
+            Sprite::Egg => crate::evide::egg_pixels().collect(),
+            Sprite::Bucket(c) => crate::bucket::pixels(c).collect(),
+        }
+    }
+
+    /// L'objet plat de l'objet `item`, s'il en est un.
+    pub fn of(item: crate::inventory::Item) -> Option<Sprite> {
+        use crate::inventory::Item;
+        match item {
+            Item::Wand => Some(Sprite::Wand),
+            Item::Egg => Some(Sprite::Egg),
+            Item::Bucket(c) => Some(Sprite::Bucket(c)),
+            Item::Block(b) => match b.def().key.as_str() {
+                "barrier" => Some(Sprite::Barrier { fluid: false }),
+                "fluid_barrier" => Some(Sprite::Barrier { fluid: true }),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
 }
 
 /// (v177) Arme à feu en main : les deux bras se tendent vers le regard (`aims`).
@@ -909,7 +956,9 @@ fn aims(pose: &Pose) -> bool {
 fn aims_right(pose: &Pose) -> Option<f32> {
     match pose.held {
         Some(Held::Flashlight(_)) => Some(0.0),
-        Some(Held::Block(_) | Held::Wand(_) | Held::Torch(_)) => Some(ITEM_AIM_DROP),
+        Some(Held::Block(_) | Held::Wand(_) | Held::Torch(_) | Held::Sprite(_)) => {
+            Some(ITEM_AIM_DROP)
+        }
         // (v388) Le micro, un peu plus bas : sa grille reste sous le viseur.
         Some(Held::Mic(_)) => Some(ITEM_AIM_DROP + MIC_AIM_LOWER),
         _ => None,
@@ -1849,7 +1898,7 @@ pub fn held_item_matrix(pose: &Pose) -> Option<Mat4> {
                 * Mat4::from_scale(Vec3::splat(32.0 / 1.8 * HELD_TORCH))
                 * Mat4::from_translation(Vec3::new(-0.5, 0.0, -0.5)),
         ),
-        Held::Wand(_) => Some(
+        Held::Wand(_) | Held::Sprite(_) => Some(
             item_frame(pose, hand, crate::hand::wand_rotation(), 2.0)
                 * Mat4::from_translation(Vec3::new(-FLAT_ITEM / 2.0, -FLAT_ITEM / 2.0, 0.0))
                 * Mat4::from_scale(Vec3::splat(FLAT_ITEM)),
@@ -2151,6 +2200,25 @@ fn held_parts(pose: &Pose) -> Vec<(Mat4, [f32; 3], [f32; 3], RayBoxKind)> {
                     .map(|(a, b)| part(a, b, 0.0, t[1]))
                     .collect()
             }
+        }
+        // (v495) Pixel par pixel, comme à la première personne (`wand::pixel_model`) : chaque
+        // pixel plein de l'image est un petit pavé de sa couleur, sur la plaque de la baguette.
+        Held::Sprite(sp) => {
+            let frame = item_frame(pose, hand, crate::hand::wand_rotation(), 2.0);
+            let p = FLAT_ITEM / 16.0;
+            sp.pixels()
+                .into_iter()
+                .map(|(x, y, c)| {
+                    let x0 = -FLAT_ITEM / 2.0 + x as f32 * p;
+                    let y0 = FLAT_ITEM / 2.0 - (y + 1) as f32 * p;
+                    (
+                        frame,
+                        [x0, y0, -p / 2.0],
+                        [x0 + p, y0 + p, p / 2.0],
+                        RayBoxKind::Flat(srgb8(c)),
+                    )
+                })
+                .collect()
         }
         // (v239) Une plaque, là où la première personne dessine son image (`held_item_matrix`) :
         // avant, un bâton de 11 pixels qu'on ne voyait qu'en F5.
@@ -2753,6 +2821,11 @@ fn section(w: &[Vec3; 8], s: &[f32; 8], e1: Vec3, e2: Vec3) -> Vec<Vec3> {
     let angle = |p: &Vec3| (*p - mid).dot(e2).atan2((*p - mid).dot(e1));
     pts.sort_by(|p, q| angle(p).total_cmp(&angle(q)));
     pts
+}
+
+/// (v495) Couleur linéaire (celle des images pixel par pixel) en sRGB, pour `RayBoxKind::Flat`.
+fn srgb8(c: [f32; 3]) -> [u8; 3] {
+    c.map(|v| (v.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0).round() as u8)
 }
 
 /// (v323) Couleur, couche de texture (−1 : aucune), rectangle de la texture et éclairage d'un
@@ -3754,6 +3827,53 @@ mod tests {
     /// (v323) La caméra F5 dans ce que le joueur tient : l'écran montre la coupe du bloc tenu,
     /// à sa texture (sa couche, et au milieu du bloc le milieu de son image), dans le bloc, de
     /// face, de côté et d'en haut ; celle de la baguette (unie) à sa couleur. Loin de lui, rien.
+    /// (v495) La baguette et les barrières tenues : en F5, leur image pixel par pixel (un pavé
+    /// de la couleur de chaque pixel plein, sur la plaque de la baguette), à la même place que
+    /// le maillage de la première personne (`held_item_matrix`), qui les dessine aussi.
+    #[test]
+    fn flat_items_are_drawn_pixel_by_pixel_in_f5_and_first_person() {
+        use crate::inventory::Item;
+        let reg = minelib_world::registry::registry();
+        let barrier = Item::Block(reg.by_key("barrier").unwrap());
+        let fluid = Item::Block(reg.by_key("fluid_barrier").unwrap());
+        assert_eq!(Sprite::of(barrier), Some(Sprite::Barrier { fluid: false }));
+        assert_eq!(Sprite::of(fluid), Some(Sprite::Barrier { fluid: true }));
+        assert_eq!(Sprite::of(Item::Wand), Some(Sprite::Wand));
+        assert_eq!(Sprite::of(Item::Block(BlockId::STONE)), None);
+        let wand = standing(0.4, 0.1, Some(Held::Wand([70, 60, 90])));
+        for (item, sp, red) in [
+            (barrier, Sprite::Barrier { fluid: false }, true),
+            (fluid, Sprite::Barrier { fluid: true }, false),
+            (Item::Wand, Sprite::Wand, false),
+        ] {
+            let pose = standing(0.4, 0.1, Some(Held::Sprite(sp)));
+            let parts = held_parts(&pose);
+            assert_eq!(parts.len(), sp.pixels().len(), "{sp:?} : un pavé par pixel");
+            assert!(parts.len() > 30, "{sp:?}");
+            for (_, min, max, kind) in &parts {
+                let RayBoxKind::Flat(c) = *kind else {
+                    panic!("{sp:?} : des pavés de couleur");
+                };
+                if red {
+                    assert!(c[0] > 150 && c[1] < 80 && c[2] < 80, "{c:?}");
+                } else {
+                    assert!(c[2] > 150, "bleu : {c:?}");
+                }
+                // Dans la plaque de la baguette.
+                for k in 0..2 {
+                    assert!(min[k] >= -FLAT_ITEM / 2.0 - 1e-4 && max[k] <= FLAT_ITEM / 2.0 + 1e-4);
+                }
+            }
+            // À la place de la baguette, et la première personne la dessine.
+            assert_eq!(held_item_matrix(&pose), held_item_matrix(&wand));
+            let fp = crate::hand::item_mesh(Some(item), Mat4::IDENTITY, [1.0; 3], false);
+            assert!(
+                fp.len() >= 6 * 6 * sp.pixels().len(),
+                "{sp:?} : première personne"
+            );
+        }
+    }
+
     #[test]
     fn the_cut_fills_what_the_player_holds() {
         let mut pose = Pose {

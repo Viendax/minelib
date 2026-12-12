@@ -1174,6 +1174,102 @@ pub fn modern_names(name: &str) -> Vec<String> {
     v
 }
 
+/// (v495) Un monde Minecraft gardé en zip (tel qu'on le télécharge : `Carte/level.dat`,
+/// `Carte/region/…`) : le dossier du monde dans l'archive (son préfixe, « Carte/ », ou vide
+/// s'il est à la racine), là où sont `level.dat` et `region/`. `None` : pas un monde
+/// Minecraft (ou une archive illisible).
+pub fn minecraft_zip_root(path: &Path) -> Option<String> {
+    let file = fs::File::open(path).ok()?;
+    let zip = zip::ZipArchive::new(std::io::BufReader::new(file)).ok()?;
+    let names: Vec<&str> = zip.file_names().collect();
+    let mut roots: Vec<&str> = names
+        .iter()
+        .filter_map(|n| n.strip_suffix("level.dat"))
+        .filter(|r| r.is_empty() || r.ends_with('/'))
+        .filter(|r| names.iter().any(|n| n.starts_with(&format!("{r}region/"))))
+        .collect();
+    // Le plus haut dans l'archive (une sauvegarde rangée dans le monde ne compte pas).
+    roots.sort_by_key(|r| r.matches('/').count());
+    roots.first().map(|r| r.to_string())
+}
+
+/// (v495) Taille décompressée et nombre de fichiers au plus d'un monde Minecraft pris dans un
+/// zip (une carte de CS fait quelques dizaines de mégaoctets).
+pub const MINECRAFT_ZIP_MAX_BYTES: u64 = 4 << 30;
+pub const MINECRAFT_ZIP_MAX_FILES: usize = 200_000;
+
+/// (v495) Décompresse dans `dest` (qui ne doit pas exister) le monde Minecraft du dossier
+/// `root` de l'archive `path` (`minecraft_zip_root`) : rien d'autre de l'archive. Un nom qui
+/// sortirait de `dest` (« .. », chemin absolu, lecteur « C: », barre inverse) arrête tout ;
+/// au-delà de `MINECRAFT_ZIP_MAX_BYTES` ou `MINECRAFT_ZIP_MAX_FILES`, aussi. Tout est écrit
+/// d'abord dans un dossier à côté (`dest` suivi de « .decompression »), renommé en `dest` à la
+/// fin : un monde à moitié décompressé n'apparaît jamais dans la liste.
+pub fn extract_minecraft_zip(path: &Path, root: &str, dest: &Path) -> Result<()> {
+    if dest.exists() {
+        anyhow::bail!("{} existe déjà", dest.display());
+    }
+    let file = fs::File::open(path).with_context(|| format!("ouverture de {}", path.display()))?;
+    let mut zip =
+        zip::ZipArchive::new(std::io::BufReader::new(file)).context("archive zip invalide")?;
+    let mut tmp = dest.as_os_str().to_owned();
+    tmp.push(".decompression");
+    let tmp = PathBuf::from(tmp);
+    let _ = fs::remove_dir_all(&tmp);
+    let done = (|| -> Result<()> {
+        fs::create_dir_all(&tmp)?;
+        let (mut total, mut count) = (0u64, 0usize);
+        for i in 0..zip.len() {
+            let mut f = zip.by_index(i)?;
+            let name = f.name().to_owned();
+            let Some(rel) = name.strip_prefix(root) else {
+                continue;
+            };
+            if rel.is_empty() {
+                continue;
+            }
+            let mut out = tmp.clone();
+            for part in rel.split('/').filter(|p| !p.is_empty()) {
+                let bad = part == ".."
+                    || part == "."
+                    || part.contains(['\\', ':'])
+                    || part.chars().any(char::is_control);
+                if bad {
+                    anyhow::bail!("nom refusé dans l'archive : {name}");
+                }
+                out.push(part);
+            }
+            if f.is_dir() {
+                fs::create_dir_all(&out)?;
+                continue;
+            }
+            count += 1;
+            if count > MINECRAFT_ZIP_MAX_FILES {
+                anyhow::bail!("plus de {MINECRAFT_ZIP_MAX_FILES} fichiers dans l'archive");
+            }
+            if let Some(d) = out.parent() {
+                fs::create_dir_all(d)?;
+            }
+            let mut w = fs::File::create(&out)?;
+            // Compté pendant la lecture : la taille annoncée par l'archive ne suffit pas.
+            let left = MINECRAFT_ZIP_MAX_BYTES - total;
+            let n = std::io::copy(&mut (&mut f).take(left + 1), &mut w)?;
+            total += n;
+            if total > MINECRAFT_ZIP_MAX_BYTES {
+                anyhow::bail!("plus de {} Go décompressés", MINECRAFT_ZIP_MAX_BYTES >> 30);
+            }
+        }
+        if !tmp.join("level.dat").is_file() || !tmp.join("region").is_dir() {
+            anyhow::bail!("pas de monde Minecraft dans « {root} »");
+        }
+        fs::rename(&tmp, dest)?;
+        Ok(())
+    })();
+    if done.is_err() {
+        let _ = fs::remove_dir_all(&tmp);
+    }
+    done
+}
+
 /// Décompresse les fichiers utiles d'un zip en mémoire. Si tout le contenu est dans un
 /// dossier racine unique (`MonPack/textures/...`), ce préfixe est retiré.
 fn read_zip(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>> {
@@ -1510,5 +1606,88 @@ mod tests {
         .unwrap();
         assert_eq!(Options::load(&paths.options).nvidia_profile, "");
         let _ = fs::remove_dir_all(dir);
+    }
+
+    /// (v495) Un monde Minecraft en zip : décompressé seulement s'il est sain. Le dossier du
+    /// monde est trouvé dans l'archive (`Carte/`), un nom qui sort du dossier (« .. ») refuse
+    /// tout, sans rien laisser.
+    #[test]
+    fn a_minecraft_zip_is_unpacked_only_when_safe() {
+        use std::io::Write;
+        let zip_of = |files: &[(&str, &[u8])]| {
+            let mut buf = std::io::Cursor::new(Vec::new());
+            {
+                let mut z = zip::ZipWriter::new(&mut buf);
+                let opt = zip::write::SimpleFileOptions::default();
+                for (name, data) in files {
+                    if name.ends_with('/') {
+                        z.add_directory(name.trim_end_matches('/'), opt).unwrap();
+                    } else {
+                        z.start_file(*name, opt).unwrap();
+                        z.write_all(data).unwrap();
+                    }
+                }
+                z.finish().unwrap();
+            }
+            buf.into_inner()
+        };
+        let dir = std::env::temp_dir().join(format!("minelib-mczip-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // Un monde rangé dans un dossier, avec une copie de secours plus bas (pas elle).
+        let good = dir.join("Dust II.zip");
+        fs::write(
+            &good,
+            zip_of(&[
+                ("Dust II 1.12.2/", b""),
+                ("Dust II 1.12.2/level.dat", b"nbt"),
+                ("Dust II 1.12.2/region/r.0.0.mca", b"chunks"),
+                ("Dust II 1.12.2/data/villages.dat", b"v"),
+                ("Dust II 1.12.2/backup/level.dat", b"old"),
+                ("Dust II 1.12.2/backup/region/r.0.0.mca", b"old"),
+                ("Lisez-moi.txt", b"hors du monde"),
+            ]),
+        )
+        .unwrap();
+        let root = minecraft_zip_root(&good).unwrap();
+        assert_eq!(root, "Dust II 1.12.2/");
+        let dest = dir.join("Dust II");
+        extract_minecraft_zip(&good, &root, &dest).unwrap();
+        assert_eq!(fs::read(dest.join("level.dat")).unwrap(), b"nbt");
+        assert_eq!(fs::read(dest.join("region/r.0.0.mca")).unwrap(), b"chunks");
+        assert!(dest.join("data/villages.dat").is_file());
+        assert!(
+            !dest.join("Lisez-moi.txt").exists(),
+            "rien d'autre de l'archive"
+        );
+        assert!(
+            extract_minecraft_zip(&good, &root, &dest).is_err(),
+            "déjà là"
+        );
+        // Un nom qui sort du dossier : refusé, rien ne reste (ni le monde, ni le fichier).
+        let evil = dir.join("Piege.zip");
+        fs::write(
+            &evil,
+            zip_of(&[
+                ("Piege/level.dat", b"nbt"),
+                ("Piege/region/r.0.0.mca", b"chunks"),
+                ("Piege/../../evil.txt", b"x"),
+            ]),
+        )
+        .unwrap();
+        let root = minecraft_zip_root(&evil).unwrap();
+        let dest = dir.join("Piege");
+        assert!(extract_minecraft_zip(&evil, &root, &dest).is_err());
+        assert!(!dest.exists() && !dir.join("Piege.decompression").exists());
+        assert!(!dir.join("evil.txt").exists() && !dir.parent().unwrap().join("evil.txt").exists());
+        // Une archive sans monde Minecraft (un pack de textures) : pas un monde.
+        let pack = dir.join("Pack.zip");
+        fs::write(
+            &pack,
+            zip_of(&[("assets/minecraft/textures/block/a.png", b"x")]),
+        )
+        .unwrap();
+        assert!(minecraft_zip_root(&pack).is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
