@@ -70,6 +70,8 @@
 //!                               commandes ouverts au lancement, sur cette page (essais) ;
 //!                               (v510) ou titre, solo, nouveau, packs, parametres,
 //!                               graphiques, lumieres, son, avances, multi, hote, cartes, fps
+//!                               (v513) ou demarrage[,<barre>] : le démarrage du téléphone,
+//!                               gardé, sa barre arrêtée là
 //!   MINELIB_TELEPHONE=1         (v510) les menus du téléphone sur un PC : la toile qui défile
 //!                               (avec MINELIB_DENSITE et MINELIB_BORDS) (essais)
 //!   MINELIB_DEFILE=<0 à 1>      (v510) un menu qui s'ouvre sur la toile y est déjà défilé
@@ -404,6 +406,106 @@ enum Open {
     Wake { title: String, world: String },
 }
 
+/// (v513) Le démarrage du jeu sur téléphone : « je t'avais dit que l'appli devait avoir le
+/// logo du launcher au démarrage avec la barre de chargement » (Viendax, 12 décembre, 23 h 04).
+/// De la première image jusqu'à ce que le jeu soit prêt (`loaded` : le compte connecté, 8 s au
+/// plus), à la place du menu : le logo, « MINELIB » et la barre (`startup_screen`). Sur PC, la
+/// fenêtre reste cachée jusque-là, et le lanceur montre son chargement.
+struct Startup {
+    /// La barre telle que dessinée, de 0 à 1 : elle va vers ce que le jeu a fait
+    /// (`startup_goal`).
+    bar: f32,
+    /// Depuis combien de temps l'écran est montré, en secondes.
+    since: f32,
+    /// Essais (`MINELIB_ECRAN=demarrage,<barre>`) : la barre arrêtée là, l'écran gardé.
+    fixed: Option<f32>,
+}
+
+/// (v513) Le fond du démarrage (sRGB) : celui des écrans de lancement de l'appli
+/// (`ios/Lancement.storyboard`, `android/res/values/demarrage.xml`), la teinte moyenne du fond
+/// des menus.
+const STARTUP_BACK: [u8; 3] = [34, 36, 42];
+/// (v513) Le rail de sa barre (sRGB), le même dans l'écran de lancement de l'iPhone.
+const STARTUP_TRACK: [u8; 3] = [14, 15, 18];
+/// (v513) Le texte sous le logo, celui du lanceur pendant que le jeu charge.
+const STARTUP_TEXT: &str = "Chargement du jeu et connexion au compte…";
+
+/// (v513) Une couleur sRGB (0 à 255) pour l'interface, qui mélange en linéaire.
+fn srgb_ui(c: [u8; 3]) -> [f32; 4] {
+    let f = |v: u8| {
+        let v = v as f32 / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    [f(c[0]), f(c[1]), f(c[2]), 1.0]
+}
+
+/// (v513) Où le démarrage dessine, en pixels, sur un écran de `w` × `h` pixels à `densite`
+/// pixels par point (dp), aux bords sûrs `bords` (gauche, haut, droite, bas) : le logo et
+/// « MINELIB » ensemble au milieu de l'écran entier, la barre en bas de la zone sûre. Les
+/// écrans de lancement de l'iPhone (`ios/Lancement.storyboard`) et d'Android
+/// (`android/res/drawable/demarrage.xml`) dessinent les mêmes choses aux mêmes endroits avant
+/// la première image du jeu (leurs images : `ios/demarrage@2x.png` et `@3x`, rendues par le
+/// jeu) : on ne voit que la barre se remplir.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct StartupLayout {
+    /// Pixels de l'écran par pixel du logo (`LOGO_SIZE`), entier : le pixel art reste net.
+    k: f32,
+    /// Coin haut gauche du logo.
+    logo: (f32, f32),
+    /// Pixels de l'écran par pixel de la police pour « MINELIB », et le haut de ses lettres.
+    name_scale: f32,
+    name_y: f32,
+    /// Le rail de la barre (x, y, largeur, hauteur) ; la barre est dedans, à `edge` du bord.
+    track: [f32; 4],
+    edge: f32,
+    /// Pixels de l'écran par pixel de la police pour le texte au-dessus de la barre.
+    text_scale: f32,
+}
+
+fn startup_layout(w: f32, h: f32, densite: f32, bords: [f32; 4]) -> StartupLayout {
+    let d = densite.max(1.0);
+    // Un point par pixel du logo : 128 points, le tiers de la hauteur d'un téléphone couché
+    // (iPhone 13 : 384 pixels à 3 pixels par point ; iPhone SE, XR, iPad : 256 pixels à 2).
+    let k = d.round().max(1.0);
+    let logo = minelib_render::textures::LOGO_SIZE as f32 * k;
+    let name_scale = 3.0 * k;
+    let gap = (4.0 * d).round();
+    // « MINELIB » : des lettres de 8 pixels de police, et leur ombre (un de plus).
+    let block_h = logo + gap + 9.0 * name_scale;
+    let top = ((h - block_h) / 2.0).floor();
+    // Le rail : 60 % de la largeur sûre (420 points au plus), 8 points de haut, son bas à
+    // 28 points du bas de la zone sûre ; la barre à un point de son bord.
+    let (l, r, b) = (bords[0], bords[2], bords[3]);
+    let safe_w = (w - l - r).max(1.0);
+    let tw = (safe_w * 0.6).min(420.0 * d).round();
+    let th = (8.0 * d).round();
+    let ty = (h - b - 28.0 * d).round() - th;
+    let tx = (l + (safe_w - tw) / 2.0).round();
+    StartupLayout {
+        k,
+        logo: (((w - logo) / 2.0).floor(), top),
+        name_scale,
+        name_y: top + logo + gap,
+        track: [tx, ty, tw, th],
+        edge: d.round(),
+        text_scale: d.round(),
+    }
+}
+
+/// (v513) Où doit en être la barre du démarrage : un tiers dès la première image (le rendu est
+/// prêt), puis vers 85 % en attendant la connexion au compte ; au bout quand le jeu est prêt.
+fn startup_goal(loaded: bool, since: f32) -> f32 {
+    if loaded {
+        1.0
+    } else {
+        0.33 + 0.52 * (1.0 - (-since / 2.5).exp())
+    }
+}
+
 /// (v445) Un monde qu'on rejoint ou qu'on réveille, avant que sa partie n'existe : « quand
 /// je lance un monde j'ai un message puis le chargement du monde ; je dois voir
 /// instantanément le chargement du monde et les étapes chargées s'il y en a, peu importe
@@ -634,6 +736,8 @@ struct Game {
     /// nom), une fois « Conversion… » affiché (`host_convert_shown`).
     host_converting: Option<(PathBuf, String)>,
     host_convert_shown: bool,
+    /// (v513) Sur téléphone, le démarrage (`startup_screen`) ; `None` : fini, ou PC.
+    startup: Option<Startup>,
     /// (v495) Premier lancement : l'âge est demandé (`age_ask_screen`), en chiffres tapés là.
     ask_age: bool,
     age_text: String,
@@ -1120,6 +1224,11 @@ impl Game {
             map_adding: None,
             host_converting: None,
             host_convert_shown: false,
+            startup: minelib_platform::MOBILE.then_some(Startup {
+                bar: 0.0,
+                since: 0.0,
+                fixed: None,
+            }),
             ask_age,
             age_text: String::new(),
             certif_asked: None,
@@ -4805,6 +4914,79 @@ impl Game {
 
     /// (v445) L'écran de chargement d'un monde qu'on rejoint, avant que sa partie n'existe :
     /// à la place du menu d'où on l'a rejoint. Échap : on n'y va plus.
+    /// (v513) Le démarrage sur téléphone (`Startup`) : le fond, le logo et « MINELIB » là où
+    /// les dessine l'écran de lancement de l'appli, la barre qui avance (`startup_goal`), puis
+    /// le menu quand le jeu est prêt et la barre au bout.
+    fn startup_screen(&mut self, size: (u32, u32), bords: [f32; 4], dt: f32) {
+        let loaded = self.loaded();
+        let Some(st) = self.startup.as_mut() else {
+            return;
+        };
+        st.since += dt;
+        match st.fixed {
+            Some(v) => st.bar = v.clamp(0.0, 1.0),
+            // Prêt : la barre finit en une demi-seconde au plus.
+            None if loaded => st.bar = (st.bar + 2.0 * dt).min(1.0),
+            None => {
+                let goal = startup_goal(false, st.since);
+                st.bar += (goal - st.bar).max(0.0) * (1.0 - (-5.0 * dt).exp());
+            }
+        }
+        let (bar, done, since) = (
+            st.bar,
+            st.fixed.is_none() && loaded && st.bar >= 1.0,
+            st.since,
+        );
+        let (w, h) = (size.0 as f32, size.1 as f32);
+        let p = startup_layout(w, h, toile::densite(), bords);
+        let ui = &mut self.ui;
+        ui.set_safe([0.0; 4]);
+        ui.rect(0.0, 0.0, w, h, srgb_ui(STARTUP_BACK));
+        let side = minelib_render::textures::LOGO_SIZE as f32 * p.k;
+        ui.image("gui/logo", p.logo.0, p.logo.1, side, side, WHITE);
+        let name = "MINELIB";
+        let n = name.chars().count();
+        let x = ((w - n as f32 * 8.0 * p.name_scale) / 2.0).floor();
+        for (i, ch) in name.chars().enumerate() {
+            let at = x + i as f32 * 8.0 * p.name_scale;
+            ui.text(
+                at,
+                p.name_y,
+                p.name_scale,
+                menu::logo_color(i, n),
+                ch.to_string(),
+            );
+        }
+        let [tx, ty, tw, th] = p.track;
+        ui.rect(tx, ty, tw, th, srgb_ui(STARTUP_TRACK));
+        let e = p.edge;
+        let (bx, by, bw, bh) = (tx + e, ty + e, tw - 2.0 * e, th - 2.0 * e);
+        const N: usize = 40;
+        for i in 0..N {
+            let (a, b) = (i as f32 / N as f32, ((i + 1) as f32 / N as f32).min(bar));
+            if b > a {
+                ui.rect(bx + bw * a, by, bw * (b - a), bh, menu::logo_color(i, N));
+            }
+        }
+        let ts = p.text_scale;
+        let tw_text = Ui::text_width(STARTUP_TEXT, ts);
+        ui.text(
+            ((w - tw_text) / 2.0).floor(),
+            ty - 6.0 * e - 9.0 * ts,
+            ts,
+            GREY,
+            STARTUP_TEXT,
+        );
+        if done {
+            self.startup = None;
+            log::info!(
+                "démarrage : menu à {:.2} s (écran du démarrage montré {:.2} s)",
+                boot_s(),
+                since
+            );
+        }
+    }
+
     fn joining_screen(&mut self, input: &Input, size: (u32, u32)) {
         let code = self.accounts.join_code_asked();
         let mut sous = 0.0;
@@ -7877,7 +8059,8 @@ impl Game {
             let fps = self.keys_tab_fps;
             let mut done_y = c.h * 0.91;
             let mut liste: Vec<(String, &str)> = Vec::new();
-            let mut top = y;
+            // Le haut de la liste (sous les réglages de l'appareil).
+            let top;
             // Largeur de la colonne des noms, nombre de colonnes, ligne du bas.
             let (nom_w, colonnes);
             let pied;
@@ -7969,6 +8152,28 @@ impl Game {
                     "Sauter deux fois : voler ; en vol, le clic du stick droit descend. Les boutons ne se changent pas encore."
                 };
             } else {
+                // (v513) La vitesse de la vue au doigt (le joystick de droite, et le doigt qui
+                // vise sur « tirer ») : « pouvoir changer la vitesse dans les commandes, et 2 fois
+                // plus rapide de base » (Viendax, 12 décembre, 23 h).
+                let (lo, hi) = (0.5f32, 4.0f32);
+                let v = self.options.touch_look_speed.clamp(lo, hi);
+                let label = format!("Vitesse de la vue : x{v:.1}");
+                let sw = if tel { bw } else { 240.0 };
+                if let Some(f) = c.slider(
+                    24,
+                    &mut self.slider_drag,
+                    &label,
+                    (v - lo) / (hi - lo),
+                    cx,
+                    y,
+                    sw,
+                ) {
+                    self.options.touch_look_speed = ((lo + f * (hi - lo)) * 10.0).round() / 10.0;
+                    if let Some(sess) = &mut self.session {
+                        sess.touch_look_speed = self.options.touch_look_speed;
+                    }
+                }
+                top = y + 28.0 * s;
                 liste.extend(
                     tactile::commandes(fps)
                         .iter()
@@ -9248,6 +9453,19 @@ impl GameLoop for Game {
                 if premier == Some("fps") {
                     self.screen = Screen::FpsHome;
                 }
+                // (v513) `MINELIB_ECRAN=demarrage[,<barre>]` : l'écran du démarrage du téléphone,
+                // gardé, la barre arrêtée là (0 : l'image des écrans de lancement de l'appli).
+                if premier == Some("demarrage") {
+                    let v = mots
+                        .next()
+                        .and_then(|m| m.parse::<f32>().ok())
+                        .unwrap_or(0.0);
+                    self.startup = Some(Startup {
+                        bar: v,
+                        since: 0.0,
+                        fixed: Some(v),
+                    });
+                }
                 // (v510) Les autres menus (essais des menus du téléphone).
                 let ecran = match premier {
                     Some("titre") => Some(Screen::Title),
@@ -9312,6 +9530,7 @@ impl GameLoop for Game {
         if let Some(s) = &mut self.session {
             s.facon = filtre.facon;
             s.pad_sensitivity = self.options.pad_sensitivity;
+            s.touch_look_speed = self.options.touch_look_speed;
             s.pad_invert_y = self.options.pad_invert_y;
         }
         let tactile = self
@@ -9629,6 +9848,11 @@ impl GameLoop for Game {
                     | Screen::Advanced
                     | Screen::DeleteWorld
             );
+        // (v513) Une partie ouverte dès le lancement (essais, raccourci) : pas de démarrage.
+        if self.session.is_some() && self.startup.as_ref().is_some_and(|s| s.fixed.is_none()) {
+            self.startup = None;
+        }
+        let starting = !in_world && self.closing.is_none() && self.startup.is_some();
         if in_world {
             let active = self.screen == Screen::Playing;
             let frames = debug::frame_summary(&self.frame_times);
@@ -9763,6 +9987,11 @@ impl GameLoop for Game {
             // tâches, écrit uniquement… » (Viendax, 5 décembre ; choix : « Minelib » pour le jeu) :
             // le titre de la fenêtre reste « Minelib », sans le monde ni les FPS (ils sont dans le
             // relevé F3 et le journal).
+        } else if starting {
+            // (v513) Téléphone : le démarrage, jusqu'à ce que le jeu soit prêt.
+            self.poll_accounts();
+            self.startup_screen(size, minelib_platform::safe_insets(), dt);
+            renderer.render_ui(&self.ui);
         } else {
             self.poll_accounts();
             // (v445) Un monde qu'on rejoint, avant que sa partie n'existe : son écran de
@@ -10888,6 +11117,145 @@ mod joining_tests {
         assert!(go < quit && go < leave.find("s.save()").unwrap());
         let exit = body("fn save_for_exit(&mut self) {");
         assert!(exit.find("s.evides_leave();").unwrap() < exit.find("s.save()").unwrap());
+    }
+}
+
+/// (v513) Le démarrage du téléphone et les écrans de lancement de l'appli qui le précèdent.
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    /// La mise en page du démarrage : sur un iPhone 13 couché (3 pixels par point, encoche à
+    /// gauche, trait d'accueil en bas) et sur un iPhone SE (2 pixels par point, sans bords).
+    #[test]
+    fn the_startup_screen_is_laid_out_like_the_launch_screen() {
+        let p = startup_layout(2532.0, 1170.0, 3.0, [141.0, 0.0, 141.0, 63.0]);
+        assert_eq!(p.k, 3.0, "un point par pixel du logo : 384 pixels");
+        assert_eq!(
+            p.logo,
+            (1074.0, 346.0),
+            "le logo et le nom au milieu de l'écran entier"
+        );
+        assert_eq!((p.name_scale, p.name_y), (9.0, 742.0));
+        // 420 points au plus, 8 de haut, son bas à 28 points du bas de la zone sûre.
+        assert_eq!(p.track, [636.0, 999.0, 1260.0, 24.0]);
+        let p = startup_layout(1334.0, 750.0, 2.0, [0.0; 4]);
+        assert_eq!((p.k, p.logo, p.name_y), (2.0, (539.0, 216.0), 480.0));
+        assert_eq!(
+            p.track,
+            [267.0, 678.0, 800.0, 16.0],
+            "60 % de la largeur sûre"
+        );
+        // Le logo et le nom tiennent dans l'image de l'écran de lancement, centrée sur l'écran
+        // (rendue par le jeu sur ces deux écrans, son fond compris).
+        for (png, w, h, d, bords) in [
+            (
+                &include_bytes!("../../../ios/demarrage@3x.png")[..],
+                2532.0,
+                1170.0,
+                3.0,
+                [141.0, 0.0, 141.0, 63.0],
+            ),
+            (
+                &include_bytes!("../../../ios/demarrage@2x.png")[..],
+                1334.0,
+                750.0,
+                2.0,
+                [0.0; 4],
+            ),
+        ] {
+            let img = image::load_from_memory(png).unwrap().to_rgb8();
+            let (iw, ih) = (img.width() as f32, img.height() as f32);
+            assert!(
+                iw % 2.0 == 0.0 && ih % 2.0 == 0.0,
+                "pas de demi-pixel une fois centrée"
+            );
+            let (x0, y0) = ((w - iw) / 2.0, (h - ih) / 2.0);
+            let p = startup_layout(w, h, d, bords);
+            let side = minelib_render::textures::LOGO_SIZE as f32 * p.k;
+            let name_w = 7.0 * 8.0 * p.name_scale + p.name_scale;
+            let bottom = p.name_y + 9.0 * p.name_scale;
+            assert!(p.logo.0 >= x0 && p.logo.0 + side <= x0 + iw);
+            assert!((w - name_w) / 2.0 >= x0 && (w + name_w) / 2.0 <= x0 + iw);
+            assert!(p.logo.1 >= y0 && bottom <= y0 + ih);
+            assert_eq!(
+                img.get_pixel(0, 0).0,
+                STARTUP_BACK,
+                "le fond du démarrage autour"
+            );
+        }
+    }
+
+    /// L'écran de lancement de l'iPhone (`ios/Lancement.storyboard`) et le fond d'Android
+    /// (`android/res`) ont les couleurs et les mesures du démarrage du jeu.
+    #[test]
+    fn the_launch_screens_use_the_startup_colours_and_sizes() {
+        let board = include_str!("../../../ios/Lancement.storyboard");
+        let color = |c: [u8; 3]| {
+            let f = |v: u8| v as f64 / 255.0;
+            format!(
+                "red=\"{}\" green=\"{}\" blue=\"{}\" alpha=\"1\"",
+                f(c[0]),
+                f(c[1]),
+                f(c[2])
+            )
+        };
+        assert!(
+            board.contains(&color(STARTUP_BACK)),
+            "fond : {}",
+            color(STARTUP_BACK)
+        );
+        assert!(
+            board.contains(&color(STARTUP_TRACK)),
+            "rail : {}",
+            color(STARTUP_TRACK)
+        );
+        for m in [
+            "firstAttribute=\"height\" constant=\"8\"",
+            "relation=\"lessThanOrEqual\" constant=\"420\"",
+            "secondAttribute=\"bottom\" constant=\"28\"",
+            "multiplier=\"0.6\" priority=\"750\"",
+            "image=\"demarrage\"",
+            "contentMode=\"center\"",
+            "launchScreen=\"YES\"",
+        ] {
+            assert!(board.contains(m), "{m}");
+        }
+        let hex = format!(
+            "#FF{:02X}{:02X}{:02X}",
+            STARTUP_BACK[0], STARTUP_BACK[1], STARTUP_BACK[2]
+        );
+        assert!(include_str!("../../../android/res/drawable/demarrage.xml").contains(&hex));
+        assert!(include_str!("../../../android/res/values-v31/demarrage.xml").contains(&hex));
+        assert!(include_str!("../../../android/jeu/AndroidManifest.xml")
+            .contains("android:theme=\"@style/Minelib.Demarrage\""));
+        // Les images d'Android sont celles de l'iPhone.
+        assert_eq!(
+            &include_bytes!("../../../android/res/drawable-xxhdpi/demarrage_logo.png")[..],
+            &include_bytes!("../../../ios/demarrage@3x.png")[..]
+        );
+        assert_eq!(
+            &include_bytes!("../../../android/res/drawable-xhdpi/demarrage_logo.png")[..],
+            &include_bytes!("../../../ios/demarrage@2x.png")[..]
+        );
+    }
+
+    /// La barre : un tiers à la première image, elle avance sans arriver au bout tant que le
+    /// jeu n'est pas prêt, puis au bout.
+    #[test]
+    fn the_startup_bar_moves_then_finishes() {
+        assert!((startup_goal(false, 0.0) - 0.33).abs() < 1e-6);
+        let mut avant = 0.0;
+        for t in [0.5, 1.0, 2.0, 4.0, 8.0, 30.0] {
+            let g = startup_goal(false, t);
+            assert!(g > avant && g < 0.86, "{t} s : {g}");
+            avant = g;
+        }
+        assert_eq!(startup_goal(true, 0.2), 1.0);
+        // Sur téléphone seulement : sur PC, la fenêtre reste cachée jusque-là.
+        let src = include_str!("main.rs");
+        assert!(src.contains("startup: minelib_platform::MOBILE.then_some(Startup {"));
+        assert!(src.contains("} else if starting {"));
     }
 }
 

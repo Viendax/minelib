@@ -1038,6 +1038,117 @@ pub trait GameLoop {
     }
 }
 
+/// (v513) iPhone : l'écran de lancement de l'appli (`ios/Lancement.storyboard`, compilé dans
+/// l'appli par `ios/faire-ipa.sh`) gardé par-dessus la vue du jeu, de la fin du lancement à ses
+/// premières images : sans lui, la fenêtre restait vide (noire) entre les deux. Le jeu dessine
+/// dessous la même chose aux mêmes endroits, puis la barre s'y remplit.
+#[cfg(target_os = "ios")]
+mod ios_splash {
+    use objc2::runtime::{AnyObject, Bool};
+    use objc2::{class, msg_send};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use winit::window::Window;
+
+    /// La vue de l'écran de lancement posée sur celle du jeu, et son contrôleur (gardé).
+    pub struct Splash {
+        view: *mut AnyObject,
+        controller: *mut AnyObject,
+        pub frames: u32,
+    }
+
+    /// Une chaîne d'Objective-C (gardée par le bassin de libération de la boucle de UIKit).
+    unsafe fn ns(s: &std::ffi::CStr) -> *mut AnyObject {
+        msg_send![class!(NSString), stringWithUTF8String: s.as_ptr()]
+    }
+
+    /// Pose l'écran de lancement sur la vue du jeu, s'il est dans l'appli (`None` sinon : l'IPA
+    /// faite sans Xcode n'a que l'écran de lancement vide).
+    pub fn show(w: &Window) -> Option<Splash> {
+        let handle = w.window_handle().ok()?;
+        let RawWindowHandle::UiKit(h) = handle.as_raw() else {
+            return None;
+        };
+        let parent = h.ui_view.as_ptr() as *mut AnyObject;
+        // SAFETY : méthodes de UIKit et de Foundation appelées sur le fil principal (celui de la
+        // boucle de winit), avec les types d'Apple ; chaque objet est vérifié non nul avant
+        // d'être utilisé. `storyboardWithName:bundle:` lève une exception si le fichier manque :
+        // sa présence est vérifiée d'abord (`pathForResource:ofType:`).
+        unsafe {
+            let bundle: *mut AnyObject = msg_send![class!(NSBundle), mainBundle];
+            if bundle.is_null() {
+                return None;
+            }
+            let name = ns(c"Lancement");
+            let path: *mut AnyObject =
+                msg_send![bundle, pathForResource: name, ofType: ns(c"storyboardc")];
+            if path.is_null() {
+                log::info!("iPhone : pas d'écran de lancement compilé dans l'appli");
+                return None;
+            }
+            let board: *mut AnyObject =
+                msg_send![class!(UIStoryboard), storyboardWithName: name, bundle: bundle];
+            if board.is_null() {
+                return None;
+            }
+            let controller: *mut AnyObject = msg_send![board, instantiateInitialViewController];
+            if controller.is_null() {
+                return None;
+            }
+            let controller: *mut AnyObject = msg_send![controller, retain];
+            let view: *mut AnyObject = msg_send![controller, view];
+            if view.is_null() {
+                let _: () = msg_send![controller, release];
+                return None;
+            }
+            let _: () = msg_send![view, setUserInteractionEnabled: Bool::NO];
+            let _: () = msg_send![view, setTranslatesAutoresizingMaskIntoConstraints: Bool::NO];
+            let _: () = msg_send![parent, addSubview: view];
+            // Les quatre bords sur ceux de la vue du jeu (l'écran entier).
+            let pins: [(*mut AnyObject, *mut AnyObject); 4] = [
+                (
+                    msg_send![view, leadingAnchor],
+                    msg_send![parent, leadingAnchor],
+                ),
+                (
+                    msg_send![view, trailingAnchor],
+                    msg_send![parent, trailingAnchor],
+                ),
+                (msg_send![view, topAnchor], msg_send![parent, topAnchor]),
+                (
+                    msg_send![view, bottomAnchor],
+                    msg_send![parent, bottomAnchor],
+                ),
+            ];
+            for (a, b) in pins {
+                if a.is_null() || b.is_null() {
+                    continue;
+                }
+                let c: *mut AnyObject = msg_send![a, constraintEqualToAnchor: b];
+                if !c.is_null() {
+                    let _: () = msg_send![c, setActive: Bool::YES];
+                }
+            }
+            log::info!("iPhone : écran de lancement gardé jusqu'aux premières images");
+            Some(Splash {
+                view,
+                controller,
+                frames: 0,
+            })
+        }
+    }
+
+    /// Retire l'écran de lancement (les images du jeu sont là).
+    pub fn hide(s: Splash) {
+        // SAFETY : sur le fil principal ; la vue est tenue par celle du jeu et le contrôleur par
+        // nous (`retain` de `show`), rendu ici une seule fois (`Splash` est consommé).
+        unsafe {
+            let _: () = msg_send![s.view, removeFromSuperview];
+            let _: () = msg_send![s.controller, release];
+        }
+        log::info!("iPhone : écran de lancement retiré, le jeu est à l'écran");
+    }
+}
+
 /// (v483) iPhone : « dans le jeu l'écran doit pas pouvoir se verrouiller » (Viendax) :
 /// `[UIApplication sharedApplication].idleTimerDisabled = YES` (comme `KEEP_SCREEN_ON` sur
 /// Android). iOS ne le garde que pendant que l'appli est au premier plan : posé à chaque retour
@@ -1114,6 +1225,8 @@ pub fn run<G: GameLoop>(title: &str, game: G) -> anyhow::Result<()> {
         start,
         #[cfg(windows)]
         transitions_off: false,
+        #[cfg(target_os = "ios")]
+        splash: None,
     };
     // (Réglage du clavier laissé par un plantage : remis d'abord.)
     key_repeat::restore_leftover();
@@ -1372,6 +1485,10 @@ struct App<G: GameLoop> {
     /// (`win_place::show`) : rendues quand elle prend la main.
     #[cfg(windows)]
     transitions_off: bool,
+    /// (v513) iPhone : l'écran de lancement gardé par-dessus le jeu jusqu'à ses premières images
+    /// (`ios_splash`).
+    #[cfg(target_os = "ios")]
+    splash: Option<ios_splash::Splash>,
 }
 
 impl<G: GameLoop> App<G> {
@@ -1559,6 +1676,11 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
             log::warn!("clavier : {f}");
         }
         self.game.on_ready(window.clone());
+        // (v513) iPhone : l'écran de lancement reste par-dessus jusqu'aux premières images.
+        #[cfg(target_os = "ios")]
+        {
+            self.splash = ios_splash::show(&window);
+        }
         window.request_redraw();
         self.window = Some(window);
         self.last = Instant::now();
@@ -1920,6 +2042,17 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
             .poll()
             .map(|p| if devant { p } else { p.rest() });
         let keep_running = self.game.on_frame(&w, &self.input, dt);
+        // (v513) iPhone : la troisième image dessinée, celle d'avant est à l'écran : l'écran de
+        // lancement gardé par-dessus s'en va (le jeu y dessine la même chose, `startup_screen`).
+        #[cfg(target_os = "ios")]
+        if let Some(sp) = &mut self.splash {
+            sp.frames += 1;
+            if sp.frames >= 3 {
+                if let Some(sp) = self.splash.take() {
+                    ios_splash::hide(sp);
+                }
+            }
+        }
         // (v484) Téléphone : le joueur ferme le clavier à l'écran (voir `keyboard_closed_after`).
         if MOBILE {
             use std::sync::atomic::Ordering::Relaxed;

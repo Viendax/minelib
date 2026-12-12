@@ -2227,6 +2227,16 @@ const TABLE: &[[&str; 7]] = &[
         "Ocultar a interface",
         "Interface verbergen",
     ],
+    // (v513) Le démarrage du jeu sur téléphone (comme le lanceur sur PC).
+    [
+        "Chargement du jeu et connexion au compte…",
+        "Loading the game and signing in…",
+        "Cargando el juego e iniciando sesión…",
+        "Spiel wird geladen und angemeldet…",
+        "Caricamento del gioco e accesso…",
+        "A carregar o jogo e a iniciar sessão…",
+        "Spel laden en aanmelden…",
+    ],
     // (v220) Écran de chargement d'un monde.
     [
         "Chargement du monde…",

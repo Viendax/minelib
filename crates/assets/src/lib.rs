@@ -230,6 +230,10 @@ pub struct Options {
     /// `manette_sensibilite`), et haut et bas inversés (`manette_inverser`).
     pub pad_sensitivity: f32,
     pub pad_invert_y: bool,
+    /// (v513) La vitesse de la vue au doigt : le joystick de droite et le doigt qui vise sur
+    /// « tirer » (0,5 à 4 ; 2 par défaut : « 2 fois plus rapide de base », Viendax ;
+    /// `vitesse_vue_doigt`).
+    pub touch_look_speed: f32,
     /// (v499) L'onglet FPS des réglages des touches a déjà été ouvert (sinon : une pastille
     /// rouge dessus, « pour qu'on voie bien qu'il y a deux menus »). `touches_fps_vues=true`.
     pub fps_keys_seen: bool,
@@ -370,6 +374,7 @@ impl Default for Options {
             play_style: PlayStyle::Auto,
             pad_sensitivity: 1.0,
             pad_invert_y: false,
+            touch_look_speed: 2.0,
             fps_keys_seen: false,
             igpu: false,
             invisible: false,
@@ -458,6 +463,12 @@ impl Options {
             }
             if let Some(v) = kv.get("manette_inverser") {
                 o.pad_invert_y = v == "true";
+            }
+            if let Some(v) = kv
+                .get("vitesse_vue_doigt")
+                .and_then(|v| v.parse::<f32>().ok())
+            {
+                o.touch_look_speed = v.clamp(0.5, 4.0);
             }
             if let Some(v) = kv.get("touches_fps_vues") {
                 o.fps_keys_seen = v == "true";
@@ -614,7 +625,7 @@ impl Options {
         fs::write(
             path,
             format!(
-                "resource_pack={}\nrender_distance={}\nreflex={}\nsensitivity={}\nreflets_raytracing={}\nrender_scale={}\ncpu_sharing={}\nfullscreen={}\nvolume={}\naudio_out={}\naudio_in={}\nvolume_mic={}\nvolume_tele={}\nvolume_voice={}\nfps_max={}\nrelay={}\nrelay_key={}\npseudo={}\ngarant={}\nsensitivity_fps={}\nfps_color={}\nlanguage={}\nmute_screens_menu={}\ntorches_ponctuelles={}\ncarte_integree={}\ninvisible={}\nvolume_meteo={}\nhote_direct={}\ninvitation={}\njournal_reseau={}\nrecevoir_journaux={}\npasseur={}\nequipe_fps={}\nplace_mondes_mo={}\npartage_cartes_mo={}\npartage_cartes_ko={}\ncouper_arriere_plan={}\npalier={}\ndepot_dehors={}\nreseau_local={}\nrayons_lumiere={}\nsans_dechirure={}\ncasque_bt_prioritaire={}\nechelle_integree={}\nprofil_nvidia={}\nfacon_de_jouer={}\nmanette_sensibilite={}\nmanette_inverser={}\ntouches_fps_vues={}\n",
+                "resource_pack={}\nrender_distance={}\nreflex={}\nsensitivity={}\nreflets_raytracing={}\nrender_scale={}\ncpu_sharing={}\nfullscreen={}\nvolume={}\naudio_out={}\naudio_in={}\nvolume_mic={}\nvolume_tele={}\nvolume_voice={}\nfps_max={}\nrelay={}\nrelay_key={}\npseudo={}\ngarant={}\nsensitivity_fps={}\nfps_color={}\nlanguage={}\nmute_screens_menu={}\ntorches_ponctuelles={}\ncarte_integree={}\ninvisible={}\nvolume_meteo={}\nhote_direct={}\ninvitation={}\njournal_reseau={}\nrecevoir_journaux={}\npasseur={}\nequipe_fps={}\nplace_mondes_mo={}\npartage_cartes_mo={}\npartage_cartes_ko={}\ncouper_arriere_plan={}\npalier={}\ndepot_dehors={}\nreseau_local={}\nrayons_lumiere={}\nsans_dechirure={}\ncasque_bt_prioritaire={}\nechelle_integree={}\nprofil_nvidia={}\nfacon_de_jouer={}\nmanette_sensibilite={}\nmanette_inverser={}\ntouches_fps_vues={}\nvitesse_vue_doigt={}\n",
                 self.resource_pack, self.render_distance, self.low_latency, self.sensitivity, self.raytracing, self.render_scale, if self.cpu_uniform { "uniform" } else { "reserved" }, self.fullscreen,
                 self.volume,
                 self.audio_out.replace('\n', " "),
@@ -669,6 +680,7 @@ impl Options {
                 self.pad_sensitivity,
                 self.pad_invert_y,
                 self.fps_keys_seen,
+                self.touch_look_speed,
             ),
         )?;
         Ok(())
@@ -1685,11 +1697,14 @@ mod tests {
             (back.pad_sensitivity, back.pad_invert_y, back.fps_keys_seen),
             (1.0, false, false)
         );
+        // (v513) La vue au doigt : x2 de base.
+        assert_eq!(back.touch_look_speed, 2.0);
         let mut o = back.clone();
         o.play_style = PlayStyle::Pad;
         o.pad_sensitivity = 1.6;
         o.pad_invert_y = true;
         o.fps_keys_seen = true;
+        o.touch_look_speed = 3.5;
         o.save(&paths.options).unwrap();
         let back = Options::load(&paths.options);
         assert_eq!(back.play_style, PlayStyle::Pad);
@@ -1697,6 +1712,7 @@ mod tests {
             (back.pad_sensitivity, back.pad_invert_y, back.fps_keys_seen),
             (1.6, true, true)
         );
+        assert_eq!(back.touch_look_speed, 3.5);
         for p in PlayStyle::ALL {
             assert_eq!(PlayStyle::from_key(p.key()), p);
         }

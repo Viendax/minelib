@@ -923,6 +923,8 @@ pub struct Session {
     /// manette : la vitesse de sa vue, haut et bas inversés.
     pub facon: minelib_assets::PlayStyle,
     pub pad_sensitivity: f32,
+    /// (v513) La vitesse de la vue au doigt (`Options::touch_look_speed`).
+    pub touch_look_speed: f32,
     pub pad_invert_y: bool,
     /// (v499) Façon de jouer fixée ailleurs qu'au doigt : secondes depuis le dernier doigt posé
     /// sur l'écran (la croix qui ouvre le menu se montre trois secondes : sans clavier ni
@@ -1722,6 +1724,7 @@ impl Session {
             pad_kind: Default::default(),
             facon: Default::default(),
             pad_sensitivity: 1.0,
+            touch_look_speed: 2.0,
             pad_invert_y: false,
             touch_sortie: f32::MAX,
             touch_croix: None,
@@ -10132,7 +10135,20 @@ impl Session {
         } else {
             input
         };
-        let entrees = crate::tactile::Tactile::entrees(&sortie, input, &self.keys, fps);
+        // (v513) Le joystick de droite tourne la vue en degrés : par le chemin de la souris, à la
+        // sensibilité du mode (la lunette la ralentit pareil).
+        let sens = if fps {
+            self.sensitivity_fps
+        } else {
+            self.sensitivity
+        };
+        let entrees = crate::tactile::Tactile::entrees(
+            &sortie,
+            input,
+            &self.keys,
+            fps,
+            CS_DEGREES_PER_COUNT * sens.max(0.01),
+        );
         self.keys.set_direct(&tenues, &pressees);
         Some(entrees)
     }
@@ -10171,6 +10187,7 @@ impl Session {
             utiliser: fps && self.use_offered(),
             discret: self.hud_off(),
             tele: !fps && self.tele_devant.is_some(),
+            vue_vitesse: self.touch_look_speed.clamp(0.5, 4.0),
         }
     }
 

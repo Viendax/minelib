@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- (v513) Android 12 et plus : l'écran de lancement du système (l'icône sur un fond) prend la
+     couleur du démarrage du jeu ; puis le fond du démarrage (drawable/demarrage.xml). -->
+<resources>
+    <style name="Minelib.Demarrage" parent="@android:style/Theme.Black.NoTitleBar.Fullscreen">
+        <item name="android:windowBackground">@drawable/demarrage</item>
+        <item name="android:windowSplashScreenBackground">#FF22242A</item>
+    </style>
+</resources>

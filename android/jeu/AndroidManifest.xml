@@ -31,7 +31,9 @@
         android:appCategory="game"
         android:networkSecurityConfig="@xml/network_security_config">
         <!-- (v490) L'activité du jeu (android/jeu/src, Jeu : la NativeActivity en plein écran,
-             avec les bords de l'encoche et le clavier à l'écran). -->
+             avec les bords de l'encoche et le clavier à l'écran). (v513) Son thème
+             (res/values/demarrage.xml) : le logo sur le fond du démarrage, pas un écran noir,
+             jusqu'à la première image du jeu. -->
         <activity
             android:name=".Jeu"
             android:label="Minelib"
@@ -40,7 +42,7 @@
             android:screenOrientation="sensorLandscape"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|layoutDirection|locale"
             android:windowSoftInputMode="adjustResize"
-            android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen">
+            android:theme="@style/Minelib.Demarrage">
             <meta-data android:name="android.app.lib_name" android:value="minelib" />
         </activity>
         <!-- Son nom d'avant la v490 : le lanceur (et tout ce qui l'ouvrait ainsi) la trouve

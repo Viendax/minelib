@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- (v513) L'écran de lancement de l'appli pour iPhone et iPad, de la tape sur l'icône jusqu'à
+     la première image du jeu : le fond du démarrage, le logo et « MINELIB » au milieu de l'écran
+     (demarrage@2x.png et @3x.png, rendus par le jeu lui-même), le rail de la barre de
+     chargement en bas de la zone sûre. Le jeu dessine ensuite les mêmes choses aux mêmes
+     endroits (`startup_screen`, `startup_layout` dans crates/app/src/main.rs) et la barre s'y
+     remplit. Compilé par ios/faire-ipa.sh (ibtool, sur le Mac de la publication). -->
+<document type="com.apple.InterfaceBuilder3.CocoaTouch.Storyboard.XIB" version="3.0" toolsVersion="21701" targetRuntime="iOS.CocoaTouch" propertyAccessControl="none" useAutolayout="YES" launchScreen="YES" useTraitCollections="YES" useSafeAreas="YES" colorMatched="YES" initialViewController="Lnc-vc-001">
+    <device id="retina6_12" orientation="landscape" appearance="dark"/>
+    <dependencies>
+        <plugIn identifier="com.apple.InterfaceBuilder.IBCocoaTouchPlugin" version="21679"/>
+        <capability name="Safe area layout guides" minToolsVersion="9.0"/>
+        <capability name="documents saved in the Xcode 8 format" minToolsVersion="8.0"/>
+    </dependencies>
+    <scenes>
+        <!--Démarrage-->
+        <scene sceneID="Lnc-sc-001">
+            <objects>
+                <viewController id="Lnc-vc-001" sceneMemberID="viewController">
+                    <view key="view" contentMode="scaleToFill" id="Lnc-vw-001">
+                        <rect key="frame" x="0.0" y="0.0" width="852" height="393"/>
+                        <autoresizingMask key="autoresizingMask" widthSizable="YES" heightSizable="YES"/>
+                        <subviews>
+                            <imageView clipsSubviews="YES" userInteractionEnabled="NO" contentMode="center" horizontalHuggingPriority="251" verticalHuggingPriority="251" image="demarrage" translatesAutoresizingMaskIntoConstraints="NO" id="Lnc-im-001">
+                                <rect key="frame" x="336" y="113.33333333333334" width="180" height="166.66666666666666"/>
+                            </imageView>
+                            <view userInteractionEnabled="NO" contentMode="scaleToFill" translatesAutoresizingMaskIntoConstraints="NO" id="Lnc-rl-001">
+                                <rect key="frame" x="216" y="336" width="420" height="8"/>
+                                <color key="backgroundColor" red="0.054901960784313725" green="0.058823529411764705" blue="0.07058823529411765" alpha="1" colorSpace="custom" customColorSpace="sRGB"/>
+                                <constraints>
+                                    <constraint firstAttribute="height" constant="8" id="Lnc-ct-005"/>
+                                    <constraint firstAttribute="width" relation="lessThanOrEqual" constant="420" id="Lnc-ct-006"/>
+                                </constraints>
+                            </view>
+                        </subviews>
+                        <viewLayoutGuide key="safeArea" id="Lnc-sa-001"/>
+                        <color key="backgroundColor" red="0.13333333333333333" green="0.1411764705882353" blue="0.16470588235294117" alpha="1" colorSpace="custom" customColorSpace="sRGB"/>
+                        <constraints>
+                            <constraint firstItem="Lnc-im-001" firstAttribute="centerX" secondItem="Lnc-vw-001" secondAttribute="centerX" id="Lnc-ct-001"/>
+                            <constraint firstItem="Lnc-im-001" firstAttribute="centerY" secondItem="Lnc-vw-001" secondAttribute="centerY" id="Lnc-ct-002"/>
+                            <constraint firstItem="Lnc-rl-001" firstAttribute="centerX" secondItem="Lnc-sa-001" secondAttribute="centerX" id="Lnc-ct-003"/>
+                            <constraint firstItem="Lnc-sa-001" firstAttribute="bottom" secondItem="Lnc-rl-001" secondAttribute="bottom" constant="28" id="Lnc-ct-004"/>
+                            <constraint firstItem="Lnc-rl-001" firstAttribute="width" secondItem="Lnc-sa-001" secondAttribute="width" multiplier="0.6" priority="750" id="Lnc-ct-007"/>
+                        </constraints>
+                    </view>
+                </viewController>
+                <placeholder placeholderIdentifier="IBFirstResponder" id="Lnc-fr-001" userLabel="First Responder" sceneMemberID="firstResponder"/>
+            </objects>
+            <point key="canvasLocation" x="53" y="375"/>
+        </scene>
+    </scenes>
+    <resources>
+        <image name="demarrage" width="180" height="166.66667175292969"/>
+    </resources>
+</document>

@@ -21,7 +21,8 @@
 //! Les gestes :
 //! - moitié gauche : le joystick apparaît sous le pouce, là où il se pose ; poussé loin en
 //!   avant, on court (construction) ; à peine poussé, on marche sans bruit (FPS) ;
-//! - moitié droite, glisser : tourner la vue ;
+//! - moitié droite : un joystick (v513 : sa base reste où le pouce s'est posé) ; poussé, la vue
+//!   tourne tant qu'il l'est (sa vitesse : Commandes → Tactile) ;
 //! - construction, moitié droite, une tape nette (brève, sans glisser) : poser ou utiliser à
 //!   l'endroit touché ; rester appuyé sans glisser : casser le bloc touché, puis le suivant
 //!   tant que le doigt reste posé (il peut se promener sur les blocs sans que la vue tourne) ;
@@ -56,6 +57,12 @@ const MANCHE_MORT: f32 = 0.22;
 const COURSE: f32 = 1.45;
 /// (v491) FPS : le joystick poussé de moins que cette part : on marche (sans bruit).
 const MARCHE_LENTE: f32 = 0.6;
+/// (v513) Le joystick de droite, poussé à fond : la vue tourne de tant de degrés par seconde,
+/// de côté et de haut en bas, à la vitesse x1 des commandes (`Cadre::vue_vitesse` : x2 de base,
+/// autant que le stick droit d'une manette).
+const VUE_DEG_S: (f32, f32) = (150.0, 95.0);
+/// (v513) En deçà de cette part de son rayon, le joystick de droite ne tourne pas la vue.
+const VUE_MORT: f32 = 0.12;
 /// Rayon des gros boutons (sauter, s'accroupir), du bouton « tirer », des moyens (lunette,
 /// achat) et des petits (pause, tchat, infos…), en dp. 30 dp de rayon : 9,5 mm de large.
 const GROS_DP: f32 = 30.0;
@@ -149,6 +156,9 @@ pub struct Cadre {
     /// (v492) Construction : une télé dont on voit l'image est devant soi, à portée : le
     /// bouton « plein écran ».
     pub tele: bool,
+    /// (v513) La vitesse de la vue au doigt (Commandes → Tactile ; x2 de base) : le joystick
+    /// de droite, et le doigt qui vise en glissant sur « tirer » ou la lunette.
+    pub vue_vitesse: f32,
 }
 
 /// Ce que les doigts demandent pour cette image.
@@ -161,6 +171,8 @@ pub struct Sortie {
     pub departs: Vec<(f32, f32)>,
     /// Rotation de la vue (pixels de glissé, comme ceux d'une souris).
     pub vue: (f32, f32),
+    /// (v513) Rotation de la vue en degrés (de côté, de haut en bas) : le joystick de droite.
+    pub vue_deg: (f32, f32),
     /// Une tape nette, ici (pixels) : poser ou utiliser à cet endroit.
     pub tape: Option<(f32, f32)>,
     /// Le doigt reste appuyé ici : casser à cet endroit.
@@ -361,32 +373,23 @@ impl Tactile {
                             m.2 = d.pos;
                         }
                     }
-                    // Un doigt posé sur « tirer » ou la lunette vise en glissant.
+                    // Un doigt posé sur « tirer » ou la lunette vise en glissant. (v513) À la
+                    // vitesse de la vue au doigt.
                     if let Some(t) = self.tenus.iter_mut().find(|t| t.0 == d.id) {
                         if matches!(t.1, Bouton::Tir | Bouton::Lunette) {
-                            s.vue.0 += d.pos.0 - t.2 .0;
-                            s.vue.1 += d.pos.1 - t.2 .1;
+                            s.vue.0 += (d.pos.0 - t.2 .0) * c.vue_vitesse;
+                            s.vue.1 += (d.pos.1 - t.2 .1) * c.vue_vitesse;
                         }
                         t.2 = d.pos;
                     }
                     if let Some(p) = &mut self.pouce {
                         if p.id == d.id {
-                            let pas = (d.pos.0 - p.pos.0, d.pos.1 - p.pos.1);
                             p.pos = d.pos;
-                            match p.etat {
-                                Etat::Indecis => {
-                                    let (dx, dy) = (d.pos.0 - p.depart.0, d.pos.1 - p.depart.1);
-                                    if dx.hypot(dy) > tape_px {
-                                        // (La vue part d'ici : le tremblement d'avant n'est
-                                        // pas rattrapé d'un coup.)
-                                        p.etat = Etat::Regarde;
-                                    }
+                            if p.etat == Etat::Indecis {
+                                let (dx, dy) = (d.pos.0 - p.depart.0, d.pos.1 - p.depart.1);
+                                if dx.hypot(dy) > tape_px {
+                                    p.etat = Etat::Regarde;
                                 }
-                                Etat::Regarde => {
-                                    s.vue.0 += pas.0;
-                                    s.vue.1 += pas.1;
-                                }
-                                Etat::Appuie => {}
                             }
                         }
                     }
@@ -441,6 +444,25 @@ impl Tactile {
                         }
                     }
                 }
+            }
+        }
+        // (v513) « Le problème principal, c'est que le joystick de droite bouge » (Viendax,
+        // 12 décembre, 23 h) : c'est un vrai joystick. Sa base reste là où le pouce s'est posé ;
+        // poussé, la vue tourne tant qu'il l'est, d'autant plus vite qu'il est poussé loin
+        // (comme le stick droit d'une manette, avec la même courbe : de petits gestes visent
+        // finement), jusqu'à `VUE_DEG_S` × la vitesse réglée, à fond. Avant, il suivait le
+        // pouce, et la vue ne tournait que du glissé.
+        if let Some(p) = self.pouce.filter(|p| p.etat == Etat::Regarde) {
+            let r = MANCHE_DP * c.dp;
+            let (dx, dy) = (p.pos.0 - p.depart.0, p.pos.1 - p.depart.1);
+            let l = dx.hypot(dy);
+            let v = (l / r.max(1.0)).min(1.0);
+            if v > VUE_MORT && l > 0.0 {
+                let k = (v - VUE_MORT) / (1.0 - VUE_MORT);
+                let k = k * k.sqrt();
+                let vit = c.vue_vitesse.max(0.0);
+                s.vue_deg.0 += dx / l * k * VUE_DEG_S.0 * vit * dt;
+                s.vue_deg.1 += dy / l * k * VUE_DEG_S.1 * vit * dt;
             }
         }
         // Le temps passe pour le pouce posé : resté sans glisser, il appuie (construction) ; en
@@ -509,7 +531,15 @@ impl Tactile {
     /// Les entrées du jeu pour cette image : celles de `input` (clavier, souris, manette),
     /// plus ce que demandent les doigts, par les touches réglées dans les commandes. (Les
     /// actions sans touche réglée passent par `Sortie::actions` et `Bindings::set_direct`.)
-    pub fn entrees(s: &Sortie, input: &Input, keys: &Bindings, fps: bool) -> Input {
+    /// (v513) `degres_par_point` : ce que vaut un point de souris, en degrés (le joystick de
+    /// droite passe par le chemin de la souris, comme la manette : la lunette le ralentit pareil).
+    pub fn entrees(
+        s: &Sortie,
+        input: &Input,
+        keys: &Bindings,
+        fps: bool,
+        degres_par_point: f32,
+    ) -> Input {
         let mut i = input.clone();
         let (tenues, pressees) = s.actions(fps);
         for a in tenues {
@@ -526,6 +556,9 @@ impl Tactile {
         }
         i.mouse_delta.0 += s.vue.0 as f64;
         i.mouse_delta.1 += s.vue.1 as f64;
+        let k = degres_par_point.max(1e-6);
+        i.mouse_delta.0 += f64::from(s.vue_deg.0 / k);
+        i.mouse_delta.1 += f64::from(s.vue_deg.1 / k);
         i
     }
 
@@ -566,20 +599,26 @@ impl Tactile {
         anneau(ui, centre, r, 2.5 * dp, [1.0, 1.0, 1.0, 0.30 * a]);
         disque(ui, centre, r, [0.0, 0.0, 0.0, 0.12 * a]);
         disque(ui, bout, 24.0 * dp, [1.0, 1.0, 1.0, 0.32 * a]);
-        // Celui de droite, le même en plus discret : il suit le pouce qui regarde (plus vif
-        // quand il appuie pour casser) ; au repos, à sa place, entre le milieu de l'écran et
-        // les boutons, à la hauteur de celui de gauche (en FPS, plus haut et plus au milieu :
-        // les boutons de tir sont en bas à droite).
+        // Celui de droite, le même en plus discret : (v513) sa base là où le pouce qui regarde
+        // s'est posé, son bouton sous le pouce (plus vif quand il appuie pour casser) ; au
+        // repos, à sa place, entre le milieu de l'écran et les boutons, à la hauteur de celui
+        // de gauche (en FPS, plus haut et plus au milieu : les boutons de tir sont en bas à
+        // droite).
         let repos_droit = if c.fps {
             (c.size.0 * 0.6, repos.1 - 80.0 * dp)
         } else {
             (c.size.0 * 0.66, repos.1)
         };
         match self.pouce {
+            // (v513) Sa base reste là où le pouce s'est posé ; le bouton suit le pouce, dans
+            // l'anneau.
             Some(p) => {
                 let vif = if p.etat == Etat::Appuie { 0.55 } else { 0.34 };
-                anneau(ui, p.pos, r, 2.5 * dp, [1.0, 1.0, 1.0, vif]);
-                disque(ui, p.pos, 24.0 * dp, [1.0, 1.0, 1.0, vif * 0.7]);
+                let (dx, dy) = (p.pos.0 - p.depart.0, p.pos.1 - p.depart.1);
+                let k = (r / dx.hypot(dy).max(1e-3)).min(1.0);
+                let bout = (p.depart.0 + dx * k, p.depart.1 + dy * k);
+                anneau(ui, p.depart, r, 2.5 * dp, [1.0, 1.0, 1.0, vif]);
+                disque(ui, bout, 24.0 * dp, [1.0, 1.0, 1.0, vif * 0.7]);
             }
             None => {
                 anneau(ui, repos_droit, r, 2.5 * dp, [1.0, 1.0, 1.0, 0.16]);
@@ -902,7 +941,10 @@ pub fn commandes(fps: bool) -> &'static [(&'static str, &'static str)] {
     if fps {
         &[
             ("Pouce gauche", "Se déplacer (à peine poussé : marcher)"),
-            ("Glisser à droite", "Viser"),
+            (
+                "Pouce droit",
+                "Viser : le pousser (plus loin, plus vite)",
+            ),
             ("Bouton tirer", "Tirer (glisser dessus : viser en tirant)"),
             ("Près du tir", "Lunette, recharger, changer d'arme"),
             ("La main", "Utiliser, ramasser, désamorcer"),
@@ -921,7 +963,10 @@ pub fn commandes(fps: bool) -> &'static [(&'static str, &'static str)] {
     } else {
         &[
             ("Pouce gauche", "Se déplacer (poussé loin : courir)"),
-            ("Glisser à droite", "Regarder"),
+            (
+                "Pouce droit",
+                "Regarder : le pousser (plus loin, plus vite)",
+            ),
             ("Une tape", "Poser, utiliser là où l'on touche"),
             ("Rester appuyé", "Casser le bloc touché, puis le suivant"),
             ("Bouton sauter", "Sauter (deux tapes : voler)"),
@@ -1340,6 +1385,7 @@ mod tests {
             utiliser: false,
             discret: false,
             tele: false,
+            vue_vitesse: 2.0,
         }
     }
 
@@ -1362,11 +1408,11 @@ mod tests {
         let c = cadre_essai(false);
         let mut t = Tactile::default();
         let s = t.image(&[doigt(1, FingerPhase::Down, 1500.0, 400.0)], &c, 0.016);
-        assert_eq!((s.tape, s.appui, s.vue), (None, None, (0.0, 0.0)));
+        assert_eq!((s.tape, s.appui, s.vue_deg), (None, None, (0.0, 0.0)));
         // Le doigt tremble de quelques pixels, puis se lève 0,1 s après.
         let s = t.image(&[doigt(1, FingerPhase::Move, 1504.0, 397.0)], &c, 0.08);
         assert_eq!(
-            (s.tape, s.vue),
+            (s.tape, s.vue_deg),
             (None, (0.0, 0.0)),
             "un tremblement ne tourne pas la vue"
         );
@@ -1411,7 +1457,7 @@ mod tests {
         // les blocs : la visée le suit, la vue ne tourne pas.
         let s = t.image(&[doigt(1, FingerPhase::Move, 1560.0, 430.0)], &c, 0.016);
         assert_eq!(
-            (s.appui, s.appui_debut, s.vue),
+            (s.appui, s.appui_debut, s.vue_deg),
             (Some((1560.0, 430.0)), false, (0.0, 0.0))
         );
         let s = t.image(&[doigt(1, FingerPhase::Up, 1560.0, 430.0)], &c, 0.016);
@@ -1422,28 +1468,69 @@ mod tests {
         );
     }
 
-    /// Glisser tourne la vue, du glissé du doigt, et ne pose ni ne casse rien, même si le
-    /// doigt s'arrête ensuite longtemps.
+    /// (v513) Le joystick de droite est un vrai joystick : poussé, la vue tourne tant qu'il
+    /// l'est (même le pouce immobile), d'autant plus vite qu'il est poussé loin, au plus vite à
+    /// fond (`VUE_DEG_S` × la vitesse réglée) ; il ne pose ni ne casse rien ; revenu au centre,
+    /// la vue s'arrête.
     #[test]
-    fn glisser_tourne_la_vue_sans_rien_poser_ni_casser() {
+    fn le_joystick_de_droite_tourne_la_vue_tant_qu_il_est_pousse() {
         let c = cadre_essai(false);
+        let r = MANCHE_DP * c.dp;
         let mut t = Tactile::default();
         t.image(&[doigt(1, FingerPhase::Down, 1500.0, 400.0)], &c, 0.016);
-        // Il part vite : au-delà du seuil d'une tape, il regarde.
-        let s = t.image(&[doigt(1, FingerPhase::Move, 1560.0, 400.0)], &c, 0.016);
-        assert_eq!(
-            s.vue,
-            (0.0, 0.0),
-            "le pas qui passe le seuil n'est pas rattrapé"
+        // Poussé à fond vers la droite (plus loin que l'anneau : à fond, pas plus).
+        let s = t.image(
+            &[doigt(1, FingerPhase::Move, 1500.0 + 2.0 * r, 400.0)],
+            &c,
+            0.1,
         );
-        let s = t.image(&[doigt(1, FingerPhase::Move, 1600.0, 380.0)], &c, 0.016);
-        assert_eq!(s.vue, (40.0, -20.0));
-        for _ in 0..60 {
-            let s = t.image(&[], &c, 0.016);
-            assert_eq!((s.appui, s.tape, s.vue), (None, None, (0.0, 0.0)));
+        let fond = VUE_DEG_S.0 * c.vue_vitesse * 0.1;
+        assert!(
+            (s.vue_deg.0 - fond).abs() < 1e-3 && s.vue_deg.1 == 0.0,
+            "{:?}",
+            s.vue_deg
+        );
+        // Le pouce reste là : la vue tourne encore, image après image.
+        for _ in 0..30 {
+            let s = t.image(&[], &c, 0.1);
+            assert!((s.vue_deg.0 - fond).abs() < 1e-3);
+            assert_eq!((s.appui, s.tape), (None, None));
         }
-        let s = t.image(&[doigt(1, FingerPhase::Up, 1600.0, 380.0)], &c, 0.016);
+        // À moitié poussé, vers le haut : plus lentement (la courbe des sticks).
+        let s = t.image(
+            &[doigt(1, FingerPhase::Move, 1500.0, 400.0 - 0.5 * r)],
+            &c,
+            0.1,
+        );
+        assert!(s.vue_deg.1 < 0.0 && -s.vue_deg.1 < VUE_DEG_S.1 * c.vue_vitesse * 0.1 * 0.5);
+        assert!(s.vue_deg.0.abs() < 1e-3);
+        // Revenu au centre : la vue s'arrête.
+        let s = t.image(&[doigt(1, FingerPhase::Move, 1502.0, 401.0)], &c, 0.1);
+        assert_eq!(s.vue_deg, (0.0, 0.0));
+        let s = t.image(&[doigt(1, FingerPhase::Up, 1502.0, 401.0)], &c, 0.016);
         assert_eq!((s.appui, s.tape), (None, None));
+        // La vitesse réglée (Commandes → Tactile) : deux fois moins vite à x1 qu'à x2.
+        let lent = Cadre {
+            vue_vitesse: 1.0,
+            ..cadre_essai(false)
+        };
+        let mut t = Tactile::default();
+        t.image(&[doigt(1, FingerPhase::Down, 1500.0, 400.0)], &lent, 0.016);
+        let s = t.image(
+            &[doigt(1, FingerPhase::Move, 1500.0 + 2.0 * r, 400.0)],
+            &lent,
+            0.1,
+        );
+        assert!((s.vue_deg.0 - fond / 2.0).abs() < 1e-3);
+        // Et les degrés passent par le chemin de la souris (la lunette les ralentit pareil).
+        let i = Tactile::entrees(
+            &s,
+            &Input::default(),
+            &Bindings::default(),
+            false,
+            0.022 * 1.25,
+        );
+        assert!((i.mouse_delta.0 - f64::from(fond / 2.0 / (0.022 * 1.25))).abs() < 1e-2);
     }
 
     /// Le joystick de gauche apparaît où le pouce se pose ; poussé, il donne la direction ; au
@@ -1484,12 +1571,16 @@ mod tests {
             0.016,
         );
         assert_eq!(s.marche, (0.0, 0.0), "près du centre : rien");
-        // L'autre pouce glisse à droite : la vue tourne, la marche continue.
+        // L'autre pouce pousse le joystick de droite : la vue tourne, la marche continue.
         t.image(&[doigt(1, FingerPhase::Move, 500.0, 700.0 - r)], &c, 0.016);
         t.image(&[doigt(2, FingerPhase::Down, 1700.0, 500.0)], &c, 0.016);
         t.image(&[doigt(2, FingerPhase::Move, 1760.0, 500.0)], &c, 0.016);
         let s = t.image(&[doigt(2, FingerPhase::Move, 1790.0, 500.0)], &c, 0.016);
-        assert_eq!(s.vue, (30.0, 0.0));
+        assert!(
+            s.vue_deg.0 > 0.0 && s.vue_deg.1.abs() < 1e-3,
+            "{:?}",
+            s.vue_deg
+        );
         assert!(s.marche.1 > 0.99);
         // Poussé loin vers l'avant : on court.
         let s = t.image(
@@ -1508,7 +1599,7 @@ mod tests {
             marche: (0.0, 1.0),
             ..Sortie::default()
         };
-        let i = Tactile::entrees(&s, &Input::default(), &keys, false);
+        let i = Tactile::entrees(&s, &Input::default(), &keys, false, 0.0275);
         assert!(keys.held(&i, Action::Forward) && !keys.held(&i, Action::Back));
         assert!(!keys.held(&i, Action::Left) && !keys.held(&i, Action::Right));
         // En diagonale : deux touches.
@@ -1516,7 +1607,7 @@ mod tests {
             marche: (0.7, 0.7),
             ..Sortie::default()
         };
-        let i = Tactile::entrees(&s, &Input::default(), &keys, true);
+        let i = Tactile::entrees(&s, &Input::default(), &keys, true, 0.0275);
         assert!(keys.held(&i, Action::FpsForward) && keys.held(&i, Action::FpsRight));
         // FPS : à peine poussé, on marche sans bruit ; à fond, non.
         let f = cadre_essai(true);
@@ -1587,7 +1678,7 @@ mod tests {
             accroupi: true,
             ..Sortie::default()
         };
-        let i = Tactile::entrees(&s, &Input::default(), &keys, false);
+        let i = Tactile::entrees(&s, &Input::default(), &keys, false, 0.0275);
         assert!(keys.pressed(&i, Action::Jump) && keys.held(&i, Action::Sneak));
         assert!(!keys.pressed(&i, Action::Sneak));
     }
@@ -1688,12 +1779,12 @@ mod tests {
             // (v495) La règle des boutons : rien au doigt posé, l'action au doigt levé dessus.
             let s = t.image(&[doigt(9, FingerPhase::Down, x, y)], &build, 0.016);
             assert!(s.boutons.is_empty(), "{q:?} : rien au doigt posé");
-            let i = Tactile::entrees(&s, &Input::default(), &keys, false);
+            let i = Tactile::entrees(&s, &Input::default(), &keys, false, 0.0275);
             assert!(!keys.pressed(&i, a), "{q:?}");
             let s = t.image(&[doigt(9, FingerPhase::Up, x + 2.0, y)], &build, 0.016);
             assert_eq!(s.boutons, vec![q]);
             assert!(s.tape.is_none());
-            let i = Tactile::entrees(&s, &Input::default(), &keys, false);
+            let i = Tactile::entrees(&s, &Input::default(), &keys, false, 0.0275);
             assert!(keys.pressed(&i, a), "{q:?}");
             // Posé dessus, levé ailleurs : rien. Une tape brève (posé et levé dans la même
             // image) : l'action.
@@ -1714,7 +1805,7 @@ mod tests {
             boutons: vec![Bouton::Pause, Bouton::Achat],
             ..Sortie::default()
         };
-        let i = Tactile::entrees(&s, &Input::default(), &keys, true);
+        let i = Tactile::entrees(&s, &Input::default(), &keys, true, 0.0275);
         assert!(i.pressed(KeyCode::Escape) && keys.pressed(&i, Action::FpsBuy));
     }
 
@@ -1735,7 +1826,8 @@ mod tests {
             &c,
             0.016,
         );
-        assert_eq!(s.vue, (25.0, -10.0), "glisser sur « tirer » vise");
+        // (v513) À la vitesse de la vue au doigt (x2 de base).
+        assert_eq!(s.vue, (50.0, -20.0), "glisser sur « tirer » vise");
         assert!(s.tenues.contains(&Action::FpsFire) && !s.pressees.contains(&Action::FpsFire));
         let s = t.image(
             &[doigt(1, FingerPhase::Up, tir.0 + 25.0, tir.1 - 10.0)],
@@ -1797,7 +1889,7 @@ mod tests {
         let sc = ou(&c, Bouton::Scores);
         let s = t.image(&[doigt(3, FingerPhase::Down, sc.0, sc.1)], &c, 0.016);
         assert!(s.tab);
-        let i = Tactile::entrees(&s, &Input::default(), &Bindings::default(), true);
+        let i = Tactile::entrees(&s, &Input::default(), &Bindings::default(), true, 0.0275);
         assert!(i.held(KeyCode::Tab));
         assert!(
             !t.image(&[doigt(3, FingerPhase::Up, sc.0, sc.1)], &c, 0.016)
@@ -1812,9 +1904,13 @@ mod tests {
             let s = t.image(&[], &c, 0.016);
             assert!(s.appui.is_none() && s.tenues.is_empty());
         }
-        // Puis il glisse : il vise.
+        // Puis il glisse : il vise (v513 : le joystick de droite, poussé vers la droite).
         let s = t.image(&[doigt(5, FingerPhase::Move, 1530.0, 400.0)], &c, 0.016);
-        assert_eq!(s.vue, (30.0, 0.0));
+        assert!(
+            s.vue_deg.0 > 0.0 && s.vue_deg.1.abs() < 1e-3,
+            "{:?}",
+            s.vue_deg
+        );
         // Une arme de la barre du FPS touchée : son action, même sans touche réglée.
         c.zones = vec![Zone {
             rect: [1000.0, 900.0, 100.0, 100.0],
@@ -1999,20 +2095,20 @@ mod tests {
             tape: Some((1500.0, 400.0)),
             ..Sortie::default()
         };
-        let i = Tactile::entrees(&tape, &Input::default(), &keys, false);
+        let i = Tactile::entrees(&tape, &Input::default(), &keys, false, 0.0275);
         assert!(keys.pressed(&i, Action::Use) && !keys.held(&i, Action::Attack));
         let debut = Sortie {
             appui: Some((1500.0, 400.0)),
             appui_debut: true,
             ..Sortie::default()
         };
-        let i = Tactile::entrees(&debut, &Input::default(), &keys, false);
+        let i = Tactile::entrees(&debut, &Input::default(), &keys, false, 0.0275);
         assert!(keys.pressed(&i, Action::Attack) && keys.held(&i, Action::Attack));
         let suite = Sortie {
             appui_debut: false,
             ..debut.clone()
         };
-        let i = Tactile::entrees(&suite, &Input::default(), &keys, false);
+        let i = Tactile::entrees(&suite, &Input::default(), &keys, false, 0.0275);
         assert!(keys.held(&i, Action::Attack) && !keys.pressed(&i, Action::Attack));
         assert!(!keys.held(&i, Action::Use));
         // La vue : ajoutée à celle de la souris.
@@ -2020,7 +2116,7 @@ mod tests {
             vue: (12.0, -5.0),
             ..Sortie::default()
         };
-        let i = Tactile::entrees(&vue, &Input::default(), &keys, false);
+        let i = Tactile::entrees(&vue, &Input::default(), &keys, false, 0.0275);
         assert_eq!(i.mouse_delta, (12.0, -5.0));
     }
 

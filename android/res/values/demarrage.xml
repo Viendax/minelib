@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- (v513) Le thème de l'activité du jeu (android/jeu/AndroidManifest.xml) : plein écran comme
+     avant, avec le fond du démarrage (drawable/demarrage.xml) au lieu du noir. -->
+<resources>
+    <style name="Minelib.Demarrage" parent="@android:style/Theme.Black.NoTitleBar.Fullscreen">
+        <item name="android:windowBackground">@drawable/demarrage</item>
+    </style>
+</resources>

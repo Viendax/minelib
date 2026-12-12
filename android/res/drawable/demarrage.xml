@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- (v513) Le fond de la fenêtre du jeu pendant son lancement, avant sa première image (Android
+     7 à 11 : la fenêtre de démarrage du système) : la couleur du démarrage du jeu, son logo et
+     « MINELIB » au milieu, comme les dessine ensuite le jeu (`startup_screen`,
+     crates/app/src/main.rs), qui y ajoute la barre de chargement. Les images sont celles de
+     l'iPhone (ios/demarrage@2x.png et @3x.png, rendues par le jeu). -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android"
+    android:opacity="opaque">
+    <item>
+        <color android:color="#FF22242A" />
+    </item>
+    <item>
+        <bitmap
+            android:filter="false"
+            android:gravity="center"
+            android:src="@drawable/demarrage_logo" />
+    </item>
+</layer-list>
