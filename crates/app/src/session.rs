@@ -4602,7 +4602,13 @@ impl Session {
         }
         // (v492) Devant un écran : « cliquer » dans sa page et le « taper » (`screen_inputs`).
         let mut e = self.screen_inputs(input);
-        crate::tele::passe(&mut self.tele_coups, dt);
+        // (v502) Un coup seul, sa série finie (`tele::COUPS_S` sans autre coup) : le plein
+        // écran de cet écran s'ouvre, s'il est toujours là.
+        if let Some(id) = crate::tele::passe(&mut self.tele_coups, dt) {
+            if self.tele_plein.is_none() && self.shown.iter().any(|s| s.0.id() == id) {
+                self.tele_entrer(id);
+            }
+        }
         self.tele_mot = (self.tele_mot - dt).max(0.0);
         // Écran regardé (même de loin : il a le plus d'images par seconde) ; on n'agit
         // dessus que si sa hitbox est à portée de main.
@@ -4725,18 +4731,25 @@ impl Session {
                 && (fps || !self.keys.held(input, Action::Sneak));
             // (v492) « Taper » l'écran : une fois, il passe en plein écran ; une autre fois, on
             // en sort ; trois fois de suite, il est cassé. Un mot en bas le dit après un coup
-            // ou deux.
+            // ou deux. (v502) Le plein écran ne s'ouvre qu'une fois la série finie, après un
+            // coup seul (`tele::passe`, plus haut) : trois coups rapides cassent sans y passer ;
+            // un coup en plein écran en sort et ne compte pas pour casser.
             let casse = near
                 && e.coup
                 && !zeus_held
-                && match crate::tele::coup(&mut self.tele_coups, ids[i]) {
+                && match crate::tele::coup(
+                    &mut self.tele_coups,
+                    ids[i],
+                    self.tele_plein == Some(ids[i]),
+                    uv[0] >= 0.0,
+                ) {
                     crate::tele::Geste::Casse => true,
-                    crate::tele::Geste::Bascule => {
-                        if self.tele_plein == Some(ids[i]) {
-                            self.tele_sortir();
-                        } else if uv[0] >= 0.0 {
-                            self.tele_entrer(ids[i]);
-                        }
+                    crate::tele::Geste::Sortie => {
+                        self.tele_sortir();
+                        self.screen_broke = true;
+                        false
+                    }
+                    crate::tele::Geste::Compte => {
                         self.tele_mot = crate::tele::MOT_S;
                         self.screen_broke = true;
                         false

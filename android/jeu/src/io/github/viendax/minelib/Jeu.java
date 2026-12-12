@@ -39,6 +39,9 @@ import android.view.inputmethod.InputMethodManager;
  * Rien d'autre ne change : le jeu reste tout entier dans libminelib.so.
  */
 public class Jeu extends NativeActivity {
+    /** (v502) Les pages des écrans du jeu ({@link Ecrans}), créées au premier ordre du jeu. */
+    private volatile Ecrans ecrans;
+
     /** Encoche (gauche, haut, droite, bas), gestes du système (pareil), puis hauteur du clavier, en pixels. */
     private volatile int[] bords = new int[9];
     /** Ce que le clavier à l'écran a tapé depuis la dernière lecture. */
@@ -65,6 +68,58 @@ public class Jeu extends NativeActivity {
             return v.onApplyWindowInsets(in);
         });
         pleinEcran();
+    }
+
+    /**
+     * (v502) Un ordre du jeu pour les pages de ses écrans (crates/app/src/edge/android.rs), fait
+     * sur le fil de l'interface : voir {@link Ecrans}.
+     */
+    public void ecrans(int quoi, int id, int a, int b, int c, String texte) {
+        Ecrans e = ecrans;
+        if (e == null) {
+            synchronized (this) {
+                if (ecrans == null) {
+                    ecrans = new Ecrans(this);
+                }
+                e = ecrans;
+            }
+        }
+        e.ordre(quoi, id, a, b, c, texte);
+    }
+
+    // (v502) Les questions des pages des écrans au jeu : méthodes de libminelib.so, enregistrées
+    // par le jeu quand il lance ses écrans (crates/app/src/edge/android.rs, `enregistrer`).
+    // Les réponses : « a » oui, « x » non, « o<adresse> » ouvrir plutôt celle-là, « h<html> »
+    // cette page ; toute autre réponse vaut non.
+    static native String ecransNavigation(int id, String url, boolean principale, boolean redirige);
+
+    static native String ecransRessource(int id, String url, boolean principale);
+
+    static native void ecransMessage(int id, String texte, String source);
+
+    static native void ecransHistorique(int id, boolean arriere, boolean avant);
+
+    static native void ecransImage(int id, java.nio.ByteBuffer pixels, int largeur, int hauteur, int pas);
+
+    static native void ecransTombe(int id);
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        // (v502) Le jeu passe derrière : les vidéos des écrans s'arrêtent.
+        Ecrans e = ecrans;
+        if (e != null) {
+            e.enPause(true);
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        Ecrans e = ecrans;
+        if (e != null) {
+            e.enPause(false);
+        }
     }
 
     @Override

@@ -22,7 +22,9 @@ use glam::{Mat4, Vec3};
 use minelib_render::ScreenAnchor;
 
 /// Deux coups à moins de tant de secondes l'un de l'autre se suivent (« 3 fois pour casser »).
-pub const COUPS_S: f32 = 0.8;
+/// (v502) Un coup seul n'ouvre le plein écran qu'une fois ce temps passé sans autre coup :
+/// court, pour que le plein écran ne se fasse pas attendre, assez pour taper trois fois.
+pub const COUPS_S: f32 = 0.45;
 /// « Tape 3 fois pour casser » reste tant de secondes en bas de l'écran.
 pub const MOT_S: f32 = 3.0;
 /// Au doigt, les boutons du plein écran restent tant de secondes après le dernier doigt posé.
@@ -41,22 +43,36 @@ pub struct Coups {
     pub n: u8,
     /// Secondes depuis le dernier.
     pub depuis: f32,
+    /// (v502) Le premier coup est tombé sur la face de l'écran (pas sur son bord) : seul,
+    /// il ouvre le plein écran.
+    pub face: bool,
 }
 
 /// Ce que fait un coup donné à un écran.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Geste {
-    /// Le premier coup, ou le deuxième : le plein écran s'ouvre, ou se referme.
-    Bascule,
+    /// (v502) Le premier coup, ou le deuxième : « Tape 3 fois pour casser », en bas ; rien
+    /// d'autre tant que la série n'est pas finie (`passe` : un coup seul ouvre alors le plein
+    /// écran). Avant, le premier coup ouvrait le plein écran tout de suite, et le deuxième le
+    /// refermait : impossible de taper trois fois sans passer en plein écran.
+    Compte,
     /// Le troisième de suite : l'écran est cassé.
     Casse,
+    /// (v502) En plein écran : on en sort. Ce coup ne compte pas pour casser, et la série
+    /// repart de zéro (« le fait que j'ai été dans l'écran a compté, il n'aurait pas dû »).
+    Sortie,
 }
 
-/// Un coup de plus sur l'écran `id`.
-pub fn coup(coups: &mut Option<Coups>, id: u32) -> Geste {
-    let n = match *coups {
-        Some(c) if c.ecran == id && c.depuis <= COUPS_S => c.n + 1,
-        _ => 1,
+/// Un coup de plus sur l'écran `id` ; `plein` : on est dans son plein écran ; `face` : le coup
+/// tombe sur la face de l'écran.
+pub fn coup(coups: &mut Option<Coups>, id: u32, plein: bool, face: bool) -> Geste {
+    if plein {
+        *coups = None;
+        return Geste::Sortie;
+    }
+    let (n, face) = match *coups {
+        Some(c) if c.ecran == id && c.depuis <= COUPS_S => (c.n + 1, c.face),
+        _ => (1, face),
     };
     if n >= 3 {
         *coups = None;
@@ -66,19 +82,23 @@ pub fn coup(coups: &mut Option<Coups>, id: u32) -> Geste {
             ecran: id,
             n,
             depuis: 0.0,
+            face,
         });
-        Geste::Bascule
+        Geste::Compte
     }
 }
 
-/// Le temps passe : des coups trop anciens ne comptent plus.
-pub fn passe(coups: &mut Option<Coups>, dt: f32) {
-    if let Some(c) = coups {
-        c.depuis += dt;
-        if c.depuis > COUPS_S {
-            *coups = None;
-        }
+/// Le temps passe : une série finie ne compte plus. Finie après un seul coup sur la face d'un
+/// écran : son plein écran s'ouvre (rendu ici : l'écran). Après deux coups : rien.
+pub fn passe(coups: &mut Option<Coups>, dt: f32) -> Option<u32> {
+    let c = coups.as_mut()?;
+    c.depuis += dt;
+    if c.depuis <= COUPS_S {
+        return None;
     }
+    let plein = (c.n == 1 && c.face).then_some(c.ecran);
+    *coups = None;
+    plein
 }
 
 /// La place de l'écran, de forme `forme` (largeur / hauteur), dans une fenêtre de `size`
@@ -140,34 +160,46 @@ mod tests {
     use super::*;
 
     /// « Il faut taper une fois pour mettre la vidéo en plein écran, une autre fois pour sortir,
-    /// 3 fois pour casser » : les deux premiers coups de suite basculent, le troisième casse ;
-    /// des coups espacés ne cassent jamais ; un autre écran repart de un.
+    /// 3 fois pour casser » ; (v502) « j'ai cassé l'écran en tapant 3 fois : le fait que j'ai
+    /// été dans l'écran a compté, il n'aurait pas dû ; et j'arrive pas à taper 3 fois sans qu'il
+    /// me mette en grand écran ». Trois coups de suite cassent sans passer en plein écran ; un
+    /// coup seul l'ouvre une fois la série finie ; en plein écran, un coup en sort et ne compte
+    /// pas ; des coups espacés ne cassent jamais ; un autre écran repart de un.
     #[test]
-    fn trois_coups_de_suite_cassent_un_ou_deux_basculent() {
+    fn trois_coups_de_suite_cassent_un_seul_ouvre_le_plein_ecran() {
         let mut c = None;
-        assert_eq!(coup(&mut c, 7), Geste::Bascule);
-        passe(&mut c, 0.2);
-        assert_eq!(coup(&mut c, 7), Geste::Bascule);
-        passe(&mut c, 0.2);
-        assert_eq!(coup(&mut c, 7), Geste::Casse);
+        // Trois coups rapides : cassé, sans jamais ouvrir le plein écran.
+        assert_eq!(coup(&mut c, 7, false, true), Geste::Compte);
+        assert_eq!(passe(&mut c, 0.2), None);
+        assert_eq!(coup(&mut c, 7, false, true), Geste::Compte);
+        assert_eq!(passe(&mut c, 0.2), None);
+        assert_eq!(coup(&mut c, 7, false, true), Geste::Casse);
         assert_eq!(c, None, "après la casse, on repart de zéro");
-        // Des coups espacés : le plein écran s'ouvre et se referme autant qu'on veut.
-        for _ in 0..6 {
-            assert_eq!(coup(&mut c, 7), Geste::Bascule);
-            passe(&mut c, COUPS_S + 0.1);
-            assert_eq!(c, None);
+        // Un coup seul : le plein écran s'ouvre quand la série est finie.
+        assert_eq!(coup(&mut c, 7, false, true), Geste::Compte);
+        assert_eq!(passe(&mut c, 0.2), None);
+        assert_eq!(passe(&mut c, COUPS_S), Some(7));
+        assert_eq!(c, None);
+        // Sur le bord de l'écran (pas sur sa face) : pas de plein écran.
+        coup(&mut c, 7, false, false);
+        assert_eq!(passe(&mut c, COUPS_S + 0.1), None);
+        // En plein écran : un coup en sort, et ne compte pas. Deux coups ensuite ne cassent
+        // pas (avant : la sortie comptait, et le coup d'après cassait).
+        assert_eq!(coup(&mut c, 7, true, true), Geste::Sortie);
+        assert_eq!(c, None);
+        assert_eq!(coup(&mut c, 7, false, true), Geste::Compte);
+        assert_eq!(coup(&mut c, 7, false, true), Geste::Compte);
+        // Deux coups puis plus rien : ni plein écran, ni casse.
+        assert_eq!(passe(&mut c, COUPS_S + 0.1), None);
+        // Des coups espacés : un plein écran à chaque fois, jamais de casse.
+        for _ in 0..4 {
+            assert_eq!(coup(&mut c, 7, false, true), Geste::Compte);
+            assert_eq!(passe(&mut c, COUPS_S + 0.1), Some(7));
         }
-        // Deux coups, une pause, deux coups : rien de cassé.
-        assert_eq!(coup(&mut c, 7), Geste::Bascule);
-        passe(&mut c, 0.3);
-        assert_eq!(coup(&mut c, 7), Geste::Bascule);
-        passe(&mut c, 1.0);
-        assert_eq!(coup(&mut c, 7), Geste::Bascule);
-        passe(&mut c, 0.3);
-        assert_eq!(coup(&mut c, 7), Geste::Bascule);
-        // Un coup sur un autre écran ne finit pas la série du premier.
+        // Un coup sur un autre écran ne finit pas la série du premier : il en commence une.
+        coup(&mut c, 7, false, true);
         passe(&mut c, 0.1);
-        assert_eq!(coup(&mut c, 8), Geste::Bascule);
+        assert_eq!(coup(&mut c, 8, false, true), Geste::Compte);
         assert_eq!(c.map(|c| (c.ecran, c.n)), Some((8, 1)));
     }
 

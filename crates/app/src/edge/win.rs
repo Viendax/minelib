@@ -68,8 +68,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
+use super::famille::{famille_refuse, sur};
 use super::filtre::{self, Filtre, Refus};
-use super::proto::{self, heure, Cmd, Message, Options, Shared};
+use super::proto::{self, heure, Cmd, Options, Shared};
 use super::scripts;
 use super::volume;
 
@@ -140,65 +141,6 @@ fn chaine(f: impl FnOnce(*mut PWSTR) -> windows::core::Result<()>) -> String {
 
 fn wstr(s: &str) -> HSTRING {
     HSTRING::from(s)
-}
-
-/// Les grands sites sûrs : pas besoin de demander au DNS familial (des dizaines d'hôtes par
-/// vidéo, chez YouTube).
-const SURS: &[&str] = &[
-    "youtube.com",
-    "youtu.be",
-    "youtube-nocookie.com",
-    "ytimg.com",
-    "ggpht.com",
-    "googlevideo.com",
-    "google.com",
-    "google.fr",
-    "gstatic.com",
-    "googleapis.com",
-    "googleusercontent.com",
-    "googlesyndication.com",
-    "googletagservices.com",
-    "googleadservices.com",
-    "doubleclick.net",
-    "2mdn.net",
-    "twitch.tv",
-    "ttvnw.net",
-    "jtvnw.net",
-    "twitchcdn.net",
-    "twitchsvc.net",
-    "live-video.net",
-    "vimeo.com",
-    "vimeocdn.com",
-    "dailymotion.com",
-    "dmcdn.net",
-    "dm-event.net",
-    "microsoft.com",
-    "msftconnecttest.com",
-];
-
-fn sur(hote: &str) -> bool {
-    SURS.iter()
-        .any(|d| hote == *d || hote.strip_suffix(d).is_some_and(|r| r.ends_with('.')))
-}
-
-/// Le DNS familial de Cloudflare refuse-t-il cet hôte (adultes, logiciels malveillants) ?
-/// `None` : pas de réponse (on laisse passer).
-fn famille_refuse(hote: &str) -> Option<bool> {
-    let url = format!("https://family.cloudflare-dns.com/dns-query?name={hote}&type=A");
-    let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(4)))
-        .build()
-        .new_agent();
-    let mut r = agent.get(&url).header("accept", "application/dns-json").call().ok()?;
-    let texte = r.body_mut().with_config().limit(64 * 1024).read_to_string().ok()?;
-    let v: serde_json::Value = serde_json::from_str(&texte).ok()?;
-    let reponses = v.get("Answer").and_then(|a| a.as_array());
-    Some(reponses.is_some_and(|a| {
-        a.iter().any(|x| {
-            x.get("type").and_then(|t| t.as_u64()) == Some(1)
-                && x.get("data").and_then(|d| d.as_str()) == Some("0.0.0.0")
-        })
-    }))
 }
 
 /// Une ressource en attente du verdict du DNS familial.
@@ -1604,54 +1546,12 @@ Ce site ne s'ouvre pas sur les écrans.</body>";
     }
 }
 
-/// Un message des scripts d'une page.
+/// Un message des scripts d'une page (`proto::message_vers_jeu`, partagé avec Android).
 fn message(id: u32, texte: &str, source: &str, out: &Shared, etat: &Partage) {
-    let Some(m) = proto::parse_message(texte) else { return };
-    match m {
-        Message::Focus(on) => proto::push_event(out, *b"MLBK", id, u32::from(on), Vec::new()),
-        Message::Scroll(f) => proto::push_event(out, *b"MLBW", id, f, Vec::new()),
-        Message::Diag(d) => eprintln!("{} onglet {id} : lecteur : {d}", heure()),
-        Message::Ordre(o) => {
-            // (v253) Seulement de la page du lecteur ou du site de YouTube.
-            // (v265) Et de Vimeo, de Dailymotion (recherche à côté, clic sur une vidéo) ;
-            // (v284) et de Google (la recherche de Vimeo passe par lui).
-            let de_confiance = filtre::est_lecteur(source)
-                || scripts::est(source, scripts::VOLET)
-                || filtre::hote(source).is_some_and(|h| {
-                    matches!(
-                        h.as_str(),
-                        "www.youtube.com"
-                            | "youtube.com"
-                            | "m.youtube.com"
-                            | "vimeo.com"
-                            | "www.vimeo.com"
-                            | "www.dailymotion.com"
-                            | "dailymotion.com"
-                            | "www.google.com"
-                            | "www.google.fr"
-                    )
-                });
-            if de_confiance {
-                proto::push_event(out, *b"MLBO", id, o.len() as u32, o.into_bytes());
-            }
-        }
-        Message::Pub(on) => {
-            if filtre::est_lecteur(source) {
-                etat.borrow_mut().pubs.insert(id, on);
-            }
-        }
-        // (v377) Le son de la vidéo (machines de soirée) : tel quel au jeu.
-        Message::Son(bandes) => proto::push_event(out, *b"MLBA", id, bandes, Vec::new()),
-        Message::State(s) => {
-            // (v210) Une pub dans le cadre du lecteur : la page le dit au jeu.
-            let s = if etat.borrow().pubs.get(&id).copied().unwrap_or(false) {
-                s.replace("\"a\":false", "\"a\":true")
-            } else {
-                s
-            };
-            proto::push_event(out, *b"MLBS", id, s.len() as u32, s.into_bytes());
-        }
-    }
+    let mut e = etat.borrow_mut();
+    proto::message_vers_jeu(id, texte, source, out, &mut e.pubs, &|d| {
+        eprintln!("{} onglet {id} : lecteur : {d}", heure())
+    });
 }
 
 unsafe extern "system" fn fenetre_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {

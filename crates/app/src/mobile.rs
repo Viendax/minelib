@@ -167,7 +167,7 @@ static APPLI: std::sync::OnceLock<winit::platform::android::activity::AndroidApp
 /// (v490) Appelle `f` avec la machine Java d'Android et l'activité du jeu (`Jeu`,
 /// android/jeu/src).
 #[cfg(target_os = "android")]
-fn java_activite<T>(
+pub(crate) fn java_activite<T>(
     f: impl FnOnce(&mut jni::Env, jni::objects::JObject) -> Result<T, jni::errors::Error>,
 ) -> Result<T, String> {
     let app = APPLI.get().ok_or("l'activité n'est pas encore là")?;

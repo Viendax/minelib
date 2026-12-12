@@ -14,10 +14,21 @@
 #[path = "../../../browser/src/filtre.rs"]
 #[allow(dead_code)]
 pub mod filtre;
+// (Sur Android, `android.rs` n'en prend qu'une partie : le reste est à Edge.)
 #[cfg_attr(not(windows), allow(dead_code))]
 pub mod proto;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub mod scripts;
+// (v502) Le DNS familial de Cloudflare, pour les deux navigateurs.
+#[cfg(any(windows, target_os = "android"))]
+mod famille;
+// (v502) Le navigateur des écrans sur Android : un WebView par écran
+// (android/jeu/src/…/Ecrans.java), dans le jeu même.
+#[cfg(target_os = "android")]
+pub mod android;
+// (v502) Ses calculs sans Android, essayés sur PC.
+#[cfg(any(target_os = "android", test))]
+mod android_outils;
 #[path = "../../../browser/src/volume.rs"]
 #[allow(dead_code)]
 mod volume;

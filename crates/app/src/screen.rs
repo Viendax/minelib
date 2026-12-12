@@ -3554,7 +3554,9 @@ struct Inbox {
 /// On lui écrit des commandes (une par ligne) et il renvoie images et évènements.
 struct Browser {
     child: Option<std::process::Child>,
-    stdin: Option<std::process::ChildStdin>,
+    /// Ses commandes : l'entrée du programme ; (v502) sur Android, le tuyau du navigateur qui
+    /// tourne dans le jeu (`edge::android`).
+    stdin: Option<Box<dyn std::io::Write + Send>>,
     inbox: std::sync::Arc<std::sync::Mutex<Inbox>>,
     /// Lancé à cet instant.
     started: std::time::Instant,
@@ -3595,6 +3597,9 @@ impl Browser {
     fn start(cache: u32, filtre: &str, volume: f32) -> Result<Self, Launch> {
         use std::io::Write;
         use std::process::{Command, Stdio};
+        if cfg!(target_os = "android") {
+            return Self::start_android(filtre, volume);
+        }
         let exe = Self::find().ok_or(Launch::Absent)?;
         let data = minelib_assets::data_dir();
         let logs = data.join("logs");
@@ -3709,7 +3714,10 @@ impl Browser {
                 return Err(Launch::Failed);
             }
         };
-        let stdin = child.stdin.take();
+        let stdin = child
+            .stdin
+            .take()
+            .map(|s| Box::new(s) as Box<dyn std::io::Write + Send>);
         let Some(stdout) = child.stdout.take() else {
             let _ = child.kill();
             let _ = child.wait();
@@ -3740,6 +3748,75 @@ impl Browser {
             inbox,
             started: std::time::Instant::now(),
         })
+    }
+
+    /// (v502) Android : « je ne vois pas les sites internet sur l'écran, tout doit fonctionner
+    /// comme sur PC » (Viendax, 12 décembre). Le navigateur n'est pas un autre programme : il
+    /// tourne dans le jeu (`edge::android`, un WebView d'Android par écran), avec le même
+    /// protocole, par deux tuyaux. Le contenu tout public et 12 ans garde la mire : le mode
+    /// restreint de YouTube ne se règle pas dans le WebView d'Android (voir `edge::android`).
+    fn start_android(filtre: &str, volume: f32) -> Result<Self, Launch> {
+        #[cfg(target_os = "android")]
+        {
+            if filtre.starts_with("famille") || filtre.starts_with("douze") {
+                log::info!(
+                    "écrans vidéo : sur Android, pas encore de pages pour le contenu tout public \
+                     et 12 ans (le mode restreint de YouTube ne s'y règle pas) : mires affichées"
+                );
+                return Err(Launch::Absent);
+            }
+            let en_ligne = filtre.ends_with("en_ligne");
+            let data = minelib_assets::data_dir();
+            crate::filtres::rafraichir(data.join("filtres"));
+            let mut args: Vec<String> = [
+                "--width".to_string(),
+                PAGE_W.to_string(),
+                "--height".to_string(),
+                PAGE_H.to_string(),
+                "--scroll".to_string(),
+                "--filtre".to_string(),
+                if en_ligne { "noire" } else { filtre }.to_string(),
+                "--listes".to_string(),
+                data.join("filtres").to_string_lossy().into_owned(),
+                "--restreint".to_string(),
+                "non".to_string(),
+                "--volume".to_string(),
+                volume_pct(volume).to_string(),
+            ]
+            .into();
+            if !en_ligne {
+                args.push("--site-complet".to_string());
+            }
+            let (ordres_lus, ordres) = std::io::pipe().map_err(|_| Launch::Failed)?;
+            let (sortie, sortie_ecrite) = std::io::pipe().map_err(|_| Launch::Failed)?;
+            if let Err(e) = crate::edge::android::lancer(args, ordres_lus, sortie_ecrite) {
+                log::warn!("écrans vidéo : navigateur d'Android non lancé : {e}");
+                return Err(Launch::Failed);
+            }
+            let inbox = std::sync::Arc::new(std::sync::Mutex::new(Inbox::default()));
+            let slot = inbox.clone();
+            std::thread::Builder::new()
+                .name("navigateur".into())
+                .spawn(move || {
+                    read_records(sortie, slot.clone());
+                    if let Ok(mut i) = slot.lock() {
+                        i.closed = true;
+                    }
+                })
+                .map_err(|_| Launch::Failed)?;
+            log::info!("écrans vidéo : navigateur d'Android lancé (un WebView par écran)");
+            Ok(Self {
+                child: None,
+                stdin: Some(Box::new(ordres)),
+                inbox,
+                started: std::time::Instant::now(),
+            })
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = (filtre, volume);
+            Err(Launch::Absent)
+        }
     }
 
     /// Envoie une commande ; `false` si le navigateur ne l'a pas reçue.
@@ -3783,7 +3860,11 @@ impl Browser {
     /// arrêté.
     fn ended(&mut self) -> Option<(Option<i32>, f32)> {
         let ran = self.started.elapsed().as_secs_f32();
-        let child = self.child.as_mut()?;
+        // (v502) Le navigateur d'Android, dans le jeu : arrêté quand son flux est fini.
+        let Some(child) = self.child.as_mut() else {
+            let closed = self.inbox.lock().map_or(true, |i| i.closed);
+            return closed.then_some((None, ran));
+        };
         if let Ok(Some(status)) = child.try_wait() {
             return Some((status.code(), ran));
         }

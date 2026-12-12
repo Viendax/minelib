@@ -4,7 +4,7 @@ members = ["crates/platform", "crates/render", "crates/world", "crates/assets", 
 # Navigateur des écrans vidéo (Chromium/CEF, ≈ 300 Mo) : programme à part, hors des builds
 # et de la CI du jeu. (v420) wgpu-hal retouché (vendor/wgpu-hal) : une dépendance, pas un
 # membre.
-exclude = ["crates/browser", "vendor/wgpu-hal"]
+exclude = ["crates/browser", "vendor/wgpu-hal", "vendor/winit"]
 
 [workspace.package]
 version = "0.1.0"
@@ -40,3 +40,6 @@ wgpu-hal = { path = "vendor/wgpu-hal" }
 # voir vendor/netdev/MINELIB.md et vendor/netwatch/MINELIB.md.
 netdev = { path = "vendor/netdev" }
 netwatch = { path = "vendor/netwatch" }
+# (v502) winit 0.30.13 retouché : sur Android, la manette (ses sticks devenaient des doigts posés
+# sur l'écran) : voir vendor/winit/MINELIB.md.
+winit = { path = "vendor/winit" }

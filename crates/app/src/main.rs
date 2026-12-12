@@ -7132,8 +7132,14 @@ impl Game {
                         format!("Manette branchée : {name} ({})", kind.label()),
                         WHITE,
                     ),
+                    // (v502) Sur Android, une manette n'est vue qu'à son premier bouton.
+                    None if cfg!(target_os = "android") => (
+                        "Aucune manette vue : appuie sur un bouton de ta manette (Bluetooth ou USB)."
+                            .to_string(),
+                        GREY,
+                    ),
                     None if minelib_platform::MOBILE => (
-                        "Aucune manette vue (sur téléphone : dans une prochaine version)."
+                        "Aucune manette vue (sur iPhone : dans une prochaine version)."
                             .to_string(),
                         GREY,
                     ),

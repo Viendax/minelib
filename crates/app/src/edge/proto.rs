@@ -19,7 +19,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use super::filtre::{Mode, Restreint};
+use super::filtre::{self, Mode, Restreint};
+use super::scripts;
 
 /// Images par seconde au plus.
 pub const MAX_FPS: i32 = 60;
@@ -461,11 +462,17 @@ pub fn frame_due(out: &Shared, id: u32, last: Option<Instant>) -> bool {
 }
 
 /// Envoie au jeu les évènements puis les images, au fur et à mesure, chaque onglet à ses
-/// images par seconde.
+/// images par seconde. Le jeu ne lit plus (il est fermé) : ce programme s'arrête.
 pub fn send_out(out: Shared) {
-    let mut w = std::io::stdout().lock();
+    send_out_to(out, std::io::stdout().lock());
+    std::process::exit(0);
+}
+
+/// (v502) Pareil, dans `w` (le tuyau vers le jeu, sur Android : le navigateur y est dans le jeu
+/// même) ; rend la main quand `w` ne prend plus rien ou que la boîte est fermée.
+pub fn send_out_to<W: Write>(out: Shared, mut w: W) {
     let (lock, cv) = &*out;
-    let header = |w: &mut std::io::StdoutLock, tag: &[u8; 4], id: u32, a: u32, b: u32| {
+    let header = |w: &mut W, tag: &[u8; 4], id: u32, a: u32, b: u32| {
         w.write_all(tag)?;
         w.write_all(&id.to_le_bytes())?;
         w.write_all(&a.to_le_bytes())?;
@@ -536,7 +543,7 @@ pub fn send_out(out: Shared) {
         }
         if sent.and_then(|_| w.flush()).is_err() {
             // Le jeu ne lit plus : il est fermé.
-            std::process::exit(0);
+            return;
         }
     }
 }
@@ -578,6 +585,69 @@ pub fn parse_message(text: &str) -> Option<Message> {
         }
     } else {
         None
+    }
+}
+
+/// (v502) Un message des scripts d'une page (`window.chrome.webview.postMessage`) : ce qu'il faut
+/// dire au jeu. `source` : l'adresse de la page principale qui l'a envoyé (un ordre ne compte que
+/// d'une page de confiance) ; `pubs` : une pub joue dans le lecteur de l'onglet ; `journal` :
+/// pour le journal du navigateur. Le même pour Edge (`win.rs`) et Android (`android.rs`) : avant,
+/// dans `win.rs`.
+pub fn message_vers_jeu(
+    id: u32,
+    texte: &str,
+    source: &str,
+    out: &Shared,
+    pubs: &mut HashMap<u32, bool>,
+    journal: &dyn Fn(&str),
+) {
+    let Some(m) = parse_message(texte) else {
+        return;
+    };
+    match m {
+        Message::Focus(on) => push_event(out, *b"MLBK", id, u32::from(on), Vec::new()),
+        Message::Scroll(f) => push_event(out, *b"MLBW", id, f, Vec::new()),
+        Message::Diag(d) => journal(&d),
+        Message::Ordre(o) => {
+            // (v253) Seulement de la page du lecteur ou du site de YouTube.
+            // (v265) Et de Vimeo, de Dailymotion (recherche à côté, clic sur une vidéo) ;
+            // (v284) et de Google (la recherche de Vimeo passe par lui).
+            let de_confiance = filtre::est_lecteur(source)
+                || scripts::est(source, scripts::VOLET)
+                || filtre::hote(source).is_some_and(|h| {
+                    matches!(
+                        h.as_str(),
+                        "www.youtube.com"
+                            | "youtube.com"
+                            | "m.youtube.com"
+                            | "vimeo.com"
+                            | "www.vimeo.com"
+                            | "www.dailymotion.com"
+                            | "dailymotion.com"
+                            | "www.google.com"
+                            | "www.google.fr"
+                    )
+                });
+            if de_confiance {
+                push_event(out, *b"MLBO", id, o.len() as u32, o.into_bytes());
+            }
+        }
+        Message::Pub(on) => {
+            if filtre::est_lecteur(source) {
+                pubs.insert(id, on);
+            }
+        }
+        // (v377) Le son de la vidéo (machines de soirée) : tel quel au jeu.
+        Message::Son(bandes) => push_event(out, *b"MLBA", id, bandes, Vec::new()),
+        Message::State(s) => {
+            // (v210) Une pub dans le cadre du lecteur : la page le dit au jeu.
+            let s = if pubs.get(&id).copied().unwrap_or(false) {
+                s.replace("\"a\":false", "\"a\":true")
+            } else {
+                s
+            };
+            push_event(out, *b"MLBS", id, s.len() as u32, s.into_bytes());
+        }
     }
 }
 

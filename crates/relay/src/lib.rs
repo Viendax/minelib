@@ -2511,23 +2511,15 @@ fn parse_nest(v: &str) -> Option<proto::Nest> {
 }
 
 /// Démarre le relais (fil d'écoute en arrière-plan).
-/// (v463) Refuse d'héberger un relais sur téléphone (voir `start`). Rien ailleurs.
-#[cfg(any(target_os = "ios", target_os = "android"))]
-fn deny_relay_on_phone() -> anyhow::Result<()> {
-    anyhow::bail!("un téléphone ne tient pas un relais (mode joueur seulement)")
-}
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
-fn deny_relay_on_phone() -> anyhow::Result<()> {
-    Ok(())
-}
-
+///
+/// (v502) Sur téléphone aussi, comme sur PC : « l'application doit faire relais, comme PC »
+/// (Viendax, 12 décembre). De la v463 à la v497, un téléphone refusait (« mode joueur
+/// seulement »), et sans relais un compte ne s'y créait pas. Le relais d'un téléphone tourne tant
+/// que l'appli est ouverte : Android et iOS l'arrêtent quand elle passe derrière, comme un PC
+/// qu'on éteint (ses mondes restent chez les gardiens, les joueurs passent par les autres
+/// relais). Pas d'adresse stable : on le joint par les serveurs relais d'iroh, comme un PC
+/// derrière sa box.
 pub fn start(cfg: Config) -> Result<Handle> {
-    // (v463) Mode « joueur seulement » : un téléphone ne tient pas un relais (arrêté en
-    // arrière-plan, batterie, pas d'adresse stable). Un seul garde-fou ici couvre tous les
-    // chemins d'hébergement (province, garant, compte…) ; sur téléphone, le joueur rejoint le
-    // relais d'un PC. Passé par une fonction (pas un `bail!` direct) pour éviter l'avertissement
-    // « code inatteignable » sur mobile ; les essais tournent sur l'hôte, donc rien n'y change.
-    deny_relay_on_phone()?;
     raise_open_files();
     std::fs::create_dir_all(&cfg.dir)
         .with_context(|| format!("dossier du relais {}", cfg.dir.display()))?;

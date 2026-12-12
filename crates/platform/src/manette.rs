@@ -8,7 +8,8 @@
 //! pour les doigts.
 //!
 //! Sur Windows et sur Mac : gilrs (les manettes Xbox, PlayStation, Switch et les autres, avec
-//! leurs boutons rangés à la même place). Sur Linux, Android et iPhone : pas encore (aucune
+//! leurs boutons rangés à la même place). (v502) Sur Android : ce que donne Android, gardé par
+//! winit (retouché pour ça : vendor/winit/MINELIB.md). Sur Linux et iPhone : pas encore (aucune
 //! manette n'est vue).
 
 /// Un bouton de manette, nommé comme sur une Xbox (PlayStation : A = ✕, B = ○, X = □, Y = △,
@@ -457,10 +458,62 @@ impl Pads {
             }
             Some(e.clone())
         }
-        #[cfg(not(any(windows, target_os = "macos")))]
+        #[cfg(target_os = "android")]
+        {
+            let (axes, boutons) = winit::platform::android::gamepad()?;
+            android(&mut self.etat, axes, boutons);
+            Some(self.etat.clone())
+        }
+        #[cfg(not(any(windows, target_os = "macos", target_os = "android")))]
         {
             None
         }
+    }
+}
+
+/// (v502) Android : la manette telle qu'Android la donne (`winit::platform::android::gamepad`) :
+/// les axes (stick gauche x, y ; droit x, y ; croix x, y ; gâchettes), vers le bas positifs ; les
+/// boutons, un bit par code de touche d'Android (96 à 110 : `1 << (code − 96)` ; la croix, 19 à
+/// 22 : `1 << (15 + code − 19)`).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn android(e: &mut Pad, axes: [f32; 8], boutons: u32) {
+    let b = |code: u32| {
+        let bit = match code {
+            96..=110 => 1 << (code - 96),
+            19..=22 => 1 << (15 + code - 19),
+            _ => 0,
+        };
+        boutons & bit != 0
+    };
+    e.end_frame();
+    // (Vers le haut positif, comme gilrs.)
+    e.left = (axes[0], -axes[1]);
+    e.right = (axes[2], -axes[3]);
+    // Des gâchettes qui ne sont que des boutons (L2, R2 : 104, 105) valent une gâchette à fond.
+    let lt = if b(104) { 1.0 } else { axes[6] };
+    let rt = if b(105) { 1.0 } else { axes[7] };
+    e.set_triggers(lt, rt);
+    for (bouton, code) in [
+        (PadButton::A, 96),
+        (PadButton::B, 97),
+        (PadButton::X, 99),
+        (PadButton::Y, 100),
+        (PadButton::LB, 102),
+        (PadButton::RB, 103),
+        (PadButton::L3, 106),
+        (PadButton::R3, 107),
+        (PadButton::Menu, 108),
+        (PadButton::Vue, 109),
+    ] {
+        e.set(bouton, b(code));
+    }
+    // La croix : ses axes (la plupart des manettes) ou ses touches.
+    e.set(PadButton::Haut, axes[5] < -0.5 || b(19));
+    e.set(PadButton::Bas, axes[5] > 0.5 || b(20));
+    e.set(PadButton::Gauche, axes[4] < -0.5 || b(21));
+    e.set(PadButton::Droite, axes[4] > 0.5 || b(22));
+    if e.name.is_empty() {
+        e.name = "Manette".to_string();
     }
 }
 
@@ -555,6 +608,33 @@ mod tests {
         let mut p = Pad::default();
         e.image(&mut p, 1.0);
         assert!(!p.used() && p.kind == PadKind::Xbox);
+    }
+
+    /// (v502) Android : les axes (vers le bas positifs) deviennent des sticks vers le haut
+    /// positifs ; les boutons par leurs codes d'Android ; la croix par ses axes ou ses touches ;
+    /// des gâchettes qui ne sont que des boutons valent une gâchette à fond.
+    #[test]
+    fn la_manette_d_android() {
+        let mut p = Pad::default();
+        let bit = |c: u32| {
+            if c >= 96 {
+                1u32 << (c - 96)
+            } else {
+                1u32 << (15 + c - 19)
+            }
+        };
+        android(
+            &mut p,
+            [0.5, -1.0, 0.0, 0.8, 0.0, 1.0, 0.0, 0.7],
+            bit(96) | bit(108),
+        );
+        assert_eq!((p.left, p.right), ((0.5, 1.0), (0.0, -0.8)));
+        assert!(p.held(PadButton::A) && p.pressed(PadButton::A) && p.held(PadButton::Menu));
+        assert!(p.held(PadButton::Bas) && !p.held(PadButton::Haut));
+        assert!(p.held(PadButton::RT) && !p.held(PadButton::LT));
+        android(&mut p, [0.0; 8], bit(104) | bit(21));
+        assert!(!p.held(PadButton::A) && p.held(PadButton::LT) && p.held(PadButton::Gauche));
+        assert_eq!(p.name, "Manette");
     }
 
     #[test]
