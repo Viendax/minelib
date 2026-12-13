@@ -2010,6 +2010,177 @@ struct StandbyRef {
     /// (v466) La version du dépôt d'où repart le monde, dite à ce relais de secours
     /// (`Response::StandbyStored`, voir `depot_base`).
     stored: Option<DepotBase>,
+    /// (v528) Ce qui reste à lui envoyer de la copie du monde (`Copie`) ; rien : tout est parti.
+    copie: Option<Copie>,
+}
+
+impl StandbyRef {
+    /// (v528) Où le joindre, seulement une fois prêt et toute sa copie partie : avant, il ne
+    /// pourrait pas reprendre le monde entier (ni les joueurs, ni les gardiens ne le comptent).
+    fn pret(&self) -> Option<&proto::StandbyAt> {
+        self.at.as_ref().filter(|_| self.copie.is_none())
+    }
+}
+
+/// (v528) « Je vois Fox se téléporter et même disparaître, règle ça, ça doit être impossible »
+/// (Viendax, 13 décembre, sur l'iPhone, Fox jouant sur le PC du monde). Le relais du monde
+/// envoyait d'un coup toute la copie du monde à son relais de secours (204 006 entrées, plus de
+/// 8 Mo pour ce monde-là), ici l'iPhone, joint par les serveurs relais d'iroh qui ne laissent
+/// passer que 123 Ko/s : pendant une minute, ce chemin était plein, les positions de Fox ne
+/// passaient plus qu'une fois toutes les 3 à 5 secondes (le plan du rythme les serrait pour
+/// faire de la place), et les battements des gardiens restaient derrière la copie : le relais
+/// de secours était remplacé 2 secondes après être prêt, puis repris une minute plus tard, et
+/// tout recommençait. La copie part maintenant au fil de l'eau (`drain_replicas`) : au plus le
+/// quart de ce que laisse passer un serveur relais (8 à 48 Ko/s), 512 Ko/s par un lien direct,
+/// 1 Mo/s sans tunnel ; ce qui change dans le monde pendant ce temps passe derrière (l'ordre est
+/// gardé). Le relais de secours n'est annoncé, ni gardien, qu'une fois toute sa copie partie.
+struct Copie {
+    file: VecDeque<Response>,
+    /// Octets permis maintenant (ce qui part le fait baisser, le temps le remonte).
+    credit: f64,
+    vu: Instant,
+    depuis: Instant,
+    envois: usize,
+    octets: usize,
+}
+
+/// (v528) Débits de la copie d'un relais de secours (octets par seconde) : la part de ce que
+/// laisse passer un serveur relais d'iroh, et ses bornes ; par un lien direct du tunnel ; sans
+/// tunnel (réseau local, même machine).
+const COPIE_PART_RELAIS: f64 = 0.25;
+const COPIE_RELAIS_MIN: f64 = 8_000.0;
+const COPIE_RELAIS_MAX: f64 = 48_000.0;
+const COPIE_DIRECT: f64 = 512_000.0;
+const COPIE_SANS_TUNNEL: f64 = 1_000_000.0;
+/// (v528) Ce qui s'accumule au plus quand rien ne part (un dixième de seconde de débit).
+const COPIE_RESERVE_S: f64 = 0.1;
+
+impl Copie {
+    fn new(file: VecDeque<Response>, now: Instant) -> Self {
+        Self {
+            file,
+            credit: 0.0,
+            vu: now,
+            depuis: now,
+            envois: 0,
+            octets: 0,
+        }
+    }
+
+    /// (v528) Ce qui part maintenant, au débit `debit` (octets par seconde), dans l'ordre : le
+    /// temps passé depuis la dernière fois remonte le crédit (au plus `COPIE_RESERVE_S` de
+    /// débit), chaque envoi le fait baisser ; rien ne part tant qu'il est épuisé.
+    fn prendre(&mut self, debit: f64, now: Instant) -> Vec<Response> {
+        let dt = now
+            .saturating_duration_since(self.vu)
+            .as_secs_f64()
+            .min(0.5);
+        self.vu = now;
+        self.credit = (self.credit + debit * dt).min(debit * COPIE_RESERVE_S);
+        let mut part = Vec::new();
+        while self.credit > 0.0 {
+            let Some(r) = self.file.pop_front() else {
+                break;
+            };
+            let n = copie_taille(&r);
+            self.credit -= n as f64;
+            self.envois += 1;
+            self.octets += n;
+            part.push(r);
+        }
+        part
+    }
+}
+
+/// (v528) La taille d'un envoi de la copie, à peu près (en-têtes compris).
+fn copie_taille(r: &Response) -> usize {
+    match r {
+        Response::Replica { data, .. } => data.len() + 24,
+        Response::ReplicaBag { pseudo, items, .. } => pseudo.len() + items.len() * 12 + 32,
+        Response::ReplicaMode { pseudo, .. } => pseudo.len() + 16,
+        _ => 64,
+    }
+}
+
+/// (v528) Le débit de la copie vers la connexion `host` (`Copie`) : par un serveur relais
+/// d'iroh (son nœud est dans ce que le rythme a vu à sa dernière mesure), par un lien direct du
+/// tunnel, ou sans tunnel.
+fn copie_debit(st: &State, host: u64) -> f64 {
+    match st.conns.get(&host).and_then(|c| c.tunnel_node) {
+        Some(node) => match st.rythme.relayed_usable(&node) {
+            Some(usable) => (usable * COPIE_PART_RELAIS).clamp(COPIE_RELAIS_MIN, COPIE_RELAIS_MAX),
+            None => COPIE_DIRECT,
+        },
+        None => COPIE_SANS_TUNNEL,
+    }
+}
+
+/// (v528) Une copie d'un relais de secours part encore par le tunnel (le rythme lit alors les
+/// serveurs relais, pour son débit).
+pub(crate) fn copie_par_tunnel(st: &State) -> bool {
+    st.rooms.values().any(|r| {
+        r.standby.as_ref().is_some_and(|sb| {
+            sb.copie.is_some()
+                && st
+                    .conns
+                    .get(&sb.host)
+                    .is_some_and(|c| c.tunnel_node.is_some())
+        })
+    })
+}
+
+/// (v528) Toutes les 50 ms : un peu plus de la copie de chaque relais de secours, à son débit
+/// (`Copie`). Une copie finie : le relais de secours, s'il est déjà prêt, est annoncé.
+pub(crate) fn drain_replicas(st: &mut State) {
+    let rooms: Vec<(u64, u64)> = st
+        .rooms
+        .iter()
+        .filter_map(|(&rid, r)| {
+            let sb = r.standby.as_ref()?;
+            sb.copie.is_some().then_some((rid, sb.host))
+        })
+        .collect();
+    if rooms.is_empty() {
+        return;
+    }
+    let now = Instant::now();
+    for (rid, host) in rooms {
+        let debit = copie_debit(st, host);
+        let Some(sb) = st.rooms.get_mut(&rid).and_then(|r| r.standby.as_mut()) else {
+            continue;
+        };
+        let Some(copie) = sb.copie.as_mut() else {
+            continue;
+        };
+        let part = copie.prendre(debit, now);
+        let fini = copie.file.is_empty().then(|| {
+            (
+                copie.envois,
+                copie.octets,
+                copie.depuis.elapsed().as_secs_f64(),
+            )
+        });
+        if fini.is_some() {
+            sb.copie = None;
+        }
+        let pret = sb.at.is_some();
+        if let Some(c) = st.conns.get(&host) {
+            for r in &part {
+                transport::push(&c.tx, r);
+            }
+        }
+        if let Some((envois, octets, secondes)) = fini {
+            log::info!(
+                "monde {rid} : copie partie vers le relais de secours ({envois} envois, {} Ko,                  en {secondes:.0} s, {:.0} Ko/s au plus)",
+                octets / 1000,
+                debit / 1000.0
+            );
+            if pret {
+                log::info!("monde {rid} : relais de secours prêt, sa copie partie");
+                announce_standby(st, rid);
+            }
+        }
+    }
 }
 
 /// (v466) La version du dépôt d'où repart un monde public : son relais (clé de canal), le
@@ -2784,6 +2955,8 @@ pub fn start(cfg: Config) -> Result<Handle> {
                         passeurs::greet_all(&mut st);
                         // (v486) Les joueurs d'un monde joints par les serveurs d'iroh.
                         rythme::upkeep(&mut st);
+                        // (v528) La copie des relais de secours, au fil de l'eau.
+                        drain_replicas(&mut st);
                         journaux::upkeep(&mut st);
                         health_report(&mut st);
                         // (v435) PNJ connectés : partis, OP parti.
@@ -6906,16 +7079,37 @@ fn upkeep_standby(st: &mut State, rid: u64) {
     };
     room.members.push(g);
     room.hidden.insert(g);
-    room.standby = Some(StandbyRef {
-        host: g,
-        at: None,
-        stored: None,
-    });
     room.build.set_replicating(true);
     let entries = room.build.export_entries();
     let server = room.server.clone();
     st.bags.watch(&server, true);
     let (bags, modes) = st.bags.all_of(&server);
+    // La copie : tout l'historique, les sacs et les modes ; la suite au fil de l'eau. (v528)
+    // Elle part peu à peu (`Copie`, `drain_replicas`), pas d'un coup.
+    let mut file: VecDeque<Response> = entries
+        .into_iter()
+        .map(|(zone, seq, data)| Response::Replica { zone, seq, data })
+        .collect();
+    for (pseudo, bag) in bags {
+        file.push_back(Response::ReplicaBag {
+            pseudo,
+            items: bag.items.into_iter().collect(),
+            mined: bag.mined,
+        });
+    }
+    for (pseudo, mode) in modes {
+        file.push_back(Response::ReplicaMode { pseudo, mode });
+    }
+    let envois = file.len();
+    let now = Instant::now();
+    let room = st.rooms.get_mut(&rid).expect("partie");
+    room.standby = Some(StandbyRef {
+        host: g,
+        at: None,
+        stored: None,
+        copie: (!file.is_empty()).then(|| Copie::new(file, now)),
+    });
+    let debit = copie_debit(st, g);
     let Some(c) = st.conns.get_mut(&g) else {
         return;
     };
@@ -6928,24 +7122,11 @@ fn upkeep_standby(st: &mut State, rid: u64) {
             info,
         },
     );
-    // La copie : tout l'historique, les sacs et les modes ; la suite au fil de l'eau.
-    for (zone, seq, data) in entries {
-        transport::push(&c.tx, &Response::Replica { zone, seq, data });
-    }
-    for (pseudo, bag) in bags {
-        transport::push(
-            &c.tx,
-            &Response::ReplicaBag {
-                pseudo,
-                items: bag.items.into_iter().collect(),
-                mined: bag.mined,
-            },
-        );
-    }
-    for (pseudo, mode) in modes {
-        transport::push(&c.tx, &Response::ReplicaMode { pseudo, mode });
-    }
-    log::info!("monde {rid} : relais de secours confié à {g}");
+    log::info!(
+        "monde {rid} : relais de secours confié à {g} (sa copie : {envois} envois, au plus {:.0} \
+         Ko/s)",
+        debit / 1000.0
+    );
 }
 
 /// (v467) Un monde neuf ouvert par un jeu à partir de cette version est fermé dès sa création
@@ -7005,24 +7186,38 @@ fn flush_replica(st: &mut State, rid: u64) {
     let entries = room.build.take_replica();
     let server = room.server.clone();
     let (bags, modes) = st.bags.take_changed(&server);
+    let mut suite: Vec<Response> = entries
+        .into_iter()
+        .map(|(zone, seq, data)| Response::Replica { zone, seq, data })
+        .collect();
+    for (pseudo, bag) in bags {
+        suite.push(Response::ReplicaBag {
+            pseudo,
+            items: bag.items.into_iter().collect(),
+            mined: bag.mined,
+        });
+    }
+    for (pseudo, mode) in modes {
+        suite.push(Response::ReplicaMode { pseudo, mode });
+    }
+    if suite.is_empty() {
+        return;
+    }
+    // (v528) Sa copie part encore : la suite passe derrière elle, dans l'ordre.
+    if let Some(copie) = st
+        .rooms
+        .get_mut(&rid)
+        .and_then(|r| r.standby.as_mut())
+        .and_then(|sb| sb.copie.as_mut())
+    {
+        copie.file.extend(suite);
+        return;
+    }
     let Some(c) = st.conns.get(&host) else {
         return;
     };
-    for (zone, seq, data) in entries {
-        transport::push(&c.tx, &Response::Replica { zone, seq, data });
-    }
-    for (pseudo, bag) in bags {
-        transport::push(
-            &c.tx,
-            &Response::ReplicaBag {
-                pseudo,
-                items: bag.items.into_iter().collect(),
-                mined: bag.mined,
-            },
-        );
-    }
-    for (pseudo, mode) in modes {
-        transport::push(&c.tx, &Response::ReplicaMode { pseudo, mode });
+    for r in &suite {
+        transport::push(&c.tx, r);
     }
 }
 
@@ -7032,7 +7227,7 @@ fn announce_standby(st: &State, rid: u64) {
     let Some(room) = st.rooms.get(&rid) else {
         return;
     };
-    let at = room.standby.as_ref().and_then(|s| s.at.clone());
+    let at = room.standby.as_ref().and_then(|s| s.pret().cloned());
     // (L'hôte n'est pas compté dans les membres.)
     let mut to: Vec<u64> = room
         .members
@@ -9024,7 +9219,7 @@ fn join_room(st: &mut State, id: u64, pseudo: &str, room: u64) -> Response {
         .rooms
         .get(&room)
         .and_then(|r| r.standby.as_ref())
-        .and_then(|s| s.at.clone())
+        .and_then(|s| s.pret().cloned())
     {
         let (st2, id2) = (&*st, id);
         let pending = st2.conns.get(&id2).map(|c| c.tx.clone());
@@ -14126,6 +14321,11 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
                 pseudo: pseudo.to_string(),
                 root: st.cert_key.verifying_key().to_bytes(),
             });
+            // (v528) Sa copie part encore : annoncé quand elle sera partie (`drain_replicas`).
+            if sb.copie.is_some() {
+                log::info!("monde {rid} : relais de secours prêt (sa copie part encore)");
+                return None;
+            }
             log::info!("monde {rid} : relais de secours prêt");
             announce_standby(st, rid);
             return None;
@@ -16983,6 +17183,60 @@ mod tests {
             assert!(t.elapsed() < Duration::from_secs(30));
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// (v528) « Je vois Fox se téléporter et même disparaître » (Viendax, 13 décembre) : la
+    /// copie du monde pour son relais de secours part au fil de l'eau, pas d'un coup. Par un
+    /// serveur relais qui laisse passer 103 Ko/s, au plus le quart ; toujours dans l'ordre, la
+    /// suite (ce qui change pendant ce temps) derrière ; rien quand le crédit est épuisé.
+    #[test]
+    fn the_standby_copy_leaves_slowly_behind_the_game() {
+        let debit = (103_000.0 * COPIE_PART_RELAIS).clamp(COPIE_RELAIS_MIN, COPIE_RELAIS_MAX);
+        assert!((25_000.0..27_000.0).contains(&debit), "{debit}");
+        assert_eq!(
+            (1e9 * COPIE_PART_RELAIS).clamp(COPIE_RELAIS_MIN, COPIE_RELAIS_MAX),
+            COPIE_RELAIS_MAX,
+            "un serveur à nous, sans limite connue"
+        );
+        // 10 000 entrées de 16 octets (40 avec les en-têtes) : 400 Ko.
+        let entree = |seq: u64| Response::Replica {
+            zone: [0, 0],
+            seq,
+            data: vec![7; 16],
+        };
+        let t0 = Instant::now();
+        let mut copie = Copie::new((0..10_000).map(entree).collect(), t0);
+        assert!(copie.prendre(debit, t0).is_empty(), "rien d'un coup");
+        let mut recu: Vec<u64> = Vec::new();
+        let mut t = t0;
+        let mut pire = 0usize;
+        while !copie.file.is_empty() {
+            t += Duration::from_millis(50);
+            let part = copie.prendre(debit, t);
+            pire = pire.max(part.iter().map(copie_taille).sum());
+            for r in part {
+                if let Response::Replica { seq, .. } = r {
+                    recu.push(seq);
+                }
+            }
+            // Ce qui change dans le monde pendant la copie passe derrière elle.
+            if recu.len() >= 5_000 && copie.file.len() + recu.len() == 10_000 {
+                copie.file.extend((10_000..10_010).map(entree));
+            }
+            assert!(t - t0 < Duration::from_secs(60), "trop long");
+        }
+        let duree = (t - t0).as_secs_f64();
+        assert!(
+            (14.0..18.0).contains(&duree),
+            "400 Ko à 26 Ko/s : {duree} s"
+        );
+        assert_eq!(recu, (0..10_010).collect::<Vec<u64>>(), "dans l'ordre");
+        // Jamais plus d'un dixième de seconde de débit à la fois (une entrée de plus au plus).
+        assert!(pire as f64 <= debit * COPIE_RESERVE_S + 40.0, "{pire}");
+        // Longtemps sans envoi : la réserve ne grossit pas.
+        let mut copie = Copie::new((0..10_000).map(entree).collect(), t0);
+        let part = copie.prendre(debit, t0 + Duration::from_secs(30));
+        assert!(part.len() as f64 <= debit * COPIE_RESERVE_S / 40.0 + 1.0);
     }
 
     /// (v525) L'échange des clés de signature (`Request::RelaySignSwap`) : le jeu de l'appareil

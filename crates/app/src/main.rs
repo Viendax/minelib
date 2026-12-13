@@ -8352,7 +8352,8 @@ impl Game {
                 // (v518) Avec la taille des boutons et le mode gaucher : sur téléphone, une ligne
                 // chacun ; sur PC, deux par ligne (la vitesse et la taille, puis gaucher et l'aide
                 // à la visée en FPS).
-                // (v526) x1 de base (« 2 fois trop forte » une fois le joystick corrigé).
+                // (v526) x1 de base (« 2 fois trop forte » une fois le joystick corrigé) ; (v528)
+                // x1,1 (« augmente-la à 110 % »).
                 let (lo, hi) = (
                     minelib_assets::TOUCH_LOOK_MIN,
                     minelib_assets::TOUCH_LOOK_MAX,

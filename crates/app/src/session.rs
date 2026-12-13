@@ -1750,7 +1750,7 @@ impl Session {
             pad_map_fps: Default::default(),
             facon: Default::default(),
             pad_sensitivity: 1.0,
-            touch_look_speed: 1.0,
+            touch_look_speed: minelib_assets::TOUCH_LOOK_DEFAULT,
             aim_assist: true,
             touch_button_size: 1.0,
             touch_left_handed: false,

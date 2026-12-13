@@ -68,6 +68,10 @@ pub(crate) struct Rythme {
     /// (Essais) Le même plancher pour tous les joueurs d'un monde, sans plan
     /// (`Handle::force_pace`).
     pub(crate) forced: Option<u32>,
+    /// (v528) Les nœuds distants joints par un serveur relais à la dernière lecture, avec ce que
+    /// laisse passer le serveur du nœud d'ici qui les joint (octets par seconde) : pour le débit
+    /// de la copie d'un relais de secours (`crate::drain_replicas`).
+    relayed: Vec<([u8; 32], f64)>,
 }
 
 /// Le plancher d'attente d'une cadence `k` (`16 k` paquets par seconde), en microsecondes.
@@ -165,6 +169,15 @@ fn keep(st: &mut State, now: Instant) {
 }
 
 impl Rythme {
+    /// (v528) Ce que laisse passer le serveur relais par où passe le lien vers `node` (octets
+    /// par seconde), s'il passe par un serveur relais (à la dernière lecture).
+    pub(crate) fn relayed_usable(&self, node: &[u8; 32]) -> Option<f64> {
+        self.relayed
+            .iter()
+            .find(|(n, _)| n == node)
+            .map(|(_, u)| *u)
+    }
+
     /// Une mesure (`measured`) ou un regard sur les arrivées. `loads` : le compte de chaque
     /// nœud de ce programme (`minelib_p2p::iroh_load`) ; `build` : les connexions des joueurs
     /// d'un monde, et leur nœud. Rend le plancher de chacune (microsecondes, 0 : aucun), et
@@ -336,8 +349,13 @@ pub(crate) fn upkeep(st: &mut State) {
         }
         return;
     }
-    if st.rythme.ids.is_empty() && !st.conns.values().any(|c| in_world(st, c).is_some()) {
-        // (Personne, ni maintenant ni à la dernière mesure : aucun plancher, rien à lire.)
+    if st.rythme.ids.is_empty()
+        && !st.conns.values().any(|c| in_world(st, c).is_some())
+        && !crate::copie_par_tunnel(st)
+    {
+        // (Personne, ni maintenant ni à la dernière mesure : aucun plancher, rien à lire. (v528)
+        // Ni copie d'un relais de secours qui part par le tunnel : son débit en dépend.)
+        st.rythme.relayed.clear();
         return;
     }
     let loads = minelib_p2p::iroh_load();
@@ -357,6 +375,10 @@ fn in_world(st: &State, c: &crate::Conn) -> Option<[u8; 32]> {
 /// Le plan d'après `loads` (une mesure si `measured`), le plancher de chaque connexion, et la
 /// ligne du journal quand une cadence change.
 pub(crate) fn apply(st: &mut State, loads: &[IrohLoad], measured: bool) {
+    st.rythme.relayed = loads
+        .iter()
+        .flat_map(|l| l.nodes.iter().map(move |(n, _)| (*n, l.usable)))
+        .collect();
     let build: Vec<(u64, [u8; 32])> = st
         .conns
         .iter()

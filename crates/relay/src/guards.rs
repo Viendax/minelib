@@ -88,7 +88,7 @@ pub(crate) fn upkeep(st: &mut State) {
         .iter()
         .filter(|(_, r)| {
             r.kind == 1
-                && (r.guards.is_some() || r.standby.as_ref().is_some_and(|s| s.at.is_some()))
+                && (r.guards.is_some() || r.standby.as_ref().is_some_and(|s| s.pret().is_some()))
         })
         .map(|(&id, _)| id)
         .collect();
@@ -100,7 +100,8 @@ pub(crate) fn upkeep(st: &mut State) {
 /// Le relais de secours prêt d'un monde : sa connexion et son pseudo.
 fn ready_standby(st: &State, rid: u64) -> Option<(u64, String)> {
     let sb = st.rooms.get(&rid)?.standby.as_ref()?;
-    sb.at.as_ref()?;
+    // (v528) Prêt, et toute sa copie partie (`StandbyRef::pret`).
+    sb.pret()?;
     let p = st.conns.get(&sb.host)?.pseudo.clone()?;
     Some((sb.host, p))
 }
@@ -417,7 +418,7 @@ fn beat(st: &mut State, rid: u64, now: u64) {
     if g.warden.released() || now.saturating_sub(g.last_beat) < guard::BEAT_MS {
         return;
     }
-    let at = room.standby.as_ref().and_then(|s| s.at.clone());
+    let at = room.standby.as_ref().and_then(|s| s.pret().cloned());
     let msg = Response::Beat {
         t: now,
         committee: g.warden.current.clone(),

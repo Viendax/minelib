@@ -73,6 +73,10 @@ const MOYEN_DP: f32 = 26.0;
 const PETIT_DP: f32 = 22.0;
 /// Écart entre deux boutons, et marge aux bords sûrs de l'écran (dp).
 const ECART_DP: f32 = 12.0;
+/// (v528) L'écart en plus entre « sauter » et « s'accroupir » (dp) : « écarte à peine plus les
+/// deux ronds principaux, vraiment très peu […] vers gauche et droite » (Viendax, 13 décembre),
+/// pour le rond des deux à la fois entre eux.
+const ECART_DEUX_DP: f32 = 4.0;
 /// (v491) Le menu « … » : largeur et hauteur d'une ligne, écart entre deux (dp).
 const LIGNE_L_DP: f32 = 190.0;
 const LIGNE_H_DP: f32 = 44.0;
@@ -123,6 +127,8 @@ pub enum Bouton {
     /// droite de ce rond pour indiquer que ça additionne les actions » (Viendax, 13 décembre).
     /// Tenu : sauter et accroupi (le saut accroupi du FPS), sans toucher à la bascule de
     /// « s'accroupir ». Le dernier de la liste (`disposition`) : les deux autres passent devant.
+    /// (v528) Le « + » en haut à gauche du rond (`place_du_plus`), et les deux autres un peu
+    /// plus écartés (`ECART_DEUX_DP`).
     SautAccroupi,
 }
 
@@ -750,7 +756,9 @@ impl Tactile {
 
     /// (v526) Le rond de « sauter et s'accroupir à la fois », derrière les deux : rien ne s'en
     /// dessine sous eux (ils sont transparents : il ne s'y verrait pas moins), une bordure moitié
-    /// moins épaisse que la leur, et un « + » en bas à droite, du côté où il se voit.
+    /// moins épaisse que la leur, et un « + ». (v528) « Le + finalement mets-le en haut à gauche
+    /// du rond » (Viendax, 13 décembre) : le plus en haut à gauche possible, là où il se voit en
+    /// entier (`place_du_plus`).
     fn dessine_les_deux(&self, ui: &mut Ui, c: &Cadre, tous: &[(Bouton, (f32, f32), f32)]) {
         let Some(&(_, m, r)) = tous.iter().find(|b| b.0 == Bouton::SautAccroupi) else {
             return;
@@ -768,23 +776,12 @@ impl Tactile {
         };
         disque_hors(ui, m, r, [0.0, 0.0, 0.0, 0.22 * a], &devant);
         anneau_hors(ui, m, r, 1.0 * dp, [1.0, 1.0, 1.0, 0.30 * a], &devant);
-        // Le « + » : sur le côté du rond qui ne touche aucun des deux (perpendiculaire à leur
-        // axe), celui qui va vers le bas à droite.
-        let [(p, _), (q, _)] = devant[..] else {
-            return;
-        };
-        let (ax, ay) = (q.0 - p.0, q.1 - p.1);
-        let l = ax.hypot(ay).max(1e-3);
-        let (mut nx, mut ny) = (-ay / l, ax / l);
-        if nx + ny < 0.0 {
-            (nx, ny) = (-nx, -ny);
-        }
-        let centre = (m.0 + nx * r * 0.62, m.1 + ny * r * 0.62);
+        let centre = place_du_plus(m, r, &devant, dp);
         icone(
             ui,
             Bouton::SautAccroupi,
             centre,
-            r * 0.55,
+            r * PLUS_PART,
             [1.0, 1.0, 1.0, (0.62 * a).min(1.0)],
             dp,
         );
@@ -957,7 +954,7 @@ fn disposition(c: &Cadre, t: f32) -> Vec<(Bouton, (f32, f32), f32)> {
         // tirer ; recharger et changer d'arme en bas, plus à gauche.
         let yb = y1 - 34.0 * dp;
         let bas = (x1 - gros, yb - gros);
-        let saut = (bas.0, bas.1 - 2.0 * gros - ecart);
+        let saut = (bas.0, bas.1 - 2.0 * gros - ecart - ECART_DEUX_DP * dp);
         let tir = TIR_DP * db;
         let feu = (bas.0 - gros - 14.0 * dp - tir, yb - 44.0 * dp);
         v.push((Bouton::Accroupi, bas, gros));
@@ -1003,7 +1000,7 @@ fn disposition(c: &Cadre, t: f32) -> Vec<(Bouton, (f32, f32), f32)> {
         // En bas à droite, sous le pouce droit : sauter au coin, s'accroupir à sa gauche, un
         // peu plus bas (l'arc que fait le pouce).
         let saut = (x1 - gros, y1 - gros - 34.0 * dp);
-        let bas = (saut.0 - 2.0 * gros - ecart, y1 - gros);
+        let bas = (saut.0 - 2.0 * gros - ecart - ECART_DEUX_DP * dp, y1 - gros);
         v.push((Bouton::Saut, saut, gros));
         v.push((Bouton::Accroupi, bas, gros));
         deux = (saut, bas);
@@ -1371,6 +1368,61 @@ pub fn anneau(ui: &mut Ui, c: (f32, f32), r: f32, e: f32, couleur: [f32; 4]) {
 
 /// (v526) Ce qui reste des segments `[a, b]` d'une ligne de pixels (à la hauteur `y`) hors des
 /// disques `trous` (centre, rayon).
+/// (v526) La taille du « + » du rond des deux à la fois, en part de son rayon (`icone` : ses
+/// branches font 0,42 de cette taille de chaque côté).
+const PLUS_PART: f32 = 0.55;
+
+/// (v528) Où poser le « + » du rond des deux à la fois (centre `m`, rayon `r`), devant lequel
+/// sont « sauter » et « s'accroupir » (`devant`) : le plus en haut à gauche possible, là où il
+/// se voit en entier (ses quatre branches dans le rond, hors des deux autres, avec une marge).
+/// Rien ne tient (des boutons qui se recouvrent trop) : au milieu du côté du rond tourné vers le
+/// haut à gauche, comme avant.
+fn place_du_plus(m: (f32, f32), r: f32, devant: &[((f32, f32), f32)], dp: f32) -> (f32, f32) {
+    let u = r * PLUS_PART * 0.42;
+    let trait_ = (2.6 * dp).max(1.5);
+    let (marge_rond, marge_boutons) = (trait_ * 0.5 + 1.5 * dp, trait_ * 0.5 + 3.0 * dp);
+    let se_voit = |p: (f32, f32)| {
+        (p.0 - m.0).hypot(p.1 - m.1) <= r - marge_rond
+            && devant
+                .iter()
+                .all(|&(c, rc)| (p.0 - c.0).hypot(p.1 - c.1) >= rc + marge_boutons)
+    };
+    let tient = |c: (f32, f32)| {
+        [(0.0, 0.0), (-u, 0.0), (u, 0.0), (0.0, -u), (0.0, u)]
+            .iter()
+            .all(|d| se_voit((c.0 + d.0, c.1 + d.1)))
+    };
+    const PAS: i32 = 16;
+    let mut mieux: Option<((f32, f32), f32)> = None;
+    for i in -PAS..=PAS {
+        for j in -PAS..=PAS {
+            let (dx, dy) = (r * i as f32 / PAS as f32, r * j as f32 / PAS as f32);
+            let c = (m.0 + dx, m.1 + dy);
+            if !tient(c) {
+                continue;
+            }
+            // En haut à gauche : vers −x et −y à la fois.
+            let note = -(dx + dy);
+            if mieux.is_none_or(|(_, n)| note > n) {
+                mieux = Some((c, note));
+            }
+        }
+    }
+    if let Some((c, _)) = mieux {
+        return c;
+    }
+    let [(p, _), (q, _)] = devant[..] else {
+        return m;
+    };
+    let (ax, ay) = (q.0 - p.0, q.1 - p.1);
+    let l = ax.hypot(ay).max(1e-3);
+    let (mut nx, mut ny) = (-ay / l, ax / l);
+    if nx + ny > 0.0 {
+        (nx, ny) = (-nx, -ny);
+    }
+    (m.0 + nx * r * 0.62, m.1 + ny * r * 0.62)
+}
+
 fn hors_des(mut morceaux: Vec<(f32, f32)>, y: f32, trous: &[((f32, f32), f32)]) -> Vec<(f32, f32)> {
     for &((tx, ty), tr) in trous {
         let dy = y - ty;
@@ -1676,8 +1728,8 @@ fn icone(ui: &mut Ui, b: Bouton, c: (f32, f32), r: f32, couleur: [f32; 4], dp: f
                 disque(ui, (c.0 + i as f32 * u * 0.75, c.1), t * 0.8, couleur);
             }
         }
-        // (v526) Les deux à la fois : un « + » (dessiné en bas à droite du rond, là où il se
-        // voit : `dessine_les_deux`).
+        // (v526) Les deux à la fois : un « + » (dessiné, v528, en haut à gauche du rond, là où
+        // il se voit : `place_du_plus`).
         Bouton::SautAccroupi => {
             ui.rect(c.0 - u, c.1 - t * 0.5, 2.0 * u, t, couleur);
             ui.rect(c.0 - t * 0.5, c.1 - u, t, 2.0 * u, couleur);
@@ -2152,6 +2204,65 @@ mod tests {
             vec![(0.0, 100.0)]
         );
         assert!(hors_des(vec![(45.0, 55.0)], 0.0, &[((50.0, 0.0), 10.0)]).is_empty());
+    }
+
+    /// (v528) « Le + finalement mets-le en haut à gauche du rond, et écarte à peine plus les
+    /// deux ronds principaux, vraiment très peu, vers gauche et droite » (Viendax, 13 décembre) :
+    /// le « + » en haut à gauche du rond, tout entier visible (dans le rond, hors des deux
+    /// autres), dans les deux modes et à toutes les tailles de boutons ; sauter et s'accroupir à
+    /// 4 dp de plus l'un de l'autre.
+    #[test]
+    fn le_plus_en_haut_a_gauche_et_les_deux_un_peu_plus_ecartes() {
+        for fps in [false, true] {
+            for taille in [0.75, 1.0, 1.5] {
+                let mut c = cadre_essai(fps);
+                c.taille = taille;
+                let v = boutons(&c);
+                let trouve = |b: Bouton| *v.iter().find(|x| x.0 == b).unwrap();
+                let (_, saut, gros) = trouve(Bouton::Saut);
+                let (_, bas, _) = trouve(Bouton::Accroupi);
+                let (_, m, r) = trouve(Bouton::SautAccroupi);
+                let devant = [(saut, gros), (bas, gros)];
+                let p = place_du_plus(m, r, &devant, c.dp);
+                let quoi = format!("fps {fps}, taille {taille}");
+                // (En FPS, les deux sont l'un au-dessus de l'autre : à gros boutons, il ne reste
+                // de place qu'à gauche, à mi-hauteur.)
+                assert!(
+                    p.0 < m.0 && p.1 <= m.1,
+                    "en haut à gauche ({quoi}) : {p:?} {m:?}"
+                );
+                if !fps {
+                    assert!(p.1 < m.1, "en haut ({quoi})");
+                }
+                let u = r * PLUS_PART * 0.42;
+                for d in [(0.0, 0.0), (-u, 0.0), (u, 0.0), (0.0, -u), (0.0, u)] {
+                    let q = (p.0 + d.0, p.1 + d.1);
+                    assert!((q.0 - m.0).hypot(q.1 - m.1) < r, "dans le rond ({quoi})");
+                    for (centre, rc) in devant {
+                        assert!(
+                            (q.0 - centre.0).hypot(q.1 - centre.1) > rc + c.dp,
+                            "hors des deux autres ({quoi})"
+                        );
+                    }
+                }
+                // L'écart entre les deux : 4 dp de plus qu'avant, dans le sens où ils sont rangés.
+                let gros_a_1 = GROS_DP * c.dp * taille;
+                let ecart = ECART_DP * c.dp;
+                if fps {
+                    let attendu = 2.0 * gros_a_1 + ecart + ECART_DEUX_DP * c.dp;
+                    assert!(
+                        ((bas.1 - saut.1) - attendu).abs() < 0.5 || taille > 1.0,
+                        "{quoi}"
+                    );
+                } else {
+                    let attendu = 2.0 * gros_a_1 + ecart + ECART_DEUX_DP * c.dp;
+                    assert!(
+                        ((saut.0 - bas.0) - attendu).abs() < 0.5 || taille > 1.0,
+                        "{quoi}"
+                    );
+                }
+            }
+        }
     }
 
     /// Sauter : tenu tant que le doigt est dessus, pressé une fois ; s'accroupir : une tape
