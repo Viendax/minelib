@@ -164,10 +164,12 @@ jobs:
           restore-keys: |
             release-linux-
 
+      # (v523) Avec la base MySQL du dépôt (`MINELIB_DEPOT_BASE`, `depot_serveur`) : le dépôt du
+      # serveur inus.fr y garde ses objets. Sans ce réglage, des fichiers, comme avant.
       - name: Compilation
         if: steps.v.outputs.todo == '1'
         shell: bash
-        run: cargo build --release -p minelib-relay
+        run: cargo build --release -p minelib-relay --features depot-mysql
 
       - name: Publication
         if: steps.v.outputs.todo == '1'

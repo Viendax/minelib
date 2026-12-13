@@ -10,6 +10,12 @@ path = "src/lib.rs"
 name = "minelib-relay"
 path = "src/main.rs"
 
+[features]
+# (v523) Le dépôt (`--depot`) peut garder ses objets dans une base MySQL ou MariaDB
+# (`MINELIB_DEPOT_BASE`, `depot_serveur`) : le programme des Releases pour Linux l'a. Le jeu ne
+# la prend pas (son relais n'en a pas besoin).
+depot-mysql = ["dep:sqlx"]
+
 [dependencies]
 minelib-p2p = { path = "../p2p" }
 anyhow.workspace = true
@@ -33,6 +39,9 @@ webpki-roots = "1"
 sha1 = "0.10"
 serde_json = "1"
 base64 = "0.22"
+# (v523) La base du dépôt (fonction `depot-mysql`) : MySQL sans TLS (réseau de la machine),
+# mot de passe chiffré par la clé RSA du serveur (`mysql-rsa`), comme les sites du serveur inus.fr.
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "mysql-rsa"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

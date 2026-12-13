@@ -17,6 +17,9 @@ mod contacts;
 mod depot;
 /// (v508) Le « dépôt » : une machine que n'importe qui installe pour garder des objets du jeu.
 pub mod depot_serveur;
+/// (v523) Le magasin du dépôt dans une base MySQL (`MINELIB_DEPOT_BASE`).
+#[cfg(feature = "depot-mysql")]
+pub mod depot_base;
 mod gardes;
 mod guards;
 mod hardware;

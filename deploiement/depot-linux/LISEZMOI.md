@@ -63,6 +63,39 @@ place = 5
 
 Puis `sudo systemctl restart minelib-depot`.
 
+## Garder ses objets dans une base MySQL (facultatif)
+
+(v523) Par défaut, il garde chaque objet dans un fichier de son dossier (`objets/`). Sur une
+machine qui ne veut pas de données dans des fichiers, il les garde dans une base **MySQL**
+(8.0 et plus) **ou MariaDB** : une base et un utilisateur pour lui seul, qui a tous les droits
+sur cette base et aucun ailleurs. Il y crée sa table (`objets`) au premier lancement.
+
+```
+sudo systemctl edit minelib-depot
+```
+
+et, entre les deux lignes de commentaire :
+
+```
+[Service]
+Environment=MINELIB_DEPOT_BASE=mysql://utilisateur:mot-de-passe@127.0.0.1:3306/base
+```
+
+Le mot de passe en lettres et chiffres seulement (sinon, l'écrire comme dans une adresse web :
+`%40` pour `@`…). Puis `sudo systemctl restart minelib-depot`. Au démarrage, **il reprend dans la
+base les fichiers qu'il gardait, puis les efface** ; rien n'est perdu. Sans réponse de la base,
+il l'attend deux minutes, puis s'arrête (et systemd le relance) : jamais de fichiers à sa
+place. Un refus de la base (mot de passe, droits) l'arrête aussitôt, avec la raison dans
+`journalctl -u minelib-depot` (jamais l'adresse ni le mot de passe).
+
+Vérifier le réglage sans rien lancer d'autre : `sudo -u minelib-depot env
+MINELIB_DEPOT_BASE=… /opt/minelib-depot/minelib-relay --depot --verifier --dir
+/var/lib/minelib-depot` (il ouvre la base comme au démarrage, y reprend les fichiers, dit ce
+qu'il garde et s'arrête).
+
+Pour revenir aux fichiers : retirer la ligne ; il repart vide (ce que garde la base y reste ;
+les relais reposent leurs objets d'eux-mêmes, chez lui ou ailleurs).
+
 ## Le faire connaître
 
 Au lancement, il écrit la ligne qui le nomme : `journalctl -u minelib-depot | grep depots.txt`

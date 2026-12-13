@@ -37,7 +37,12 @@
 //! dossier (la place, 5 Go par défaut ; une façade WebSocket facultative). Son nœud garde son
 //! identité d'un lancement à l'autre (`noeud_depot.key` dans ce dossier : à garder, et à ne pas
 //! donner) ; au démarrage, il écrit la ligne de `depots.txt` qui le nomme, et son adresse dans
-//! `noeud.txt`.
+//! `noeud.txt`. (v523) Ses objets dans une base MySQL ou MariaDB plutôt que dans des fichiers :
+//! la variable d'environnement `MINELIB_DEPOT_BASE` (`mysql://utilisateur:mot de passe@machine:3306/base`,
+//! programme compilé avec la fonction `depot-mysql`, comme celui des Releases pour Linux) ; les
+//! fichiers qu'il gardait y sont repris au démarrage. `--depot --verifier` : ouvre son magasin
+//! comme au démarrage (la base, et les fichiers à y reprendre), dit ce qu'il garde et s'arrête,
+//! sans rien joindre d'autre (ni nœud, ni façade).
 //!
 //! (v352) Le nœud du relais sert aussi ses cartes (`minelib_p2p::cartes`, sans les copier).
 //! Un passeur garde, pour les servir, les cartes FPS que peu de machines ont, dans
@@ -54,6 +59,18 @@ fn depot_main() -> Result<()> {
         .and_then(|i| args.get(i + 1))
         .map_or_else(|| "depot_data".into(), Into::into);
     std::fs::create_dir_all(&dir)?;
+    // (v523) Son magasin seul, puis rien d'autre.
+    if args.iter().any(|a| a == "--verifier") {
+        let r = minelib_relay::depot_serveur::lire_reglages(&dir);
+        let m = minelib_relay::depot_serveur::ouvrir_magasin(&dir, r.place)?;
+        println!(
+            "Dépôt vérifié : {} objet(s), {:.1} Mo pris sur {:.1} Go.",
+            m.nombre(),
+            m.pris() as f64 / 1e6,
+            r.place as f64 / (1u64 << 30) as f64
+        );
+        return Ok(());
+    }
     let depot = minelib_relay::depot_serveur::lancer(&dir)?;
     // Identité du nœud, gardée d'un lancement à l'autre : c'est elle qu'on écrit dans
     // `depots.txt`.

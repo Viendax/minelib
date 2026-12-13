@@ -23,6 +23,12 @@
 //! il refuse (« blocked: full ») et les relais en prennent un autre. Une version remplacée,
 //! effacée ou finie libère sa place. **Ses limites**, par nœud qui s'y connecte : poses, lectures
 //! et octets par heure (`Seaux`) ; au-delà, il refuse sans rien perdre.
+//!
+//! **Où dorment les objets** (`Stock`) : des fichiers dans son dossier (`objets/ab/<empreinte>.json`),
+//! ou, (v523) quand `MINELIB_DEPOT_BASE` est réglée, une base MySQL ou MariaDB (`depot_base` ;
+//! programme compilé avec la fonction `depot-mysql`, comme celui des Releases pour Linux). Passé
+//! à une base, il y reprend au démarrage les fichiers qu'il gardait, puis les efface. Les mêmes
+//! règles décident de ce qui est gardé, et l'index est en mémoire, dans les deux cas.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -46,6 +52,8 @@ const MESSAGE_MAX: usize = 128 * 1024;
 /// Au plus tant d'adresses par demande de lecture, et d'événements rendus.
 const LECTURE_ADRESSES_MAX: usize = 256;
 const LECTURE_MAX: usize = 1024;
+/// (v523) Lus par lots de tant (une requête à la base par lot).
+const LECTURE_LOT: usize = 32;
 /// Une date de fin au plus si loin (la vie d'un objet du jeu, et une marge).
 const VIE_MAX_S: u64 = minelib_net::depot::VIE_MAX_S + 30 * 86_400;
 /// Un événement daté de plus loin dans le futur est refusé.
@@ -167,9 +175,93 @@ struct Effacement {
     taille: u64,
 }
 
-/// Ce que le dépôt garde, sur le disque (`objets/ab/<empreinte>.json`) et son index.
+/// (v523) Où dorment les objets du dépôt.
+#[derive(Clone)]
+enum Stock {
+    /// Un fichier par objet : `ab/<empreinte>.json` dans ce dossier (`objets`).
+    Fichiers(PathBuf),
+    /// Une base MySQL (`MINELIB_DEPOT_BASE`).
+    #[cfg(feature = "depot-mysql")]
+    Base(Arc<crate::depot_base::Base>),
+}
+
+impl Stock {
+    fn chemin(dossier: &Path, id: &str) -> PathBuf {
+        dossier.join(&id[..2]).join(format!("{id}.json"))
+    }
+
+    /// Garde l'objet `id` (`json`, qui finit à `fin`).
+    fn ecrire(&self, id: &str, fin: u64, json: &str) -> Result<(), String> {
+        let r = match self {
+            Stock::Fichiers(dossier) => {
+                let _ = fin;
+                let chemin = Stock::chemin(dossier, id);
+                let dir = chemin.parent().expect("sous-dossier");
+                let tmp = dir.join(format!("{id}.tmp"));
+                std::fs::create_dir_all(dir)
+                    .and_then(|_| std::fs::write(&tmp, json))
+                    .and_then(|_| std::fs::rename(&tmp, &chemin))
+                    .map_err(|e| {
+                        let _ = std::fs::remove_file(&tmp);
+                        e.to_string()
+                    })
+            }
+            #[cfg(feature = "depot-mysql")]
+            Stock::Base(b) => b.ecrire(id, fin, json),
+        };
+        r.map_err(|e| {
+            log::warn!("dépôt : écriture impossible ({e})");
+            "error: storage".to_string()
+        })
+    }
+
+    /// Oublie l'objet `id`. (La base ne répond pas : il sera effacé au prochain démarrage, comme
+    /// tout ce qui n'est plus gardé.)
+    fn oublier(&self, id: &str) {
+        match self {
+            Stock::Fichiers(dossier) => {
+                let _ = std::fs::remove_file(Stock::chemin(dossier, id));
+            }
+            #[cfg(feature = "depot-mysql")]
+            Stock::Base(b) => {
+                if let Err(e) = b.oublier(&[id.to_string()]) {
+                    log::warn!("dépôt : effacement impossible ({e}) : au prochain démarrage");
+                }
+            }
+        }
+    }
+
+    /// Les objets de ces empreintes, dans cet ordre (ceux qui n'y sont plus manquent).
+    fn lire(&self, ids: &[String]) -> Result<Vec<Event>, String> {
+        match self {
+            Stock::Fichiers(dossier) => Ok(ids
+                .iter()
+                .filter_map(|id| std::fs::read(Stock::chemin(dossier, id)).ok())
+                .filter_map(|b| serde_json::from_slice::<Event>(&b).ok())
+                .collect()),
+            #[cfg(feature = "depot-mysql")]
+            Stock::Base(b) => {
+                let mut lus: HashMap<String, Vec<u8>> = b
+                    .lire(ids)
+                    .map_err(|e| {
+                        log::warn!("dépôt : lecture impossible ({e})");
+                        "error: storage".to_string()
+                    })?
+                    .into_iter()
+                    .collect();
+                Ok(ids
+                    .iter()
+                    .filter_map(|id| lus.remove(id))
+                    .filter_map(|b| serde_json::from_slice::<Event>(&b).ok())
+                    .collect())
+            }
+        }
+    }
+}
+
+/// Ce que le dépôt garde (`Stock`) et son index.
 pub struct Magasin {
-    dossier: PathBuf,
+    stock: Stock,
     place: u64,
     pris: u64,
     /// (auteur, adresse) → la dernière version.
@@ -205,6 +297,14 @@ fn adresse_visee(t: &[String], auteur: &str) -> Option<String> {
     (genre == nostr::KIND_APP.to_string() && qui == auteur && est_adresse(d)).then(|| d.to_string())
 }
 
+/// Les fichiers d'un dossier `objets` (dans ses sous-dossiers `ab`).
+fn fichiers_de(objets: &Path) -> Vec<PathBuf> {
+    let sous: Vec<PathBuf> = std::fs::read_dir(objets).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    sous.iter()
+        .flat_map(|s| std::fs::read_dir(s).into_iter().flatten().flatten().map(|f| f.path()))
+        .collect()
+}
+
 impl Magasin {
     /// Ouvre le magasin de `dossier` (relit ce qui y est, un fichier à la fois : jamais tout en
     /// mémoire ; ce qui est illisible, fini, remplacé ou d'une autre forme est effacé). L'ordre
@@ -212,8 +312,25 @@ impl Magasin {
     pub fn ouvrir(dossier: &Path, place: u64, now: u64) -> Magasin {
         let dossier = dossier.join("objets");
         let _ = std::fs::create_dir_all(&dossier);
-        let mut m = Magasin {
-            dossier,
+        let mut m = Magasin::vide(Stock::Fichiers(dossier.clone()), place);
+        for p in fichiers_de(&dossier) {
+            let ev = std::fs::read(&p).ok().and_then(|b| serde_json::from_slice::<Event>(&b).ok());
+            let garde = match ev {
+                Some(ev) if est_empreinte(&ev.id) && p == Stock::chemin(&dossier, &ev.id) => {
+                    m.ranger(&ev, now, false).is_ok()
+                }
+                _ => false,
+            };
+            if !garde {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+        m
+    }
+
+    fn vide(stock: Stock, place: u64) -> Magasin {
+        Magasin {
+            stock,
             place,
             pris: 0,
             objets: HashMap::new(),
@@ -221,27 +338,76 @@ impl Magasin {
             effacements: HashMap::new(),
             eff_par_adresse: HashMap::new(),
             efface_jusqua: HashMap::new(),
-        };
-        let sous: Vec<PathBuf> =
-            std::fs::read_dir(&m.dossier).into_iter().flatten().flatten().map(|e| e.path()).collect();
-        for sous in sous {
-            for f in std::fs::read_dir(&sous).into_iter().flatten().flatten() {
-                let p = f.path();
-                let ev = std::fs::read(&p).ok().and_then(|b| serde_json::from_slice::<Event>(&b).ok());
+        }
+    }
+
+    /// (v523) Ouvre le magasin dans la base de `adresse` (`MINELIB_DEPOT_BASE`) : relit ce
+    /// qu'elle garde, une page à la fois (ce qui est illisible, fini, remplacé ou d'une autre
+    /// forme est effacé, comme avec les fichiers), puis y reprend les fichiers que `dossier` garde
+    /// encore (un dépôt qui passait par des fichiers) et les efface une fois dans la base.
+    #[cfg(feature = "depot-mysql")]
+    pub fn ouvrir_base(dossier: &Path, adresse: &str, place: u64, now: u64) -> Result<Magasin, String> {
+        let base = Arc::new(crate::depot_base::Base::ouvrir(adresse)?);
+        let mut m = Magasin::vide(Stock::Base(base.clone()), place);
+        let (mut apres, mut de_trop) = (String::new(), Vec::new());
+        loop {
+            let page = base.page(&apres, 200)?;
+            let Some((dernier, _)) = page.last() else { break };
+            apres = dernier.clone();
+            for (id, json) in page {
+                let ev = serde_json::from_slice::<Event>(&json).ok();
                 let garde = match ev {
-                    Some(ev) if est_empreinte(&ev.id) && p == m.chemin(&ev.id) => m.ranger(&ev, now, false).is_ok(),
+                    Some(ev) if est_empreinte(&ev.id) && ev.id == id => m.ranger(&ev, now, false).is_ok(),
                     _ => false,
                 };
                 if !garde {
-                    let _ = std::fs::remove_file(&p);
+                    de_trop.push(id);
                 }
             }
         }
-        m
+        if !de_trop.is_empty() {
+            base.oublier(&de_trop)?;
+            log::info!("dépôt : {} objet(s) qui n'étaient plus gardés, effacés de la base", de_trop.len());
+        }
+        let (repris, restes) = m.reprendre_fichiers(&dossier.join("objets"), now);
+        if repris + restes > 0 {
+            log::info!(
+                "dépôt : {repris} fichier(s) repris dans la base{}",
+                if restes > 0 { format!(" ; {restes} gardé(s), la base ne les prend pas encore") } else { String::new() }
+            );
+        }
+        Ok(m)
     }
 
-    fn chemin(&self, id: &str) -> PathBuf {
-        self.dossier.join(&id[..2]).join(format!("{id}.json"))
+    /// (v523) Les fichiers d'un dépôt qui passait par des fichiers (`objets`), dans la base : ce
+    /// qui y est gardé (par les mêmes règles) y est écrit, puis son fichier est effacé ; ce qui
+    /// ne l'est pas (fini, remplacé, illisible) est effacé ; si la base n'écrit pas, le fichier
+    /// reste (repris au prochain démarrage). Le dossier vide est retiré. Rend (repris, restés).
+    #[cfg(feature = "depot-mysql")]
+    fn reprendre_fichiers(&mut self, objets: &Path, now: u64) -> (usize, usize) {
+        let (mut repris, mut restes) = (0, 0);
+        for p in fichiers_de(objets) {
+            let ev = std::fs::read(&p).ok().and_then(|b| serde_json::from_slice::<Event>(&b).ok());
+            let r = match ev {
+                Some(ev) if est_empreinte(&ev.id) && p == Stock::chemin(objets, &ev.id) => self.ranger(&ev, now, true),
+                _ => Err("invalid".into()),
+            };
+            if matches!(&r, Err(e) if e == "error: storage") {
+                restes += 1;
+                continue;
+            }
+            if r.is_ok() {
+                repris += 1;
+            }
+            let _ = std::fs::remove_file(&p);
+        }
+        if restes == 0 {
+            for sous in std::fs::read_dir(objets).into_iter().flatten().flatten() {
+                let _ = std::fs::remove_dir(sous.path());
+            }
+            let _ = std::fs::remove_dir(objets);
+        }
+        (repris, restes)
     }
 
     /// Les octets pris.
@@ -264,8 +430,8 @@ impl Magasin {
         self.ranger(ev, now, true)
     }
 
-    /// Vérifie la forme de `ev` (pas sa signature) et le range ; `ecrire` : l'écrit sur le
-    /// disque (sinon il y est déjà).
+    /// Vérifie la forme de `ev` (pas sa signature) et le range ; `ecrire` : l'écrit là où
+    /// dorment les objets (sinon il y est déjà).
     fn ranger(&mut self, ev: &Event, now: u64, ecrire: bool) -> Result<(), String> {
         if !est_empreinte(&ev.id) {
             return Err("invalid: id".into());
@@ -312,10 +478,10 @@ impl Magasin {
                     return Err("blocked: full".into());
                 }
                 if ecrire {
-                    self.ecrire(&ev.id, &json)?;
+                    self.stock.ecrire(&ev.id, fin, &json)?;
                 }
                 if let Some(a) = ancien {
-                    self.oublier_fichier(&a.id);
+                    self.stock.oublier(&a.id);
                     self.pris -= a.taille;
                 } else {
                     self.par_adresse.entry(cle.1.clone()).or_default().push(cle.0.clone());
@@ -340,7 +506,7 @@ impl Magasin {
                     return Err("blocked: full".into());
                 }
                 if ecrire {
-                    self.ecrire(&ev.id, &json)?;
+                    self.stock.ecrire(&ev.id, fin, &json)?;
                 }
                 for d in &adresses {
                     let cle = (ev.pubkey.clone(), d.clone());
@@ -362,27 +528,9 @@ impl Magasin {
         }
     }
 
-    fn ecrire(&self, id: &str, json: &str) -> Result<(), String> {
-        let chemin = self.chemin(id);
-        let dir = chemin.parent().expect("sous-dossier");
-        let tmp = dir.join(format!("{id}.tmp"));
-        std::fs::create_dir_all(dir)
-            .and_then(|_| std::fs::write(&tmp, json))
-            .and_then(|_| std::fs::rename(&tmp, &chemin))
-            .map_err(|e| {
-                let _ = std::fs::remove_file(&tmp);
-                log::warn!("dépôt : écriture impossible ({e})");
-                "error: storage".to_string()
-            })
-    }
-
-    fn oublier_fichier(&self, id: &str) {
-        let _ = std::fs::remove_file(self.chemin(id));
-    }
-
     fn retirer_objet(&mut self, cle: &(String, String)) {
         if let Some(g) = self.objets.remove(cle) {
-            self.oublier_fichier(&g.id);
+            self.stock.oublier(&g.id);
             self.pris -= g.taille;
             if let Some(v) = self.par_adresse.get_mut(&cle.1) {
                 v.retain(|a| *a != cle.0);
@@ -394,18 +542,14 @@ impl Magasin {
     }
 
     /// Ce qui est gardé à ces adresses (les dernières versions de chaque auteur, et les
-    /// demandes d'effacement qui les visent), lu sur le disque ; au plus `max`.
+    /// demandes d'effacement qui les visent), lu là où dorment les objets ; au plus `max`.
     pub fn lire(&self, adresses: &[String], now: u64, max: usize) -> Vec<Event> {
-        self.chercher(adresses, now, max)
-            .iter()
-            .filter_map(|p| std::fs::read(p).ok())
-            .filter_map(|b| serde_json::from_slice::<Event>(&b).ok())
-            .collect()
+        self.stock.lire(&self.chercher(adresses, now, max)).unwrap_or_default()
     }
 
-    /// Les fichiers de ce qui est gardé à ces adresses (sans les lire : on les lit après,
-    /// verrou rendu, un à un).
-    fn chercher(&self, adresses: &[String], now: u64, max: usize) -> Vec<PathBuf> {
+    /// Les empreintes de ce qui est gardé à ces adresses (sans les lire : on les lit après,
+    /// verrou rendu, par lots).
+    fn chercher(&self, adresses: &[String], now: u64, max: usize) -> Vec<String> {
         let mut ids: Vec<String> = Vec::new();
         for d in adresses.iter().take(LECTURE_ADRESSES_MAX) {
             for auteur in self.par_adresse.get(d).into_iter().flatten() {
@@ -421,7 +565,8 @@ impl Magasin {
                 }
             }
         }
-        ids.iter().take(max).map(|id| self.chemin(id)).collect()
+        ids.truncate(max);
+        ids
     }
 
     /// Efface ce qui est fini ; rend combien.
@@ -436,7 +581,7 @@ impl Magasin {
             self.effacements.iter().filter(|(_, e)| e.fin <= now).map(|(k, _)| k.clone()).collect();
         for id in &eff {
             if let Some(e) = self.effacements.remove(id) {
-                self.oublier_fichier(id);
+                self.stock.oublier(id);
                 self.pris -= e.taille;
                 for d in &e.adresses {
                     if let Some(v) = self.eff_par_adresse.get_mut(d) {
@@ -559,14 +704,40 @@ pub fn lancer(dossier: &Path) -> io::Result<Depot> {
     lancer_avec(dossier, &r)
 }
 
-pub fn lancer_avec(dossier: &Path, r: &Reglages) -> io::Result<Depot> {
-    let magasin = Magasin::ouvrir(dossier, r.place, maintenant());
+/// (v523) La variable d'environnement qui donne la base MySQL du dépôt
+/// (`mysql://utilisateur:mot de passe@machine:3306/base`) ; sans elle, des fichiers.
+pub const BASE: &str = "MINELIB_DEPOT_BASE";
+
+/// (v523) Le magasin du dépôt de `dossier` : dans la base de `MINELIB_DEPOT_BASE` si elle est
+/// réglée (jamais des fichiers à sa place : si ce programme ne sait pas parler à une base, ou que
+/// la base ne répond pas, il ne démarre pas), sinon dans des fichiers.
+pub fn ouvrir_magasin(dossier: &Path, place: u64) -> io::Result<Magasin> {
+    let m = match std::env::var(BASE).ok().filter(|a| !a.trim().is_empty()) {
+        #[cfg(feature = "depot-mysql")]
+        Some(adresse) => {
+            log::info!("dépôt : ses objets sont dans une base MySQL ({BASE})");
+            Magasin::ouvrir_base(dossier, &adresse, place, maintenant()).map_err(io::Error::other)?
+        }
+        #[cfg(not(feature = "depot-mysql"))]
+        Some(_) => {
+            return Err(io::Error::other(format!(
+                "{BASE} est réglée, mais ce programme ne sait pas parler à une base MySQL (compilé sans \
+                 la fonction depot-mysql) : prendre celui des Releases pour Linux"
+            )))
+        }
+        None => Magasin::ouvrir(dossier, place, maintenant()),
+    };
     log::info!(
         "dépôt : {} objet(s), {:.1} Mo pris sur {:.1} Go",
-        magasin.nombre(),
-        magasin.pris() as f64 / 1e6,
-        r.place as f64 / (1u64 << 30) as f64
+        m.nombre(),
+        m.pris() as f64 / 1e6,
+        place as f64 / (1u64 << 30) as f64
     );
+    Ok(m)
+}
+
+pub fn lancer_avec(dossier: &Path, r: &Reglages) -> io::Result<Depot> {
+    let magasin = ouvrir_magasin(dossier, r.place)?;
     let etat = Arc::new(Etat { magasin: Mutex::new(magasin), seaux: Mutex::new(Seaux::default()) });
     let l = TcpListener::bind("127.0.0.1:0")?;
     let iroh = l.local_addr()?;
@@ -791,35 +962,44 @@ fn converser(s: &mut TcpStream, etat: &Arc<Etat>, qui: &str) -> io::Result<()> {
                         }
                     }
                 }
-                let fichiers = etat.magasin.lock().unwrap().chercher(&adresses, maintenant(), LECTURE_MAX);
-                // Un à un, verrou rendu ; au-delà de ce qu'il peut encore lire, la demande se
-                // ferme (il redemandera plus tard).
-                let mut coupe = false;
-                for f in fichiers {
-                    let Some(ev) = std::fs::read(&f).ok().and_then(|b| serde_json::from_slice::<Event>(&b).ok()) else {
-                        continue;
+                let (stock, ids) = {
+                    let m = etat.magasin.lock().unwrap();
+                    (m.stock.clone(), m.chercher(&adresses, maintenant(), LECTURE_MAX))
+                };
+                // Par lots, verrou rendu ; au-delà de ce qu'il peut encore lire, la demande se
+                // ferme (il redemandera plus tard). (v523) Ce que le stock ne rend pas (la base ne
+                // répond pas) la ferme aussi : rien ne passe pour « il n'y a rien ».
+                let mut coupe = None;
+                'lots: for lot in ids.chunks(LECTURE_LOT) {
+                    let evs = match stock.lire(lot) {
+                        Ok(evs) => evs,
+                        Err(e) => {
+                            coupe = Some(e);
+                            break;
+                        }
                     };
-                    let t = serde_json::to_string(&("EVENT", &sub, &ev)).unwrap();
-                    let permis = {
-                        let mut sx = etat.seaux.lock().unwrap();
-                        Seaux::prendre(
-                            &mut sx.lus,
-                            qui,
-                            t.len() as f64,
-                            (LUS_HEURE, LUS_RAFALE),
-                            Some((TOUS_LUS_HEURE, TOUS_LUS_RAFALE)),
-                        )
-                    };
-                    if !permis {
-                        coupe = true;
-                        break;
+                    for ev in evs {
+                        let t = serde_json::to_string(&("EVENT", &sub, &ev)).unwrap();
+                        let permis = {
+                            let mut sx = etat.seaux.lock().unwrap();
+                            Seaux::prendre(
+                                &mut sx.lus,
+                                qui,
+                                t.len() as f64,
+                                (LUS_HEURE, LUS_RAFALE),
+                                Some((TOUS_LUS_HEURE, TOUS_LUS_RAFALE)),
+                            )
+                        };
+                        if !permis {
+                            coupe = Some("rate-limited: slow down".into());
+                            break 'lots;
+                        }
+                        ecrire_texte(s, &t)?;
                     }
-                    ecrire_texte(s, &t)?;
                 }
-                if coupe {
-                    ecrire_texte(s, &serde_json::to_string(&("CLOSED", &sub, "rate-limited: slow down")).unwrap())?;
-                } else {
-                    ecrire_texte(s, &serde_json::to_string(&("EOSE", &sub)).unwrap())?;
+                match coupe {
+                    Some(raison) => ecrire_texte(s, &serde_json::to_string(&("CLOSED", &sub, raison)).unwrap())?,
+                    None => ecrire_texte(s, &serde_json::to_string(&("EOSE", &sub)).unwrap())?,
                 }
             }
             Some("CLOSE") => {}
@@ -878,10 +1058,18 @@ mod tests {
     #[test]
     fn the_depot_keeps_only_game_objects_in_its_room() {
         let d = dossier("magasin");
-        let now = 1_800_000_000;
+        seulement_les_objets_du_jeu(&|| Magasin::ouvrir(&d, 1 << 20, MAINTENANT));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    const MAINTENANT: u64 = 1_800_000_000;
+
+    /// Ce que garde un magasin (`ouvre` : le même, rouvert), et ce qu'il refuse.
+    fn seulement_les_objets_du_jeu(ouvre: &dyn Fn() -> Magasin) {
+        let now = MAINTENANT;
         let k = Key::derived(b"auteur");
         let autre = Key::derived(b"autre");
-        let mut m = Magasin::ouvrir(&d, 1 << 20, now);
+        let mut m = ouvre();
         let v1 = objet(&k, &adresse(1), now - 10, now + 3600, "version 1");
         let v2 = objet(&k, &adresse(1), now - 5, now + 3600, "version 2, un peu plus longue");
         assert_eq!(m.poser(&v1, now), Ok(()));
@@ -937,10 +1125,11 @@ mod tests {
         vole.tags[0][1] = format!("{}:{}:{}", nostr::KIND_APP, k.public(), adresse(1));
         let vole = autre.sign(vole.created_at, vole.kind, vole.tags, vole.content);
         assert_eq!(m.poser(&vole, now), Err("blocked: not a Minelib deletion".into()));
-        // Tout se relit du disque, à l'identique.
+        // Tout se relit à l'identique.
         let pris = m.pris();
         let avant: Vec<Event> = m.lire(&[adresse(1)], now, 10);
-        let m2 = Magasin::ouvrir(&d, 1 << 20, now);
+        drop(m);
+        let m2 = ouvre();
         assert_eq!(m2.pris(), pris);
         let mut apres = m2.lire(&[adresse(1)], now, 10);
         let mut avant = avant;
@@ -951,7 +1140,10 @@ mod tests {
         let mut m = m2;
         assert!(m.balayer(now + 3601) > 0);
         assert!(m.lire(&[adresse(1)], now + 3601, 10).iter().all(|e| e.kind == nostr::KIND_DELETE));
-        let _ = std::fs::remove_dir_all(&d);
+        // Et le ménage est fait là où dorment les objets : rouvert, le même.
+        let pris = m.pris();
+        drop(m);
+        assert_eq!(ouvre().pris(), pris);
     }
 
     /// Au chargement, un fichier à la fois et dans n'importe quel ordre : ce qui reste est ce qui
@@ -990,9 +1182,10 @@ mod tests {
         let x = objet(&k, &adresse(5), now - 10, now + 3600, "x");
         let eff = nostr::deletion(&k, now - 8, &[adresse(5)]);
         for ev in [&v1, &v2, &x, &eff] {
-            m.ecrire(&ev.id, &serde_json::to_string(ev).unwrap()).unwrap();
+            m.stock.ecrire(&ev.id, 0, &serde_json::to_string(ev).unwrap()).unwrap();
         }
-        let illisible = m.chemin(&"ab".repeat(32));
+        let objets = d.join("objets");
+        let illisible = Stock::chemin(&objets, &"ab".repeat(32));
         std::fs::create_dir_all(illisible.parent().unwrap()).unwrap();
         std::fs::write(&illisible, "pas du json").unwrap();
         let mal_range = d.join("objets").join("zz").join(format!("{}.json", v2.id));
@@ -1002,10 +1195,10 @@ mod tests {
         assert_eq!(m.lire(&[adresse(4)], now, 10), vec![v2.clone()]);
         assert_eq!(m.lire(&[adresse(5)], now, 10), vec![eff.clone()]);
         let la = [
-            (m.chemin(&v1.id), false),
-            (m.chemin(&v2.id), true),
-            (m.chemin(&x.id), false),
-            (m.chemin(&eff.id), true),
+            (Stock::chemin(&objets, &v1.id), false),
+            (Stock::chemin(&objets, &v2.id), true),
+            (Stock::chemin(&objets, &x.id), false),
+            (Stock::chemin(&objets, &eff.id), true),
             (illisible, false),
             (mal_range, false),
         ];
@@ -1149,6 +1342,80 @@ mod tests {
         let sx = depot.etat.seaux.lock().unwrap();
         assert!(sx.poses.contains_key(&minelib_net::crypto::hex(&client_id)), "{:?}", sx.poses.keys().collect::<Vec<_>>());
         drop(sx);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// (v523) La base d'essai (MySQL ou MariaDB, vidée par chaque essai) :
+    /// `MINELIB_DEPOT_BASE_ESSAI` ; ces essais attendent leur tour.
+    #[cfg(feature = "depot-mysql")]
+    fn base_essai() -> (String, std::sync::MutexGuard<'static, ()>) {
+        static UNE_A_LA_FOIS: Mutex<()> = Mutex::new(());
+        let tour = UNE_A_LA_FOIS.lock().unwrap_or_else(|e| e.into_inner());
+        let adresse = std::env::var("MINELIB_DEPOT_BASE_ESSAI").expect("MINELIB_DEPOT_BASE_ESSAI : la base d'essai");
+        crate::depot_base::Base::ouvrir(&adresse).unwrap().vider().unwrap();
+        (adresse, tour)
+    }
+
+    /// (v523) Le même magasin dans une base MySQL : il garde et refuse la même chose, relit la
+    /// même chose, et rien n'est écrit dans son dossier.
+    #[cfg(feature = "depot-mysql")]
+    #[test]
+    #[ignore = "il faut une base MySQL d'essai : MINELIB_DEPOT_BASE_ESSAI"]
+    fn the_depot_keeps_only_game_objects_in_a_mysql_base() {
+        let (base_url, _tour) = base_essai();
+        let d = dossier("base");
+        seulement_les_objets_du_jeu(&|| Magasin::ouvrir_base(&d, &base_url, 1 << 20, MAINTENANT).unwrap());
+        assert!(fichiers_de(&d.join("objets")).is_empty());
+        let base = crate::depot_base::Base::ouvrir(&base_url).unwrap();
+        let m = Magasin::ouvrir_base(&d, &base_url, 1 << 20, MAINTENANT).unwrap();
+        assert_eq!(base.nombre().unwrap() as usize, m.nombre() + m.effacements.len());
+        base.vider().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// (v523) Un dépôt qui gardait ses objets dans des fichiers, passé à une base : tout y est
+    /// repris (ce qui était gardé, rien d'autre), les fichiers sont effacés et leur dossier
+    /// retiré ; rouvert, le même. Une ancienne version et un fichier illisible n'y entrent pas.
+    #[cfg(feature = "depot-mysql")]
+    #[test]
+    #[ignore = "il faut une base MySQL d'essai : MINELIB_DEPOT_BASE_ESSAI"]
+    fn a_depot_that_kept_files_moves_them_into_its_base() {
+        let (base_url, _tour) = base_essai();
+        let now = MAINTENANT;
+        let (k, autre) = (Key::derived(b"auteur"), Key::derived(b"autre"));
+        let d = dossier("vers-la-base");
+        let mut f = Magasin::ouvrir(&d, 1 << 20, now);
+        let v1 = objet(&k, &adresse(1), now - 10, now + 3600, "v1");
+        let v2 = objet(&k, &adresse(1), now - 5, now + 3600, "v2");
+        let w = objet(&autre, &adresse(1), now - 4, now + 3600, "w");
+        let x = objet(&k, &adresse(2), now - 9, now + 3600, "x");
+        let eff = nostr::deletion(&k, now - 8, &[adresse(2)]);
+        for ev in [&v1, &v2, &w, &x, &eff] {
+            assert_eq!(f.poser(ev, now), Ok(()));
+        }
+        let objets = d.join("objets");
+        // Une ancienne version restée sur le disque, et un fichier illisible.
+        f.stock.ecrire(&v1.id, 0, &serde_json::to_string(&v1).unwrap()).unwrap();
+        let illisible = Stock::chemin(&objets, &"cd".repeat(32));
+        std::fs::create_dir_all(illisible.parent().unwrap()).unwrap();
+        std::fs::write(&illisible, "pas du json").unwrap();
+        let trie = |mut v: Vec<Event>| {
+            v.sort_by(|a, b| a.id.cmp(&b.id));
+            v
+        };
+        let lus = |m: &Magasin| trie(m.lire(&[adresse(1), adresse(2)], now, 100));
+        let (pris, avant) = (f.pris(), lus(&f));
+        assert_eq!(avant, trie(vec![v2.clone(), w.clone(), eff.clone()]));
+        drop(f);
+        let m = Magasin::ouvrir_base(&d, &base_url, 1 << 20, now).unwrap();
+        assert_eq!((m.pris(), lus(&m)), (pris, avant.clone()));
+        assert!(!objets.exists(), "le dossier des fichiers est retiré");
+        let base = crate::depot_base::Base::ouvrir(&base_url).unwrap();
+        assert_eq!(base.nombre().unwrap(), 3, "v2, w et l'effacement");
+        drop(m);
+        let m = Magasin::ouvrir_base(&d, &base_url, 1 << 20, now).unwrap();
+        assert_eq!((m.pris(), lus(&m)), (pris, avant));
+        base.vider().unwrap();
         let _ = std::fs::remove_dir_all(&d);
     }
 }
