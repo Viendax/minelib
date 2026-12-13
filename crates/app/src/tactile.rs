@@ -58,11 +58,13 @@ const COURSE: f32 = 1.45;
 /// (v491) FPS : le joystick poussé de moins que cette part : on marche (sans bruit).
 const MARCHE_LENTE: f32 = 0.6;
 /// (v513) Le joystick de droite, poussé à fond : la vue tourne de tant de degrés par seconde,
-/// de côté et de haut en bas, à la vitesse x1 des commandes (`Cadre::vue_vitesse` : x2 de base,
-/// autant que le stick droit d'une manette).
+/// de côté et de haut en bas, à la vitesse x1 des commandes (`Cadre::vue_vitesse`, autant que le
+/// stick droit d'une manette ; (v526) x1 de base, au lieu de x2).
 const VUE_DEG_S: (f32, f32) = (150.0, 95.0);
 /// (v513) En deçà de cette part de son rayon, le joystick de droite ne tourne pas la vue.
 const VUE_MORT: f32 = 0.12;
+/// (v526) Le rond de « sauter et s'accroupir à la fois » : tant du rayon des deux gros boutons.
+const LES_DEUX_PART: f32 = 0.8;
 /// Rayon des gros boutons (sauter, s'accroupir), du bouton « tirer », des moyens (lunette,
 /// achat) et des petits (pause, tchat, infos…), en dp. 30 dp de rayon : 9,5 mm de large.
 const GROS_DP: f32 = 30.0;
@@ -115,6 +117,13 @@ pub enum Bouton {
     /// (v492) Construction : la télé devant soi en plein écran (« un bouton donc pour mettre
     /// l'écran en plein écran sur mobile »), tant qu'il y en a une à portée.
     Tele,
+    /// (v526) Sauter et s'accroupir à la fois, entre les deux boutons : « si je clique au milieu
+    /// de sneak et jump, sur un rond qui passe derrière les deux autres, qu'on ne voit pas
+    /// derrière les deux autres, et qui a une bordure 2 fois moins épaisse, un logo + en bas à
+    /// droite de ce rond pour indiquer que ça additionne les actions » (Viendax, 13 décembre).
+    /// Tenu : sauter et accroupi (le saut accroupi du FPS), sans toucher à la bascule de
+    /// « s'accroupir ». Le dernier de la liste (`disposition`) : les deux autres passent devant.
+    SautAccroupi,
 }
 
 /// (v491) Un endroit de l'interface du jeu qui se touche (la barre des armes du FPS) : son
@@ -156,8 +165,8 @@ pub struct Cadre {
     /// (v492) Construction : une télé dont on voit l'image est devant soi, à portée : le
     /// bouton « plein écran ».
     pub tele: bool,
-    /// (v513) La vitesse de la vue au doigt (Commandes → Tactile ; x2 de base) : le joystick
-    /// de droite, et le doigt qui vise en glissant sur « tirer » ou la lunette.
+    /// (v513) La vitesse de la vue au doigt (Commandes → Tactile ; (v526) x1 de base) : le
+    /// joystick de droite, et le doigt qui vise en glissant sur « tirer » ou la lunette.
     pub vue_vitesse: f32,
     /// (v518) La taille des boutons (Commandes → Tactile ; 0,75 à 1,5 ; 1 de base).
     pub taille: f32,
@@ -382,6 +391,11 @@ impl Tactile {
                         self.tenus.push((d.id, b, d.pos));
                         match b {
                             Bouton::Saut => s.saut_presse = true,
+                            // (v526) Les deux à la fois.
+                            Bouton::SautAccroupi => {
+                                s.saut_presse = true;
+                                s.accroupi_presse = true;
+                            }
                             Bouton::Accroupi => {
                                 if !c.vol {
                                     self.accroupi = !self.accroupi;
@@ -552,13 +566,15 @@ impl Tactile {
             }
         }
         let tenu = |b: Bouton| self.tenus.iter().any(|t| t.1 == b);
-        s.saut = tenu(Bouton::Saut) || s.saut_presse;
+        // (v526) Le rond entre les deux : sauter et s'accroupir tant qu'il est tenu.
+        let les_deux = tenu(Bouton::SautAccroupi);
+        s.saut = tenu(Bouton::Saut) || les_deux || s.saut_presse;
         // À terre, la bascule ; en vol, le bouton tenu (descendre), et la bascule tombe.
         if c.vol {
             self.accroupi = false;
-            s.accroupi = tenu(Bouton::Accroupi);
+            s.accroupi = tenu(Bouton::Accroupi) || les_deux;
         } else {
-            s.accroupi = self.accroupi;
+            s.accroupi = self.accroupi || les_deux;
         }
         if tenu(Bouton::Tir) || s.pressees.contains(&Action::FpsFire) {
             s.tenues.push(Action::FpsFire);
@@ -691,7 +707,13 @@ impl Tactile {
                 disque(ui, repos_droit, 24.0 * dp, [1.0, 1.0, 1.0, 0.14]);
             }
         }
-        for (b, (cx, cy), rayon) in boutons(c) {
+        let tous = boutons(c);
+        // (v526) Le rond des deux à la fois d'abord, derrière les deux autres.
+        self.dessine_les_deux(ui, c, &tous);
+        for (b, (cx, cy), rayon) in tous {
+            if b == Bouton::SautAccroupi {
+                continue;
+            }
             let tenu = self.tenus.iter().any(|t| t.1 == b)
                 || (b == Bouton::Accroupi && self.accroupi && !c.vol)
                 || (b == Bouton::Micro && self.micro)
@@ -724,6 +746,48 @@ impl Tactile {
             );
         }
         self.dessine_menu(ui, c);
+    }
+
+    /// (v526) Le rond de « sauter et s'accroupir à la fois », derrière les deux : rien ne s'en
+    /// dessine sous eux (ils sont transparents : il ne s'y verrait pas moins), une bordure moitié
+    /// moins épaisse que la leur, et un « + » en bas à droite, du côté où il se voit.
+    fn dessine_les_deux(&self, ui: &mut Ui, c: &Cadre, tous: &[(Bouton, (f32, f32), f32)]) {
+        let Some(&(_, m, r)) = tous.iter().find(|b| b.0 == Bouton::SautAccroupi) else {
+            return;
+        };
+        let devant: Vec<((f32, f32), f32)> = tous
+            .iter()
+            .filter(|b| matches!(b.0, Bouton::Saut | Bouton::Accroupi))
+            .map(|b| (b.1, b.2))
+            .collect();
+        let dp = c.dp;
+        let a = if self.tenus.iter().any(|t| t.1 == Bouton::SautAccroupi) {
+            1.7
+        } else {
+            1.0
+        };
+        disque_hors(ui, m, r, [0.0, 0.0, 0.0, 0.22 * a], &devant);
+        anneau_hors(ui, m, r, 1.0 * dp, [1.0, 1.0, 1.0, 0.30 * a], &devant);
+        // Le « + » : sur le côté du rond qui ne touche aucun des deux (perpendiculaire à leur
+        // axe), celui qui va vers le bas à droite.
+        let [(p, _), (q, _)] = devant[..] else {
+            return;
+        };
+        let (ax, ay) = (q.0 - p.0, q.1 - p.1);
+        let l = ax.hypot(ay).max(1e-3);
+        let (mut nx, mut ny) = (-ay / l, ax / l);
+        if nx + ny < 0.0 {
+            (nx, ny) = (-nx, -ny);
+        }
+        let centre = (m.0 + nx * r * 0.62, m.1 + ny * r * 0.62);
+        icone(
+            ui,
+            Bouton::SautAccroupi,
+            centre,
+            r * 0.55,
+            [1.0, 1.0, 1.0, (0.62 * a).min(1.0)],
+            dp,
+        );
     }
 
     /// (v491) Le menu « … », s'il est ouvert : ses lignes, celles qui sont en service marquées
@@ -884,7 +948,9 @@ fn disposition(c: &Cadre, t: f32) -> Vec<(Bouton, (f32, f32), f32)> {
             (case_libre, haut)
         }
     };
-    let mut v = Vec::with_capacity(16);
+    let mut v = Vec::with_capacity(17);
+    // (v526) Les centres de « sauter » et de « s'accroupir », pour le rond des deux à la fois.
+    let deux: ((f32, f32), (f32, f32));
     if c.fps {
         // En bas à droite, sous le pouce droit, au-dessus des munitions (écrites dans ce coin) :
         // s'accroupir au coin, sauter au-dessus ; tirer à leur gauche, la lunette au-dessus de
@@ -896,6 +962,7 @@ fn disposition(c: &Cadre, t: f32) -> Vec<(Bouton, (f32, f32), f32)> {
         let feu = (bas.0 - gros - 14.0 * dp - tir, yb - 44.0 * dp);
         v.push((Bouton::Accroupi, bas, gros));
         v.push((Bouton::Saut, saut, gros));
+        deux = (saut, bas);
         v.push((Bouton::Tir, feu, tir));
         v.push((
             Bouton::Lunette,
@@ -936,12 +1003,10 @@ fn disposition(c: &Cadre, t: f32) -> Vec<(Bouton, (f32, f32), f32)> {
         // En bas à droite, sous le pouce droit : sauter au coin, s'accroupir à sa gauche, un
         // peu plus bas (l'arc que fait le pouce).
         let saut = (x1 - gros, y1 - gros - 34.0 * dp);
+        let bas = (saut.0 - 2.0 * gros - ecart, y1 - gros);
         v.push((Bouton::Saut, saut, gros));
-        v.push((
-            Bouton::Accroupi,
-            (saut.0 - 2.0 * gros - ecart, y1 - gros),
-            gros,
-        ));
+        v.push((Bouton::Accroupi, bas, gros));
+        deux = (saut, bas);
         // (v492) La télé devant soi en plein écran : au-dessus de sauter.
         if c.tele {
             let (p, r) = au_dessus(saut, moyen);
@@ -971,6 +1036,12 @@ fn disposition(c: &Cadre, t: f32) -> Vec<(Bouton, (f32, f32), f32)> {
             ));
         }
     }
+    // (v526) Le rond des deux à la fois : au milieu de « sauter » et de « s'accroupir », un peu
+    // plus petit qu'eux, derrière eux (`dessine_droitier`) ; le dernier de la liste, pour qu'un
+    // doigt sur l'un des deux reste à celui-là (`bouton_sous` prend le premier qui convient).
+    let (a, b) = deux;
+    let milieu = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+    v.push((Bouton::SautAccroupi, milieu, gros * LES_DEUX_PART));
     v
 }
 
@@ -1239,10 +1310,15 @@ fn au_relacher(b: Bouton) -> bool {
     )
 }
 
+/// (v526) D'abord le bouton qui est vraiment sous le doigt (dans l'ordre de la liste : « sauter »
+/// et « s'accroupir » avant le rond des deux à la fois, derrière eux), puis seulement celui dont
+/// le doigt touche la marge de 6 dp : un doigt dans le rond, hors des deux, va au rond, même
+/// dans la marge de l'un d'eux (en FPS, ils ne sont qu'à 12 dp l'un de l'autre).
 fn bouton_sous(boutons: &[(Bouton, (f32, f32), f32)], pos: (f32, f32), dp: f32) -> Option<Bouton> {
     boutons
         .iter()
-        .find(|(_, c, r)| dans(*c, r + 6.0 * dp, pos))
+        .find(|(_, c, r)| dans(*c, *r, pos))
+        .or_else(|| boutons.iter().find(|(_, c, r)| dans(*c, r + 6.0 * dp, pos)))
         .map(|b| b.0)
 }
 
@@ -1288,6 +1364,89 @@ pub fn anneau(ui: &mut Ui, c: (f32, f32), r: f32, e: f32, couleur: [f32; 4]) {
         } else {
             ui.rect(c.0 - dehors, c.1 + y, dehors - creux, h, couleur);
             ui.rect(c.0 + creux, c.1 + y, dehors - creux, h, couleur);
+        }
+        y += h;
+    }
+}
+
+/// (v526) Ce qui reste des segments `[a, b]` d'une ligne de pixels (à la hauteur `y`) hors des
+/// disques `trous` (centre, rayon).
+fn hors_des(mut morceaux: Vec<(f32, f32)>, y: f32, trous: &[((f32, f32), f32)]) -> Vec<(f32, f32)> {
+    for &((tx, ty), tr) in trous {
+        let dy = y - ty;
+        if dy.abs() >= tr {
+            continue;
+        }
+        let demi = (tr * tr - dy * dy).sqrt();
+        let (g, d) = (tx - demi, tx + demi);
+        morceaux = morceaux
+            .into_iter()
+            .flat_map(|(a, b)| {
+                let mut reste = Vec::with_capacity(2);
+                if a < g.min(b) {
+                    reste.push((a, g.min(b)));
+                }
+                if b > d.max(a) {
+                    reste.push((d.max(a), b));
+                }
+                reste
+            })
+            .collect();
+    }
+    morceaux
+}
+
+/// (v526) Un disque plein (comme `disque`) dont rien ne se dessine dans les disques `trous`.
+pub fn disque_hors(
+    ui: &mut Ui,
+    c: (f32, f32),
+    r: f32,
+    couleur: [f32; 4],
+    trous: &[((f32, f32), f32)],
+) {
+    if r < 0.5 || couleur[3] <= 0.0 {
+        return;
+    }
+    let pas = (r / 14.0).max(1.0);
+    let mut y = -r;
+    while y < r {
+        let h = pas.min(r - y);
+        let m = y + h / 2.0;
+        let demi = (r * r - m * m).max(0.0).sqrt();
+        for (a, b) in hors_des(vec![(c.0 - demi, c.0 + demi)], c.1 + m, trous) {
+            ui.rect(a, c.1 + y, b - a, h, couleur);
+        }
+        y += h;
+    }
+}
+
+/// (v526) Un anneau (comme `anneau`) dont rien ne se dessine dans les disques `trous`.
+pub fn anneau_hors(
+    ui: &mut Ui,
+    c: (f32, f32),
+    r: f32,
+    e: f32,
+    couleur: [f32; 4],
+    trous: &[((f32, f32), f32)],
+) {
+    if r < 1.0 || couleur[3] <= 0.0 {
+        return;
+    }
+    let dedans = (r - e).max(0.0);
+    let pas = (r / 22.0).max(1.0);
+    let mut y = -r;
+    while y < r {
+        let h = pas.min(r - y);
+        let m = y + h / 2.0;
+        let dehors = (r * r - m * m).max(0.0).sqrt();
+        let creux = (dedans * dedans - m * m).max(0.0).sqrt();
+        let morceaux = if creux <= 0.0 {
+            vec![(c.0 - dehors, c.0 + dehors)]
+        } else {
+            vec![(c.0 - dehors, c.0 - creux), (c.0 + creux, c.0 + dehors)]
+        };
+        for (a, b) in hors_des(morceaux, c.1 + m, trous) {
+            ui.rect(a, c.1 + y, b - a, h, couleur);
         }
         y += h;
     }
@@ -1516,6 +1675,12 @@ fn icone(ui: &mut Ui, b: Bouton, c: (f32, f32), r: f32, couleur: [f32; 4], dp: f
             for i in -1..=1 {
                 disque(ui, (c.0 + i as f32 * u * 0.75, c.1), t * 0.8, couleur);
             }
+        }
+        // (v526) Les deux à la fois : un « + » (dessiné en bas à droite du rond, là où il se
+        // voit : `dessine_les_deux`).
+        Bouton::SautAccroupi => {
+            ui.rect(c.0 - u, c.1 - t * 0.5, 2.0 * u, t, couleur);
+            ui.rect(c.0 - t * 0.5, c.1 - u, t, 2.0 * u, couleur);
         }
     }
 }
@@ -1932,6 +2097,63 @@ mod tests {
         assert!(!s.tenues.contains(&Action::FpsWalk));
     }
 
+    /// (v526) « Au milieu de sneak et jump », un rond derrière les deux : sauter et s'accroupir
+    /// à la fois tant qu'il est tenu (sans toucher à la bascule de « s'accroupir ») ; un doigt sur
+    /// l'un des deux reste à celui-là ; dans les deux modes. Ce qui se dessine du rond s'arrête
+    /// au bord des deux autres (`hors_des`).
+    #[test]
+    fn entre_sauter_et_s_accroupir_les_deux_a_la_fois() {
+        for fps in [false, true] {
+            let c = cadre_essai(fps);
+            let v = boutons(&c);
+            let (saut, bas) = (ou(&c, Bouton::Saut), ou(&c, Bouton::Accroupi));
+            let &(_, m, r) = v.iter().find(|b| b.0 == Bouton::SautAccroupi).unwrap();
+            assert_eq!(
+                v.last().map(|b| b.0),
+                Some(Bouton::SautAccroupi),
+                "le dernier"
+            );
+            assert!((m.0 - (saut.0 + bas.0) / 2.0).abs() < 0.01);
+            assert!((m.1 - (saut.1 + bas.1) / 2.0).abs() < 0.01);
+            let gros = v.iter().find(|b| b.0 == Bouton::Saut).unwrap().2;
+            assert!((r - gros * LES_DEUX_PART).abs() < 0.01);
+            // Le milieu : les deux.
+            assert_eq!(bouton_sous(&v, m, c.dp), Some(Bouton::SautAccroupi));
+            let mut t = Tactile::default();
+            let s = t.image(&[doigt(1, FingerPhase::Down, m.0, m.1)], &c, 0.016);
+            assert!(
+                s.saut && s.saut_presse && s.accroupi && s.accroupi_presse,
+                "fps {fps}"
+            );
+            let s = t.image(&[], &c, 0.3);
+            assert!(s.saut && s.accroupi && !s.saut_presse, "tenu");
+            let s = t.image(&[doigt(1, FingerPhase::Up, m.0, m.1)], &c, 0.016);
+            assert!(
+                !s.saut && !s.accroupi,
+                "levé : debout (la bascule n'a pas bougé)"
+            );
+            // Sur « sauter » ou « s'accroupir », même au bord tourné vers lui : celui-là seul.
+            for (q, centre) in [(Bouton::Saut, saut), (Bouton::Accroupi, bas)] {
+                assert_eq!(bouton_sous(&v, centre, c.dp), Some(q));
+                let (dx, dy) = (m.0 - centre.0, m.1 - centre.1);
+                let l = dx.hypot(dy);
+                let bord = (
+                    centre.0 + dx / l * gros * 0.95,
+                    centre.1 + dy / l * gros * 0.95,
+                );
+                assert_eq!(bouton_sous(&v, bord, c.dp), Some(q), "{q:?} (fps {fps})");
+            }
+        }
+        // Les morceaux hors des trous : une ligne coupée par un disque au milieu.
+        let reste = hors_des(vec![(0.0, 100.0)], 0.0, &[((50.0, 0.0), 10.0)]);
+        assert_eq!(reste, vec![(0.0, 40.0), (60.0, 100.0)]);
+        assert_eq!(
+            hors_des(vec![(0.0, 100.0)], 20.0, &[((50.0, 0.0), 10.0)]),
+            vec![(0.0, 100.0)]
+        );
+        assert!(hors_des(vec![(45.0, 55.0)], 0.0, &[((50.0, 0.0), 10.0)]).is_empty());
+    }
+
     /// Sauter : tenu tant que le doigt est dessus, pressé une fois ; s'accroupir : une tape
     /// accroupit, une tape relève ; en vol, c'est le bouton tenu qui descend.
     #[test]
@@ -2070,6 +2292,14 @@ mod tests {
             }
             for (i, a) in b.iter().enumerate() {
                 for z in &b[i + 1..] {
+                    // (v526) Le rond des deux à la fois est derrière « sauter » et
+                    // « s'accroupir » : il ne touche aucun autre bouton.
+                    let derriere = |p: Bouton, q: Bouton| {
+                        p == Bouton::SautAccroupi && matches!(q, Bouton::Saut | Bouton::Accroupi)
+                    };
+                    if derriere(a.0, z.0) || derriere(z.0, a.0) {
+                        continue;
+                    }
                     let d = (a.1 .0 - z.1 .0).hypot(a.1 .1 - z.1 .1);
                     assert!(d >= a.2 + z.2 + 2.0 * c.dp, "{:?} touche {:?}", a.0, z.0);
                 }

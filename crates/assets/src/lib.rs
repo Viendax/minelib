@@ -255,8 +255,11 @@ pub struct Options {
     pub pad_sensitivity: f32,
     pub pad_invert_y: bool,
     /// (v513) La vitesse de la vue au doigt : le joystick de droite et le doigt qui vise sur
-    /// « tirer » (0,5 à 4 ; 2 par défaut : « 2 fois plus rapide de base », Viendax ;
-    /// `vitesse_vue_doigt`).
+    /// « tirer ». (v526) 0,3 à 3, 1 par défaut (`vitesse_vue_tactile`) : « la sensi tactile est
+    /// 2 fois trop forte maintenant que tu as corrigé le joystick » (Viendax, 13 décembre). La
+    /// v513 l'avait mise à 2 de base (« 2 fois plus rapide de base », quand le joystick suivait
+    /// encore le pouce) ; une valeur gardée sous l'ancien nom (`vitesse_vue_doigt`, 0,5 à 4) est
+    /// reprise divisée par deux : même réglage, la moitié de la vitesse.
     pub touch_look_speed: f32,
     /// (v517) L'aide à la visée au doigt et à la manette, en FPS (oui par défaut ;
     /// `aide_visee`) : « oui fais un truc sympa pas trop cheaté » (Viendax).
@@ -386,6 +389,10 @@ pub struct Options {
 
 /// Sensibilité par défaut de Counter-Strike 2.
 pub const DEFAULT_SENSITIVITY: f32 = 1.25;
+/// (v526) La vitesse de la vue au doigt (`Options::touch_look_speed`) : de tant à tant (1 par
+/// défaut).
+pub const TOUCH_LOOK_MIN: f32 = 0.3;
+pub const TOUCH_LOOK_MAX: f32 = 3.0;
 pub const MIN_SENSITIVITY: f32 = 0.01;
 pub const MAX_SENSITIVITY: f32 = 20.0;
 
@@ -410,7 +417,7 @@ impl Default for Options {
             play_style: PlayStyle::Auto,
             pad_sensitivity: 1.0,
             pad_invert_y: false,
-            touch_look_speed: 2.0,
+            touch_look_speed: 1.0,
             aim_assist: true,
             touch_button_size: 1.0,
             touch_left_handed: false,
@@ -506,10 +513,16 @@ impl Options {
                 o.pad_invert_y = v == "true";
             }
             if let Some(v) = kv
+                .get("vitesse_vue_tactile")
+                .and_then(|v| v.parse::<f32>().ok())
+            {
+                o.touch_look_speed = v.clamp(TOUCH_LOOK_MIN, TOUCH_LOOK_MAX);
+            } else if let Some(v) = kv
                 .get("vitesse_vue_doigt")
                 .and_then(|v| v.parse::<f32>().ok())
             {
-                o.touch_look_speed = v.clamp(0.5, 4.0);
+                // (v526) L'ancien réglage, à 2 de base : la moitié.
+                o.touch_look_speed = (v / 2.0).clamp(TOUCH_LOOK_MIN, TOUCH_LOOK_MAX);
             }
             if let Some(v) = kv.get("aide_visee") {
                 o.aim_assist = v != "false";
@@ -684,7 +697,7 @@ impl Options {
         fs::write(
             path,
             format!(
-                "resource_pack={}\nrender_distance={}\nreflex={}\nsensitivity={}\nreflets_raytracing={}\nrender_scale={}\ncpu_sharing={}\nfullscreen={}\nvolume={}\naudio_out={}\naudio_in={}\nvolume_mic={}\nvolume_tele={}\nvolume_voice={}\nfps_max={}\nrelay={}\nrelay_key={}\npseudo={}\ngarant={}\nsensitivity_fps={}\nfps_color={}\nlanguage={}\nmute_screens_menu={}\ntorches_ponctuelles={}\ncarte_integree={}\ninvisible={}\nvolume_meteo={}\nhote_direct={}\ninvitation={}\njournal_reseau={}\nrecevoir_journaux={}\npasseur={}\nequipe_fps={}\nplace_mondes_mo={}\npartage_cartes_mo={}\npartage_cartes_ko={}\ncouper_arriere_plan={}\npalier={}\ndepot_dehors={}\nreseau_local={}\nrayons_lumiere={}\nsans_dechirure={}\ncasque_bt_prioritaire={}\nechelle_integree={}\nprofil_nvidia={}\nfacon_de_jouer={}\nmanette_sensibilite={}\nmanette_inverser={}\ntouches_fps_vues={}\nvitesse_vue_doigt={}\naide_visee={}\ntaille_boutons_doigt={}\ngaucher={}\nmanette_construction={}\nmanette_fps={}\n",
+                "resource_pack={}\nrender_distance={}\nreflex={}\nsensitivity={}\nreflets_raytracing={}\nrender_scale={}\ncpu_sharing={}\nfullscreen={}\nvolume={}\naudio_out={}\naudio_in={}\nvolume_mic={}\nvolume_tele={}\nvolume_voice={}\nfps_max={}\nrelay={}\nrelay_key={}\npseudo={}\ngarant={}\nsensitivity_fps={}\nfps_color={}\nlanguage={}\nmute_screens_menu={}\ntorches_ponctuelles={}\ncarte_integree={}\ninvisible={}\nvolume_meteo={}\nhote_direct={}\ninvitation={}\njournal_reseau={}\nrecevoir_journaux={}\npasseur={}\nequipe_fps={}\nplace_mondes_mo={}\npartage_cartes_mo={}\npartage_cartes_ko={}\ncouper_arriere_plan={}\npalier={}\ndepot_dehors={}\nreseau_local={}\nrayons_lumiere={}\nsans_dechirure={}\ncasque_bt_prioritaire={}\nechelle_integree={}\nprofil_nvidia={}\nfacon_de_jouer={}\nmanette_sensibilite={}\nmanette_inverser={}\ntouches_fps_vues={}\nvitesse_vue_tactile={}\naide_visee={}\ntaille_boutons_doigt={}\ngaucher={}\nmanette_construction={}\nmanette_fps={}\n",
                 self.resource_pack, self.render_distance, self.low_latency, self.sensitivity, self.raytracing, self.render_scale, if self.cpu_uniform { "uniform" } else { "reserved" }, self.fullscreen,
                 self.volume,
                 self.audio_out.replace('\n', " "),
@@ -1761,8 +1774,8 @@ mod tests {
             (back.pad_sensitivity, back.pad_invert_y, back.fps_keys_seen),
             (1.0, false, false)
         );
-        // (v513) La vue au doigt : x2 de base.
-        assert_eq!(back.touch_look_speed, 2.0);
+        // (v513) La vue au doigt : (v526) x1 de base.
+        assert_eq!(back.touch_look_speed, 1.0);
         // (v517) L'aide à la visée : oui de base. (v518) Boutons tactiles à leur taille, droitier.
         assert!(back.aim_assist);
         assert_eq!((back.touch_button_size, back.touch_left_handed), (1.0, false));
@@ -1774,7 +1787,7 @@ mod tests {
         o.pad_sensitivity = 1.6;
         o.pad_invert_y = true;
         o.fps_keys_seen = true;
-        o.touch_look_speed = 3.5;
+        o.touch_look_speed = 2.5;
         o.save(&paths.options).unwrap();
         let back = Options::load(&paths.options);
         assert_eq!(back.play_style, PlayStyle::Pad);
@@ -1782,7 +1795,20 @@ mod tests {
             (back.pad_sensitivity, back.pad_invert_y, back.fps_keys_seen),
             (1.6, true, true)
         );
-        assert_eq!(back.touch_look_speed, 3.5);
+        assert_eq!(back.touch_look_speed, 2.5);
+        // (v526) « 2 fois trop forte » : un réglage gardé sous l'ancien nom (2 de base) est repris
+        // à moitié ; le nouveau nom passe devant ; tout reste dans ses bornes.
+        for (texte, attendu) in [
+            ("vitesse_vue_doigt=2\n", 1.0),
+            ("vitesse_vue_doigt=3.5\n", 1.75),
+            ("vitesse_vue_doigt=0.5\n", TOUCH_LOOK_MIN),
+            ("vitesse_vue_doigt=4\nvitesse_vue_tactile=1.4\n", 1.4),
+            ("vitesse_vue_tactile=9\n", TOUCH_LOOK_MAX),
+        ] {
+            std::fs::write(&paths.options, texte).unwrap();
+            let lu = Options::load(&paths.options).touch_look_speed;
+            assert!((lu - attendu).abs() < 1e-6, "{texte:?} : {lu}");
+        }
         assert!(!back.aim_assist);
         assert_eq!((back.touch_button_size, back.touch_left_handed), (1.25, true));
         // (v520) Les boutons de la manette changés de place, gardés ; une place abîmée (un

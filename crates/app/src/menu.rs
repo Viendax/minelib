@@ -18,9 +18,9 @@ const LOGO_MAGENTA: [f32; 3] = [235.0, 70.0, 255.0];
 /// puis passée en lumière linéaire : l'interface est dessinée sur un écran sRGB, qui
 /// encode lui-même ce qu'il reçoit (sans cela, les couleurs seraient délavées).
 pub fn logo_color(i: usize, n: usize) -> [f32; 4] {
-    let t = i as f32 / (n.max(2) - 1) as f32;
+    let s = logo_color_srgb(i, n);
     let c = |k: usize| {
-        let v = (LOGO_CYAN[k] + (LOGO_MAGENTA[k] - LOGO_CYAN[k]) * t).round() / 255.0;
+        let v = s[k] as f32 / 255.0;
         if v <= 0.04045 {
             v / 12.92
         } else {
@@ -28,6 +28,14 @@ pub fn logo_color(i: usize, n: usize) -> [f32; 4] {
         }
     };
     [c(0), c(1), c(2), 1.0]
+}
+
+/// (v526) La même couleur, en sRGB (0 à 255) : la barre de l'écran de lancement de l'iPhone
+/// (`GameLoop::splash_colors`), dessinée par iOS avant le jeu.
+pub fn logo_color_srgb(i: usize, n: usize) -> [u8; 3] {
+    let t = i as f32 / (n.max(2) - 1) as f32;
+    let c = |k: usize| (LOGO_CYAN[k] + (LOGO_MAGENTA[k] - LOGO_CYAN[k]) * t).round() as u8;
+    [c(0), c(1), c(2)]
 }
 
 thread_local! {

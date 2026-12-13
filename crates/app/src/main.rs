@@ -432,6 +432,18 @@ struct Startup {
 /// (v515) Les états thermiques de l'appareil, pour le journal (`Game::thermal_tick`).
 const THERMAL_NAMES: [&str; 4] = ["normal", "tiède", "chaud", "critique"];
 
+/// (v526) Ce que fait le jeu à chaque état thermique (`THERMAL_NAMES`) : la limite d'images par
+/// seconde, et le facteur de l'échelle de rendu (`Renderer::set_heat_scale`). Chaud : l'image du
+/// monde plus petite, autant d'images qu'avant ; critique : plus petite encore, et 30 images par
+/// seconde au plus (iOS ralentit alors beaucoup le processeur et la carte).
+fn heat_policy(etat: u8) -> (Option<f32>, f32) {
+    match etat {
+        0 | 1 => (None, 1.0),
+        2 => (None, 0.8),
+        _ => (Some(30.0), 0.65),
+    }
+}
+
 /// (v513) Le fond du démarrage (sRGB) : celui des écrans de lancement de l'appli
 /// (`ios/Lancement.storyboard`, `android/res/values/demarrage.xml`), la teinte moyenne du fond
 /// des menus.
@@ -440,6 +452,9 @@ const STARTUP_BACK: [u8; 3] = [34, 36, 42];
 const STARTUP_TRACK: [u8; 3] = [14, 15, 18];
 /// (v513) Le texte sous le logo, celui du lanceur pendant que le jeu charge.
 const STARTUP_TEXT: &str = "Chargement du jeu et connexion au compte…";
+/// (v526) Les morceaux de couleur de la barre du démarrage (et de celle de l'écran de lancement
+/// de l'iPhone : `GameLoop::splash_colors`).
+const STARTUP_SEGMENTS: usize = 40;
 
 /// (v525) L'opacité du fond du message du haut (`draw_message`) : 0,8 jusqu'à la v524, et le
 /// titre du menu dessous se lisait à travers.
@@ -975,8 +990,12 @@ struct Game {
     fps_max: Option<f32>,
     /// (v515) L'état thermique de l'appareil et la minuterie de sa lecture (`thermal_tick`).
     thermal: (u8, f32),
-    /// (v515) La limite d'images par seconde d'un téléphone qui chauffe.
+    /// (v515) La limite d'images par seconde d'un téléphone qui chauffe. (v526) Seulement à
+    /// l'état critique.
     thermal_cap: Option<f32>,
+    /// (v526) Le facteur de l'échelle de rendu d'un téléphone qui chauffe
+    /// (`Renderer::set_heat_scale`, 1 sinon).
+    heat_scale: f32,
     frame_start: Instant,
     // Écran Solo
     worlds: Vec<WorldSummary>,
@@ -1399,6 +1418,7 @@ impl Game {
             fps_max: env_parse::<f32>("MINELIB_FPS_MAX").filter(|&f| f > 0.0),
             thermal: (0, 0.0),
             thermal_cap: None,
+            heat_scale: 1.0,
             frame_start: Instant::now(),
             selected_world: None,
             solo_delete: None,
@@ -2150,9 +2170,12 @@ impl Game {
 
     /// (v515) « Les perfs sur iPhone pareil que sur PC » (Viendax, 12 décembre, 23 h 11) :
     /// toutes les 2 secondes, l'état thermique du téléphone (`minelib_platform::thermal_state`).
-    /// Chaud (iOS ralentit déjà le processeur et la carte graphique, les images deviennent
-    /// irrégulières) : 30 images par seconde au plus, dit une fois au joueur ; revenu normal ou
-    /// tiède : plus de limite. Sur PC, l'état est toujours normal.
+    /// Sur PC, l'état est toujours normal.
+    /// (v526) « Au début j'étais à 60, tout va bien, puis chute : gère bien, je t'ai dit comme
+    /// sur PC » (Viendax, 13 décembre) : chaud, l'image du monde est dessinée plus petite
+    /// (`heat_policy`), comme la partie graphique intégrée d'un PC qui manque de marge, au lieu
+    /// de passer à 30 images par seconde ; seulement à l'état critique, 30 images par seconde au
+    /// plus en plus. Revenu normal ou tiède : comme avant.
     fn thermal_tick(&mut self, dt: f32) {
         self.thermal.1 += dt;
         if self.thermal.1 < 2.0 {
@@ -2169,11 +2192,14 @@ impl Game {
             THERMAL_NAMES[self.thermal.0.min(3) as usize]
         );
         self.thermal.0 = etat;
-        let cap = (etat >= 2).then_some(30.0);
+        let (cap, chaleur) = heat_policy(etat);
         if cap.is_some() && self.thermal_cap.is_none() {
-            self.notify("Le téléphone chauffe : 30 images par seconde le temps qu'il refroidisse");
+            self.notify(
+                "Le téléphone est très chaud : 30 images par seconde le temps qu'il refroidisse",
+            );
         }
         self.thermal_cap = cap;
+        self.heat_scale = chaleur;
     }
 
     fn limit_fps(&mut self) {
@@ -5026,6 +5052,13 @@ impl Game {
         let Some(st) = self.startup.as_mut() else {
             return;
         };
+        // (v526) La barre repart d'où en est celle de l'écran de lancement de l'iPhone (elle a
+        // avancé pendant la préparation du rendu) : elle ne recule pas quand le jeu le remplace.
+        if st.since == 0.0 && st.fixed.is_none() {
+            if let Some(p) = minelib_platform::splash_progress() {
+                st.bar = st.bar.max(p);
+            }
+        }
         let done = st.step(loaded, dt);
         let (bar, since) = (st.bar, st.since);
         let (w, h) = (size.0 as f32, size.1 as f32);
@@ -5052,7 +5085,7 @@ impl Game {
         ui.rect(tx, ty, tw, th, srgb_ui(STARTUP_TRACK));
         let e = p.edge;
         let (bx, by, bw, bh) = (tx + e, ty + e, tw - 2.0 * e, th - 2.0 * e);
-        const N: usize = 40;
+        const N: usize = STARTUP_SEGMENTS;
         for i in 0..N {
             let (a, b) = (i as f32 / N as f32, ((i + 1) as f32 / N as f32).min(bar));
             if b > a {
@@ -8316,7 +8349,11 @@ impl Game {
                 // (v518) Avec la taille des boutons et le mode gaucher : sur téléphone, une ligne
                 // chacun ; sur PC, deux par ligne (la vitesse et la taille, puis gaucher et l'aide
                 // à la visée en FPS).
-                let (lo, hi) = (0.5f32, 4.0f32);
+                // (v526) x1 de base (« 2 fois trop forte » une fois le joystick corrigé).
+                let (lo, hi) = (
+                    minelib_assets::TOUCH_LOOK_MIN,
+                    minelib_assets::TOUCH_LOOK_MAX,
+                );
                 let v = self.options.touch_look_speed.clamp(lo, hi);
                 let label = format!("Vitesse de la vue : x{v:.1}");
                 let sw = if tel { bw } else { 220.0 };
@@ -9649,6 +9686,8 @@ impl GameLoop for Game {
         let Some(mut renderer) = self.renderer.take() else {
             return false;
         };
+        // (v526) Un téléphone qui chauffe : l'image du monde plus petite (`thermal_tick`).
+        renderer.set_heat_scale(self.heat_scale);
         // Voir `on_ready` : la compilation des lumières attendait les shaders du monde.
         if self.warm_lights {
             self.warm_lights = !renderer.warm_dyn_lights();
@@ -10384,6 +10423,13 @@ impl GameLoop for Game {
         }
         minelib_render::perf::frame_end();
         !self.quit
+    }
+
+    /// (v526) La barre de l'écran de lancement de l'iPhone : les couleurs de celle du démarrage.
+    fn splash_colors(&self) -> Vec<[u8; 3]> {
+        (0..STARTUP_SEGMENTS)
+            .map(|i| menu::logo_color_srgb(i, STARTUP_SEGMENTS))
+            .collect()
     }
 
     /// (v524) iPhone : l'appli passe en arrière-plan : le journal de ce lancement est recopié
@@ -11590,6 +11636,27 @@ mod startup_tests {
         let src = include_str!("main.rs");
         assert!(src.contains("startup: minelib_platform::MOBILE.then_some(Startup {"));
         assert!(src.contains("} else if starting {"));
+    }
+
+    /// (v526) « Au début j'étais à 60, puis chute : gère bien, comme sur PC » : un téléphone chaud
+    /// garde ses images par seconde (l'image du monde plus petite) ; seulement critique, 30 au
+    /// plus. Les couleurs de la barre de l'écran de lancement sont celles de la barre du jeu.
+    #[test]
+    fn the_phone_keeps_its_frame_rate_when_warm() {
+        assert_eq!(heat_policy(0), (None, 1.0));
+        assert_eq!(heat_policy(1), (None, 1.0));
+        assert_eq!(heat_policy(2), (None, 0.8));
+        assert_eq!(heat_policy(3), (Some(30.0), 0.65));
+        for i in 0..STARTUP_SEGMENTS {
+            let s = menu::logo_color_srgb(i, STARTUP_SEGMENTS);
+            let l = menu::logo_color(i, STARTUP_SEGMENTS);
+            assert!((srgb_ui(s)[0] - l[0]).abs() < 1e-6 && (srgb_ui(s)[2] - l[2]).abs() < 1e-6);
+        }
+        assert_eq!(menu::logo_color_srgb(0, STARTUP_SEGMENTS), [70, 225, 255]);
+        assert_eq!(
+            menu::logo_color_srgb(STARTUP_SEGMENTS - 1, STARTUP_SEGMENTS),
+            [235, 70, 255]
+        );
     }
 
     /// (v524) « La barre de chargement charge pas […] ça a bloqué » (Viendax, 13 décembre, sur

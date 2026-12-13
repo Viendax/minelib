@@ -1750,7 +1750,7 @@ impl Session {
             pad_map_fps: Default::default(),
             facon: Default::default(),
             pad_sensitivity: 1.0,
-            touch_look_speed: 2.0,
+            touch_look_speed: 1.0,
             aim_assist: true,
             touch_button_size: 1.0,
             touch_left_handed: false,
@@ -3320,8 +3320,10 @@ impl Session {
             // vue (comme le joystick de droite, à la vitesse de la vue au doigt).
             let tour = std::mem::take(&mut self.light_editor.tour_doigt);
             if editing && !input.grabbed && tour != (0.0, 0.0) {
-                let k = (0.3 * self.touch_look_speed.clamp(0.5, 4.0)).to_radians()
-                    / minelib_platform::density().max(1.0);
+                let vitesse = self
+                    .touch_look_speed
+                    .clamp(minelib_assets::TOUCH_LOOK_MIN, minelib_assets::TOUCH_LOOK_MAX);
+                let k = (0.3 * vitesse).to_radians() / minelib_platform::density().max(1.0);
                 // Comme dans les jeux de tir sur téléphone : glisser vers la droite regarde à
                 // droite.
                 let (ax, ay) = (tour.0 * k, tour.1 * k);
@@ -10363,7 +10365,9 @@ impl Session {
             utiliser: fps && self.use_offered(),
             discret: self.hud_off(),
             tele: !fps && self.tele_devant.is_some(),
-            vue_vitesse: self.touch_look_speed.clamp(0.5, 4.0),
+            vue_vitesse: self
+                .touch_look_speed
+                .clamp(minelib_assets::TOUCH_LOOK_MIN, minelib_assets::TOUCH_LOOK_MAX),
             taille: self.touch_button_size.clamp(0.75, 1.5),
             gaucher: self.touch_left_handed,
             miroir: false,

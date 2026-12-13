@@ -398,6 +398,11 @@ pub fn camera_motion(prev: Mat4, prev_eye: Vec3, cur: Mat4, eye: Vec3) -> (f32, 
 /// Plan proche de la vue du monde (blocs devant la caméra) : ce qui est plus près est coupé
 /// par l'écran. (v305) Le jeu dessine plein ce qu'il coupe du corps du joueur en F5.
 pub const NEAR: f32 = 0.05;
+/// (v526) Le plus petit facteur de l'échelle de rendu quand l'appareil chauffe
+/// (`Renderer::set_heat_scale`).
+pub const HEAT_SCALE_MIN: f32 = 0.6;
+/// (v526) Jamais une image du monde plus petite que tant de l'écran, même en chauffant.
+pub const WORLD_SCALE_MIN: f32 = 0.4;
 
 /// Nombre maximal de boîtes (morceaux de joueurs) qui font de l'ombre. (v236) 64 au lieu de
 /// 48 (onze ou douze joueurs au lieu de huit ou neuf) : dans une foule, les plus proches de
@@ -1219,6 +1224,8 @@ pub struct Renderer {
     vis_version: u64,
     /// Échelle de rendu du monde (0,5 … 1).
     render_scale: f32,
+    /// (v526) Facteur de l'échelle de rendu quand l'appareil chauffe (`set_heat_scale` ; 1 sinon).
+    heat_scale: f32,
     /// Triangles opaques réellement envoyés à la dernière image (faces cachées retirées).
     drawn_triangles: u64,
     /// Passages par l'air des tranches de chaque chunk, tranches visibles calculées depuis
@@ -2078,6 +2085,7 @@ impl Renderer {
             mesh_version: 0,
             vis_version: 0,
             render_scale: 1.0,
+            heat_scale: 1.0,
             drawn_triangles: 0,
             conn: Default::default(),
             vis: HashMap::new(),
@@ -2606,6 +2614,20 @@ impl Renderer {
 
     pub fn render_scale(&self) -> f32 {
         self.render_scale
+    }
+
+    /// (v526) Un téléphone qui chauffe : l'image du monde dessinée plus petite (`factor` sous 1)
+    /// plutôt que moins d'images par seconde, comme la partie graphique intégrée d'un PC qui
+    /// manque de marge (`netete`) ; 1 : rien. « Au début j'étais à 60, tout va bien, puis chute :
+    /// gère bien, je t'ai dit comme sur PC » (Viendax, 13 décembre, sur l'iPhone).
+    pub fn set_heat_scale(&mut self, factor: f32) {
+        self.heat_scale = factor.clamp(HEAT_SCALE_MIN, 1.0);
+    }
+
+    /// (v526) L'échelle de rendu qui sert : le réglage, réduit quand l'appareil chauffe (jamais
+    /// sous `WORLD_SCALE_MIN`).
+    fn base_scale(&self) -> f32 {
+        (self.render_scale * self.heat_scale).max(WORLD_SCALE_MIN.min(self.render_scale))
     }
 
     /// Qualité des fumigènes (pas de la marche dans le volume).
@@ -4630,7 +4652,7 @@ impl Renderer {
             return FrameStats::default();
         };
         // (v506) L'échelle du joueur, ou plus si la partie graphique intégrée en a les moyens.
-        let scale = self.sharpness.scale(self.render_scale);
+        let scale = self.sharpness.scale(self.base_scale());
         taa.prepare(&self.device, size, scale);
         if self.sharpness.on {
             perf::gauge("échelle de rendu (netteté, %)", scale * 100.0);
@@ -5310,6 +5332,8 @@ impl Renderer {
         self.note_stall("la présentation de l'image", presented);
         self.marker(Marker::PresentEnd);
         self.note_present_mode();
+        // (v526) L'échelle qui sert (réduite quand l'appareil chauffe), pour la netteté.
+        let base = self.base_scale();
         if let Some(t) = &mut self.gpu_timer {
             // (v316) Toutes les images relues, pas seulement la dernière (`after_submit`).
             for g in t.after_submit(&self.device).into_iter().flatten() {
@@ -5334,7 +5358,7 @@ impl Renderer {
                 }
                 // (v506) La netteté sur la partie graphique intégrée : le temps de la carte pour
                 // toute l'image.
-                if let Some(line) = self.sharpness.measure(gpu_frame_ms(&g), self.render_scale) {
+                if let Some(line) = self.sharpness.measure(gpu_frame_ms(&g), base) {
                     log::info!("{line}");
                 }
                 if g.volumetric > 0.0 {

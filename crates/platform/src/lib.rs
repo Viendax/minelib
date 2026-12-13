@@ -84,7 +84,8 @@ pub fn text_field(focused: bool, tapped: bool) {
 /// jamais (il couvre plus de la moitié de l'écran en paysage). Le joueur le ferme maintenant
 /// d'une tape hors des champs, ou par « Retour » (Entrée), même si le champ garde la main ; une
 /// tape sur un champ le rouvre. Dès qu'aucun champ n'a la main, c'est oublié : le prochain champ
-/// qui la prend ouvre le clavier, comme avant.
+/// qui la prend ouvre le clavier, comme avant. (v526) `tap` : le doigt qui se relève (l'appui
+/// d'un bouton est compté avant que le clavier parte et que l'interface redescende).
 fn keyboard_closed_after(
     closed: bool,
     field_focused: bool,
@@ -351,6 +352,46 @@ pub fn splash_can_go(finished: u64, since: f32) -> bool {
 
 /// (v524) Voir `splash_can_go`.
 pub const SPLASH_MAX_S: f32 = 15.0;
+
+/// (v526) La barre de l'écran de lancement de l'iPhone (`ios_splash`) : sa part remplie à tant
+/// de secondes de son départ, d'une image clé à l'autre en ligne droite, puis la dernière, gardée.
+/// Elle avance pendant que le jeu prépare son rendu (plusieurs secondes sur le fil principal, où
+/// rien ne se dessine) : c'est Core Animation qui la fait avancer, hors du jeu. « Le chargement
+/// ne démarre pas tout de suite » (Viendax, 13 décembre) : elle restait vide jusque-là.
+pub const SPLASH_BAR: [(f32, f32); 8] = [
+    (0.0, 0.0),
+    (0.5, 0.06),
+    (1.0, 0.11),
+    (2.0, 0.18),
+    (3.0, 0.22),
+    (5.0, 0.26),
+    (8.0, 0.29),
+    (12.0, 0.31),
+];
+
+/// (v526) Quand la barre de l'écran de lancement est partie (`ios_splash`).
+static SPLASH_BAR_START: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+/// (v526) La part remplie de la barre de l'écran de lancement à `t` secondes de son départ
+/// (`SPLASH_BAR`).
+pub fn splash_bar_at(t: f32) -> f32 {
+    let mut avant = SPLASH_BAR[0];
+    for &(at, v) in &SPLASH_BAR[1..] {
+        if t <= at {
+            let f = ((t - avant.0) / (at - avant.0)).clamp(0.0, 1.0);
+            return avant.1 + (v - avant.1) * f;
+        }
+        avant = (at, v);
+    }
+    avant.1
+}
+
+/// (v526) Où en est la barre de l'écran de lancement de l'iPhone, s'il y en a une : la barre du
+/// jeu en repart (`startup_screen`), sans revenir en arrière quand il remplace l'écran.
+pub fn splash_progress() -> Option<f32> {
+    let start = (*SPLASH_BAR_START.lock().ok()?)?;
+    Some(splash_bar_at(start.elapsed().as_secs_f32()))
+}
 
 /// (v490) Pixels par « dp » de l'écran (1/160 de pouce : la mesure des écrans d'Android ; le
 /// point d'un iPhone vaut presque autant). 1 tant que la fenêtre n'est pas là. Les boutons
@@ -1087,6 +1128,12 @@ pub trait GameLoop {
     fn on_shown(&mut self) {}
     /// (v524) iPhone : l'appli passe en arrière-plan (ses images s'arrêtent jusqu'à son retour).
     fn on_pause(&mut self) {}
+    /// (v526) iPhone : les couleurs de la barre de l'écran de lancement, de gauche à droite
+    /// (sRGB) : celles de la barre que le jeu dessine ensuite au même endroit. Aucune : pas de
+    /// barre qui avance.
+    fn splash_colors(&self) -> Vec<[u8; 3]> {
+        Vec::new()
+    }
     /// (v459) La croix de la fenêtre (ou Alt+F4) : `true` pour fermer tout de suite (`on_exit`,
     /// puis la fin), `false` si le jeu finit d'abord quelque chose ; il se fermera ensuite en
     /// renvoyant `false` de `on_frame`.
@@ -1101,6 +1148,7 @@ pub trait GameLoop {
 /// dessous la même chose aux mêmes endroits, puis la barre s'y remplit.
 #[cfg(target_os = "ios")]
 mod ios_splash {
+    use objc2::encode::{Encode, Encoding, RefEncode};
     use objc2::runtime::{AnyObject, Bool};
     use objc2::{class, msg_send};
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -1112,8 +1160,160 @@ mod ios_splash {
         controller: *mut AnyObject,
         /// Les images de la boucle depuis qu'il est là (dessinées ou non par le jeu).
         pub frames: u32,
-        /// (v524) Posé à ce moment-là (`crate::splash_can_go`).
+        /// (v524) Posé à ce moment-là. (v526) Il est posé avant la préparation du rendu : le
+        /// délai de `crate::splash_can_go` part de la première image de la boucle (`boucle`).
         pub shown: std::time::Instant,
+        pub boucle: Option<std::time::Instant>,
+    }
+
+    // (v526) Les structures de CoreGraphics (CGFloat : f64 sur les iPhone 64 bits), mêmes champs
+    // dans le même ordre, et la couleur, une structure opaque.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
+    }
+    // SAFETY : les encodages de CoreGraphics pour ces structures.
+    unsafe impl Encode for CGPoint {
+        const ENCODING: Encoding = Encoding::Struct("CGPoint", &[f64::ENCODING, f64::ENCODING]);
+    }
+    unsafe impl Encode for CGSize {
+        const ENCODING: Encoding = Encoding::Struct("CGSize", &[f64::ENCODING, f64::ENCODING]);
+    }
+    unsafe impl Encode for CGRect {
+        const ENCODING: Encoding =
+            Encoding::Struct("CGRect", &[CGPoint::ENCODING, CGSize::ENCODING]);
+    }
+    #[repr(C)]
+    struct CGColor {
+        _opaque: [u8; 0],
+    }
+    // SAFETY : `CGColorRef` est un pointeur sur la structure opaque `CGColor`.
+    unsafe impl RefEncode for CGColor {
+        const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("CGColor", &[]));
+    }
+
+    fn rect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
+        CGRect {
+            origin: CGPoint { x, y },
+            size: CGSize {
+                width: w,
+                height: h,
+            },
+        }
+    }
+
+    /// (v526) La barre qui avance dans le rail de l'écran de lancement (la vue de
+    /// `ios/Lancement.storyboard` qui n'est pas l'image), comme celle que le jeu dessine ensuite
+    /// au même endroit (`startup_screen` : un point du bord, `couleurs` de gauche à droite), de 0
+    /// à la dernière part de `crate::SPLASH_BAR`, par ses images clés. Core Animation la fait
+    /// avancer hors du fil principal : pendant que le jeu prépare son rendu, elle bouge. `false` :
+    /// pas de rail, ou pas de couleurs.
+    ///
+    /// SAFETY : sur le fil principal, `root` une vue vivante, après la mise en place des vues.
+    unsafe fn barre(root: *mut AnyObject, couleurs: &[[u8; 3]]) -> bool {
+        if couleurs.is_empty() {
+            return false;
+        }
+        let vues: *mut AnyObject = msg_send![root, subviews];
+        if vues.is_null() {
+            return false;
+        }
+        let n: usize = msg_send![vues, count];
+        let mut rail: *mut AnyObject = std::ptr::null_mut();
+        for i in 0..n {
+            let v: *mut AnyObject = msg_send![vues, objectAtIndex: i];
+            let image: Bool = msg_send![v, isKindOfClass: class!(UIImageView)];
+            if !v.is_null() && !image.as_bool() {
+                rail = v;
+            }
+        }
+        if rail.is_null() {
+            return false;
+        }
+        let b: CGRect = msg_send![rail, bounds];
+        let (w, h) = (b.size.width, b.size.height);
+        if w < 8.0 || h < 3.0 {
+            return false;
+        }
+        let (iw, ih) = (w - 2.0, h - 2.0);
+        let fin = crate::SPLASH_BAR[crate::SPLASH_BAR.len() - 1].1 as f64;
+        let _: () = msg_send![class!(CATransaction), begin];
+        let _: () = msg_send![class!(CATransaction), setDisableActions: Bool::YES];
+        let remplie: *mut AnyObject = msg_send![class!(CALayer), layer];
+        if remplie.is_null() {
+            let _: () = msg_send![class!(CATransaction), commit];
+            return false;
+        }
+        let _: () = msg_send![remplie, setAnchorPoint: CGPoint { x: 0.0, y: 0.5 }];
+        let _: () = msg_send![remplie, setPosition: CGPoint { x: 1.0, y: h / 2.0 }];
+        let _: () = msg_send![remplie, setBounds: rect(0.0, 0.0, iw * fin, ih)];
+        let _: () = msg_send![remplie, setMasksToBounds: Bool::YES];
+        let k = couleurs.len() as f64;
+        for (i, c) in couleurs.iter().enumerate() {
+            let morceau: *mut AnyObject = msg_send![class!(CALayer), layer];
+            if morceau.is_null() {
+                continue;
+            }
+            let (x0, x1) = (iw * i as f64 / k, iw * (i + 1) as f64 / k);
+            let _: () = msg_send![morceau, setFrame: rect(x0, 0.0, x1 - x0 + 0.5, ih)];
+            let couleur: *mut AnyObject = msg_send![
+                class!(UIColor),
+                colorWithRed: c[0] as f64 / 255.0,
+                green: c[1] as f64 / 255.0,
+                blue: c[2] as f64 / 255.0,
+                alpha: 1.0f64
+            ];
+            if couleur.is_null() {
+                continue;
+            }
+            let cg: *mut CGColor = msg_send![couleur, CGColor];
+            let _: () = msg_send![morceau, setBackgroundColor: cg];
+            let _: () = msg_send![remplie, addSublayer: morceau];
+        }
+        let calque: *mut AnyObject = msg_send![rail, layer];
+        if !calque.is_null() {
+            let _: () = msg_send![calque, addSublayer: remplie];
+        }
+        let _: () = msg_send![class!(CATransaction), commit];
+        // L'avancée : les images clés de `SPLASH_BAR` (la largeur à chacune, et sa part du temps).
+        let total = crate::SPLASH_BAR[crate::SPLASH_BAR.len() - 1].0 as f64;
+        let valeurs: *mut AnyObject = msg_send![class!(NSMutableArray), array];
+        let temps: *mut AnyObject = msg_send![class!(NSMutableArray), array];
+        let anim: *mut AnyObject =
+            msg_send![class!(CAKeyframeAnimation), animationWithKeyPath: ns(c"bounds.size.width")];
+        if valeurs.is_null() || temps.is_null() || anim.is_null() {
+            return true;
+        }
+        for &(t, v) in &crate::SPLASH_BAR {
+            let largeur: *mut AnyObject =
+                msg_send![class!(NSNumber), numberWithDouble: iw * v as f64];
+            let quand: *mut AnyObject =
+                msg_send![class!(NSNumber), numberWithDouble: t as f64 / total];
+            if largeur.is_null() || quand.is_null() {
+                return true;
+            }
+            let _: () = msg_send![valeurs, addObject: largeur];
+            let _: () = msg_send![temps, addObject: quand];
+        }
+        let _: () = msg_send![anim, setValues: valeurs];
+        let _: () = msg_send![anim, setKeyTimes: temps];
+        let _: () = msg_send![anim, setDuration: total];
+        let _: () = msg_send![remplie, addAnimation: anim, forKey: ns(c"barre")];
+        true
     }
 
     /// Une chaîne d'Objective-C (gardée par le bassin de libération de la boucle de UIKit).
@@ -1123,7 +1323,10 @@ mod ios_splash {
 
     /// Pose l'écran de lancement sur la vue du jeu, s'il est dans l'appli (`None` sinon : l'IPA
     /// faite sans Xcode n'a que l'écran de lancement vide).
-    pub fn show(w: &Window) -> Option<Splash> {
+    /// (v526) Avant que le jeu ne prépare son rendu (`resumed`), avec la barre qui avance
+    /// (`barre`, des `couleurs` du jeu), envoyé tout de suite à l'écran (`CATransaction flush`) :
+    /// pendant ces secondes où le fil principal ne rend pas la main, l'écran montrait du noir.
+    pub fn show(w: &Window, couleurs: &[[u8; 3]]) -> Option<Splash> {
         let handle = w.window_handle().ok()?;
         let RawWindowHandle::UiKit(h) = handle.as_raw() else {
             return None;
@@ -1188,12 +1391,30 @@ mod ios_splash {
                     let _: () = msg_send![c, setActive: Bool::YES];
                 }
             }
-            log::info!("iPhone : écran de lancement gardé jusqu'aux premières images");
+            // (v526) Les vues à leur place (le rail : sa taille sur cet écran), la barre, puis
+            // tout à l'écran tout de suite.
+            let _: () = msg_send![parent, layoutIfNeeded];
+            let avance = barre(view, couleurs);
+            if avance {
+                if let Ok(mut d) = crate::SPLASH_BAR_START.lock() {
+                    *d = Some(std::time::Instant::now());
+                }
+            }
+            let _: () = msg_send![class!(CATransaction), flush];
+            log::info!(
+                "iPhone : écran de lancement posé avant la préparation du rendu ({}), gardé jusqu'aux premières images",
+                if avance {
+                    "sa barre avance"
+                } else {
+                    "sans barre qui avance"
+                }
+            );
             Some(Splash {
                 view,
                 controller,
                 frames: 0,
                 shown: std::time::Instant::now(),
+                boucle: None,
             })
         }
     }
@@ -1209,8 +1430,9 @@ mod ios_splash {
         let finished = crate::frames_finished();
         if finished >= 2 {
             log::info!(
-                "iPhone : écran de lancement retiré après {} images de la boucle et {:.2} s, {finished} images du jeu finies par la carte : le jeu est à l'écran",
+                "iPhone : écran de lancement retiré après {} images de la boucle ({:.2} s, {:.2} s depuis qu'il est posé), {finished} images du jeu finies par la carte : le jeu est à l'écran",
                 s.frames,
+                s.boucle.map_or(0.0, |b| b.elapsed().as_secs_f32()),
                 s.shown.elapsed().as_secs_f32()
             );
         } else {
@@ -1749,12 +1971,16 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
         if let Some(f) = filter_keys() {
             log::warn!("clavier : {f}");
         }
-        self.game.on_ready(window.clone());
         // (v513) iPhone : l'écran de lancement reste par-dessus jusqu'aux premières images.
+        // (v526) Posé avant la préparation du rendu (`on_ready` : plusieurs secondes sur ce fil,
+        // sans rien dessiner), et envoyé à l'écran tout de suite, avec sa barre qui avance :
+        // « le chargement ne démarre pas tout de suite et il y a un moment où l'écran devient
+        // noir » (Viendax, 13 décembre).
         #[cfg(target_os = "ios")]
         {
-            self.splash = ios_splash::show(&window);
+            self.splash = ios_splash::show(&window, &self.game.splash_colors());
         }
+        self.game.on_ready(window.clone());
         window.request_redraw();
         self.window = Some(window);
         self.last = Instant::now();
@@ -2125,13 +2351,23 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
         #[cfg(target_os = "ios")]
         if let Some(sp) = &mut self.splash {
             sp.frames += 1;
-            if splash_can_go(frames_finished(), sp.shown.elapsed().as_secs_f32()) {
+            // (v526) Le délai part de la première image de la boucle : l'écran est posé avant la
+            // préparation du rendu, qui peut durer.
+            let boucle = *sp.boucle.get_or_insert_with(Instant::now);
+            if splash_can_go(frames_finished(), boucle.elapsed().as_secs_f32()) {
                 if let Some(sp) = self.splash.take() {
                     ios_splash::hide(sp);
                 }
             }
         }
         // (v484) Téléphone : le joueur ferme le clavier à l'écran (voir `keyboard_closed_after`).
+        // (v526) Quand le doigt se relève, plus quand il se pose : « quand je sors du clavier en
+        // appuyant sur un bouton, ça annule l'appui et ça sort pas du clavier, ça doit être
+        // l'inverse » (Viendax, 13 décembre, sur l'iPhone). Fermé dès le doigt posé, le clavier
+        // partait et l'interface, remontée au-dessus de lui, redescendait sous le doigt : relevé
+        // ailleurs que sur le bouton, l'appui ne comptait plus (`regles-des-boutons`), et souvent
+        // sur le champ de texte, qui rouvrait le clavier. Le bouton reçoit maintenant son appui
+        // à sa place, puis le clavier se ferme.
         if MOBILE {
             use std::sync::atomic::Ordering::Relaxed;
             let closed = keyboard_closed_after(
@@ -2139,7 +2375,7 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
                 FIELD_FOCUSED.swap(false, Relaxed),
                 FIELD_TAPPED.swap(false, Relaxed),
                 self.keyboard_shown,
-                self.input.mouse_pressed(Mouse::Left),
+                self.input.mouse_released(Mouse::Left),
                 self.input.pressed(KeyCode::Enter),
             );
             KEYBOARD_CLOSED.store(closed, Relaxed);
@@ -3327,6 +3563,26 @@ mod tests {
     /// l'écran de lancement partait à la troisième image de la boucle, même si le jeu n'avait
     /// encore rien mis à l'écran. Il reste jusqu'à deux images du jeu finies par la carte, ou
     /// `SPLASH_MAX_S` secondes si le jeu ne dessine rien.
+    /// (v526) La barre de l'écran de lancement avance dès le départ, toujours, sans revenir en
+    /// arrière, puis s'arrête à la dernière image clé (la barre du jeu en repart).
+    #[test]
+    fn the_launch_screen_bar_moves_from_the_start() {
+        assert_eq!(super::splash_bar_at(0.0), 0.0);
+        assert!((super::splash_bar_at(0.25) - 0.03).abs() < 1e-6);
+        let mut avant = 0.0;
+        for i in 1..=300 {
+            let v = super::splash_bar_at(i as f32 * 0.05);
+            assert!(v >= avant, "{i}");
+            avant = v;
+        }
+        let fin = super::SPLASH_BAR[super::SPLASH_BAR.len() - 1].1;
+        assert_eq!(super::splash_bar_at(12.0), fin);
+        assert_eq!(super::splash_bar_at(60.0), fin);
+        assert!(fin < 0.33, "sous le tiers où la barre du jeu commence");
+        // Rien sur PC (pas d'écran de lancement).
+        assert!(super::splash_progress().is_none());
+    }
+
     #[test]
     fn the_launch_screen_waits_for_the_game_on_screen() {
         assert!(!super::splash_can_go(0, 0.5));
@@ -3517,6 +3773,13 @@ mod tests {
     /// quand un champ garde la main (formulaires du compte), et se rouvre d'une tape sur un champ.
     #[test]
     fn le_joueur_ferme_le_clavier_meme_si_le_champ_garde_la_main() {
+        // (v526) La tape qui ferme le clavier est le doigt relevé : le bouton touché reçoit son
+        // appui à sa place (l'interface ne redescend qu'après), et le relâcher ne tombe plus sur
+        // le champ de texte qui était au-dessus.
+        let src = include_str!("lib.rs");
+        assert!(src.contains(
+            "self.keyboard_shown,\n                self.input.mouse_released(Mouse::Left),"
+        ));
         // (fermé, champ qui a la main, champ touché, clavier ouvert, tape, Entrée)
         // Formulaire du compte : le champ a la main, le clavier est ouvert.
         assert!(!keyboard_closed_after(
