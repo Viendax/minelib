@@ -818,9 +818,13 @@ struct PlanarHit {
 /// vues du reflet de l'œil (les tuiles de l'écran n'y disent rien), au niveau de l'image
 /// (`g.near.w`), au mieux près de l'œil de la vue (`g.near.xyz`) : le sol autour de soi dans
 /// un reflet direct ; au plus simple dans un reflet de reflet (`dyn_light_mirror`).
-fn mirror_lights(p: vec3<f32>, n: vec3<f32>, gloss: f32, frag: vec2<f32>) -> DynOut {
+/// (v521) `face` : la face d'un miroir vue dans cette image, que son image à elle (ou le noir
+/// du fond d'un couloir de miroirs) recouvre presque toute : au plus simple, comme dans un
+/// reflet de reflet (deux murs de miroirs face à face : l'autre miroir prend une bonne part
+/// de chaque reflet direct).
+fn mirror_lights(p: vec3<f32>, n: vec3<f32>, gloss: f32, frag: vec2<f32>, face: bool) -> DynOut {
     let level = u32(max(g.near.w, 1.0) + 0.5);
-    return dyn_light_mirror(p, n, g.cam_pos.xyz, gloss, frag, g.near.xyz, level);
+    return dyn_light_mirror(p, n, g.cam_pos.xyz, gloss, frag, g.near.xyz, select(level, max(level, 2u), face));
 }
 
 /// (v512) L'image de miroir `layer` lue entre ses pixels au point `t` (en pixels de l'image,
@@ -1234,7 +1238,10 @@ fn shade_rt(i: VOut, reflections: bool, cached: bool, cheap: bool, rt: bool) -> 
         // ne disent rien : toutes les lumières, vues de l'œil reflété.
         var dl: DynOut;
         if any(g.clip.xyz != vec3<f32>(0.0)) {
-            dl = mirror_lights(i.world, n, i.reflect, i.clip.xy);
+            // (v521) Un miroir (pas un métal) assez près pour que son reflet le couvre
+            // (`mirror_fade` à 1 : il ne garde que 4 % de sa couleur) : `mirror_lights`, `face`.
+            let face = i.reflect > 0.99 && i.short_reflect == 0u && dist < REFLECT_RANGE * 0.6;
+            dl = mirror_lights(i.world, n, i.reflect, i.clip.xy, face);
         } else {
             dl = dyn_light(i.world, n, g.cam_pos.xyz, i.reflect, false, i.clip.xy, g.screen.xy);
         }

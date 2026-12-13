@@ -1527,6 +1527,8 @@ impl Renderer {
         }
         let (surface, adapter, device, queue) = found.ok_or(last_err)?;
         let info = adapter.get_info();
+        // (v521) Une carte NVIDIA dessine : ses raisons de ralentir sont lues (pour le journal).
+        thermal::watch_clocks(info.vendor == 0x10de);
         // (v420) Une carte intégrée sans DXIL n'est pas proposée avec DXC : la partie intégrée
         // demandée (`prefer_integrated`) passe alors par FXC, comme avant.
         if compiler == "DXC"
@@ -2435,7 +2437,9 @@ impl Renderer {
     /// (v191) Image restée bloquée plus de `STALL_MS` dans un appel au système : une note
     /// au journal, avec de quoi reconnaître la cause d'une session à l'autre. Ces blocages
     /// (une fois toutes les quelques minutes, 150 à 500 ms) ne viennent pas du travail du
-    /// jeu : tout son calcul, CPU comme GPU, tient en quelques millisecondes.
+    /// jeu : tout son calcul, CPU comme GPU, tient en quelques millisecondes. (v521) Sauf une
+    /// carte ralentie par la machine (`thermal::take_slowdowns`, dit avec la note) : le même
+    /// travail y prend alors des dizaines de millisecondes.
     fn note_stall(&self, what: &str, started: std::time::Instant) {
         const STALL_MS: f32 = 50.0;
         let ms = started.elapsed().as_secs_f32() * 1000.0;
@@ -2458,8 +2462,14 @@ impl Renderer {
         } else {
             format!("la précédente il y a {since:.0} s et {frames} images")
         };
+        // (v521) Ce qui ralentissait la carte à ce moment, si son pilote le dit (`thermal`).
+        let slowed = match thermal::take_slowdowns() {
+            Some((why, Some(mhz))) => format!(" ; carte ralentie : {why} (horloge {mhz} MHz)"),
+            Some((why, None)) => format!(" ; carte ralentie : {why}"),
+            None => String::new(),
+        };
         log::warn!(
-            "image bloquée {ms:.0} ms dans {what} : ni le jeu ni ses shaders n'y travaillent              (Windows ou le pilote n'a pas rendu la main). Blocage n° {n}, {ago} ;              affichage {:?} ; carte graphique {temp} ; mémoire vidéo {vram}",
+            "image bloquée {ms:.0} ms dans {what} : le jeu n'y calcule rien, il attend              (la carte graphique, Windows ou le pilote n'a pas rendu la main). Blocage n° {n}, {ago} ;              affichage {:?} ; carte graphique {temp} ; mémoire vidéo {vram}{slowed}",
             self.config.present_mode,
         );
     }
@@ -3046,7 +3056,16 @@ impl Renderer {
             self.ahead = self.surface.get_current_texture().ok();
             window_wait = asked.elapsed().as_secs_f32() * 1000.0;
         }
-        self.note_stall("l'attente de l'image de la fenêtre", waited);
+        // (v521) Les deux attentes dites à part : la carte (l'image d'avant pas finie : une carte
+        // ralentie) ou la fenêtre (Windows, le pilote de l'affichage).
+        let total = waited.elapsed().as_secs_f32() * 1000.0;
+        if total >= 50.0 {
+            let what = format!(
+                "l'attente de l'image de la fenêtre (dont {:.0} ms à attendre la carte, {window_wait:.0} ms la fenêtre)",
+                total - window_wait
+            );
+            self.note_stall(&what, waited);
+        }
         // (v496) Windows retient-il le jeu ? (`retenue.rs`)
         self.note_hold(window_wait);
     }

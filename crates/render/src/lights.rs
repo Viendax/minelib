@@ -6899,8 +6899,10 @@ mod tests {
             "let map_tint = small || (mirror && !close) || eco >= 2u || (eco >= 1u && (faint || face));",
             // (v512) Près de l'œil : au plus le cran 1.
             "let eco = select(dl_eco(), min(dl_eco(), 1u), close);",
-            "let map_edge = eco >= 4u || (eco >= 3u && faint) || (eco >= 2u && face);",
-            "let one_read = small || kind == DL_MIRROR_PLAIN || (eco >= 5u && (faint || face));",
+            // (v521) La face d'un miroir : tout au plus simple.
+            "let map_edge = glass_face || eco >= 4u || (eco >= 3u && faint) || (eco >= 2u && face);",
+            "let one_read = small || kind == DL_MIRROR_PLAIN || glass_face || (eco >= 5u && (faint || face));",
+            "let mirror = kind == DL_MIRROR || kind == DL_MIRROR_PLAIN || glass_face;",
             "if map_tint {",
             "if edge && v > 0.0 && v < 1.0 {",
             "let spare = dl_eco() >= 1u && kind == DL_OPAQUE;",
@@ -6916,6 +6918,15 @@ mod tests {
             2
         );
         assert!(def.contains("return light_at(px, textureLoad(scene_depth, px, 0), s, a, false);"));
+        // (v521) La face d'un miroir que son image recouvre : jamais « près de l'œil », dans
+        // les deux passes de l'opaque.
+        assert_eq!(
+            src.matches("let close = dl_close(p, cam, noise) && kind != DL_MIRROR_FACE;")
+                .count(),
+            2
+        );
+        assert_eq!(def.matches("opaque_kind(s, a)").count(), 2);
+        assert!(def.contains("let mirror = a.a > 0.985 && a.a <= 0.995 && s.b <= 0.06 && !metal;"));
         assert!(def.contains(
             "return dyn_light_face(p, n, g.cam_pos.xyz, gloss, entity, frag, g.screen.xy);"
         ));
@@ -6948,7 +6959,12 @@ mod tests {
             .count(),
             2
         );
-        assert_eq!(src.matches("if game || spare {").count(), 2);
+        // (v521) Sauf pour la face d'un miroir (`DL_MIRROR_FACE`), tout au plus simple.
+        assert_eq!(
+            src.matches("if (game || spare) && kind != DL_MIRROR_FACE {")
+                .count(),
+            2
+        );
         assert!(src.contains("const DL_MINOR: f32 = 0.1;"));
         assert!(src.contains("let brings = att * ndl * (L.color.r + L.color.g + L.color.b);"));
         assert!(src.contains("let small = L.tint.w > 0.5 && brings < minor;"));

@@ -150,6 +150,14 @@ const DL_OPAQUE: u32 = 0u;
 const DL_FACE: u32 = 1u;
 const DL_MIRROR: u32 = 2u;
 const DL_MIRROR_PLAIN: u32 = 3u;
+/// (v521) La face d'un miroir dans la vue, que son image couvre presque toute (elle ne garde que
+/// 4 % de sa propre couleur, `wd` de world.wgsl, et la tache nette des lumières qui s'y
+/// reflètent) : la lumière la plus simple (ni « près de l'œil », ni chemin dans le verre, ni bord
+/// exact de l'ombre, l'ombre en une lecture). « Pourquoi j'étais aussi bas en FPS dans une
+/// certaine direction vers les miroirs et pas l'autre » (Viendax, 13 décembre) : le miroir
+/// proche, près de l'œil, couvrait jusqu'à 44 % de l'écran, chaque pixel éclairé au mieux par
+/// chaque lumière pour une couleur que son image recouvre.
+const DL_MIRROR_FACE: u32 = 4u;
 
 /// (v496) « Dans le miroir, simplifier le rendu au sol des projecteurs, ombre et verre coloré,
 /// faire quelque chose de plus flou, surtout s'il y en a beaucoup » (Viendax, 12 décembre) :
@@ -883,10 +891,12 @@ fn dl_one(
             let eco = select(dl_eco(), min(dl_eco(), 1u), close);
             let faint = brings < weak;
             let face = kind == DL_FACE;
-            let mirror = kind == DL_MIRROR || kind == DL_MIRROR_PLAIN;
+            // (v521) La face d'un miroir (`DL_MIRROR_FACE`) : tout au plus simple.
+            let glass_face = kind == DL_MIRROR_FACE;
+            let mirror = kind == DL_MIRROR || kind == DL_MIRROR_PLAIN || glass_face;
             let map_tint = small || (mirror && !close) || eco >= 2u || (eco >= 1u && (faint || face));
-            let map_edge = eco >= 4u || (eco >= 3u && faint) || (eco >= 2u && face);
-            let one_read = small || kind == DL_MIRROR_PLAIN || (eco >= 5u && (faint || face));
+            let map_edge = glass_face || eco >= 4u || (eco >= 3u && faint) || (eco >= 2u && face);
+            let one_read = small || kind == DL_MIRROR_PLAIN || glass_face || (eco >= 5u && (faint || face));
             if shadows_on && L.shadow.x > 0.5 {
                 att *= dl_shadow(L, fr, p, n, noise, att * L.color.w > 0.003 && !one_read, d, !entity && !map_edge, !map_edge);
                 // (v488) Un écran vidéo sur le trajet.
@@ -999,8 +1009,9 @@ fn dyn_light_k(
     let words = dl_tile_words(count);
     let v = normalize(cam - p);
     let noise = dl_ign(frag);
-    // (v512) Près de l'œil (la caméra de la vue) : au mieux, quel que soit le cran.
-    let close = dl_close(p, cam, noise);
+    // (v512) Près de l'œil (la caméra de la vue) : au mieux, quel que soit le cran. (v521) Pas
+    // la face d'un miroir : son image la recouvre (`DL_MIRROR_FACE`).
+    let close = dl_close(p, cam, noise) && kind != DL_MIRROR_FACE;
     // (v380) Toute la lumière qui arrive ici, à peu près (voir `DL_MINOR`). (v384) Sur une
     // partie graphique intégrée, toutes les lumières du jeu au plus simple : sans elle.
     // (v496) Comptée aussi quand un cran d'économie est pris (voir `DL_WEAK`).
@@ -1009,7 +1020,8 @@ fn dyn_light_k(
     let game = (dh.vl_c.w & DL_ECONOMY) == 0u && (dh.vl_c.w & DL_GAME_LIGHTS) != 0u;
     // (Sur l'eau, le verre et la glace, les crans d'économie valent pour toutes les lumières.)
     let spare = dl_eco() >= 1u && kind == DL_OPAQUE;
-    if game || spare {
+    // (v521) Pour la face d'un miroir, tout est déjà au plus simple : rien à compter.
+    if (game || spare) && kind != DL_MIRROR_FACE {
         var total = 0.0;
         for (var w = 0u; w < words; w++) {
             var bits = dtiles[base + w] & dtiles[zbin + w];
@@ -1080,6 +1092,7 @@ fn dyn_light_moving(
     entity: bool,
     frag: vec2<f32>,
     size: vec2<f32>,
+    kind: u32,
 ) -> DynMoving {
     var o = DynOut(vec3<f32>(0.0), vec3<f32>(0.0));
     var moving = false;
@@ -1093,13 +1106,14 @@ fn dyn_light_moving(
     let words = dl_tile_words(count);
     let v = normalize(cam - p);
     let noise = dl_ign(frag);
-    // (v512) Près de l'œil (la caméra de la vue) : au mieux, quel que soit le cran.
-    let close = dl_close(p, cam, noise);
+    // (v512) Près de l'œil (la caméra de la vue) : au mieux, quel que soit le cran. (v521) Pas
+    // la face d'un miroir (`kind` : `DL_OPAQUE` ou `DL_MIRROR_FACE`).
+    let close = dl_close(p, cam, noise) && kind != DL_MIRROR_FACE;
     var minor = 3.0e38;
     var weak = -1.0;
     let game = (dh.vl_c.w & DL_ECONOMY) == 0u && (dh.vl_c.w & DL_GAME_LIGHTS) != 0u;
     let spare = dl_eco() >= 1u;
-    if game || spare {
+    if (game || spare) && kind != DL_MIRROR_FACE {
         var total = 0.0;
         for (var w = 0u; w < words; w++) {
             var bits = dtiles[base + w] & dtiles[zbin + w];
@@ -1134,7 +1148,7 @@ fn dyn_light_moving(
             if dot(tl, tl) >= pr.w * pr.w || dot(n, tl) <= 0.0 || dl_outside_cone(idx, tl) {
                 continue;
             }
-            let c = dl_one(dlights[idx], p, n, v, gloss, entity, noise, true, minor, weak, DL_OPAQUE, close);
+            let c = dl_one(dlights[idx], p, n, v, gloss, entity, noise, true, minor, weak, kind, close);
             o.diffuse += c.diffuse;
             o.specular += c.specular;
             // Le test de `dl_player_shadowed` pour cette lumière.

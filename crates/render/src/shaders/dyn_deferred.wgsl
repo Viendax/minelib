@@ -92,7 +92,17 @@ fn light_at(px: vec2<i32>, depth: f32, s: vec4<f32>, a: vec4<f32>, face: bool) -
     if face {
         return dyn_light_face(p, n, g.cam_pos.xyz, gloss, entity, frag, g.screen.xy);
     }
-    return dyn_light(p, n, g.cam_pos.xyz, gloss, entity, frag, g.screen.xy);
+    return dyn_light_k(p, n, g.cam_pos.xyz, gloss, entity, frag, g.screen.xy, opaque_kind(s, a));
+}
+
+/// (v521) Un pixel de l'opaque est-il la face d'un miroir que son image couvre presque toute
+/// (reflet du bloc au plus haut, albédo.a = 0,99 ; moins de 6 % de sa couleur gardée, `wd` ;
+/// pas un métal, dont les reflets prennent sa couleur) ? Alors `DL_MIRROR_FACE` (voir
+/// dynlights.wgsl), sinon `DL_OPAQUE`.
+fn opaque_kind(s: vec4<f32>, a: vec4<f32>) -> u32 {
+    let metal = gb_unpack_spec(s.a).y > 0.5;
+    let mirror = a.a > 0.985 && a.a <= 0.995 && s.b <= 0.06 && !metal;
+    return select(DL_OPAQUE, DL_MIRROR_FACE, mirror);
 }
 
 /// (v220) Pixel de l'opaque dans l'ombre d'un joueur à une lumière dynamique : un
@@ -409,7 +419,7 @@ fn fs_deferred_moving(@builtin(position) frag: vec4<f32>) -> DeferredMoving {
     // Comme `light_at` (le point, la brillance), avec le test du mouvement en plus.
     let p = g.cam_pos.xyz + dl_view_offset(g.view_proj, ndc, max(depth, 1e-30));
     let gloss = select(a.a / 0.99, 0.15, entity);
-    let lit = dyn_light_moving(p, n, g.cam_pos.xyz, gloss, entity, fc, g.screen.xy);
+    let lit = dyn_light_moving(p, n, g.cam_pos.xyz, gloss, entity, fc, g.screen.xy, opaque_kind(s, a));
     out.color = opaque_color(lit.o, a, s.b, spec);
     // (Ciel, profondeur nulle : `fs_shadow_motion` ne garde pas le pixel. Une profondeur sous
     // 1e-30 est des milliards de blocs plus loin que toute lumière : aucune ne l'atteint.)
