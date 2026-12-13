@@ -3004,6 +3004,14 @@ impl Renderer {
         self.surface.configure(&self.device, &self.config);
     }
 
+    /// (v524) Les images envoyées à l'écran que la carte a finies depuis la création du rendu :
+    /// chacune est à l'écran au rafraîchissement suivant. Une image qui n'a pas eu l'image de la
+    /// fenêtre (refusée, à refaire) n'est pas envoyée, ni comptée. L'iPhone y attend la fin de
+    /// son écran de lancement (`minelib_platform::set_frames_finished`).
+    pub fn frames_finished(&self) -> u64 {
+        self.done.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// (v204) Fin d'une image, juste avant que la fenêtre relise le clavier et la souris :
     /// tout ce qui fait attendre le jeu se passe ici, **avant** la lecture des entrées, pour
     /// que l'image suivante parte avec les entrées les plus fraîches.

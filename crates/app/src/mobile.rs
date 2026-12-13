@@ -334,6 +334,14 @@ pub fn ios_start() {
         Some(id) if !id.is_empty() => minelib_net::hw::set_device_id(id.into_bytes()),
         _ => eprintln!("iPhone : identifierForVendor illisible"),
     }
+    ios_logs_readable();
+}
+
+/// (v524) Les journaux recopiés dans `Documents/logs`, que l'app Fichiers montre : au lancement
+/// (`ios_start`, ceux d'avant), et quand l'appli passe en arrière-plan (`Game::on_pause`, celui
+/// de ce lancement aussi) : un lancement qui bloque se lit sans relancer le jeu.
+#[cfg(target_os = "ios")]
+pub fn ios_logs_readable() {
     if let Some(home) = std::env::var_os("HOME") {
         let readable = std::path::PathBuf::from(home)
             .join("Documents")

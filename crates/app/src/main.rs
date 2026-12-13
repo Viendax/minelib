@@ -515,6 +515,36 @@ fn startup_goal(loaded: bool, since: f32) -> f32 {
     }
 }
 
+/// (v524) Au plus tant de secondes depuis le début du jeu à attendre la connexion automatique
+/// au compte (relais lent ou absent) avant le menu.
+const STARTUP_MAX_S: f32 = 8.0;
+
+/// (v524) Le jeu prêt pour le menu (`Game::loaded`) : `frames_drawn` images dessinées (trois :
+/// les textures sont sur la carte) et la connexion automatique au compte finie (`settled`), ou
+/// `elapsed` secondes depuis le début du jeu (`STARTUP_MAX_S`).
+fn startup_ready(frames_drawn: u32, settled: bool, elapsed: f32) -> bool {
+    frames_drawn >= 3 && (settled || elapsed >= STARTUP_MAX_S)
+}
+
+impl Startup {
+    /// (v524) Une image du démarrage, de `dt` secondes : la barre va vers `startup_goal`, puis
+    /// au bout en une demi-seconde quand le jeu est prêt (`loaded`). `true` : elle y est et le
+    /// jeu est prêt, le menu vient.
+    fn step(&mut self, loaded: bool, dt: f32) -> bool {
+        self.since += dt;
+        match self.fixed {
+            Some(v) => self.bar = v.clamp(0.0, 1.0),
+            // Prêt : la barre finit en une demi-seconde au plus.
+            None if loaded => self.bar = (self.bar + 2.0 * dt).min(1.0),
+            None => {
+                let goal = startup_goal(false, self.since);
+                self.bar += (goal - self.bar).max(0.0) * (1.0 - (-5.0 * dt).exp());
+            }
+        }
+        self.fixed.is_none() && loaded && self.bar >= 1.0
+    }
+}
+
 /// (v445) Un monde qu'on rejoint ou qu'on réveille, avant que sa partie n'existe : « quand
 /// je lance un monde j'ai un message puis le chargement du monde ; je dois voir
 /// instantanément le chargement du monde et les étapes chargées s'il y en a, peu importe
@@ -4990,21 +5020,8 @@ impl Game {
         let Some(st) = self.startup.as_mut() else {
             return;
         };
-        st.since += dt;
-        match st.fixed {
-            Some(v) => st.bar = v.clamp(0.0, 1.0),
-            // Prêt : la barre finit en une demi-seconde au plus.
-            None if loaded => st.bar = (st.bar + 2.0 * dt).min(1.0),
-            None => {
-                let goal = startup_goal(false, st.since);
-                st.bar += (goal - st.bar).max(0.0) * (1.0 - (-5.0 * dt).exp());
-            }
-        }
-        let (bar, done, since) = (
-            st.bar,
-            st.fixed.is_none() && loaded && st.bar >= 1.0,
-            st.since,
-        );
+        let done = st.step(loaded, dt);
+        let (bar, since) = (st.bar, st.since);
         let (w, h) = (size.0 as f32, size.1 as f32);
         let p = startup_layout(w, h, toile::densite(), bords);
         let ui = &mut self.ui;
@@ -9677,15 +9694,14 @@ impl GameLoop for Game {
                 }
                 // (v513) `MINELIB_ECRAN=demarrage[,<barre>]` : l'écran du démarrage du téléphone,
                 // gardé, la barre arrêtée là (0 : l'image des écrans de lancement de l'appli).
+                // (v524) `MINELIB_ECRAN=demarrage,suite` : tel qu'au téléphone, jusqu'au menu.
                 if premier == Some("demarrage") {
-                    let v = mots
-                        .next()
-                        .and_then(|m| m.parse::<f32>().ok())
-                        .unwrap_or(0.0);
+                    let mot = mots.next();
+                    let v = mot.and_then(|m| m.parse::<f32>().ok()).unwrap_or(0.0);
                     self.startup = Some(Startup {
                         bar: v,
                         since: 0.0,
-                        fixed: Some(v),
+                        fixed: (mot != Some("suite")).then_some(v),
                     });
                 }
                 // (v510) Les autres menus (essais des menus du téléphone).
@@ -10354,17 +10370,33 @@ impl GameLoop for Game {
         // suivante part avec les entrées les plus fraîches.
         if let Some(r) = &mut self.renderer {
             r.next_frame();
+            // (v524) iPhone : l'écran de lancement attend qu'une image du jeu soit à l'écran.
+            minelib_platform::set_frames_finished(r.frames_finished());
         }
         minelib_render::perf::frame_end();
         !self.quit
     }
 
+    /// (v524) iPhone : l'appli passe en arrière-plan : le journal de ce lancement est recopié
+    /// là où l'app Fichiers le montre (`mobile::ios_logs_readable`).
+    fn on_pause(&mut self) {
+        #[cfg(target_os = "ios")]
+        mobile::ios_logs_readable();
+    }
+
+    /// Le jeu prêt (`startup_ready`) : sur PC, sa fenêtre se montre (`minelib_platform`) ; sur
+    /// téléphone, le démarrage laisse la place au menu (`startup_screen`).
+    /// (v524) Sans plus regarder si le rendu est là (`self.renderer.is_some()`) : l'écran du
+    /// démarrage le demande au milieu de l'image, quand l'image tient le rendu
+    /// (`self.renderer.take()`). Il le voyait donc toujours absent, et sa barre s'arrêtait aux
+    /// trois quarts sans jamais finir (« ça a bloqué », Viendax, 13 décembre, sur l'iPhone).
+    /// Les images comptées (`frames_drawn`) ne le sont qu'avec le rendu.
     fn loaded(&self) -> bool {
-        // Rendu prêt et quelques images déjà dessinées (textures envoyées à la carte), et
-        // connexion automatique au compte terminée (12 s au plus : relais lent ou absent).
-        self.renderer.is_some()
-            && self.frames_drawn >= 3
-            && (self.accounts.auto_settled() || self.started.elapsed().as_secs() >= 8)
+        startup_ready(
+            self.frames_drawn,
+            self.accounts.auto_settled(),
+            self.started.elapsed().as_secs_f32(),
+        )
     }
 
     fn on_shown(&mut self) {
@@ -11549,6 +11581,55 @@ mod startup_tests {
         let src = include_str!("main.rs");
         assert!(src.contains("startup: minelib_platform::MOBILE.then_some(Startup {"));
         assert!(src.contains("} else if starting {"));
+    }
+
+    /// (v524) « La barre de chargement charge pas […] ça a bloqué » (Viendax, 13 décembre, sur
+    /// l'iPhone) : l'écran du démarrage demandait si le rendu était là au moment où l'image le
+    /// tenait, le voyait donc toujours absent, et la barre restait aux trois quarts. Ici, image
+    /// par image comme au téléphone : la barre va au bout et le menu vient, le compte connecté
+    /// vite (moins de 3 s) ou jamais (8 s au plus).
+    #[test]
+    fn the_phone_startup_reaches_the_menu() {
+        for (settled_at, before) in [(Some(1.5), 2.6), (None, STARTUP_MAX_S + 0.6)] {
+            let mut st = Startup {
+                bar: 0.0,
+                since: 0.0,
+                fixed: None,
+            };
+            let dt = 1.0 / 60.0;
+            let (mut t, mut frames, mut last) = (0.0f32, 0u32, 0.0f32);
+            let menu = loop {
+                let settled = settled_at.is_some_and(|s| t >= s);
+                if st.step(startup_ready(frames, settled, t), dt) {
+                    break t;
+                }
+                assert!(st.bar >= last, "la barre ne recule pas ({t:.2} s)");
+                last = st.bar;
+                frames += 1;
+                t += dt;
+                assert!(t < 30.0, "jamais au bout : {:.2} à {t:.0} s", st.bar);
+            };
+            assert!(
+                menu <= before,
+                "le menu à {menu:.2} s (attendu avant {before} s)"
+            );
+            assert_eq!(st.bar, 1.0);
+        }
+        // Moins de trois images dessinées : pas de menu (textures pas encore sur la carte).
+        assert!(!startup_ready(2, true, 30.0));
+        // Une barre arrêtée par les essais (`MINELIB_ECRAN=demarrage,<barre>`) y reste.
+        let mut fixe = Startup {
+            bar: 0.4,
+            since: 0.0,
+            fixed: Some(0.4),
+        };
+        assert!(!fixe.step(true, 1.0));
+        assert_eq!(fixe.bar, 0.4);
+        // Ce qui dit « prêt » ne demande plus si le rendu est là (l'image le tient alors).
+        let src = include_str!("main.rs");
+        let f = &src[src.find("    fn loaded(&self) -> bool {").unwrap()..];
+        let f = &f[..f.find("\n    }\n").unwrap()];
+        assert!(!f.contains("self.renderer"), "{f}");
     }
 }
 

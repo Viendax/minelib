@@ -325,6 +325,33 @@ pub fn set_game_touch(oui: bool) {
     GAME_TOUCH.store(oui, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// (v524) Les images du jeu que la carte a finies depuis le lancement (`set_frames_finished`) :
+/// chacune est à l'écran au rafraîchissement suivant. L'iPhone y attend la fin de son écran de
+/// lancement (`ios_splash`).
+static FRAMES_FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// (v524) Le jeu dit, à chaque image, combien de ses images la carte a finies
+/// (`Renderer::frames_finished`).
+pub fn set_frames_finished(n: u64) {
+    FRAMES_FINISHED.store(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// (v524) Voir `FRAMES_FINISHED`.
+pub fn frames_finished() -> u64 {
+    FRAMES_FINISHED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// (v524) L'écran de lancement de l'iPhone s'en va (`ios_splash`) : `finished` images du jeu
+/// finies par la carte (deux : la première est à l'écran depuis au moins un rafraîchissement,
+/// sous l'écran de lancement), ou `since` secondes passées sans (le jeu ne dessine rien : on
+/// montre ce qu'il y a).
+pub fn splash_can_go(finished: u64, since: f32) -> bool {
+    finished >= 2 || since >= SPLASH_MAX_S
+}
+
+/// (v524) Voir `splash_can_go`.
+pub const SPLASH_MAX_S: f32 = 15.0;
+
 /// (v490) Pixels par « dp » de l'écran (1/160 de pouce : la mesure des écrans d'Android ; le
 /// point d'un iPhone vaut presque autant). 1 tant que la fenêtre n'est pas là. Les boutons
 /// tactiles se mesurent avec : la même taille sous le pouce sur tous les écrans.
@@ -1058,6 +1085,8 @@ pub trait GameLoop {
     }
     /// La fenêtre vient d'apparaître.
     fn on_shown(&mut self) {}
+    /// (v524) iPhone : l'appli passe en arrière-plan (ses images s'arrêtent jusqu'à son retour).
+    fn on_pause(&mut self) {}
     /// (v459) La croix de la fenêtre (ou Alt+F4) : `true` pour fermer tout de suite (`on_exit`,
     /// puis la fin), `false` si le jeu finit d'abord quelque chose ; il se fermera ensuite en
     /// renvoyant `false` de `on_frame`.
@@ -1081,7 +1110,10 @@ mod ios_splash {
     pub struct Splash {
         view: *mut AnyObject,
         controller: *mut AnyObject,
+        /// Les images de la boucle depuis qu'il est là (dessinées ou non par le jeu).
         pub frames: u32,
+        /// (v524) Posé à ce moment-là (`crate::splash_can_go`).
+        pub shown: std::time::Instant,
     }
 
     /// Une chaîne d'Objective-C (gardée par le bassin de libération de la boucle de UIKit).
@@ -1161,11 +1193,12 @@ mod ios_splash {
                 view,
                 controller,
                 frames: 0,
+                shown: std::time::Instant::now(),
             })
         }
     }
 
-    /// Retire l'écran de lancement (les images du jeu sont là).
+    /// Retire l'écran de lancement (les images du jeu sont là : `crate::splash_can_go`).
     pub fn hide(s: Splash) {
         // SAFETY : sur le fil principal ; la vue est tenue par celle du jeu et le contrôleur par
         // nous (`retain` de `show`), rendu ici une seule fois (`Splash` est consommé).
@@ -1173,7 +1206,20 @@ mod ios_splash {
             let _: () = msg_send![s.view, removeFromSuperview];
             let _: () = msg_send![s.controller, release];
         }
-        log::info!("iPhone : écran de lancement retiré, le jeu est à l'écran");
+        let finished = crate::frames_finished();
+        if finished >= 2 {
+            log::info!(
+                "iPhone : écran de lancement retiré après {} images de la boucle et {:.2} s, {finished} images du jeu finies par la carte : le jeu est à l'écran",
+                s.frames,
+                s.shown.elapsed().as_secs_f32()
+            );
+        } else {
+            log::warn!(
+                "iPhone : écran de lancement retiré après {:.0} s sans image du jeu finie par la carte ({} images de la boucle, {finished} finie(s))",
+                s.shown.elapsed().as_secs_f32(),
+                s.frames
+            );
+        }
     }
 }
 
@@ -2070,12 +2116,16 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
             .poll()
             .map(|p| if devant { p } else { p.rest() });
         let keep_running = self.game.on_frame(&w, &self.input, dt);
-        // (v513) iPhone : la troisième image dessinée, celle d'avant est à l'écran : l'écran de
-        // lancement gardé par-dessus s'en va (le jeu y dessine la même chose, `startup_screen`).
+        // (v513) iPhone : l'écran de lancement gardé par-dessus s'en va quand le jeu est à
+        // l'écran dessous (il y dessine la même chose, `startup_screen`).
+        // (v524) Quand la carte a fini deux images du jeu (`splash_can_go`), et plus à la
+        // troisième image de la boucle : une image peut ne rien dessiner (l'image de la fenêtre
+        // refusée, pendant que l'écran se met en paysage), et l'écran restait noir entre les
+        // deux (« j'ai eu un écran noir au milieu », Viendax, 13 décembre).
         #[cfg(target_os = "ios")]
         if let Some(sp) = &mut self.splash {
             sp.frames += 1;
-            if sp.frames >= 3 {
+            if splash_can_go(frames_finished(), sp.shown.elapsed().as_secs_f32()) {
                 if let Some(sp) = self.splash.take() {
                     ios_splash::hide(sp);
                 }
@@ -2179,6 +2229,7 @@ impl<G: GameLoop> ApplicationHandler for App<G> {
             event_loop.exit();
         } else if cfg!(target_os = "ios") && !self.paused {
             log::info!("iPhone : appli inactive, les images s'arrêtent jusqu'à son retour");
+            self.game.on_pause();
             self.paused = true;
             event_loop.set_control_flow(ControlFlow::Wait);
         }
@@ -3271,6 +3322,21 @@ mod key_repeat {
 
 #[cfg(test)]
 mod tests {
+
+    /// (v524) « J'ai eu un écran noir au milieu » (Viendax, 13 décembre, sur l'iPhone) :
+    /// l'écran de lancement partait à la troisième image de la boucle, même si le jeu n'avait
+    /// encore rien mis à l'écran. Il reste jusqu'à deux images du jeu finies par la carte, ou
+    /// `SPLASH_MAX_S` secondes si le jeu ne dessine rien.
+    #[test]
+    fn the_launch_screen_waits_for_the_game_on_screen() {
+        assert!(!super::splash_can_go(0, 0.5));
+        assert!(!super::splash_can_go(1, 3.0));
+        assert!(super::splash_can_go(2, 0.1));
+        assert!(super::splash_can_go(0, super::SPLASH_MAX_S));
+        super::set_frames_finished(5);
+        assert_eq!(super::frames_finished(), 5);
+        super::set_frames_finished(0);
+    }
 
     /// (v498) Le jeu relancé par un jeu sans la main le sait une fois (`BACKGROUND_ENV`, lue
     /// puis retirée : ses propres relances ne la transmettent que si elles partent, elles
