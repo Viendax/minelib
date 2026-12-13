@@ -656,6 +656,7 @@ fn ouvrir(h: &Arc<Hote>, id: u32, url: String) {
     }
     let Some(o) = creer_vue(id, w, hh, &js) else {
         log::warn!("écrans (iPhone) : onglet {id} : la vue de WebKit n'a pas pu être créée");
+        crate::screen::souci_navigateur("la vue de WebKit n'a pas pu être créée");
         return;
     };
     let vue = o.vue;
@@ -782,6 +783,24 @@ declare_class!(
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 historique(id, vue);
                 diagnostic(id, vue);
+            }));
+        }
+
+        // (v529) Une page qui ne s'ouvre pas (réseau, certificat, adresse) : au journal, et dit
+        // sous le réticule (`screen::souci_navigateur`). Avant, rien ne le disait.
+        #[method(webView:didFailProvisionalNavigation:withError:)]
+        fn ratee_avant(&self, _vue: *mut AnyObject, _navigation: *mut AnyObject, erreur: *mut AnyObject) {
+            let id = *self.ivars();
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                page_ratee(id, erreur)
+            }));
+        }
+
+        #[method(webView:didFailNavigation:withError:)]
+        fn ratee(&self, _vue: *mut AnyObject, _navigation: *mut AnyObject, erreur: *mut AnyObject) {
+            let id = *self.ivars();
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                page_ratee(id, erreur)
             }));
         }
 
@@ -1005,12 +1024,32 @@ fn historique(id: u32, vue: *mut AnyObject) {
     }
 }
 
+/// (v529) Une page ne s'ouvre pas : son erreur au journal, et sous le réticule. Une navigation
+/// annulée (le filtre, une nouvelle page demandée avant la fin : `NSURLErrorCancelled`, -999)
+/// n'en est pas une.
+fn page_ratee(id: u32, erreur: *mut AnyObject) {
+    if erreur.is_null() {
+        return;
+    }
+    // SAFETY : sur le fil principal ; `erreur` est une NSError vivante.
+    let (code, pourquoi) = unsafe {
+        let code: isize = msg_send![erreur, code];
+        (code, texte(msg_send![erreur, localizedDescription]))
+    };
+    if code == -999 {
+        return;
+    }
+    log::warn!("écrans (iPhone) : onglet {id} : la page ne s'ouvre pas ({code}) : {pourquoi}");
+    crate::screen::souci_navigateur(format!("la page ne s'ouvre pas ({pourquoi})"));
+}
+
 /// Le moteur des pages de WebKit est tombé : le jeu voit le navigateur s'arrêter et le relance,
 /// comme sous Windows et sur Android.
 fn moteur_tombe(id: u32) {
     log::warn!(
         "écrans (iPhone) : onglet {id} : le moteur des pages est tombé, arrêt (le jeu relance)"
     );
+    crate::screen::souci_navigateur("le moteur des pages de WebKit est tombé");
     if let Some(h) = hote() {
         fermer_sortie(&h.out);
     }
@@ -1292,6 +1331,9 @@ fn photo(id: u32, vue: *mut AnyObject, w: i32, h: i32, l: i32, echelle: f64) {
                 log::warn!(
                     "écrans (iPhone) : onglet {id} : image de la page impossible : {pourquoi}"
                 );
+                crate::screen::souci_navigateur(format!(
+                    "WebKit ne donne pas d'image de la page ({pourquoi})"
+                ));
             }
         }));
     });

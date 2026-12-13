@@ -447,6 +447,8 @@ fn screen_size(want: &str) -> Option<u8> {
 /// Écran regardé de si loin au plus (pour lui donner le plus d'images par seconde). On
 /// n'agit sur un écran (toucher, molette, clavier, casser) qu'à portée de main (`REACH`).
 const SCREEN_LOOK: f32 = 64.0;
+/// (v529) Une télé sans image dit pourquoi jusqu'à cette distance (blocs).
+const TELE_SANS_PAGE_PORTEE: f32 = 24.0;
 /// (v353) Les flèches et Entrée vont à la vidéo de l'écran visé jusqu'à tant de blocs.
 const SCREEN_KEYS: f32 = 32.0;
 /// (v353) Un appui sur une flèche : tant de secondes de vidéo (comme YouTube), et tant de
@@ -1399,6 +1401,9 @@ pub struct Session {
     refus_ecran: Option<std::time::Instant>,
     /// (v353) Le mot sous le réticule (volume d'un écran…), et le temps qu'il reste.
     screen_note: Option<(String, f32)>,
+    /// (v529) Pourquoi la télé regardée n'a pas d'image (`Displays::sans_page`), sous le
+    /// réticule : « toujours pas de navigateur sur l'écran » (Viendax, 13 décembre, sur l'iPhone).
+    tele_sans_page: Option<String>,
     /// (v353) Le son des écrans est coupé le temps du menu (en ligne).
     son_coupe_menu: bool,
     /// (v355) Dernière image jouée (pas de menu ouvert) et dernier retour au jeu après plus de
@@ -2045,6 +2050,7 @@ impl Session {
             watch_clock: None,
             refus_ecran: None,
             screen_note: None,
+            tele_sans_page: None,
             son_coupe_menu: false,
             actif_vu: None,
             retour_a: None,
@@ -4721,6 +4727,10 @@ impl Session {
         } else {
             self.aimed_screen(SCREEN_LOOK)
         };
+        // (v529) La télé regardée, de près, n'a pas d'image : pourquoi, sous le réticule.
+        self.tele_sans_page = look
+            .filter(|a| actif && a.1 <= TELE_SANS_PAGE_PORTEE)
+            .and_then(|a| self.displays.sans_page(ids[a.0]));
         // (v492) Au doigt : l'écran devant soi (là où l'on regarde, pas sous un doigt), de
         // face et à portée : le bouton « plein écran » des commandes tactiles, et ce bouton
         // touché.
@@ -17413,6 +17423,30 @@ impl Session {
             let (x, y) = ((size.0 - tw) / 2.0, size.1 / 2.0 + 14.0 * s);
             ui.rect(x - 3.0 * s, y - 2.0 * s, tw + 6.0 * s, 12.0 * s, [0.0, 0.0, 0.0, 0.45 * a]);
             ui.text(x, y, s, [1.0, 1.0, 1.0, a], t.clone());
+        }
+        // (v529) Pourquoi la télé regardée n'a pas d'image, dessous, coupé en lignes qui tiennent
+        // dans l'écran (`regles-des-boutons` : aucun texte ne sort de l'écran).
+        if let Some(t) = &self.tele_sans_page {
+            let [gauche, _, droite, _] = minelib_platform::safe_insets();
+            let max = (size.0 - gauche - droite - 24.0 * s)
+                .min(360.0 * s)
+                .max(60.0 * s);
+            let lignes = lignes_coupees(&format!("Télé : {t}"), s, max);
+            let dessous = if self.screen_note.is_some() { 30.0 } else { 14.0 };
+            let mut y = size.1 / 2.0 + dessous * s;
+            for l in lignes {
+                let tw = Ui::text_width(&l, s);
+                let x = ((size.0 - tw) / 2.0).max(gauche + 4.0 * s);
+                ui.rect(
+                    x - 3.0 * s,
+                    y - 2.0 * s,
+                    tw + 6.0 * s,
+                    12.0 * s,
+                    [0.0, 0.0, 0.0, 0.55],
+                );
+                ui.text(x, y, s, [1.0, 0.85, 0.35, 1.0], l);
+                y += 12.0 * s;
+            }
         }
         // (v498) La fenêtre des formes de la scie.
         self.draw_saw_menu(ui, size, input.cursor);

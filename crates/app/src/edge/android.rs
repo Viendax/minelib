@@ -455,6 +455,8 @@ fn java(quoi: Ordre, id: u32, n: [i32; 3], texte: &str) {
     });
     if let Err(e) = r {
         log::warn!("écrans (Android) : ordre {quoi:?} (onglet {id}) : {e}");
+        // (v529) Dit sous le réticule quand la télé n'a pas d'image (`screen::sans_page`).
+        crate::screen::souci_navigateur(format!("le WebView ne répond pas ({e})"));
     }
 }
 
@@ -650,6 +652,7 @@ extern "system" fn ecrans_tombe<'local>(
     log::warn!(
         "écrans (Android) : onglet {id} : le moteur des pages est tombé, arrêt (le jeu relance)"
     );
+    crate::screen::souci_navigateur("le moteur des pages du WebView est tombé");
     if let Some(h) = hote() {
         fermer_sortie(&h.out);
     }

@@ -970,6 +970,38 @@ const IDLE_STOP_S: f32 = 120.0;
 /// Attente avant de relancer un navigateur arrêté, et lancements ratés de suite au plus.
 const RETRY_S: f32 = 2.0;
 const MAX_FAILURES: u32 = 4;
+/// (v529) Une télé sans image de sa page depuis ce temps (secondes) dit pourquoi
+/// (`Displays::sans_page`).
+const SANS_PAGE_S: f32 = 8.0;
+
+/// (v529) « Toujours pas de navigateur sur l'écran » (Viendax, 13 décembre, sur l'iPhone, sans
+/// journal à envoyer) : le dernier souci du navigateur des écrans d'un téléphone (`edge::ios`,
+/// `edge::android`, `Browser::start_mobile`), dit sous le réticule quand une télé regardée n'a
+/// pas d'image (`Displays::sans_page`). Effacé à la première image d'une page.
+static SOUCI_NAVIGATEUR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// (v529) Le navigateur des écrans d'un téléphone a un souci (`SOUCI_NAVIGATEUR`). (Sur PC,
+/// seulement les essais s'en servent.)
+#[cfg_attr(
+    not(any(target_os = "android", target_os = "ios", test)),
+    allow(dead_code)
+)]
+pub fn souci_navigateur(texte: impl Into<String>) {
+    if let Ok(mut s) = SOUCI_NAVIGATEUR.lock() {
+        *s = Some(texte.into());
+    }
+}
+
+/// (v529) Une page a donné une image : plus de souci à dire.
+pub fn souci_navigateur_fini() {
+    if let Ok(mut s) = SOUCI_NAVIGATEUR.lock() {
+        *s = None;
+    }
+}
+
+fn souci_du_navigateur() -> Option<String> {
+    SOUCI_NAVIGATEUR.lock().ok().and_then(|s| s.clone())
+}
 /// Sessions du navigateur essayées au plus (`cef-cache`, `cef-cache-2`…) : une session
 /// ne sert qu'à un navigateur à la fois, et un autre jeu ouvert peut tenir la première.
 const MAX_CACHES: u32 = 4;
@@ -1224,6 +1256,12 @@ impl Displays {
         }
         log::info!("écrans vidéo : filtrage des pages en liste {mode}");
         self.filtre = mode;
+        // (v529) Sur téléphone, « pas de pages » venait du contenu du jeu (tout public, 12 ans) :
+        // un autre contenu peut en avoir (avant, il fallait relancer le jeu).
+        if cfg!(any(target_os = "android", target_os = "ios")) {
+            self.absent = false;
+            self.failures = 0;
+        }
         // Son `Drop` lui demande de quitter.
         self.browser = None;
         for tab in self.tabs.values_mut() {
@@ -1665,6 +1703,45 @@ impl Displays {
                 self.failures
             );
         }
+    }
+
+    /// (v529) Pourquoi la télé `id` n'a encore aucune image de sa page, en mots, à dire sous le
+    /// réticule (`Session::tele_sans_page`) ; rien tant qu'elle en a une, ou qu'elle charge depuis
+    /// moins de `SANS_PAGE_S`.
+    pub fn sans_page(&self, id: u32) -> Option<String> {
+        let tab = self.tabs.get(&id)?;
+        if tab.recues > 0 {
+            return None;
+        }
+        let mobile = cfg!(any(target_os = "android", target_os = "ios"));
+        if mobile && (self.filtre.starts_with("famille") || self.filtre.starts_with("douze")) {
+            return Some(
+                "sur téléphone, les pages des télés demandent « 18 ans et plus » (Paramètres \
+                 avancés → Contenu du jeu)"
+                    .into(),
+            );
+        }
+        let souci = souci_du_navigateur();
+        let avec = |base: &str| match &souci {
+            Some(s) => format!("{base} : {s}"),
+            None => base.to_string(),
+        };
+        if self.absent {
+            return Some(avec("pas de navigateur pour les télés sur cet appareil"));
+        }
+        if self.failures >= MAX_FAILURES {
+            return Some(avec("le navigateur des télés ne démarre pas"));
+        }
+        if tab.sans_image < SANS_PAGE_S {
+            return None;
+        }
+        Some(avec(if self.browser.is_none() {
+            "le navigateur des télés se lance"
+        } else if !tab.opened {
+            "la page n'est pas encore ouverte"
+        } else {
+            "la page ne donne pas encore d'image"
+        }))
     }
 
     /// Un navigateur est lancé, ou le sera.
@@ -2486,9 +2563,11 @@ impl Displays {
                 }
             } else {
                 let (frames, events) = b.take();
-                // Une page est arrivée : ce navigateur marche, les ratés sont oubliés.
+                // Une page est arrivée : ce navigateur marche, les ratés sont oubliés. (v529)
+                // Plus de souci à dire sous le réticule.
                 if !frames.is_empty() {
                     self.failures = 0;
+                    souci_navigateur_fini();
                 }
                 for (id, (w, h, px)) in frames {
                     if let Some(tab) = self.tabs.get_mut(&id) {
@@ -3770,6 +3849,7 @@ impl Browser {
                     "écrans vidéo : sur {systeme}, pas encore de pages pour le contenu tout public \
                      et 12 ans (le mode restreint de YouTube ne s'y règle pas) : mires affichées"
                 );
+                // (v529) Dit sous le réticule (`Displays::sans_page`).
                 return Err(Launch::Absent);
             }
             let en_ligne = filtre.ends_with("en_ligne");
@@ -3802,6 +3882,7 @@ impl Browser {
             let lance = crate::edge::ios::lancer(args, ordres_lus, sortie_ecrite);
             if let Err(e) = lance {
                 log::warn!("écrans vidéo : navigateur de {systeme} non lancé : {e}");
+                souci_navigateur(format!("navigateur non lancé ({e})"));
                 return Err(Launch::Failed);
             }
             let inbox = std::sync::Arc::new(std::sync::Mutex::new(Inbox::default()));
@@ -4327,6 +4408,39 @@ console.log(JSON.stringify({{log,yt:vids[0].k2&&vids[0].k2.gain.v,cdn:vids[1].__
         std::fs::write(dir.join(FILE), "0 1 0 0 0 1 0 0 1\n").unwrap();
         assert_eq!(load(&dir, [0; 3]), vec![wall()]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn une_tele_sans_image_dit_pourquoi() {
+        // (v529) « Toujours pas de navigateur sur l'écran » : pourquoi, en mots.
+        let mut d = Displays::new();
+        d.tabs.insert(1, Tab::new(HOME_URL));
+        assert_eq!(d.sans_page(2), None, "pas de télé");
+        // Le navigateur se lance : rien avant `SANS_PAGE_S`, puis ce qu'on sait.
+        d.tabs.get_mut(&1).unwrap().sans_image = 1.0;
+        assert_eq!(d.sans_page(1), None);
+        d.tabs.get_mut(&1).unwrap().sans_image = SANS_PAGE_S + 1.0;
+        souci_navigateur_fini();
+        assert_eq!(
+            d.sans_page(1).as_deref(),
+            Some("le navigateur des télés se lance")
+        );
+        souci_navigateur("la page ne s'ouvre pas (hors ligne)");
+        assert_eq!(
+            d.sans_page(1).as_deref(),
+            Some("le navigateur des télés se lance : la page ne s'ouvre pas (hors ligne)")
+        );
+        // Pas de navigateur : dit tout de suite.
+        souci_navigateur_fini();
+        d.absent = true;
+        d.tabs.get_mut(&1).unwrap().sans_image = 0.0;
+        assert_eq!(
+            d.sans_page(1).as_deref(),
+            Some("pas de navigateur pour les télés sur cet appareil")
+        );
+        // Une image reçue : plus rien à dire.
+        d.tabs.get_mut(&1).unwrap().recues = 1;
+        assert_eq!(d.sans_page(1), None);
     }
 
     #[test]
