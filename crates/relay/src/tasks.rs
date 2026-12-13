@@ -291,11 +291,14 @@ async fn read_loop(
     }
 }
 
+/// (v525) Rend aussi la clé statique de l'autre bout, prouvée par la poignée de main (Noise XX) :
+/// jetable pour un jeu, celle du relais de son appareil pour un échange des clés de signature
+/// (`Request::RelaySignSwap`).
 async fn handshake(
     rd: &mut BufReader<OwnedReadHalf>,
     wr: &mut OwnedWriteHalf,
     private: &[u8; 32],
-) -> Result<snow::TransportState> {
+) -> Result<(snow::TransportState, [u8; 32])> {
     let mut hs = snow::Builder::new(transport::PATTERN.parse()?)
         .local_private_key(private)
         .build_responder()?;
@@ -307,7 +310,11 @@ async fn handshake(
     write_frame(wr, &msg[..n]).await?;
     let n = read_frame(rd, &mut buf).await?;
     hs.read_message(&buf[..n], &mut msg)?;
-    Ok(hs.into_transport_mode()?)
+    let mut remote = [0u8; 32];
+    if let Some(k) = hs.get_remote_static().filter(|k| k.len() == 32) {
+        remote.copy_from_slice(k);
+    }
+    Ok((hs.into_transport_mode()?, remote))
 }
 
 /// Sert une connexion jusqu'à sa fin (comme `super::serve`, sans fil à elle).
@@ -324,7 +331,7 @@ pub(crate) async fn serve(stream: TcpStream, state: Arc<Mutex<State>>, peer: Str
     // (Un joueur envoie au plus une centaine de petites trames par seconde : un petit
     // tampon suffit, et 60 000 connexions n'en prennent que 240 Mo de moins.)
     let mut rd = BufReader::with_capacity(4 * 1024, rd);
-    let noise = tokio::time::timeout(HANDSHAKE, handshake(&mut rd, &mut wr, &private))
+    let (noise, remote_static) = tokio::time::timeout(HANDSHAKE, handshake(&mut rd, &mut wr, &private))
         .await
         .map_err(|_| anyhow!("poignée de main trop lente"))??;
     let (tx, rx) = unbounded_channel();
@@ -343,6 +350,8 @@ pub(crate) async fn serve(stream: TcpStream, state: Arc<Mutex<State>>, peer: Str
         c.no_ip = peer.starts_with("iroh:");
         // (v352) Son nœud, pour les cartes qu'il sert (`partage`).
         c.tunnel_node = node;
+        // (v525) Sa clé statique, prouvée par la poignée de main (`Request::RelaySignSwap`).
+        c.remote_static = remote_static;
         let pace = c.pace.clone();
         st.conns.insert(id, c);
         (id, pace)

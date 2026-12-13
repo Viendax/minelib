@@ -1374,6 +1374,40 @@ pub fn relay_sign(addr: &str, key: [u8; 32]) -> Result<[u8; 32]> {
     }
 }
 
+/// (v525) L'échange des clés de signature avec le relais `addr` (clé de canal `key`), au nom du
+/// relais de cet appareil : sa clé de canal privée `noise_private` signe la poignée de main
+/// (`Channel::connect_as`), sa clé de signature `sign` part (`Request::RelaySignSwap`), et la
+/// clé de signature du relais appelé revient. Une connexion à elle seule ; un relais d'avant ne
+/// répond pas (erreur : rien n'est appris d'un côté comme de l'autre).
+pub fn relay_sign_swap(
+    addr: &str,
+    key: [u8; 32],
+    noise_private: &[u8; 32],
+    sign: [u8; 32],
+) -> Result<[u8; 32]> {
+    const WAIT: Duration = Duration::from_secs(6);
+    let (mut chan, got) = Channel::connect_as(addr, Duration::from_secs(4), noise_private)?;
+    if got != key {
+        return Err(anyhow!("clé du relais inattendue"));
+    }
+    chan.send(&Request::Hello {
+        protocol: proto::PROTOCOL,
+        client: format!("relais minelib {}", env!("CARGO_PKG_VERSION")),
+    })?;
+    match chan.recv_timeout::<Response>(WAIT)? {
+        Some(Response::Hello { .. }) => {}
+        Some(r) => return Err(anyhow!("réponse inattendue : {r:?}")),
+        None => return Err(anyhow!("pas de réponse du relais")),
+    }
+    chan.send(&Request::RelaySignSwap { sign })?;
+    match chan.recv_timeout::<Response>(WAIT)? {
+        Some(Response::RelaySign { key }) => Ok(key),
+        Some(Response::Error { message, .. }) => Err(anyhow!("{message}")),
+        Some(r) => Err(anyhow!("réponse inattendue : {r:?}")),
+        None => Err(anyhow!("pas de réponse du relais")),
+    }
+}
+
 /// (v314) Le relais est-il muet ? `quiet` : temps depuis son dernier message ; `pinged` : un
 /// ping est parti depuis ; `ping_age` : il y a combien de temps.
 #[cfg(test)]

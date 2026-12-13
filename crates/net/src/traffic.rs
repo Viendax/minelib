@@ -176,10 +176,15 @@ mod tests {
             name_of(q, &req(Request::SkinGet { pseudo: "x".into() })),
             "SkinGet"
         );
-        assert_eq!(q.last(), Some(&"DoubleAvis"), "(v522) la dernière demande");
-        assert_eq!(q[q.len() - 2], "TotpBring", "(v522)");
-        assert_eq!(q[q.len() - 3], "Famille", "(v505)");
-        assert_eq!(q[q.len() - 4], "DirectLink", "(v449)");
+        assert_eq!(q.last(), Some(&"RelaySignSwap"), "(v525) la dernière demande");
+        assert_eq!(q[q.len() - 2], "DoubleAvis", "(v522)");
+        assert_eq!(q[q.len() - 3], "TotpBring", "(v522)");
+        assert_eq!(q[q.len() - 4], "Famille", "(v505)");
+        assert_eq!(q[q.len() - 5], "DirectLink", "(v449)");
+        assert_eq!(
+            name_of(q, &req(Request::RelaySignSwap { sign: [0; 32] })),
+            "RelaySignSwap"
+        );
         assert_eq!(name_of(q, &req(Request::Famille { famille: 2 })), "Famille");
         assert_eq!(
             name_of(

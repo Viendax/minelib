@@ -174,6 +174,8 @@ mod tele;
 mod toile;
 // (v477) Téléphones : le lancement Android (`android_main`) et le presse-papier de secours.
 mod mobile;
+// (v525) Les clés de signature des relais vus par ce jeu, données au relais de ce programme.
+mod cles_relais;
 mod multiplayer;
 mod netgame;
 mod nvidia;
@@ -438,6 +440,10 @@ const STARTUP_BACK: [u8; 3] = [34, 36, 42];
 const STARTUP_TRACK: [u8; 3] = [14, 15, 18];
 /// (v513) Le texte sous le logo, celui du lanceur pendant que le jeu charge.
 const STARTUP_TEXT: &str = "Chargement du jeu et connexion au compte…";
+
+/// (v525) L'opacité du fond du message du haut (`draw_message`) : 0,8 jusqu'à la v524, et le
+/// titre du menu dessous se lisait à travers.
+const MESSAGE_FOND: f32 = 0.96;
 
 /// (v513) Une couleur sRGB (0 à 255) pour l'interface, qui mélange en linéaire.
 fn srgb_ui(c: [u8; 3]) -> [f32; 4] {
@@ -9262,12 +9268,15 @@ impl Game {
         let tw = lines.iter().map(|l| Ui::text_width(l, s)).fold(0.0, f32::max);
         let x = (size.0 as f32 - tw) / 2.0;
         let pas = 10.0 * s;
+        // (v525) Fond presque opaque : par-dessus le titre d'un menu (sur téléphone, le message
+        // en couvre une bonne part), on lisait les deux mélangés (capture de Viendax, 13
+        // décembre, « Serveurs de construction » sous le message).
         self.ui.rect(
             x - 6.0 * s,
             4.0 * s,
             tw + 12.0 * s,
             4.0 * s + pas * lines.len() as f32,
-            [0.0, 0.0, 0.0, 0.8],
+            [0.0, 0.0, 0.0, MESSAGE_FOND],
         );
         for (i, l) in lines.iter().enumerate() {
             let lx = (size.0 as f32 - Ui::text_width(l, s)) / 2.0;

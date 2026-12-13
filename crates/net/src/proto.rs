@@ -1575,6 +1575,16 @@ pub enum Request {
         pseudo: String,
         evenement: String,
     },
+    /// (v525) Le jeu d'un appareil qui tient aussi un relais (un téléphone, un autre PC) : la clé
+    /// de signature (Ed25519) de ce relais-là, `sign`, sur une connexion dont la poignée de main
+    /// prouve sa clé de canal (la clé statique du côté qui appelle, Noise XX :
+    /// `Channel::connect_as`). Le relais appelé la retient (comme celle d'un relais fédéré) et
+    /// répond par la sienne (`RelaySign`) : chacun lit ensuite au dépôt ce que l'autre y pose
+    /// (copies des mondes, baux), même éteint. Permis sans compte, une fois par connexion, peu
+    /// par heure. Un relais d'avant ne la connaît pas (la connexion échoue : rien n'est appris).
+    RelaySignSwap {
+        sign: [u8; 32],
+    },
 }
 
 /// (v446) Ce que signe la clé d'un compte pour entrer en visiteur dans une partie en attente

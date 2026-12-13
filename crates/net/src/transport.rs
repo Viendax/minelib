@@ -435,6 +435,18 @@ impl Channel {
     /// Connexion du jeu au relais. Renvoie aussi la clé publique du relais, que l'appelant
     /// compare à celle retenue.
     pub fn connect(addr: &str, timeout: Duration) -> Result<(Self, [u8; 32])> {
+        let (private, _) = generate_static();
+        Self::connect_as(addr, timeout, &private)
+    }
+
+    /// (v525) Comme `connect`, mais avec la clé statique `private` (celle du relais de cet
+    /// appareil) au lieu d'une clé jetable : la poignée de main (Noise XX) prouve au relais
+    /// appelé qu'on la tient (`Request::RelaySignSwap`).
+    pub fn connect_as(
+        addr: &str,
+        timeout: Duration,
+        private: &[u8; 32],
+    ) -> Result<(Self, [u8; 32])> {
         let sock = addr
             .parse()
             .or_else(|_| {
@@ -447,9 +459,8 @@ impl Channel {
         let mut stream = TcpStream::connect_timeout(&sock, timeout)?;
         stream.set_nodelay(true)?;
         stream.set_read_timeout(Some(timeout))?;
-        let (private, _) = generate_static();
         let mut hs = snow::Builder::new(PATTERN.parse()?)
-            .local_private_key(&private)
+            .local_private_key(private)
             .build_initiator()?;
         let mut msg = vec![0u8; MAX];
         let mut buf = Vec::new();

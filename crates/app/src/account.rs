@@ -1304,16 +1304,23 @@ pub fn own_first(list: &mut [ServerEntry], me: &str) {
 
 /// (v427) Mode local : les parties (`kind` 0) ou les mondes (1) des relais entendus sur le
 /// réseau local, sauf ceux de `skip`, demandés à chacun en même temps et en direct.
-fn lan_servers(kind: u8, skip: &[[u8; 32]]) -> Vec<ServerEntry> {
+/// (v525) `relay_dir` : le dossier du relais de ce jeu, au nom duquel les clés de signature sont
+/// échangées avec chaque relais qui répond (`cles_relais`, une fois par lancement).
+fn lan_servers(kind: u8, skip: &[[u8; 32]], relay_dir: PathBuf) -> Vec<ServerEntry> {
     let found = minelib_net::lan::discover_all(Duration::from_millis(2300), skip);
     let (tx, rx) = std::sync::mpsc::channel();
     let n = found.len();
     for (addr, key) in found {
         let tx = tx.clone();
+        let relay_dir = relay_dir.clone();
         std::thread::spawn(move || {
-            let list = minelib_net::client::peer_servers(&addr.to_string(), key, kind)
-                .unwrap_or_default();
-            let _ = tx.send(mark_lan(list, addr, key));
+            let lue = minelib_net::client::peer_servers(&addr.to_string(), key, kind);
+            let repond = lue.is_ok();
+            let _ = tx.send(mark_lan(lue.unwrap_or_default(), addr, key));
+            // (Après sa liste : la liste n'attend pas l'échange des clés.)
+            if repond {
+                crate::cles_relais::demander_ici(&relay_dir, None, &addr.to_string(), key);
+            }
         });
     }
     drop(tx);
@@ -1970,6 +1977,9 @@ impl Accounts {
         if let Ok(mut d) = RELAY_DIR.lock() {
             *d = Some(relay_dir.clone());
         }
+        // (v525) Les clés de signature des relais que ce jeu a déjà vus : au relais de ce
+        // programme, avant qu'il ne démarre (`cles_relais`).
+        crate::cles_relais::charger(&relay_dir);
         Self {
             client: None,
             famille: 0,
@@ -3309,6 +3319,11 @@ impl Accounts {
                         self.direct_told = None;
                         self.friends_stale |= self.friends_node.is_some();
                         self.owner_at = None;
+                    }
+                    // (v525) Le relais d'un autre appareil : sa clé de signature, pour que le
+                    // relais de ce jeu rouvre ses mondes depuis le dépôt quand il sera éteint.
+                    if let Some((addr, key)) = self.relay_at.clone() {
+                        crate::cles_relais::demander(&self.relay_dir, self.own_key, addr, key);
                     }
                 }
                 Event::Joined { .. } => {
@@ -5723,8 +5738,9 @@ impl Accounts {
             .collect();
         skip.extend(self.relay_at.as_ref().map(|r| r.1).or(self.relay_key));
         let (tx, rx) = std::sync::mpsc::channel();
+        let relay_dir = self.relay_dir.clone();
         std::thread::spawn(move || {
-            let _ = tx.send((kind, lan_servers(kind, &skip)));
+            let _ = tx.send((kind, lan_servers(kind, &skip, relay_dir)));
         });
         self.lan_list = Some(rx);
     }

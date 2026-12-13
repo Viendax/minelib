@@ -1716,6 +1716,10 @@ struct Identity {
 
 impl Identity {
     fn load_or_create(dir: &Path) -> Result<Self> {
+        // (v525) Le jeu peut aussi les lire, ou les créer, avant que le relais ne démarre
+        // (`swap_keys`) : jamais deux créations en même temps dans ce programme.
+        static CREATION: Mutex<()> = Mutex::new(());
+        let _seul = CREATION.lock().unwrap_or_else(|e| e.into_inner());
         let path = dir.join("relay.key");
         if let Ok(bytes) = std::fs::read(&path) {
             return postcard::from_bytes(&bytes).context("relay.key illisible");
@@ -1868,6 +1872,12 @@ struct Conn {
     /// joueur (microsecondes, 0 : pas de plancher), réglée par `rythme` quand son lien passe
     /// par les serveurs relais d'iroh ; la tâche qui écrit sur la connexion la lit.
     pace: Arc<std::sync::atomic::AtomicU32>,
+    /// (v525) La clé statique de l'autre bout, prouvée par la poignée de main (jetable pour un
+    /// jeu ; celle du relais de son appareil pour un échange des clés de signature :
+    /// `Request::RelaySignSwap`). Zéro : connexion faite sans poignée de main (essais).
+    remote_static: [u8; 32],
+    /// (v525) Un échange des clés de signature a déjà été fait sur cette connexion.
+    sign_swapped: bool,
 }
 
 impl Conn {
@@ -1928,6 +1938,8 @@ impl Conn {
             avoid_marks: None,
             skin: None,
             pace: Arc::default(),
+            remote_static: [0; 32],
+            sign_swapped: false,
         }
     }
 }
@@ -9386,6 +9398,98 @@ pub fn set_depot_outside(on: bool) {
 pub(crate) static SIGNES: std::sync::LazyLock<Mutex<HashMap<[u8; 32], [u8; 32]>>> =
     std::sync::LazyLock::new(Default::default);
 
+/// (v525) Une clé de signature que le jeu de ce programme a apprise lui-même, en parlant au
+/// relais `noise` par le canal chiffré à sa clé (`minelib_net::client::relay_sign` : la même
+/// preuve que pour les relais fédérés) : celui où il est connecté, ou un relais du réseau local
+/// dont il lit la liste. Le relais de ce programme s'en sert comme des autres (`SIGNES`).
+/// Un téléphone est joueur du relais du PC quand ce PC est allumé, et son propre relais quand il
+/// est éteint : son relais n'était jamais allumé en même temps que celui du PC, et ne pouvait
+/// donc jamais rouvrir ses mondes depuis le dépôt. Rien n'arrive ici par le réseau : un relais
+/// n'apprend jamais une clé d'un joueur, seulement du jeu qui tourne avec lui.
+pub fn learn_sign(noise: [u8; 32], sign: [u8; 32]) {
+    SIGNES.lock().unwrap().insert(noise, sign);
+}
+
+/// (v525) La clé de signature du relais `noise`, si ce programme la connaît (relais fédérés,
+/// dossier d'un relais, `learn_sign`).
+pub fn known_sign(noise: &[u8; 32]) -> Option<[u8; 32]> {
+    SIGNES.lock().unwrap().get(noise).copied()
+}
+
+/// (v525) De quoi échanger les clés de signature au nom du relais du dossier `dir`
+/// (`minelib_net::client::relay_sign_swap`) : sa clé de canal privée et publique, et sa clé de
+/// signature (publique). Ses clés sont créées s'il n'a encore jamais tourné : ce sont celles
+/// qu'il prendra.
+pub fn swap_keys(dir: &Path) -> Option<([u8; 32], [u8; 32], [u8; 32])> {
+    let _ = std::fs::create_dir_all(dir);
+    let id = Identity::load_or_create(dir).ok()?;
+    let sign = SigningKey::from_bytes(&id.sign_seed)
+        .verifying_key()
+        .to_bytes();
+    Some((id.noise_private, id.noise_public, sign))
+}
+
+/// (v525) Au plus tant de clés de signature nouvelles apprises par échange (`relay_sign_swap`)
+/// par heure : un appareil n'en apprend qu'une par relais, une fois pour toutes ; davantage,
+/// c'est quelqu'un qui remplirait la liste de clés inventées.
+const SIGN_SWAPS_PER_HOUR: u32 = 12;
+
+/// (v525) `Request::RelaySignSwap` : la connexion `id` a prouvé par sa poignée de main la clé de
+/// canal du relais de son appareil (sa clé statique, Noise XX). Sa clé de signature `sign` est
+/// retenue comme celle d'un relais fédéré (`SIGNES`, `stockes::Stockes::signes`), et la nôtre
+/// part en réponse ; le jeu de cet appareil la donne à son relais (`learn_sign`). Chacun lit
+/// ensuite au dépôt ce que l'autre y pose (copies des mondes, baux), même éteint : un téléphone
+/// qui a rouvert un monde de ce relais pendant que ce PC était éteint, ce relais voit sa suite
+/// et son bail en revenant, au lieu de rouvrir sa propre copie, plus ancienne.
+fn relay_sign_swap(st: &mut State, id: u64, sign: [u8; 32], now: u64) -> Response {
+    let own = st.id.noise_public;
+    let Some(c) = st.conns.get_mut(&id) else {
+        return err(ErrorCode::Refused, "connexion inconnue");
+    };
+    let noise = c.remote_static;
+    if noise == [0; 32] || noise == own {
+        return err(
+            ErrorCode::Refused,
+            "pas d'échange de clés sur cette connexion",
+        );
+    }
+    if std::mem::replace(&mut c.sign_swapped, true) {
+        return err(ErrorCode::Refused, "un seul échange de clés par connexion");
+    }
+    if VerifyingKey::from_bytes(&sign).is_err() {
+        return err(ErrorCode::Protocol, "clé de signature invalide");
+    }
+    let connue = st
+        .stockes
+        .signes
+        .get(&noise)
+        .copied()
+        .or_else(|| known_sign(&noise));
+    if connue != Some(sign) {
+        static FENETRE: Mutex<(u64, u32)> = Mutex::new((0, 0));
+        let mut f = FENETRE.lock().unwrap();
+        if now.saturating_sub(f.0) >= 3600 {
+            *f = (now, 0);
+        }
+        if f.1 >= SIGN_SWAPS_PER_HOUR {
+            return err(
+                ErrorCode::Refused,
+                "Trop d'échanges de clés de relais en ce moment : réessaie dans une heure.",
+            );
+        }
+        f.1 += 1;
+        drop(f);
+        learn_sign(noise, sign);
+        st.stockes.signes.insert(noise, sign);
+        st.stockes.save();
+        log::info!(
+            "clé de signature du relais {}… apprise de son appareil (échange des clés) : ce qu'il pose au dépôt compte ici",
+            &crypto::hex(&noise)[..8]
+        );
+    }
+    Response::RelaySign { key: own_sign(st) }
+}
+
 /// (v432) La clé de signature de ce relais.
 fn own_sign(st: &State) -> [u8; 32] {
     SigningKey::from_bytes(&st.id.sign_seed).verifying_key().to_bytes()
@@ -10912,6 +11016,11 @@ fn wake_stored(st: &mut State, id: u64, pseudo: &str, home: [u8; 32], world: &st
     if local && ((home == own && ici_seul) || st.stockes.verifie(world, now)) {
         return wake_kept(st, id, pseudo, world);
     }
+    // (v525) Les clés apprises depuis le dernier tour (`stockes_thread`, toutes les 2 s) : celle
+    // que le jeu de ce programme vient peut-être d'apprendre (`learn_sign`) compte tout de suite.
+    if home != own && st.stockes.apprendre() {
+        st.stockes.save();
+    }
     let racine = if home == own {
         Some(own_sign(st))
     } else {
@@ -10928,9 +11037,12 @@ fn wake_stored(st: &mut State, id: u64, pseudo: &str, home: [u8; 32], world: &st
             if !st.depot.va_dehors() {
                 "Ce relais ne va pas chez les gardiens du dépôt : il ne peut pas y lire ce monde."
             } else {
-                "Ce relais n'a encore jamais parlé au relais de ce monde : il ne peut pas vérifier \
-                 sa copie au dépôt. Les deux relais doivent avoir été allumés en même temps une \
-                 fois."
+                // (v525) Ce qui l'apprend : le relais du monde allumé pendant que ce jeu-ci est
+                // ouvert aussi (connecté à lui, ou dans le même réseau local : `learn_sign`), ou
+                // pendant que ce relais l'est (relais fédérés).
+                "Ce relais ne connaît pas encore celui de ce monde : il ne peut pas vérifier sa \
+                 copie au dépôt. Ouvre une fois le jeu sur le PC de ce monde pendant que ce jeu-ci \
+                 est ouvert aussi : ensuite, il se rouvrira même ce PC éteint."
             },
         );
     };
@@ -15498,6 +15610,9 @@ fn handle_account(
         Request::RelaySign => Response::RelaySign {
             key: SigningKey::from_bytes(&st.id.sign_seed).verifying_key().to_bytes(),
         },
+        // (v525) Le jeu d'un appareil qui tient aussi un relais : la clé de signature de ce
+        // relais-là contre la nôtre (`relay_sign_swap`).
+        Request::RelaySignSwap { sign } => relay_sign_swap(st, id, sign, unix_now()),
         // (v434) Répondue hors verrou avant d'arriver ici (`peer_guests_answer`).
         Request::PeerGuestServers { .. } => Response::GuestServers { list: Vec::new() },
         // (v446) Entre relais : cette partie FPS attend-elle toujours des joueurs ? Ce que son
@@ -16868,6 +16983,96 @@ mod tests {
             assert!(t.elapsed() < Duration::from_secs(30));
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// (v525) L'échange des clés de signature (`Request::RelaySignSwap`) : le jeu de l'appareil
+    /// de A, au nom du relais de A (sa clé de canal tenue, prouvée par la poignée de main), donne
+    /// la clé de signature de A à B et reçoit celle de B ; B la retient tout de suite, et A dès que
+    /// son jeu la lui donne (`learn_sign`). Ni avec soi-même, ni une clé qui n'en est pas une, ni
+    /// deux fois sur une connexion ; peu de clés nouvelles par heure.
+    #[test]
+    fn two_relays_swap_their_signing_keys_through_a_game() {
+        let root = std::env::temp_dir().join(format!("minelib-echange-{}", rand::random::<u32>()));
+        let relay = |name: &str| {
+            start(Config {
+                dir: root.join(name),
+                bind: "127.0.0.1:0".into(),
+                pow_bits: 4,
+                name: name.into(),
+            })
+            .unwrap()
+        };
+        let (ha, hb) = (relay("A"), relay("B"));
+        let (a_priv, a_pub, a_sign) = swap_keys(&root.join("A")).unwrap();
+        assert_eq!(a_pub, ha.public, "les clés du relais de ce dossier");
+        let b_addr = hb.addr.to_string();
+        let b_sign = minelib_net::client::relay_sign(&b_addr, hb.public).unwrap();
+        assert_eq!(
+            minelib_net::client::relay_sign_swap(&b_addr, hb.public, &a_priv, a_sign).unwrap(),
+            b_sign
+        );
+        assert_eq!(
+            hb.state.lock().unwrap().stockes.signes.get(&ha.public),
+            Some(&a_sign),
+            "B connaît A tout de suite"
+        );
+        // Le jeu de A donne la clé de B à son relais : A la retient au tour suivant.
+        learn_sign(hb.public, b_sign);
+        let t = Instant::now();
+        while ha.state.lock().unwrap().stockes.signes.get(&hb.public) != Some(&b_sign) {
+            assert!(
+                t.elapsed() < Duration::from_secs(10),
+                "A n'a pas appris la clé de B"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // Pas avec soi-même : la clé de canal de B présentée à B.
+        let (b_priv, _, _) = swap_keys(&root.join("B")).unwrap();
+        assert!(minelib_net::client::relay_sign_swap(&b_addr, hb.public, &b_priv, b_sign).is_err());
+        // Une clé de signature qui n'en est pas une : refusée, rien d'appris.
+        let fausse = (0..=255u8)
+            .map(|i| [i; 32])
+            .find(|k| VerifyingKey::from_bytes(k).is_err())
+            .unwrap();
+        let (r_priv, r_pub) = transport::generate_static();
+        assert!(minelib_net::client::relay_sign_swap(&b_addr, hb.public, &r_priv, fausse).is_err());
+        assert!(!hb.state.lock().unwrap().stockes.signes.contains_key(&r_pub));
+        // Une connexion, un échange.
+        let (mut chan, _) =
+            transport::Channel::connect_as(&b_addr, Duration::from_secs(4), &r_priv).unwrap();
+        chan.send(&Request::Hello {
+            protocol: proto::PROTOCOL,
+            client: "essai".into(),
+        })
+        .unwrap();
+        let _ = chan
+            .recv_timeout::<Response>(Duration::from_secs(6))
+            .unwrap();
+        for (i, attendu) in [true, false].into_iter().enumerate() {
+            chan.send(&Request::RelaySignSwap { sign: a_sign }).unwrap();
+            let r = chan
+                .recv_timeout::<Response>(Duration::from_secs(6))
+                .unwrap();
+            assert_eq!(
+                matches!(r, Some(Response::RelaySign { .. })),
+                attendu,
+                "échange {i} : {r:?}"
+            );
+        }
+        // Peu de clés nouvelles par heure (deux déjà : A et la clé jetable ; les connues ne
+        // comptent pas).
+        assert!(minelib_net::client::relay_sign_swap(&b_addr, hb.public, &a_priv, a_sign).is_ok());
+        let mut acceptees = 2;
+        loop {
+            let (p, _) = transport::generate_static();
+            if minelib_net::client::relay_sign_swap(&b_addr, hb.public, &p, a_sign).is_err() {
+                break;
+            }
+            acceptees += 1;
+            assert!(acceptees <= SIGN_SWAPS_PER_HOUR, "pas de limite");
+        }
+        assert_eq!(acceptees, SIGN_SWAPS_PER_HOUR);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// (v425) Un relais et un compte inscrit (pour les essais de `Cmd::Warm`).
