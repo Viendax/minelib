@@ -237,6 +237,30 @@ impl Pad {
         }
     }
 
+    /// (v520) La même manette, ses boutons changés de place : ce que fait le bouton `b` sous le
+    /// doigt est ce que faisait `vers(b)` (les boutons réglés dans les commandes). Les sticks et
+    /// les valeurs des gâchettes ne bougent pas. `vers` doit envoyer chaque bouton sur un autre.
+    pub fn remapped(&self, vers: impl Fn(PadButton) -> PadButton) -> Pad {
+        let mut p = self.clone();
+        p.held = 0;
+        p.pressed = 0;
+        for b in PadButton::ALL {
+            let l = vers(b);
+            if self.held(b) {
+                p.held |= l.bit();
+            }
+            if self.pressed(b) {
+                p.pressed |= l.bit();
+            }
+        }
+        p
+    }
+
+    /// (v520) Le premier bouton pressé à cette image, s'il y en a un.
+    pub fn first_pressed(&self) -> Option<PadButton> {
+        PadButton::ALL.into_iter().find(|b| self.pressed(*b))
+    }
+
     /// Un bouton est-il enfoncé (gâchettes comprises) ?
     pub fn any_button(&self) -> bool {
         self.held != 0

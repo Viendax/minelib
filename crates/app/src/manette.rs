@@ -535,13 +535,22 @@ impl Manette {
 
     /// Dessine le menu des actions rares, s'il est ouvert : ses lignes, celle qui est choisie
     /// en clair, et ce que font les boutons (nommés comme sur la manette : `kind`).
-    pub fn dessine_menu(&self, ui: &mut Ui, size: (f32, f32), fps: bool, s: f32, kind: PadKind) {
+    /// (v520) `carte` : les boutons changés de place (les noms suivent).
+    pub fn dessine_menu(
+        &self,
+        ui: &mut Ui,
+        size: (f32, f32),
+        fps: bool,
+        s: f32,
+        kind: PadKind,
+        carte: &Carte,
+    ) {
         let Some(choix) = self.menu else { return };
         let lignes = lignes(fps);
         let aide = format!(
             "Flèches : choisir   {} : faire   {} : fermer",
-            B::A.label(kind),
-            B::B.label(kind)
+            carte.bouton(B::A).label(kind),
+            carte.bouton(B::B).label(kind)
         );
         let (l, h) = (
             (Ui::text_width(&aide, s) + 12.0 * s).max(150.0 * s),
@@ -609,6 +618,53 @@ fn vue(pad: &Pad, dt: f32) -> (f32, f32) {
     )
 }
 
+/// (v520) Les boutons de la manette changés de place dans les commandes (« changer les
+/// boutons » : `Options::pad_map_build`, `pad_map_fps`) : pour chaque bouton sous le doigt,
+/// dans l'ordre de `PadButton::ALL`, celui dont il fait le travail. Un échange : aucun travail
+/// ne se perd. Seulement en jeu : dans les menus, A clique et B revient, toujours.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Carte(pub [u8; 16]);
+
+impl Default for Carte {
+    fn default() -> Self {
+        Carte(minelib_assets::PAD_MAP_BASE)
+    }
+}
+
+impl Carte {
+    /// Le travail que fait le bouton `b` sous le doigt.
+    pub fn travail(&self, b: B) -> B {
+        B::ALL[(self.0[b as usize] as usize).min(15)]
+    }
+
+    /// Le bouton sous le doigt qui fait le travail `travail` (celui qu'il faut nommer).
+    pub fn bouton(&self, travail: B) -> B {
+        B::ALL
+            .into_iter()
+            .find(|b| self.travail(*b) == travail)
+            .unwrap_or(travail)
+    }
+
+    /// Le bouton `nouveau` fait maintenant le travail `travail` ; celui qui le faisait prend le
+    /// travail qu'avait `nouveau` (les deux s'échangent).
+    pub fn donne(&mut self, travail: B, nouveau: B) {
+        let ancien = self.bouton(travail);
+        self.0.swap(nouveau as usize, ancien as usize);
+    }
+
+    /// La manette telle que le jeu la lit : chaque bouton fait son travail.
+    pub fn applique(&self, pad: &Pad) -> Pad {
+        if self.de_base() {
+            return pad.clone();
+        }
+        pad.remapped(|b| self.travail(b))
+    }
+
+    pub fn de_base(&self) -> bool {
+        self.0 == minelib_assets::PAD_MAP_BASE
+    }
+}
+
 /// Qui fait une commande, dans la liste des réglages : un bouton, deux boutons, un stick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Qui {
@@ -621,14 +677,25 @@ pub enum Qui {
 }
 
 impl Qui {
-    /// Son nom sur une manette de cette famille.
-    pub fn nom(self, kind: PadKind) -> String {
+    /// Son nom sur une manette de cette famille. (v520) Avec ses boutons changés de place
+    /// (`carte`) : le nom du bouton qui fait ce travail.
+    pub fn nom(self, kind: PadKind, carte: &Carte) -> String {
+        let n = |b: B| carte.bouton(b).label(kind);
         match self {
-            Qui::Un(b) => b.label(kind).to_string(),
-            Qui::Tenu(b) => format!("{} tenu", b.label(kind)),
-            Qui::Deux(a, b) => format!("{}, {}", a.label(kind), b.label(kind)),
+            Qui::Un(b) => n(b).to_string(),
+            Qui::Tenu(b) => format!("{} tenu", n(b)),
+            Qui::Deux(a, b) => format!("{}, {}", n(a), n(b)),
             Qui::StickGauche => "stick gauche".to_string(),
             Qui::StickDroit => "stick droit".to_string(),
+        }
+    }
+
+    /// (v520) Le travail qu'on peut donner à un autre bouton (une ligne des réglages qu'on
+    /// touche) : celui d'un bouton seul ; ni les sticks, ni deux boutons à la fois.
+    pub fn travail(self) -> Option<B> {
+        match self {
+            Qui::Un(b) | Qui::Tenu(b) => Some(b),
+            _ => None,
         }
     }
 }
@@ -1272,8 +1339,9 @@ mod tests {
             }
         }
         // Les noms suivent la manette.
-        assert_eq!(Qui::Un(B::A).nom(PadKind::PlayStation), "Croix");
-        assert_eq!(Qui::Deux(B::LB, B::RB).nom(PadKind::Xbox), "LB, RB");
+        let base = Carte::default();
+        assert_eq!(Qui::Un(B::A).nom(PadKind::PlayStation, &base), "Croix");
+        assert_eq!(Qui::Deux(B::LB, B::RB).nom(PadKind::Xbox, &base), "LB, RB");
         // Tout tient dans ses colonnes : treize lettres pour un nom, vingt-cinq pour ce qu'il
         // fait, sur chaque famille de manette.
         for kind in [PadKind::Xbox, PadKind::PlayStation, PadKind::Switch] {
@@ -1282,10 +1350,38 @@ mod tests {
                 .chain(commandes(true))
                 .chain(commandes_menus())
             {
-                assert!(qui.nom(kind).chars().count() <= 13, "{}", qui.nom(kind));
+                let nom = qui.nom(kind, &base);
+                assert!(nom.chars().count() <= 13, "{nom}");
                 assert!(quoi.chars().count() <= 25, "{quoi}");
             }
         }
+    }
+
+    /// (v520) Changer les boutons : le bouton choisi prend le travail, celui qui l'avait prend
+    /// le sien (rien ne se perd) ; la manette lue par le jeu suit, et les noms aussi.
+    #[test]
+    fn changer_un_bouton_echange_deux_boutons() {
+        let mut c = Carte::default();
+        // Sauter (A) sur B.
+        c.donne(B::A, B::B);
+        assert_eq!((c.bouton(B::A), c.bouton(B::B)), (B::B, B::A));
+        assert_eq!((c.travail(B::B), c.travail(B::A)), (B::A, B::B));
+        let mut pad = Pad::default();
+        pad.set(B::B, true);
+        let lu = c.applique(&pad);
+        assert!(lu.pressed(B::A) && lu.held(B::A) && !lu.held(B::B));
+        assert_eq!(Qui::Un(B::A).nom(PadKind::Xbox, &c), "B");
+        // Chaque travail a toujours un bouton, une seule fois.
+        c.donne(B::RT, B::A);
+        c.donne(B::Menu, B::RT);
+        let mut vus: Vec<B> = B::ALL.iter().map(|b| c.travail(*b)).collect();
+        vus.sort_by_key(|b| *b as u8);
+        assert_eq!(vus, B::ALL.to_vec());
+        // Donner un travail au bouton qui l'a déjà : rien ne change.
+        let avant = c;
+        c.donne(B::X, c.bouton(B::X));
+        assert_eq!(c, avant);
+        assert!(Carte::default().de_base() && !c.de_base());
     }
 
     /// En sortant d'un menu, les boutons encore enfoncés ne font rien dans le jeu (A sur

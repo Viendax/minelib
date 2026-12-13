@@ -929,6 +929,10 @@ pub struct Session {
     /// (v499) La famille de la manette dont on se sert (les aides nomment ses boutons comme
     /// ils sont écrits dessus).
     pad_kind: minelib_platform::PadKind,
+    /// (v520) Les boutons de la manette changés de place dans les commandes, en construction et
+    /// en FPS (`Options::pad_map_build`, `pad_map_fps`).
+    pub pad_map_build: crate::manette::Carte,
+    pub pad_map_fps: crate::manette::Carte,
     /// (v499) La façon de jouer choisie dans les réglages des commandes (`Options::play_style`,
     /// donnée par `main.rs`) : automatique, ou fixée (« une option pour pouvoir désactiver que
     /// le jeu change de mode clavier-souris / manette automatiquement »), et les réglages de la
@@ -1742,6 +1746,8 @@ impl Session {
             pad_clic: (false, false),
             pad_coup: (false, false),
             pad_kind: Default::default(),
+            pad_map_build: Default::default(),
+            pad_map_fps: Default::default(),
             facon: Default::default(),
             pad_sensitivity: 1.0,
             touch_look_speed: 2.0,
@@ -9974,6 +9980,13 @@ impl Session {
             vol: self.player.flying,
             vote,
         };
+        // (v520) Les boutons changés de place dans les commandes : chacun fait son travail.
+        let carte = if fps {
+            self.pad_map_fps
+        } else {
+            self.pad_map_build
+        };
+        let pad = &carte.applique(pad);
         let mut sortie = self.manette.jeu(pad, &cadre, dt);
         // Les réglages de la manette : la vitesse de sa vue, haut et bas inversés.
         let vitesse = self.pad_sensitivity.clamp(0.2, 3.0);
@@ -15714,8 +15727,8 @@ impl Session {
                 }
                 Some(k) => format!(
                     "   Tu as la bombe : {} pour la prendre, puis {} tenu sur un site",
-                    Bm::Haut.label(k),
-                    Bm::RT.label(k)
+                    self.nom_bouton(Bm::Haut, k),
+                    self.nom_bouton(Bm::RT, k)
                 ),
                 None => "   Tu as la bombe : 5 pour la prendre, tir ou E maintenu sur un site, G pour la lâcher"
                     .to_string(),
@@ -15724,7 +15737,7 @@ impl Session {
         if hud.can_buy && hud.phase != phase::WARMUP {
             line += &match manette {
                 _ if doigt => "   Achats ouverts".to_string(),
-                Some(k) => format!("   Achats ouverts ({})", Bm::Gauche.label(k)),
+                Some(k) => format!("   Achats ouverts ({})", self.nom_bouton(Bm::Gauche, k)),
                 None => "   Achats ouverts (B)".to_string(),
             };
         }
@@ -15779,7 +15792,11 @@ impl Session {
             let keys = if v.can_vote && doigt {
                 "Réponds avec les deux boutons dessous".to_string()
             } else if let Some(k) = manette.filter(|_| v.can_vote) {
-                format!("{} : oui   {} : non", Bm::Haut.label(k), Bm::Bas.label(k))
+                format!(
+                    "{} : oui   {} : non",
+                    self.nom_bouton(Bm::Haut, k),
+                    self.nom_bouton(Bm::Bas, k)
+                )
             } else if v.can_vote {
                 format!(
                     "{} : oui   {} : non",
@@ -15834,14 +15851,14 @@ impl Session {
                 format!("Tu regardes {name} (tirer : suivant, lunette : précédent)")
             } else if let Some(k) = manette {
                 let take = if n.is_bot(name) {
-                    format!(", {} tenu : prendre sa place", Bm::X.label(k))
+                    format!(", {} tenu : prendre sa place", self.nom_bouton(Bm::X, k))
                 } else {
                     String::new()
                 };
                 format!(
                     "Tu regardes {name} ({} : suivant, {} : précédent{take})",
-                    Bm::RT.label(k),
-                    Bm::LT.label(k)
+                    self.nom_bouton(Bm::RT, k),
+                    self.nom_bouton(Bm::LT, k)
                 )
             } else {
                 let take = if n.is_bot(name) {
@@ -15880,7 +15897,7 @@ impl Session {
                     use_hint(ui, cx, size.1 * 0.66, s, &format!("Ramasser {name}"));
                 } else {
                     let t = match manette {
-                        Some(k) => format!("{} tenu : ramasser {name}", Bm::X.label(k)),
+                        Some(k) => format!("{} tenu : ramasser {name}", self.nom_bouton(Bm::X, k)),
                         None => format!("E : ramasser {name}"),
                     };
                     ui.text(
@@ -15923,7 +15940,7 @@ impl Session {
                 use_hint(ui, cx, size.1 * 0.62, s, "Reste appuyé pour désamorcer");
             } else {
                 let t = &match manette {
-                    Some(k) => format!("Maintiens {} pour désamorcer", Bm::X.label(k)),
+                    Some(k) => format!("Maintiens {} pour désamorcer", self.nom_bouton(Bm::X, k)),
                     None => "Maintiens E pour désamorcer".to_string(),
                 };
                 ui.text(
@@ -16581,6 +16598,25 @@ impl Session {
 
     /// Curseurs de volume : (pseudo, x, y, largeur, hauteur), à droite du tableau des
     /// scores (FPS) ou dans la liste des joueurs proches (construction).
+    /// (v520) Les boutons de la manette du mode (changés de place dans les commandes).
+    fn carte_du_mode(&self) -> crate::manette::Carte {
+        if self.game.mode == GameMode::Fps {
+            self.pad_map_fps
+        } else {
+            self.pad_map_build
+        }
+    }
+
+    /// (v520) Le nom du bouton de la manette qui fait le travail `travail` en FPS (les aides du
+    /// FPS), tel qu'il est écrit sur une manette de cette famille.
+    fn nom_bouton(
+        &self,
+        travail: minelib_platform::PadButton,
+        k: minelib_platform::PadKind,
+    ) -> &'static str {
+        self.pad_map_fps.bouton(travail).label(k)
+    }
+
     /// (v518) Les doigts de cette image, moins ceux qui règlent la barre de volume d'un
     /// joueur (posés dessus, la liste des joueurs montrée au doigt) : leur volume suit le
     /// doigt (0 à 200 %, comme à la souris).
@@ -17394,8 +17430,14 @@ impl Session {
             self.chat.draw(ui, size);
         }
         // (v499) Le menu des actions rares de la manette, s'il est ouvert.
-        self.manette
-            .dessine_menu(ui, size, self.game.mode == GameMode::Fps, s, self.pad_kind);
+        self.manette.dessine_menu(
+            ui,
+            size,
+            self.game.mode == GameMode::Fps,
+            s,
+            self.pad_kind,
+            &self.carte_du_mode(),
+        );
         // (v490) Les commandes tactiles (deux joysticks transparents, boutons), par-dessus.
         if self.touch_live {
             self.tactile.dessine(ui, &self.touch_frame(size));

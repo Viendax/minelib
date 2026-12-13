@@ -172,6 +172,30 @@ impl PlayStyle {
     }
 }
 
+/// (v520) Les boutons de la manette à leur place (voir `Options::pad_map_build`).
+pub const PAD_MAP_BASE: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+
+/// (v520) Une place des boutons lue dans les options (« 0,1,2,… ») : chaque bouton une fois,
+/// sinon rien (on garde celle de base).
+fn pad_map_lue(v: &str) -> Option<[u8; 16]> {
+    let n: Vec<u8> = v
+        .split(',')
+        .map(|x| x.trim().parse().ok())
+        .collect::<Option<_>>()?;
+    let m: [u8; 16] = n.try_into().ok()?;
+    let mut vus = [false; 16];
+    for &b in &m {
+        if b >= 16 || std::mem::replace(&mut vus[b as usize], true) {
+            return None;
+        }
+    }
+    Some(m)
+}
+
+fn pad_map_ecrite(m: &[u8; 16]) -> String {
+    m.iter().map(u8::to_string).collect::<Vec<_>>().join(",")
+}
+
 /// Options persistées (`clé=valeur` par ligne).
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -241,6 +265,11 @@ pub struct Options {
     pub touch_button_size: f32,
     /// (v518) Gaucher : les commandes tactiles retournées de gauche à droite (`gaucher`).
     pub touch_left_handed: bool,
+    /// (v520) Les boutons de la manette changés de place dans les commandes, en construction et
+    /// en FPS : pour chaque bouton (dans l'ordre `PadButton::ALL` du jeu), celui dont il fait le
+    /// travail (`manette_construction`, `manette_fps` ; de base, chacun le sien).
+    pub pad_map_build: [u8; 16],
+    pub pad_map_fps: [u8; 16],
     /// (v499) L'onglet FPS des réglages des touches a déjà été ouvert (sinon : une pastille
     /// rouge dessus, « pour qu'on voie bien qu'il y a deux menus »). `touches_fps_vues=true`.
     pub fps_keys_seen: bool,
@@ -385,6 +414,8 @@ impl Default for Options {
             aim_assist: true,
             touch_button_size: 1.0,
             touch_left_handed: false,
+            pad_map_build: PAD_MAP_BASE,
+            pad_map_fps: PAD_MAP_BASE,
             fps_keys_seen: false,
             igpu: false,
             invisible: false,
@@ -491,6 +522,12 @@ impl Options {
             }
             if let Some(v) = kv.get("gaucher") {
                 o.touch_left_handed = v == "true";
+            }
+            if let Some(m) = kv.get("manette_construction").and_then(|v| pad_map_lue(v)) {
+                o.pad_map_build = m;
+            }
+            if let Some(m) = kv.get("manette_fps").and_then(|v| pad_map_lue(v)) {
+                o.pad_map_fps = m;
             }
             if let Some(v) = kv.get("touches_fps_vues") {
                 o.fps_keys_seen = v == "true";
@@ -647,7 +684,7 @@ impl Options {
         fs::write(
             path,
             format!(
-                "resource_pack={}\nrender_distance={}\nreflex={}\nsensitivity={}\nreflets_raytracing={}\nrender_scale={}\ncpu_sharing={}\nfullscreen={}\nvolume={}\naudio_out={}\naudio_in={}\nvolume_mic={}\nvolume_tele={}\nvolume_voice={}\nfps_max={}\nrelay={}\nrelay_key={}\npseudo={}\ngarant={}\nsensitivity_fps={}\nfps_color={}\nlanguage={}\nmute_screens_menu={}\ntorches_ponctuelles={}\ncarte_integree={}\ninvisible={}\nvolume_meteo={}\nhote_direct={}\ninvitation={}\njournal_reseau={}\nrecevoir_journaux={}\npasseur={}\nequipe_fps={}\nplace_mondes_mo={}\npartage_cartes_mo={}\npartage_cartes_ko={}\ncouper_arriere_plan={}\npalier={}\ndepot_dehors={}\nreseau_local={}\nrayons_lumiere={}\nsans_dechirure={}\ncasque_bt_prioritaire={}\nechelle_integree={}\nprofil_nvidia={}\nfacon_de_jouer={}\nmanette_sensibilite={}\nmanette_inverser={}\ntouches_fps_vues={}\nvitesse_vue_doigt={}\naide_visee={}\ntaille_boutons_doigt={}\ngaucher={}\n",
+                "resource_pack={}\nrender_distance={}\nreflex={}\nsensitivity={}\nreflets_raytracing={}\nrender_scale={}\ncpu_sharing={}\nfullscreen={}\nvolume={}\naudio_out={}\naudio_in={}\nvolume_mic={}\nvolume_tele={}\nvolume_voice={}\nfps_max={}\nrelay={}\nrelay_key={}\npseudo={}\ngarant={}\nsensitivity_fps={}\nfps_color={}\nlanguage={}\nmute_screens_menu={}\ntorches_ponctuelles={}\ncarte_integree={}\ninvisible={}\nvolume_meteo={}\nhote_direct={}\ninvitation={}\njournal_reseau={}\nrecevoir_journaux={}\npasseur={}\nequipe_fps={}\nplace_mondes_mo={}\npartage_cartes_mo={}\npartage_cartes_ko={}\ncouper_arriere_plan={}\npalier={}\ndepot_dehors={}\nreseau_local={}\nrayons_lumiere={}\nsans_dechirure={}\ncasque_bt_prioritaire={}\nechelle_integree={}\nprofil_nvidia={}\nfacon_de_jouer={}\nmanette_sensibilite={}\nmanette_inverser={}\ntouches_fps_vues={}\nvitesse_vue_doigt={}\naide_visee={}\ntaille_boutons_doigt={}\ngaucher={}\nmanette_construction={}\nmanette_fps={}\n",
                 self.resource_pack, self.render_distance, self.low_latency, self.sensitivity, self.raytracing, self.render_scale, if self.cpu_uniform { "uniform" } else { "reserved" }, self.fullscreen,
                 self.volume,
                 self.audio_out.replace('\n', " "),
@@ -706,6 +743,8 @@ impl Options {
                 self.aim_assist,
                 self.touch_button_size,
                 self.touch_left_handed,
+                pad_map_ecrite(&self.pad_map_build),
+                pad_map_ecrite(&self.pad_map_fps),
             ),
         )?;
         Ok(())
@@ -1746,6 +1785,16 @@ mod tests {
         assert_eq!(back.touch_look_speed, 3.5);
         assert!(!back.aim_assist);
         assert_eq!((back.touch_button_size, back.touch_left_handed), (1.25, true));
+        // (v520) Les boutons de la manette changés de place, gardés ; une place abîmée (un
+        // bouton deux fois) est oubliée.
+        let mut o = back.clone();
+        o.pad_map_fps.swap(0, 1);
+        o.save(&paths.options).unwrap();
+        let back = Options::load(&paths.options);
+        assert_eq!(back.pad_map_fps[..2], [1, 0]);
+        assert_eq!(back.pad_map_build, PAD_MAP_BASE);
+        assert_eq!(pad_map_lue("0,0,2,3,4,5,6,7,8,9,10,11,12,13,14,15"), None);
+        assert_eq!(pad_map_lue("1,2"), None);
         for p in PlayStyle::ALL {
             assert_eq!(PlayStyle::from_key(p.key()), p);
         }

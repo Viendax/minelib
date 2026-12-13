@@ -40,6 +40,21 @@ pub fn want_text_input() {
     TEXT_WANTED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// (v520) PC : un champ de texte a-t-il voulu le clavier pendant l'image dessinée
+/// (`want_text_input`), et un champ a-t-il été cliqué (`text_field`) ? Repris par le jeu à
+/// chaque image : le clavier à l'écran de la manette. Sur téléphone, c'est la plateforme qui
+/// s'en sert (le clavier du système) : toujours (faux, faux).
+pub fn take_text_wanted() -> (bool, bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if MOBILE {
+        return (false, false);
+    }
+    (
+        TEXT_WANTED.swap(false, Relaxed),
+        FIELD_TAPPED.swap(false, Relaxed),
+    )
+}
+
 /// (v484) Téléphone : un champ de texte des menus a la main pendant cette image.
 static FIELD_FOCUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// (v484) Téléphone : un champ de texte des menus vient d'être touché.
@@ -353,6 +368,19 @@ pub fn keyboard_inset() -> f32 {
         connue
     } else {
         ecran * 0.56
+    }
+}
+
+/// (v520) PC : le clavier à l'écran du jeu (celui de la manette) est ouvert, et couvre tant de
+/// pixels au bas de l'écran (`None` : fermé) ; les menus et le tchat remontent au-dessus, comme
+/// sur téléphone (`keyboard_inset`). Sur téléphone, rien : c'est le clavier du système.
+pub fn set_game_keyboard(px: Option<f32>) {
+    if MOBILE {
+        return;
+    }
+    KEYBOARD_OPEN.store(px.is_some(), std::sync::atomic::Ordering::Relaxed);
+    if let Some(px) = px {
+        set_keyboard_inset(px);
     }
 }
 

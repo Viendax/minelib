@@ -163,6 +163,8 @@ mod pa;
 mod mcimport;
 mod menu;
 mod manette;
+// (v520) Le clavier à l'écran de la manette, sur PC.
+mod clavier_manette;
 // (v505) Les familles du FPS en ligne : manette avec manette, clavier-souris avec
 // clavier-souris.
 mod familles;
@@ -897,6 +899,15 @@ struct Game {
     familles_de: String,
     familles_manche: Option<(u64, u8)>,
     binding: Option<keys::Action>,
+    /// (v520) Les réglages de la manette : la ligne touchée attend le bouton qui fera son
+    /// travail (en FPS ou en construction, et le travail).
+    pad_binding: Option<(bool, minelib_platform::PadButton)>,
+    /// (v520) Le clavier à l'écran de la manette (PC : un champ de texte a la main, on joue à
+    /// la manette).
+    clavier_manette: clavier_manette::ClavierManette,
+    /// (v520) La famille de la dernière manette vue (les noms de ses boutons, dans l'aide du
+    /// clavier à l'écran).
+    pad_kind_vu: minelib_platform::PadKind,
     /// Menu des touches : onglet FPS (sinon Build) et lignes défilées.
     keys_tab_fps: bool,
     /// (v499) Réglages des commandes : l'appareil dont on montre les réglages.
@@ -1323,6 +1334,9 @@ impl Game {
             familles_de: String::new(),
             familles_manche: None,
             binding: None,
+            pad_binding: None,
+            clavier_manette: Default::default(),
+            pad_kind_vu: Default::default(),
             keys_tab_fps: false,
             keys_device: Default::default(),
             keys_scroll: 0,
@@ -8113,8 +8127,17 @@ impl Game {
             let fps = self.keys_tab_fps;
             let mut done_y = c.h * 0.91;
             let mut liste: Vec<(String, &str)> = Vec::new();
+            // (v520) Le travail de chaque ligne de la manette qu'on peut donner à un autre bouton.
+            let mut travaux: Vec<Option<minelib_platform::PadButton>> = Vec::new();
+            let mut carte = manette::Carte(if fps {
+                self.options.pad_map_fps
+            } else {
+                self.options.pad_map_build
+            });
+            // (v520) Échap (ou B, Menu) a servi à la manette réglée : la page reste.
+            let mut echap_pris = false;
             // Le haut de la liste (sous les réglages de l'appareil).
-            let top;
+            let mut top;
             // Largeur de la colonne des noms, nombre de colonnes, ligne du bas.
             let (nom_w, colonnes);
             let pied;
@@ -8205,24 +8228,63 @@ impl Game {
                     top = y + 39.0 * s + decale;
                 }
                 let kind = pad.as_ref().map_or_else(Default::default, |(k, _)| *k);
-                liste.extend(
-                    manette::commandes(fps)
-                        .iter()
-                        .map(|(q, a)| (q.nom(kind), *a)),
-                );
+                // (v520) Changer les boutons : une ligne touchée attend le prochain bouton pressé
+                // sur la manette, qui prend son travail (celui qui l'avait prend le sien) ; Échap
+                // au clavier : rien. Un bouton de base pour tout remettre.
+                if self.pad_binding.is_some_and(|(f, _)| f != fps) {
+                    self.pad_binding = None;
+                }
+                if let Some((_, travail)) = self.pad_binding {
+                    if let Some(b) = input.pad.as_ref().and_then(|p| p.first_pressed()) {
+                        carte.donne(travail, b);
+                        self.pad_binding = None;
+                        echap_pris = true;
+                        c.use_press();
+                    } else if input.pressed(KeyCode::Escape) {
+                        self.pad_binding = None;
+                        echap_pris = true;
+                    }
+                }
+                let mut haut = top;
+                if !carte.de_base() {
+                    if c.button(
+                        "Boutons de base",
+                        cx,
+                        haut,
+                        if tel { bw } else { 228.0 },
+                        true,
+                    ) {
+                        carte = manette::Carte::default();
+                        self.pad_binding = None;
+                    }
+                    haut += 24.0 * s;
+                }
+                top = haut;
+                if fps {
+                    self.options.pad_map_fps = carte.0;
+                } else {
+                    self.options.pad_map_build = carte.0;
+                }
+                for (q, a) in manette::commandes(fps) {
+                    liste.push((q.nom(kind, &carte), *a));
+                    travaux.push(q.travail());
+                }
                 liste.push((String::new(), ""));
                 liste.push(("Dans les menus :".to_string(), ""));
-                liste.extend(
-                    manette::commandes_menus()
-                        .iter()
-                        .map(|(q, a)| (q.nom(kind), *a)),
-                );
+                travaux.extend([None, None]);
+                // (Dans les menus, les boutons ne changent pas de place.)
+                for (q, a) in manette::commandes_menus() {
+                    liste.push((q.nom(kind, &manette::Carte::default()), *a));
+                    travaux.push(None);
+                }
                 nom_w = 108.0 * s;
                 colonnes = if tel { 1 } else { 2 };
-                pied = if fps {
-                    "Stick gauche poussé à moitié : marcher sans bruit. Les boutons ne se changent pas encore."
+                pied = if self.pad_binding.is_some() {
+                    "Appuie sur le bouton de la manette qui le fera (Échap : rien ne change)."
+                } else if fps {
+                    "Stick à moitié : marcher sans bruit. Touche une ligne pour changer son bouton."
                 } else {
-                    "Sauter deux fois : voler ; en vol, le clic du stick droit descend. Les boutons ne se changent pas encore."
+                    "Deux sauts : voler. Touche une ligne pour changer son bouton."
                 };
             } else {
                 // (v513) La vitesse de la vue au doigt (le joystick de droite, et le doigt qui
@@ -8313,11 +8375,22 @@ impl Game {
             // bouton, coupé en lignes s'il est long), puis le pied et « Terminé » dessous.
             if tel {
                 let mut ry = top;
-                for (qui, quoi) in &liste {
+                for (i, (qui, quoi)) in liste.iter().enumerate() {
                     if quoi.is_empty() {
                         c.ui.text(x_left, ry, s, WHITE, qui);
                         ry += 12.0 * s;
                         continue;
+                    }
+                    // (v520) Une ligne de la manette se touche : son bouton change.
+                    if let Some(t) = travaux.get(i).copied().flatten() {
+                        let n = menu::wrap(quoi, col_w - nom_w - 2.0 * s, s).len().max(1);
+                        let h = (n as f32 * 10.0 + 2.0) * s;
+                        self.pad_binding = ligne_de_bouton(
+                            &mut c,
+                            [x_left, ry - s, col_w, h],
+                            (fps, t),
+                            self.pad_binding,
+                        );
                     }
                     let noms = menu::wrap(qui, nom_w - 4.0 * s, s);
                     for (k, l) in noms.iter().enumerate() {
@@ -8356,6 +8429,15 @@ impl Game {
                     c.ui.text(x0, ry, s, WHITE, qui);
                     continue;
                 }
+                // (v520) Une ligne de la manette se clique : son bouton change.
+                if let Some(t) = travaux.get(i).copied().flatten() {
+                    self.pad_binding = ligne_de_bouton(
+                        &mut c,
+                        [x0 - 2.0 * s, ry - 1.5 * s, col_w - 2.0 * s, row_h],
+                        (fps, t),
+                        self.pad_binding,
+                    );
+                }
                 c.ui.text(x0, ry, s, chat::YELLOW, &menu::fit(qui, nom_w - 4.0 * s, s));
                 c.ui.text(
                     x0 + nom_w,
@@ -8375,7 +8457,8 @@ impl Game {
             if let Some(sess) = &mut self.session {
                 sess.keys = self.keys.clone();
             }
-            if done || input.pressed(KeyCode::Escape) {
+            if done || (input.pressed(KeyCode::Escape) && !echap_pris) {
+                self.pad_binding = None;
                 self.controls_done();
             }
             return;
@@ -9673,6 +9756,8 @@ impl GameLoop for Game {
             s.aim_assist = self.options.aim_assist;
             s.touch_button_size = self.options.touch_button_size;
             s.touch_left_handed = self.options.touch_left_handed;
+            s.pad_map_build = manette::Carte(self.options.pad_map_build);
+            s.pad_map_fps = manette::Carte(self.options.pad_map_fps);
             s.pad_invert_y = self.options.pad_invert_y;
         }
         let tactile = self
@@ -9690,8 +9775,28 @@ impl GameLoop for Game {
         let input: &Input = a_la_manette.as_ref().unwrap_or(input);
         // (Dans les menus, tout marche avec tout, quelle que soit la façon de jouer choisie.)
         self.manette.suit(input, minelib_assets::PlayStyle::Auto);
-        let au_curseur = if interface {
+        // (v520) Un champ de texte a la main et on joue à la manette (PC) : son clavier à
+        // l'écran écrit, et la manette ne déplace plus le curseur tant qu'il est ouvert ; ce qui
+        // est au-dessus remonte (comme sous le clavier d'un téléphone).
+        if let Some(p) = &input.pad {
+            self.pad_kind_vu = p.kind;
+        }
+        let (texte_voulu, champ_clique) = minelib_platform::take_text_wanted();
+        let au_clavier =
+            self.clavier_manette
+                .image(input, texte_voulu, champ_clique, self.manette.vue(), dt);
+        let input: &Input = au_clavier.as_ref().unwrap_or(input);
+        minelib_platform::set_game_keyboard(
+            self.clavier_manette
+                .ouvert()
+                .then(|| clavier_manette::ClavierManette::hauteur(sizef)),
+        );
+        let au_curseur = if interface && !self.clavier_manette.ouvert() {
             self.manette.interface(input, sizef, dt)
+        } else if interface {
+            // (Aucun clic de la manette ne reste commencé pendant qu'il écrit.)
+            self.manette.hors_interface();
+            None
         } else {
             self.manette.hors_interface();
             None
@@ -10110,9 +10215,14 @@ impl GameLoop for Game {
             self.ui.set_safe([0.0; 4]);
             menu::impose_echelle(None, 0.0);
             // (v499) Le curseur de la manette, dans une interface ouverte par-dessus le jeu.
+            // (v520) Son clavier à l'écran, s'il est ouvert, par-dessus tout.
             if interface {
-                self.manette
-                    .dessine_curseur(&mut self.ui, menu::echelle_jeu(sizef.1));
+                self.clavier_manette
+                    .dessine(&mut self.ui, sizef, self.pad_kind_vu);
+                if !self.clavier_manette.ouvert() {
+                    self.manette
+                        .dessine_curseur(&mut self.ui, menu::echelle_jeu(sizef.1));
+                }
             }
             if let Some(s) = &self.session {
                 self.last_stats = s.render(
@@ -10201,9 +10311,13 @@ impl GameLoop for Game {
             self.draw_message(size_m, dt);
             self.ui.set_safe([0.0; 4]);
             menu::impose_echelle(None, 0.0);
-            // (v499) Le curseur de la manette, dans les menus.
-            self.manette
-                .dessine_curseur(&mut self.ui, menu::echelle_jeu(sizef.1));
+            // (v499) Le curseur de la manette, dans les menus. (v520) Son clavier à l'écran.
+            self.clavier_manette
+                .dessine(&mut self.ui, sizef, self.pad_kind_vu);
+            if !self.clavier_manette.ouvert() {
+                self.manette
+                    .dessine_curseur(&mut self.ui, menu::echelle_jeu(sizef.1));
+            }
             renderer.render_ui(&self.ui);
         }
         // Conversion après avoir affiché au moins une image de l'écran d'attente.
@@ -10439,6 +10553,29 @@ fn world_loading_screen(
 /// (pixels) où écrire la première ligne.
 /// (v517) Le bouton « Aide à la visée : oui / non » des réglages de la manette et du tactile
 /// (onglet FPS), centré en `x`, en haut à `y`, de `largeur` points. Vrai s'il a changé l'option.
+/// (v520) Une ligne des réglages de la manette dont on peut changer le bouton : le rectangle
+/// `r` éclairé sous le curseur (en jaune quand elle attend son bouton), et cliqué (au relâcher,
+/// la règle des boutons) elle attend le bouton qui fera son travail (`ligne` : en FPS ou non,
+/// le travail). Rend ce qui attend.
+fn ligne_de_bouton(
+    c: &mut Ctx,
+    r: [f32; 4],
+    ligne: (bool, minelib_platform::PadButton),
+    attend: Option<(bool, minelib_platform::PadButton)>,
+) -> Option<(bool, minelib_platform::PadButton)> {
+    let [x, y, w, h] = r;
+    if attend == Some(ligne) {
+        c.ui.rect(x, y, w, h, [0.95, 0.8, 0.25, 0.35]);
+    } else if c.hovered(x, y, w, h) {
+        c.ui.rect(x, y, w, h, [1.0, 1.0, 1.0, 0.12]);
+    }
+    if c.clicked(x, y, w, h) {
+        Some(ligne)
+    } else {
+        attend
+    }
+}
+
 fn aide_visee_bouton(c: &mut Ctx, options: &mut Options, x: f32, y: f32, largeur: f32) -> bool {
     let label = format!(
         "Aide à la visée : {}",
