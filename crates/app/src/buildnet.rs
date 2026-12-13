@@ -74,6 +74,53 @@ const POS_FASTEST_TURN: f32 = 1.0 / 128.0;
 /// (v344) Sans position de personne depuis ce temps (s), notre chunk est redit au relais du
 /// monde (voir `BuildNet::update`).
 const REPOS_EVERY: f32 = 10.0;
+/// (v516) Immobile (rien de ce que les autres voient de nous n'a changé : la même place à
+/// 1/32 de bloc près, le même regard à 1/256 de tour près, la même posture, le même objet en
+/// main, `pose_key`), nos positions ne partent plus qu'une fois par ce temps sur chaque voie :
+/// de quoi dire aux autres qu'on est toujours là (`STALE_S`) et au relais où l'on est. Avant,
+/// elles partaient au rythme d'un joueur qui bouge (jusqu'à 256 par seconde), et le relais
+/// les remettait à chaque voisin : dans un monde, on passe beaucoup de temps sans bouger
+/// (construire, regarder, discuter). « Revois pour optimiser le coût des paquets du jeu en
+/// général […] quand ça vaut vraiment le coup » (Viendax, 12 décembre 2026, point 8). Moins
+/// que `DIRECT_FRESH` : un voisin servi par la voie directe ne revient pas au relais entre
+/// deux.
+const STILL_EVERY: f32 = 0.2;
+
+/// (v516) Ce que les autres voient de notre position, à la précision du fil
+/// (`minelib_net::poses::pack_poses`) : deux positions de même clé ne changent rien chez eux.
+fn pose_key(at: [f64; 3], look: (f32, f32), crouch: f32, speed: f32, held: u8) -> [i64; 8] {
+    let turn = std::f32::consts::TAU;
+    let half = std::f32::consts::FRAC_PI_2;
+    [
+        (at[0] * 32.0).round() as i64,
+        (at[1] * 32.0).round() as i64,
+        (at[2] * 32.0).round() as i64,
+        i64::from((look.0.rem_euclid(turn) / turn * 256.0).round() as u32 as u8),
+        i64::from(((look.1.clamp(-half, half) + half) / (2.0 * half) * 255.0).round() as u8),
+        i64::from((crouch.clamp(0.0, 1.0) * 3.0).round() as u8),
+        i64::from((speed.clamp(0.0, 30.0) / 2.0).round() as u8),
+        i64::from(held),
+    ]
+}
+
+/// (v516) Ce qu'une voie de nos positions a envoyé en dernier, et depuis quand.
+#[derive(Default)]
+struct Sent {
+    key: Option<[i64; 8]>,
+    ago: f32,
+}
+
+impl Sent {
+    /// Faut-il l'envoyer ? Oui si elle a changé, ou si la dernière a `STILL_EVERY`.
+    fn due(&self, key: &[i64; 8]) -> bool {
+        self.key.as_ref() != Some(key) || self.ago >= STILL_EVERY
+    }
+
+    fn mark(&mut self, key: [i64; 8]) {
+        self.key = Some(key);
+        self.ago = 0.0;
+    }
+}
 /// (v333) Positions par le relais quand toutes nos positions rapides vont directement à nos
 /// plus proches voisins (`minelib_net::fast::Near`) : de quoi tenir le relais au courant
 /// (place gardée, modifications en retard) et les joueurs plus loin, 16 par seconde.
@@ -369,6 +416,12 @@ pub struct BuildNet {
     /// `POS_RELAY_DIRECT`).
     near: Option<minelib_net::fast::Near>,
     near_timer: f32,
+    /// (v516) Ce qu'a envoyé en dernier chacune de nos voies de positions (au relais, à côté
+    /// pour la partie FPS du monde, rapprochée, directe) : `STILL_EVERY`.
+    sent_pos: Sent,
+    sent_star: Sent,
+    sent_close: Sent,
+    sent_near: Sent,
     /// (v344) Avant de redire notre chunk au relais du monde quand rien n'arrive de personne
     /// (`REPOS_EVERY`).
     repos_timer: f32,
@@ -863,6 +916,10 @@ impl BuildNet {
             turn_link: false,
             near: None,
             near_timer: 0.0,
+            sent_pos: Sent::default(),
+            sent_star: Sent::default(),
+            sent_close: Sent::default(),
+            sent_near: Sent::default(),
             repos_timer: REPOS_EVERY,
             direct_all: false,
             net: [0; 6],
@@ -2683,6 +2740,13 @@ impl BuildNet {
         let fastest = pos_fastest(self.turn_link);
         // (v285) Jamais plus d'une position par 1/256 s, de l'une ou l'autre sorte
         // (`close_timer`) : le relais n'en accepte pas davantage.
+        // (v516) Ce que les autres voient de nous (`STILL_EVERY`) : immobile, une position par
+        // voie et par `STILL_EVERY` seulement.
+        let held = minelib_net::poses::Held::pack(self.held, self.back);
+        let key = pose_key(at, look, crouch, speed, held);
+        for s in [&mut self.sent_pos, &mut self.sent_star, &mut self.sent_close, &mut self.sent_near] {
+            s.ago += dt;
+        }
         let mut sent = false;
         if self.pos_timer <= 0.0 && self.close_timer <= 0.0 && !self.hidden {
             // (v275) Le retard pris est reporté sur l'envoi suivant : à 300 images par
@@ -2707,27 +2771,30 @@ impl BuildNet {
             self.pos_timer = (self.pos_timer + every).max(0.0);
             self.close_timer = (self.close_timer + fastest).max(0.0);
             sent = true;
-            self.net[0] += 1;
-            // (v333) Sans pseudo : les relais mettent celui de la session (le relais du monde
-            // l'ignore, ceux de région et de province le remplacent), 10 octets de moins par
-            // position, jusqu'à 256 fois par seconde.
-            let msg = BuildMsg::Player {
-                pseudo: String::new(),
-                pos: at,
-                yaw: look.0,
-                pitch: look.1,
-                crouch,
-                speed,
-                ping: self.ping,
-                held: minelib_net::poses::Held::pack(self.held, self.back),
-            };
-            self.send_at(
-                chunk,
-                Request::Nearby {
+            if self.sent_pos.due(&key) {
+                self.sent_pos.mark(key);
+                self.net[0] += 1;
+                // (v333) Sans pseudo : les relais mettent celui de la session (le relais du
+                // monde l'ignore, ceux de région et de province le remplacent), 10 octets de
+                // moins par position, jusqu'à 256 fois par seconde.
+                let msg = BuildMsg::Player {
+                    pseudo: String::new(),
+                    pos: at,
+                    yaw: look.0,
+                    pitch: look.1,
+                    crouch,
+                    speed,
+                    ping: self.ping,
+                    held,
+                };
+                self.send_at(
                     chunk,
-                    data: game::encode(&msg),
-                },
-            );
+                    Request::Nearby {
+                        chunk,
+                        data: game::encode(&msg),
+                    },
+                );
+            }
             // Positions parties au relais de région : le relais du monde n'en sait plus
             // rien ; il garde tout de même où l'on est pour notre retour (toutes les 10 s).
             // (Dans une province, à son relais : il les regroupe pour le relais du monde.)
@@ -2760,21 +2827,24 @@ impl BuildNet {
         if star_aside && self.star_timer <= 0.0 {
             let every = POS_NEAR_EVERY.max(pos_fastest(crate::account::world_link_turn()));
             self.star_timer = (self.star_timer + every).max(0.0);
-            self.net[0] += 1;
-            let msg = BuildMsg::Player {
-                pseudo: String::new(),
-                pos: at,
-                yaw: look.0,
-                pitch: look.1,
-                crouch,
-                speed,
-                ping: self.ping,
-                held: minelib_net::poses::Held::pack(self.held, self.back),
-            };
-            self.send(Request::Nearby {
-                chunk,
-                data: game::encode(&msg),
-            });
+            if self.sent_star.due(&key) {
+                self.sent_star.mark(key);
+                self.net[0] += 1;
+                let msg = BuildMsg::Player {
+                    pseudo: String::new(),
+                    pos: at,
+                    yaw: look.0,
+                    pitch: look.1,
+                    crouch,
+                    speed,
+                    ping: self.ping,
+                    held,
+                };
+                self.send(Request::Nearby {
+                    chunk,
+                    data: game::encode(&msg),
+                });
+            }
         } else if !star_aside {
             self.star_timer = 0.0;
         }
@@ -2791,24 +2861,27 @@ impl BuildNet {
             && self.others.len() > POS_CLOSE
         {
             self.close_timer = (self.close_timer + fastest).max(0.0);
-            self.net[1] += 1;
-            let msg = BuildMsg::Player {
-                pseudo: String::new(),
-                pos: at,
-                yaw: look.0,
-                pitch: look.1,
-                crouch,
-                speed,
-                ping: self.ping,
-                held: minelib_net::poses::Held::pack(self.held, self.back),
-            };
-            self.send_at(
-                chunk,
-                Request::NearbyClose {
+            if self.sent_close.due(&key) {
+                self.sent_close.mark(key);
+                self.net[1] += 1;
+                let msg = BuildMsg::Player {
+                    pseudo: String::new(),
+                    pos: at,
+                    yaw: look.0,
+                    pitch: look.1,
+                    crouch,
+                    speed,
+                    ping: self.ping,
+                    held,
+                };
+                self.send_at(
                     chunk,
-                    data: game::encode(&msg),
-                },
-            );
+                    Request::NearbyClose {
+                        chunk,
+                        data: game::encode(&msg),
+                    },
+                );
+            }
         }
         // (v333) Voie directe des voisins : nos positions rapides vont par TURN à ceux de nos
         // plus proches voisins dont la route passe, quand nos positions vont au relais du
@@ -2818,25 +2891,29 @@ impl BuildNet {
         let to_world = self.shards.link(proto::region_of(chunk)).is_none()
             && self.province_link(chunk).is_none();
         match self.near.as_ref().filter(|_| to_world && !self.hidden) {
+            // (v516) Immobile : rien entre deux `STILL_EVERY` (ce que la dernière a servi tient).
             Some(n) if self.near_timer <= 0.0 => {
                 self.near_timer = (self.near_timer + POS_FASTEST_TURN).max(0.0);
-                let wanted = n.wanted();
-                let mut served = Vec::new();
-                if !wanted.is_empty() {
-                    let msg = BuildMsg::Player {
-                        pseudo: String::new(),
-                        pos: at,
-                        yaw: look.0,
-                        pitch: look.1,
-                        crouch,
-                        speed,
-                        ping: self.ping,
-                        held: minelib_net::poses::Held::pack(self.held, self.back),
-                    };
-                    served = n.send(&game::encode(&msg));
-                    self.net[5] += served.len() as u32;
+                if self.sent_near.due(&key) {
+                    self.sent_near.mark(key);
+                    let wanted = n.wanted();
+                    let mut served = Vec::new();
+                    if !wanted.is_empty() {
+                        let msg = BuildMsg::Player {
+                            pseudo: String::new(),
+                            pos: at,
+                            yaw: look.0,
+                            pitch: look.1,
+                            crouch,
+                            speed,
+                            ping: self.ping,
+                            held,
+                        };
+                        served = n.send(&game::encode(&msg));
+                        self.net[5] += served.len() as u32;
+                    }
+                    self.direct_all = !wanted.is_empty() && served.len() == wanted.len();
                 }
-                self.direct_all = !wanted.is_empty() && served.len() == wanted.len();
             }
             Some(_) => {}
             None => self.direct_all = false,
@@ -3367,8 +3444,14 @@ impl BuildNet {
                 if direct {
                     o.direct = 0.0;
                 }
-                // Intervalle mesuré (lissé) ; téléportation : on y va d'un coup.
-                o.interval = o.interval * 0.7 + o.seen.clamp(POS_FASTEST, 4.0) * 0.3;
+                // Intervalle mesuré (lissé) ; téléportation : on y va d'un coup. (v516) Pas sur
+                // la même position que la dernière : un joueur immobile n'en envoie plus qu'une
+                // par `STILL_EVERY`, et quand il repart, ses positions reviennent au rythme
+                // d'avant : son mouvement reste lissé sur celui-ci, pas sur l'attente.
+                let same = o.target == target && o.yaw == p.yaw && o.pitch == p.pitch && o.crouch == p.crouch;
+                if !same {
+                    o.interval = o.interval * 0.7 + o.seen.clamp(POS_FASTEST, 4.0) * 0.3;
+                }
                 if gap(target, o.abs) > 8.0 {
                     o.abs = target;
                     o.pos = local_place(origin, target);
@@ -3688,6 +3771,90 @@ mod tests {
         assert_eq!(at(&bn), Some(12.0));
     }
 
+    /// (v516) Ce que les autres voient de nous, à la précision du fil : un écart plus petit
+    /// qu'un pas du fil ne change rien ; un pas, un cran de regard, une posture, un objet en
+    /// main, si.
+    #[test]
+    fn the_pose_key_changes_only_with_what_others_can_see() {
+        let k = |x: f64, yaw: f32, crouch: f32, held: u8| pose_key([x, 70.0, 10.0], (yaw, 0.1), crouch, 0.0, held);
+        let base = k(10.0, 0.5, 0.0, 0);
+        assert_eq!(k(10.0 + 1.0 / 200.0, 0.5 + 0.001, 0.05, 0), base, "moins qu'un pas du fil");
+        assert_ne!(k(10.0 + 1.0 / 32.0, 0.5, 0.0, 0), base, "un pas de 1/32 de bloc");
+        assert_ne!(k(10.0, 0.5 + std::f32::consts::TAU / 256.0, 0.0, 0), base, "un cran de regard");
+        assert_ne!(k(10.0, 0.5, 1.0, 0), base, "accroupi");
+        assert_ne!(k(10.0, 0.5, 0.0, 1), base, "un objet en main");
+        // (Un tour complet : le même regard.)
+        assert_eq!(k(10.0, 0.5 + std::f32::consts::TAU, 0.0, 0), base);
+    }
+
+    /// (v516) Un joueur immobile n'envoie plus qu'une position par `STILL_EVERY` (au lieu de
+    /// 256 par seconde) ; dès qu'il bouge, chaque image en envoie une, comme avant. Chez celui
+    /// qui les reçoit, ces positions répétées ne ralentissent pas le lissage de ce joueur
+    /// quand il repart.
+    #[test]
+    fn a_still_player_sends_a_position_now_and_then_and_moves_again_at_once() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut bn = BuildNet::new(tx, "Moi".into(), false);
+        let mut world = flat();
+        let dt = 1.0 / 256.0;
+        let sent = |rx: &std::sync::mpsc::Receiver<Inbound>| {
+            let mut n = 0;
+            while let Ok(i) = rx.try_recv() {
+                if let Inbound::Push(b) = i {
+                    if matches!(game::decode::<Request>(&b), Some(Request::Nearby { .. })) {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+        let pose = |x: f64| minelib_net::poses::Pose {
+            pos: [x, 70.0, 10.0],
+            yaw: 0.5,
+            pitch: 0.1,
+            crouch: 0.0,
+            speed: 0.0,
+            ping: None,
+            held: 0,
+        };
+        // Un voisin : nos positions partent 256 fois par seconde (`pos_every`).
+        bn.player_seen(Some(7), "Voisin", pose(10.0));
+        let pos = Vec3::new(64.0, 11.0, 16.0);
+        // Une seconde sans bouger : le premier envoi, puis un par `STILL_EVERY`.
+        for _ in 0..256 {
+            let _ = bn.update(&mut world, pos, (0.5, 0.1), 0.0, 0.0, 256.0, dt);
+        }
+        let still = sent(&rx);
+        assert!((4..=7).contains(&still), "immobile : {still} positions en une seconde");
+        // Il tourne : une position à chaque image, comme avant.
+        for i in 0..256 {
+            let _ = bn.update(&mut world, pos, (0.5 + i as f32 * 0.05, 0.1), 0.0, 0.0, 256.0, dt);
+        }
+        let turning = sent(&rx);
+        assert!(turning >= 250, "en tournant : {turning} positions en une seconde");
+        // Il avance (un pas du fil et plus à chaque image) : pareil.
+        for i in 0..64 {
+            let at = pos + Vec3::new(i as f32 * 0.05, 0.0, 0.0);
+            let _ = bn.update(&mut world, at, (0.5, 0.1), 0.0, 4.0, 256.0, dt);
+        }
+        let walking = sent(&rx);
+        assert!(walking >= 62, "en marchant : {walking} positions en un quart de seconde");
+        // Celui qui les reçoit : ses positions répétées ne changent pas le rythme qu'il a
+        // appris pour lui (son lissage), et il reste montré.
+        for i in 0..64 {
+            bn.others.get_mut("Voisin").unwrap().seen = 1.0 / 256.0;
+            bn.player_seen(Some(7), "Voisin", pose(10.0 + i as f64 / 32.0));
+        }
+        let appris = bn.others["Voisin"].interval;
+        assert!(appris < 0.01, "rythme appris en bougeant : {appris}");
+        for _ in 0..20 {
+            bn.others.get_mut("Voisin").unwrap().seen = STILL_EVERY;
+            bn.player_seen(Some(7), "Voisin", pose(10.0 + 63.0 / 32.0));
+        }
+        assert_eq!(bn.others["Voisin"].interval, appris, "immobile : son rythme ne change pas");
+        assert!(bn.others["Voisin"].seen < STALE_S, "et il reste montré");
+    }
+
     /// (v333) Deux joueurs côte à côte dans un monde de construction, leurs liens avec le
     /// relais par TURN : le relais leur donne une route directe ; chacun envoie alors ses
     /// positions rapides par elle ((v341) 128 par seconde, par TURN ; 256 avant), et au
@@ -3802,7 +3969,9 @@ mod tests {
                         _ => {}
                     }
                 }
-                let look = ((frame as f32 * 0.01).sin(), 0.0);
+                // (v516) Ils tournent sur eux-mêmes (un nouveau regard à chaque image) : un
+                // joueur immobile n'envoie plus que `STILL_EVERY`.
+                let look = (frame as f32 * 0.05, 0.0);
                 let _ = bn.update(world, *pos, look, 0.0, 0.0, 256.0, dt);
             }
             frame += 1;
@@ -4118,6 +4287,10 @@ mod tests {
         link: Option<Sender<Inbound>>,
         world: World,
         pos: Vec3,
+        /// (v516) Il tourne sur lui-même (un nouveau regard à chaque image) : un joueur
+        /// immobile n'envoie plus ses positions qu'une fois par `STILL_EVERY`, et ces essais
+        /// regardent les positions de joueurs qui bougent.
+        yaw: f32,
         rejects: u32,
         /// Relais de région hébergé (connexion de garant).
         shard: Option<crate::garant_worker::ShardHost>,
@@ -4220,6 +4393,7 @@ mod tests {
                 link: None,
                 world: if garant { World::new(0) } else { flat() },
                 pos: Vec3::new(64.0, 11.0, 16.0),
+                yaw: 0.0,
                 rejects: 0,
                 shard: None,
                 used_shard: false,
@@ -4272,6 +4446,7 @@ mod tests {
                 link: None,
                 world: World::new(0),
                 pos: Vec3::new(64.0, 11.0, 16.0),
+                yaw: 0.0,
                 rejects: 0,
                 shard: None,
                 used_shard: false,
@@ -4811,7 +4986,8 @@ mod tests {
                 s.pump();
             }
             if let Some(n) = &mut self.net {
-                let _ = n.update(&mut self.world, self.pos, (0.0, 0.0), 0.0, 4.0, 144.0, dt);
+                self.yaw = (self.yaw + 0.05).rem_euclid(std::f32::consts::TAU);
+                let _ = n.update(&mut self.world, self.pos, (self.yaw, 0.0), 0.0, 4.0, 144.0, dt);
                 self.used_shard |= n.shard_links() > 0;
                 for e in n.take_notices() {
                     match e {
