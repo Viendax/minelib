@@ -435,7 +435,7 @@ const THERMAL_NAMES: [&str; 4] = ["normal", "tiède", "chaud", "critique"];
 /// (v526) Ce que fait le jeu à chaque état thermique (`THERMAL_NAMES`) : la limite d'images par
 /// seconde, et le facteur de l'échelle de rendu (`Renderer::set_heat_scale`). Chaud : l'image du
 /// monde plus petite, autant d'images qu'avant ; critique : plus petite encore, et 30 images par
-/// seconde au plus (iOS ralentit alors beaucoup le processeur et la carte).
+/// seconde au plus (iOS ou Android ralentit alors beaucoup le processeur et la carte).
 fn heat_policy(etat: u8) -> (Option<f32>, f32) {
     match etat {
         0 | 1 => (None, 1.0),
@@ -2176,6 +2176,9 @@ impl Game {
     /// (`heat_policy`), comme la partie graphique intégrée d'un PC qui manque de marge, au lieu
     /// de passer à 30 images par seconde ; seulement à l'état critique, 30 images par seconde au
     /// plus en plus. Revenu normal ou tiède : comme avant.
+    /// (v527) « Ça doit être pareil sur Android, les optis » : Android 11 et plus donne aussi son
+    /// état thermique, dans la même échelle (`minelib_platform::android_thermal_level`) : le jeu
+    /// y réagit pareil.
     fn thermal_tick(&mut self, dt: f32) {
         self.thermal.1 += dt;
         if self.thermal.1 < 2.0 {

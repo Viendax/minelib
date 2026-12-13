@@ -3041,7 +3041,7 @@ pub fn lower_thread_priority() {
     #[cfg(any(target_os = "ios", target_os = "macos"))]
     qos::pose(qos::UTILITAIRE);
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    gentillesse(5);
+    let _ = gentillesse(5);
 }
 
 /// (v515) Les classes de service d'Apple (iPhone, Mac) : « les perfs sur iPhone pareil que sur
@@ -3071,9 +3071,11 @@ mod qos {
 }
 
 /// (v515) Android et Linux : la « gentillesse » du fil qui appelle (plus haute : il passe
-/// après les autres). Monter au-dessus des autres demande des droits : seulement vers le bas.
+/// après les autres). Sous Linux, monter au-dessus des autres demande des droits : seulement vers
+/// le bas ; (v527) Android le permet à ses applis (le fil du jeu, `raise_thread_priority`). Rend
+/// vrai si elle est posée.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn gentillesse(n: i32) {
+fn gentillesse(n: i32) -> bool {
     extern "C" {
         fn setpriority(qui: i32, id: u32, priorite: i32) -> i32;
         fn gettid() -> i32;
@@ -3082,15 +3084,14 @@ fn gentillesse(n: i32) {
     // fil ne règle que ce fil (PRIO_PROCESS vaut 0).
     unsafe {
         let fil = gettid();
-        if fil > 0 {
-            let _ = setpriority(0, fil as u32, n);
-        }
+        fil > 0 && setpriority(0, fil as u32, n) == 0
     }
 }
 
-/// (v515) L'état thermique de l'appareil : 0 normal, 1 tiède, 2 chaud (iOS ralentit déjà le
-/// processeur et la carte graphique), 3 critique. iPhone : `NSProcessInfo.thermalState` ;
-/// ailleurs, toujours 0.
+/// (v515) L'état thermique de l'appareil : 0 normal, 1 tiède, 2 chaud (le système ralentit déjà
+/// le processeur et la carte graphique), 3 critique. iPhone : `NSProcessInfo.thermalState` ;
+/// (v527) Android 11 et plus : `AThermal_getCurrentThermalStatus` (`chaleur_android`, dans la
+/// même échelle : `android_thermal_level`) ; ailleurs (et Android d'avant), toujours 0.
 pub fn thermal_state() -> u8 {
     #[cfg(target_os = "ios")]
     {
@@ -3106,9 +3107,102 @@ pub fn thermal_state() -> u8 {
             s.clamp(0, 3) as u8
         }
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(target_os = "android")]
+    {
+        chaleur_android::etat()
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     {
         0
+    }
+}
+
+/// (v527) L'état thermique d'Android (`AThermalStatus` : 0 aucun, 1 léger, 2 modéré, 3 sévère,
+/// 4 critique, 5 urgence, 6 arrêt ; -1 : illisible) dans l'échelle de l'iPhone, d'après ce que
+/// chacun en dit : léger (« ralenti sans que ça se voie ») comme tiède (« un peu plus chaud ») ;
+/// modéré (« ça se voit peu ») comme chaud (« les performances baissent ») ; sévère et au-delà
+/// (« ça se voit beaucoup ») comme critique (« il doit refroidir »).
+pub fn android_thermal_level(statut: i32) -> u8 {
+    match statut {
+        i32::MIN..=0 => 0,
+        1 => 1,
+        2 => 2,
+        _ => 3,
+    }
+}
+
+/// (v527) L'état thermique d'Android, par l'API thermique du NDK (Android 11, API 30). Le jeu
+/// s'ouvre dès Android 8 : les fonctions sont cherchées dans `libandroid.so` à la première
+/// demande (absentes : toujours normal, comme avant), puis gardées.
+#[cfg(target_os = "android")]
+mod chaleur_android {
+    use std::ffi::{c_char, c_int, c_void};
+    use std::sync::OnceLock;
+
+    #[link(name = "dl")]
+    extern "C" {
+        fn dlopen(nom: *const c_char, mode: c_int) -> *mut c_void;
+        fn dlsym(bibliotheque: *mut c_void, nom: *const c_char) -> *mut c_void;
+    }
+    /// `RTLD_NOW`.
+    const TOUT_DE_SUITE: c_int = 2;
+    type Acquerir = unsafe extern "C" fn() -> *mut c_void;
+    type Lire = unsafe extern "C" fn(*mut c_void) -> c_int;
+
+    /// Le gestionnaire thermique (gardé tout le programme, jamais rendu) et la fonction qui en
+    /// lit l'état.
+    struct Thermique {
+        gestionnaire: usize,
+        lire: Lire,
+    }
+
+    static THERMIQUE: OnceLock<Option<Thermique>> = OnceLock::new();
+
+    fn ouvrir() -> Option<Thermique> {
+        // SAFETY : `dlopen` et `dlsym` reçoivent des noms terminés par un zéro ; `libandroid.so`
+        // est déjà chargée (l'activité du jeu en vient), la poignée la garde chargée. Les deux
+        // fonctions trouvées ont les signatures du NDK (`android/thermal.h`) : elles sont
+        // converties vers ces types seulement si elles existent.
+        unsafe {
+            let lib = dlopen(c"libandroid.so".as_ptr(), TOUT_DE_SUITE);
+            if lib.is_null() {
+                return None;
+            }
+            let acquerir = dlsym(lib, c"AThermal_acquireManager".as_ptr());
+            let lire = dlsym(lib, c"AThermal_getCurrentThermalStatus".as_ptr());
+            if acquerir.is_null() || lire.is_null() {
+                return None;
+            }
+            let acquerir = std::mem::transmute::<*mut c_void, Acquerir>(acquerir);
+            let lire = std::mem::transmute::<*mut c_void, Lire>(lire);
+            let gestionnaire = acquerir();
+            (!gestionnaire.is_null()).then_some(Thermique {
+                gestionnaire: gestionnaire as usize,
+                lire,
+            })
+        }
+    }
+
+    /// L'état, dans l'échelle de l'iPhone (`android_thermal_level`).
+    pub fn etat() -> u8 {
+        let t = THERMIQUE.get_or_init(|| {
+            let t = ouvrir();
+            if t.is_some() {
+                log::info!("état thermique : suivi par Android (API thermique du NDK)");
+            } else {
+                log::info!(
+                    "état thermique : pas d'API thermique (Android 10 ou avant) : pas suivi"
+                );
+            }
+            t
+        });
+        let Some(t) = t else {
+            return 0;
+        };
+        // SAFETY : le gestionnaire vit tout le programme (jamais rendu) et la fonction est celle
+        // du NDK qui va avec ; le jeu ne demande l'état que de son fil (toutes les 2 s).
+        let statut = unsafe { (t.lire)(t.gestionnaire as *mut c_void) };
+        super::android_thermal_level(statut)
     }
 }
 
@@ -3126,7 +3220,7 @@ pub fn lowest_thread_priority() {
     #[cfg(any(target_os = "ios", target_os = "macos"))]
     qos::pose(qos::UTILITAIRE);
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    gentillesse(10);
+    let _ = gentillesse(10);
 }
 
 /// Thread du jeu et du rendu : passe avant les tâches de fond sur n'importe quel cœur.
@@ -3141,7 +3235,28 @@ pub fn raise_thread_priority() {
     // (v515) Voir `qos`.
     #[cfg(any(target_os = "ios", target_os = "macos"))]
     qos::pose(qos::INTERACTIF);
+    // (v527) « Ça doit être pareil sur Android, les optis » (Viendax, 13 décembre) : comme le
+    // fil « interactif » de l'iPhone, celui du jeu passe avant les autres fils de l'appli et des
+    // applis de fond. -4, la priorité des fils d'affichage d'Android (`THREAD_PRIORITY_DISPLAY`) :
+    // une appli peut monter ses propres fils (Android règle RLIMIT_NICE de 19 à -20 pour toutes) ;
+    // sous la voix (-16 et plus) et l'affichage du système. Refusée, rien ne change.
+    #[cfg(target_os = "android")]
+    {
+        if gentillesse(ANDROID_GAME_NICE) {
+            log::info!(
+                "fil du jeu : priorité {ANDROID_GAME_NICE} (celle de l'affichage d'Android)"
+            );
+        } else {
+            log::info!(
+                "fil du jeu : priorité {ANDROID_GAME_NICE} refusée par Android (il reste à 0)"
+            );
+        }
+    }
 }
+
+/// (v527) La « gentillesse » du fil du jeu sur Android : -4 (`THREAD_PRIORITY_DISPLAY`).
+#[cfg(target_os = "android")]
+const ANDROID_GAME_NICE: i32 = -4;
 
 /// Carte graphique vue par Windows (DXGI).
 #[derive(Clone, Debug)]
@@ -3558,6 +3673,30 @@ mod key_repeat {
 
 #[cfg(test)]
 mod tests {
+
+    /// (v527) « Ça doit être pareil sur Android, les optis » (Viendax, 13 décembre) : l'état
+    /// thermique d'Android dans l'échelle de l'iPhone, pour que le jeu y réagisse pareil
+    /// (`heat_policy` : chaud, l'image du monde plus petite ; critique, 30 images par seconde).
+    /// Sur PC, toujours normal.
+    #[test]
+    fn android_heat_uses_the_iphone_scale() {
+        let niveaux: Vec<u8> = (-1..=6).map(super::android_thermal_level).collect();
+        assert_eq!(niveaux, [0, 0, 1, 2, 3, 3, 3, 3]);
+        assert_eq!(super::android_thermal_level(i32::MIN), 0);
+        assert_eq!(super::android_thermal_level(i32::MAX), 3);
+        assert_eq!(super::thermal_state(), 0);
+        // Le fil du jeu monte sur Android comme sur iPhone (pas sous Linux : il faudrait des
+        // droits), sous la voix et l'affichage du système.
+        let src = include_str!("lib.rs");
+        let haut = src
+            .split("pub fn raise_thread_priority()")
+            .nth(1)
+            .unwrap_or("");
+        let haut = &haut[..haut.find("\n}\n").unwrap_or(0)];
+        assert!(haut.contains("qos::pose(qos::INTERACTIF)"), "iPhone");
+        assert!(haut.contains("gentillesse(ANDROID_GAME_NICE)"), "Android");
+        assert!(src.contains("const ANDROID_GAME_NICE: i32 = -4;"));
+    }
 
     /// (v524) « J'ai eu un écran noir au milieu » (Viendax, 13 décembre, sur l'iPhone) :
     /// l'écran de lancement partait à la troisième image de la boucle, même si le jeu n'avait
