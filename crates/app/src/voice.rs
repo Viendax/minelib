@@ -268,21 +268,46 @@ fn open_mic(shared: &Arc<MicShared>) -> Option<(Box<dyn std::any::Any>, u32)> {
     Some((Box::new(stream), rate))
 }
 
-/// Rééchantillonne vers 16 kHz (interpolation linéaire).
-fn resample(input: &[f32], from: u32, phase: &mut f64) -> Vec<f32> {
-    if from == RATE {
-        return input.to_vec();
+/// Rééchantillonnage vers 16 kHz (interpolation linéaire), morceau après morceau de ce que
+/// le micro a reçu. (v519) D'un morceau au suivant, rien ne se perd : avant, l'écart entre le
+/// dernier échantillon d'un morceau et le premier du suivant sautait (un échantillon de moins
+/// par image du jeu, la voix un rien plus rapide et plus aiguë qu'en vrai : 0,2 % à 48 kHz et
+/// 144 images par seconde ; plus le micro rend de petits morceaux, plus c'était).
+#[derive(Default)]
+struct Resampler {
+    /// Où tombe le prochain échantillon à rendre, compté depuis `last` (la suite des
+    /// échantillons reçus : `last`, puis le morceau ; sans `last`, le morceau).
+    phase: f64,
+    /// Le dernier échantillon du morceau d'avant.
+    last: Option<f32>,
+}
+
+impl Resampler {
+    fn run(&mut self, input: &[f32], from: u32) -> Vec<f32> {
+        if from == RATE {
+            self.last = input.last().copied().or(self.last);
+            return input.to_vec();
+        }
+        if input.is_empty() {
+            return Vec::new();
+        }
+        let step = from as f64 / RATE as f64;
+        let head = usize::from(self.last.is_some());
+        let n = head + input.len();
+        let last = self.last.unwrap_or(0.0);
+        let at = |k: usize| if k < head { last } else { input[k - head] };
+        let mut out = Vec::new();
+        while (self.phase as usize) + 1 < n {
+            let i = self.phase as usize;
+            let f = (self.phase - i as f64) as f32;
+            out.push(at(i) * (1.0 - f) + at(i + 1) * f);
+            self.phase += step;
+        }
+        // La suite repart du dernier échantillon de ce morceau.
+        self.phase -= (n - 1) as f64;
+        self.last = input.last().copied();
+        out
     }
-    let step = from as f64 / RATE as f64;
-    let mut out = Vec::new();
-    while (*phase as usize) + 1 < input.len() {
-        let i = *phase as usize;
-        let f = (*phase - i as f64) as f32;
-        out.push(input[i] * (1.0 - f) + input[i + 1] * f);
-        *phase += step;
-    }
-    *phase -= (input.len().saturating_sub(1)) as f64;
-    out
 }
 
 /// Construction : numéro de voix d'un joueur, tiré de son pseudo (le même partout : par le
@@ -386,7 +411,7 @@ pub struct Voice {
     /// Choix du micro pour lequel `mic` a été ouvert (voir `set_input`).
     mic_gen: u32,
     pending: Vec<f32>,
-    phase: f64,
+    resampler: Resampler,
     /// Ce jeu émet en ce moment.
     pub talking: bool,
     /// Qui parle (temps depuis le dernier paquet).
@@ -458,7 +483,7 @@ impl Voice {
             mic_open: open_mic,
             mic_gen: INPUT_GEN.load(Ordering::Relaxed),
             pending: Vec::new(),
-            phase: 0.0,
+            resampler: Resampler::default(),
             talking: false,
             speaking: HashMap::new(),
             levels: HashMap::new(),
@@ -871,6 +896,7 @@ impl Voice {
             self.mic_gen = gen;
             self.mic = None;
             self.mic_failed = false;
+            self.resampler = Resampler::default();
         }
         // Micro : ouvert au premier appui, (v473) sur son fil : le jeu ne l'attend pas.
         if ptt && self.mic.is_none() && !self.mic_failed {
@@ -895,18 +921,19 @@ impl Voice {
             // (v473) Il s'ouvre encore : rien à envoyer, l'icône dit déjà qu'on parle.
             self.talking = ptt;
             self.pending.clear();
+            self.resampler = Resampler::default();
             return;
         }
         let raw = mic.take();
         self.talking = ptt;
         if !ptt {
             self.pending.clear();
+            // (v519) La phrase suivante repart de son propre début.
+            self.resampler = Resampler::default();
             self.flush_light();
             return;
         }
-        let mut phase = self.phase;
-        let resampled = resample(&raw, rate, &mut phase);
-        self.phase = phase;
+        let resampled = self.resampler.run(&raw, rate);
         self.pending.extend(resampled);
         let gain = mic_gain();
         while self.pending.len() >= FRAME {
@@ -1366,9 +1393,49 @@ mod tests {
     #[test]
     fn resampling_48k_gives_16k() {
         let input = vec![0.5f32; 4800];
-        let mut phase = 0.0;
-        let out = resample(&input, 48_000, &mut phase);
+        let out = Resampler::default().run(&input, 48_000);
         assert!((out.len() as i32 - 1600).abs() <= 1, "{}", out.len());
+    }
+
+    /// (v519) Le micro rend ce qu'il a reçu en morceaux de toutes tailles (souvent petits, une
+    /// image du jeu à 300 images par seconde) : la voix rééchantillonnée morceau par morceau est
+    /// celle d'un seul tenant, sans un échantillon de moins (avant : un de perdu par morceau,
+    /// la voix un peu trop rapide).
+    #[test]
+    fn la_voix_du_micro_garde_sa_vitesse_morceau_par_morceau() {
+        for from in [48_000u32, 44_100, 32_000, 24_000, 8_000] {
+            let n = from as usize * 2;
+            let input: Vec<f32> = (0..n)
+                .map(|i| (i as f32 * 440.0 / from as f32 * std::f32::consts::TAU).sin() * 0.5)
+                .collect();
+            let whole = Resampler::default().run(&input, from);
+            let mut r = Resampler::default();
+            let mut pieces = Vec::new();
+            let mut at = 0;
+            let mut k = 0usize;
+            while at < n {
+                // Des morceaux de 1 à 211 échantillons.
+                let len = (1 + (k * 37) % 211).min(n - at);
+                pieces.extend(r.run(&input[at..at + len], from));
+                at += len;
+                k += 1;
+            }
+            assert_eq!(pieces.len(), whole.len(), "{from} Hz : {} morceaux", k);
+            let worst = pieces
+                .iter()
+                .zip(&whole)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(worst < 1e-4, "{from} Hz : écart {worst}");
+            // Deux secondes donnent deux secondes à 16 kHz (au dernier échantillon reçu près,
+            // qui attend le suivant).
+            let slack = 1 + (RATE / from) as i64;
+            assert!(
+                (whole.len() as i64 - 32_000).abs() <= slack,
+                "{from} Hz : {}",
+                whole.len()
+            );
+        }
     }
 
     /// (v473) Paquets de voix envoyés.

@@ -1210,10 +1210,11 @@ fn open_output(say: bool) -> Option<(OutputStream, rodio::OutputStreamHandle)> {
             .output_devices()
             .ok()
             .and_then(|mut it| it.find(|d| d.name().ok().as_deref() == Some(name.as_str())));
-        match dev.map(|d| OutputStream::try_from_device(&d)) {
+        match dev.as_ref().map(OutputStream::try_from_device) {
             Some(Ok(out)) => {
                 log::info!("audio : sortie « {name} »");
                 FELL_BACK.store(false, std::sync::atomic::Ordering::Relaxed);
+                note_format(dev.as_ref());
                 return Some(out);
             }
             Some(Err(e)) if say => {
@@ -1224,7 +1225,10 @@ fn open_output(say: bool) -> Option<(OutputStream, rodio::OutputStreamHandle)> {
         }
     }
     match OutputStream::try_default() {
-        Ok(out) => Some(out),
+        Ok(out) => {
+            note_format(rodio::cpal::default_host().default_output_device().as_ref());
+            Some(out)
+        }
         Err(_) => {
             if say {
                 log::warn!("audio : aucune sortie son, jeu sans son");
@@ -1237,6 +1241,223 @@ fn open_output(say: bool) -> Option<(OutputStream, rodio::OutputStreamHandle)> {
 /// (v281) La sortie choisie (Paramètres → Son) n'a pas pu être ouverte : celle par défaut l'a
 /// remplacée.
 static FELL_BACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// (v519) Cadence et canaux du mélangeur de la sortie ouverte : ceux que son périphérique
+/// annonce (rodio les lui donne, `OutputStream::try_from_device`). Les files de sons lui
+/// arrivent déjà converties (`Uniform`) ; s'il en a d'autres (rodio a dû se rabattre sur un
+/// autre format), il convertit encore une fois, d'un seul tenant.
+static OUT_RATE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(48_000);
+static OUT_CHANNELS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(2);
+
+fn note_format(dev: Option<&rodio::cpal::Device>) {
+    use rodio::cpal::traits::DeviceTrait;
+    if let Some(c) = dev.and_then(|d| d.default_output_config().ok()) {
+        OUT_RATE.store(
+            c.sample_rate().0.max(1),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        OUT_CHANNELS.store(
+            u32::from(c.channels().max(1)),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+}
+
+/// (v519) Une file de sons sur la sortie `handle`, passée à la cadence de la sortie par
+/// `Uniform` (et non par rodio). `fill` y met ses premiers sons (et son volume) avant qu'elle
+/// ne parte.
+fn new_sink(handle: &rodio::OutputStreamHandle, fill: impl FnOnce(&Sink)) -> Option<Sink> {
+    let (sink, queue) = Sink::new_idle();
+    fill(&sink);
+    let rate = OUT_RATE.load(std::sync::atomic::Ordering::Relaxed);
+    let channels = OUT_CHANNELS.load(std::sync::atomic::Ordering::Relaxed) as u16;
+    handle.play_raw(Uniform::new(queue, rate, channels)).ok()?;
+    Some(sink)
+}
+
+/// Canaux au plus d'une sortie (7.1 : 8).
+const MAX_CH: usize = 8;
+
+/// (v519) Une source (une file de sons) passée à la cadence et aux canaux de la sortie.
+///
+/// « Des fois haumax m'entendait avec une voix aiguë dans mon micro, comme si le son pouvait
+/// être accéléré ou ralenti » (Viendax, 13 décembre 2026). rodio 0.19 convertit chaque file
+/// (`UniformSourceIterator`) morceau par morceau : au bout d'un morceau, il relit la cadence
+/// de la file avant qu'elle ne passe au son suivant, donc celle du son qui vient de finir.
+/// Entre deux paquets de voix (le réseau n'est jamais régulier), la file d'une voix se vide et
+/// rodio y glisse un silence à 44,1 kHz ; les 512 échantillons suivants, ceux du paquet d'après
+/// (à 16 kHz), étaient lus comme s'ils étaient à 44,1 kHz : 2,76 fois trop vite, 17 demi-tons
+/// trop haut. La voix, jouée plus vite qu'elle n'arrive, revidait la file aussitôt. Et le début
+/// de chaque son d'une file neuve était lu à 48 kHz en mono (ce que se dit une file vide) : les
+/// haut-parleurs d'un micro, tous les bruitages.
+///
+/// Ici, chaque morceau commence par son premier échantillon : la file passe alors au son qui le
+/// donne, et ce n'est qu'ensuite que sa cadence, ses canaux et sa longueur sont lus. Le calcul
+/// est celui de rodio (interpolation linéaire entre deux images, un son mono sur les deux
+/// premiers canaux, les canaux en trop laissés), sans rien perdre d'un morceau à l'autre.
+pub(crate) struct Uniform<I> {
+    input: I,
+    /// La sortie : cadence, canaux.
+    rate: u32,
+    channels: usize,
+    /// Le morceau en cours : cadence, canaux, échantillons qui en restent après ceux déjà lus
+    /// (`None` : jusqu'à la fin de la source ; 0 : le suivant est un nouveau morceau).
+    from_rate: u32,
+    from_ch: usize,
+    left: Option<usize>,
+    /// Les deux images de la source (aux canaux de la sortie) entre lesquelles on est, et où :
+    /// `t` va de 0 (sur `a`) à 1 (sur `b`).
+    a: [f32; MAX_CH],
+    b: [f32; MAX_CH],
+    t: f64,
+    /// L'image en cours de sortie, et son canal suivant (`channels` : la suivante à calculer).
+    out: [f32; MAX_CH],
+    at: usize,
+    /// Les deux premières images lues ; la source finie.
+    started: bool,
+    done: bool,
+}
+
+impl<I: Source<Item = f32>> Uniform<I> {
+    pub(crate) fn new(input: I, rate: u32, channels: u16) -> Self {
+        let channels = usize::from(channels).clamp(1, MAX_CH);
+        Self {
+            input,
+            rate: rate.max(1),
+            channels,
+            from_rate: 1,
+            from_ch: 1,
+            left: Some(0),
+            a: [0.0; MAX_CH],
+            b: [0.0; MAX_CH],
+            t: 0.0,
+            out: [0.0; MAX_CH],
+            at: channels,
+            started: false,
+            done: false,
+        }
+    }
+
+    /// L'image suivante de la source, aux canaux de la sortie (`None` : la source est finie).
+    fn frame(&mut self) -> Option<[f32; MAX_CH]> {
+        let first = self.input.next()?;
+        if self.left == Some(0) {
+            // Un nouveau morceau. Son premier échantillon est lu : une file est passée au son
+            // qui le donne, ce qu'elle dit maintenant vaut pour lui (et sa longueur compte ce
+            // qui reste après lui).
+            self.from_rate = self.input.sample_rate().max(1);
+            self.from_ch = usize::from(self.input.channels()).max(1);
+            self.left = self.input.current_frame_len();
+        } else if let Some(left) = &mut self.left {
+            *left -= 1;
+        }
+        let mut raw = [0.0f32; MAX_CH];
+        raw[0] = first;
+        for c in 1..self.from_ch {
+            let s = self.input.next()?;
+            if let Some(slot) = raw.get_mut(c) {
+                *slot = s;
+            }
+            if let Some(left) = &mut self.left {
+                *left = left.saturating_sub(1);
+            }
+        }
+        // Les canaux de la sortie, comme rodio : chacun le sien ; un son mono aussi sur le
+        // deuxième ; rien sur ceux que la source n'a pas.
+        let mut f = [0.0f32; MAX_CH];
+        for (c, v) in f.iter_mut().enumerate().take(self.channels) {
+            *v = if c < self.from_ch {
+                raw[c]
+            } else if c == 1 && self.from_ch == 1 {
+                raw[0]
+            } else {
+                0.0
+            };
+        }
+        Some(f)
+    }
+}
+
+impl<I: Source<Item = f32>> Iterator for Uniform<I> {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        if self.at >= self.channels {
+            if self.done {
+                return None;
+            }
+            if !self.started {
+                self.a = self.frame()?;
+                self.b = self.frame().unwrap_or(self.a);
+                self.t = 0.0;
+                self.started = true;
+            } else {
+                self.t += f64::from(self.from_rate) / f64::from(self.rate);
+                while self.t >= 1.0 {
+                    self.t -= 1.0;
+                    self.a = self.b;
+                    let Some(f) = self.frame() else {
+                        self.done = true;
+                        return None;
+                    };
+                    self.b = f;
+                }
+            }
+            let t = self.t as f32;
+            for c in 0..self.channels {
+                self.out[c] = self.a[c] + (self.b[c] - self.a[c]) * t;
+            }
+            self.at = 0;
+        }
+        let v = self.out[self.at];
+        self.at += 1;
+        Some(v)
+    }
+}
+
+impl<I: Source<Item = f32>> Source for Uniform<I> {
+    fn current_frame_len(&self) -> Option<usize> {
+        None
+    }
+    fn channels(&self) -> u16 {
+        self.channels as u16
+    }
+    fn sample_rate(&self) -> u32 {
+        self.rate
+    }
+    fn total_duration(&self) -> Option<Duration> {
+        None
+    }
+}
+
+/// (v519) Paquets en attente dans la file d'une voix au-delà desquels on repart au présent
+/// (le retard accumulé est jeté).
+const VOICE_BACKLOG: usize = 8;
+/// (v519) Silence posé devant un paquet de voix qui arrive dans une file vide (le premier,
+/// ou après un paquet en retard) : un paquet léger (40 ms), de quoi attendre le suivant sans
+/// trou si le réseau le retarde un peu.
+const VOICE_CUSHION: usize = minelib_net::voice::LIGHT;
+
+/// (v519) Un paquet de voix (16 kHz) au bout de la file de son joueur.
+fn voice_append(sink: &Sink, samples: Vec<i16>) {
+    // Trop de retard accumulé : on repart au présent.
+    if sink.len() > VOICE_BACKLOG {
+        sink.clear();
+        sink.play();
+    }
+    if sink.empty() {
+        sink.append(rodio::buffer::SamplesBuffer::new(
+            1,
+            minelib_net::voice::RATE,
+            vec![0i16; VOICE_CUSHION],
+        ));
+    }
+    sink.append(rodio::buffer::SamplesBuffer::new(
+        1,
+        minelib_net::voice::RATE,
+        samples,
+    ));
+}
 
 /// (v281) « Des fois je suis obligé de changer le périphérique de son puis le remettre pour
 /// entendre ; corrige, je ne dois pas avoir besoin de le faire. » La sortie ouverte par rodio
@@ -1270,8 +1491,7 @@ impl Watchdog {
     fn new(handle: Option<&rodio::OutputStreamHandle>, host: &rodio::cpal::Host) -> Self {
         use rodio::cpal::traits::{DeviceTrait, HostTrait};
         let probe = handle
-            .and_then(|h| Sink::try_new(h).ok())
-            .inspect(|s| s.append(rodio::source::Zero::<f32>::new(1, 48_000)));
+            .and_then(|h| new_sink(h, |s| s.append(rodio::source::Zero::<f32>::new(1, 48_000))));
         let follows_default = OUTPUT.lock().map(|o| o.is_empty()).unwrap_or(true);
         let default_name = follows_default
             .then(|| host.default_output_device().and_then(|d| d.name().ok()))
@@ -1344,7 +1564,7 @@ impl Watchdog {
 /// (v216) La boucle de la pluie sur la sortie `handle`. (v219) Sa hauteur ondule lentement : la
 /// boucle de 7 s ne se reconnaît plus.
 fn rain_sink(handle: &rodio::OutputStreamHandle) -> Option<Sink> {
-    Sink::try_new(handle).ok().inspect(|s| {
+    new_sink(handle, |s| {
         let (pcm, rate) = synth::rain_loop();
         s.append(Wobble::new(pcm, rate, jitter()));
     })
@@ -1507,14 +1727,15 @@ fn sender() -> Option<&'static Mutex<Sender<Cmd>>> {
                         if list.len() >= if weather { 16 } else { 48 } {
                             list.remove(0);
                         }
-                        if let Ok(sink) = Sink::try_new(handle) {
-                            let gain = if weather { weather_gain() } else { 1.0 };
+                        let gain = if weather { weather_gain() } else { 1.0 };
+                        if let Some(sink) = new_sink(handle, |sink| {
                             sink.set_volume(cmd.volume * master() * gain);
                             sink.append(
                                 rodio::buffer::SamplesBuffer::new(1, rate, samples)
                                     .speed(cmd.speed.clamp(0.5, 2.0))
                                     .delay(Duration::from_secs_f32(cmd.delay.max(0.0))),
                             );
+                        }) {
                             list.push((sink, cmd.volume));
                         }
                         continue;
@@ -1524,8 +1745,9 @@ fn sender() -> Option<&'static Mutex<Sender<Cmd>>> {
                     // (v388) Une voix par des haut-parleurs : sa source.
                     if let Some(shared) = cmd.pa {
                         pa.retain(|s| !s.empty());
-                        if let Ok(sink) = Sink::try_new(handle) {
-                            sink.append(crate::pa::Source::new(shared));
+                        if let Some(sink) =
+                            new_sink(handle, |sink| sink.append(crate::pa::Source::new(shared)))
+                        {
                             pa.push(sink);
                         }
                         continue;
@@ -1548,22 +1770,13 @@ fn sender() -> Option<&'static Mutex<Sender<Cmd>>> {
                         let Some(sink) = (match voices.entry(who) {
                             std::collections::hash_map::Entry::Occupied(e) => Some(e.into_mut()),
                             std::collections::hash_map::Entry::Vacant(e) => {
-                                Sink::try_new(handle).ok().map(|s| e.insert(s))
+                                new_sink(handle, |_| {}).map(|s| e.insert(s))
                             }
                         }) else {
                             continue;
                         };
                         sink.set_volume(cmd.volume);
-                        // Trop de retard accumulé : on repart au présent.
-                        if sink.len() > 8 {
-                            sink.clear();
-                            sink.play();
-                        }
-                        sink.append(rodio::buffer::SamplesBuffer::new(
-                            1,
-                            minelib_net::voice::RATE,
-                            samples,
-                        ));
+                        voice_append(sink, samples);
                         continue;
                     }
                     let Some(src) = cache.get(cmd.file).cloned().or_else(|| {
@@ -1578,12 +1791,13 @@ fn sender() -> Option<&'static Mutex<Sender<Cmd>>> {
                     if sinks.len() >= 48 {
                         sinks.remove(0);
                     }
-                    if let Ok(sink) = Sink::try_new(handle) {
+                    if let Some(sink) = new_sink(handle, |sink| {
                         sink.set_volume(cmd.volume * master());
                         sink.append(
                             src.speed(cmd.speed.clamp(0.5, 2.0))
                                 .delay(Duration::from_secs_f32(cmd.delay.max(0.0))),
                         );
+                    }) {
                         sinks.push((sink, cmd.volume));
                     }
                 }
@@ -2649,6 +2863,156 @@ pub mod synth {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (v519) Ce qu'on entend d'un canal : où le son commence (en images de la sortie), combien
+    /// d'images il dure, et sa hauteur (par ses passages à zéro).
+    fn heard(chan: &[f32], rate: u32) -> (usize, usize, f32) {
+        let start = chan
+            .iter()
+            .position(|v| v.abs() > 1e-3)
+            .expect("rien entendu");
+        let end = chan.len() - chan.iter().rev().position(|v| v.abs() > 1e-3).unwrap();
+        let seg = &chan[start..end];
+        let crossings = seg
+            .windows(2)
+            .filter(|w| (w[0] < 0.0) != (w[1] < 0.0))
+            .count();
+        (
+            start,
+            seg.len(),
+            crossings as f32 / 2.0 / (seg.len() as f32 / rate as f32),
+        )
+    }
+
+    fn tone(n: usize, hz: f32, rate: u32) -> Vec<i16> {
+        (0..n)
+            .map(|i| {
+                ((i as f32 * hz / rate as f32 * std::f32::consts::TAU).sin() * 12_000.0) as i16
+            })
+            .collect()
+    }
+
+    /// (v519) La file d'une voix s'est vidée (le réseau n'est jamais régulier), puis un paquet
+    /// arrive : il garde sa hauteur et sa durée. Par la conversion de rodio 0.19, il était lu
+    /// à 44,1 kHz au lieu de 16 (la cadence du silence que rodio glisse dans une file vide) :
+    /// plus de deux fois trop court et trop aigu (« des fois haumax m'entendait avec une voix
+    /// aiguë », Viendax, 13 décembre).
+    #[test]
+    fn une_voix_apres_un_silence_garde_sa_hauteur() {
+        const OUT: u32 = 48_000;
+        // Un paquet léger (40 ms à 16 kHz) d'un son à 500 Hz.
+        let packet = tone(minelib_net::voice::LIGHT, 500.0, minelib_net::voice::RATE);
+        let play = |out: &mut dyn Iterator<Item = f32>, sink: &Sink| -> Vec<f32> {
+            // La file a tourné à vide un moment (ses silences), puis le paquet arrive.
+            for _ in 0..3000 {
+                out.next();
+            }
+            sink.append(rodio::buffer::SamplesBuffer::new(
+                1,
+                minelib_net::voice::RATE,
+                packet.clone(),
+            ));
+            (0..OUT as usize / 5)
+                .map(|_| {
+                    let left = out.next().unwrap();
+                    out.next();
+                    left
+                })
+                .collect()
+        };
+        let (sink, queue) = Sink::new_idle();
+        let (_, len, hz) = heard(&play(&mut Uniform::new(queue, OUT, 2), &sink), OUT);
+        assert!(
+            (len as i64 - 1920).abs() <= 6,
+            "40 ms à 48 kHz : {len} images"
+        );
+        assert!((hz - 500.0).abs() < 15.0, "{hz} Hz");
+        // Ce que faisait la conversion de rodio (si cet essai échoue, rodio a corrigé ce
+        // défaut, et `Uniform` peut céder la place).
+        let (sink, queue) = Sink::new_idle();
+        let mut rodio_way = rodio::source::UniformSourceIterator::<_, f32>::new(queue, 2, OUT);
+        let (_, len, hz) = heard(&play(&mut rodio_way, &sink), OUT);
+        assert!(len < 1300 && hz > 800.0, "rodio : {len} images, {hz} Hz");
+    }
+
+    /// (v519) Une même file passe d'un son à un autre de cadence et de canaux différents (un
+    /// enregistrement à 44,1 kHz en stéréo, un son calculé à 32 kHz en mono, la voix à 16 kHz) :
+    /// chacun garde sa durée, sa hauteur et ses canaux.
+    #[test]
+    fn chaque_son_d_une_file_garde_sa_duree_et_ses_canaux() {
+        const OUT: u32 = 48_000;
+        let (sink, queue) = Sink::new_idle();
+        // 0,1 s à 44,1 kHz, la gauche à 300 Hz, la droite muette.
+        let left = tone(4410, 300.0, 44_100);
+        let stereo: Vec<i16> = left.iter().flat_map(|&l| [l, 0]).collect();
+        sink.append(rodio::buffer::SamplesBuffer::new(2, 44_100, stereo));
+        sink.append(rodio::source::Zero::<i16>::new_samples(1, 44_100, 2205));
+        // 0,05 s à 32 kHz en mono, à 600 Hz.
+        sink.append(rodio::buffer::SamplesBuffer::new(
+            1,
+            32_000,
+            tone(1600, 600.0, 32_000),
+        ));
+        sink.append(rodio::source::Zero::<i16>::new_samples(1, 44_100, 2205));
+        // 0,04 s de voix.
+        sink.append(rodio::buffer::SamplesBuffer::new(
+            1,
+            16_000,
+            tone(640, 500.0, 16_000),
+        ));
+        let mut out = Uniform::new(queue, OUT, 2);
+        let all: Vec<f32> = (0..OUT as usize * 2 * 3 / 10)
+            .map(|_| out.next().unwrap())
+            .collect();
+        let l: Vec<f32> = all.iter().step_by(2).copied().collect();
+        let r: Vec<f32> = all.iter().skip(1).step_by(2).copied().collect();
+        // L'enregistrement : 4 800 images, à gauche seulement.
+        let (s1, n1, hz1) = heard(&l[..5600], OUT);
+        assert!(s1 <= 2 && (n1 as i64 - 4800).abs() <= 6, "{s1} {n1}");
+        assert!((hz1 - 300.0).abs() < 10.0, "{hz1}");
+        assert!(r[..4800].iter().all(|v| v.abs() < 1e-6));
+        // Le son calculé (après 50 ms de silence) : 2 400 images, des deux côtés.
+        let (s2, n2, hz2) = heard(&l[5600..11_000], OUT);
+        assert!(((5600 + s2) as i64 - 7200).abs() <= 4, "{s2}");
+        assert!((n2 as i64 - 2400).abs() <= 6, "{n2}");
+        assert!((hz2 - 600.0).abs() < 15.0, "{hz2}");
+        assert!(l[7300..9500]
+            .iter()
+            .zip(&r[7300..9500])
+            .all(|(a, b)| (a - b).abs() < 1e-6));
+        // La voix (après 50 ms de silence) : 1 920 images.
+        let (s3, n3, hz3) = heard(&l[11_000..], OUT);
+        assert!(((11_000 + s3) as i64 - 12_000).abs() <= 4, "{s3}");
+        assert!((n3 as i64 - 1920).abs() <= 6, "{n3}");
+        assert!((hz3 - 500.0).abs() < 15.0, "{hz3}");
+    }
+
+    /// (v519) Un paquet de voix qui arrive dans une file vide attend d'abord 40 ms : le suivant,
+    /// un peu en retard, ne fait pas de trou.
+    #[test]
+    fn un_paquet_dans_une_file_vide_attend_un_peu_le_suivant() {
+        let rate = minelib_net::voice::RATE;
+        let (sink, queue) = Sink::new_idle();
+        let mut out = Uniform::new(queue, rate, 1);
+        voice_append(&sink, tone(320, 500.0, rate));
+        let got: Vec<f32> = (0..rate as usize / 10)
+            .map(|_| out.next().unwrap())
+            .collect();
+        let (start, len, _) = heard(&got, rate);
+        // (Le premier échantillon du son est un zéro.)
+        assert!((start as i64 - VOICE_CUSHION as i64).abs() <= 2, "{start}");
+        assert!((len as i64 - 320).abs() <= 2, "{len}");
+        // Le suivant, arrivé pendant que le premier joue : à la suite, sans silence devant.
+        let (sink, queue) = Sink::new_idle();
+        let mut out = Uniform::new(queue, rate, 1);
+        voice_append(&sink, tone(320, 500.0, rate));
+        let mut got: Vec<f32> = (0..800).map(|_| out.next().unwrap()).collect();
+        voice_append(&sink, tone(320, 500.0, rate));
+        got.extend((0..800).map(|_| out.next().unwrap()));
+        let (start, len, _) = heard(&got, rate);
+        assert!((start as i64 - VOICE_CUSHION as i64).abs() <= 2, "{start}");
+        assert!((len as i64 - 640).abs() <= 2, "{len}");
+    }
 
     /// (v355) Les bruits des autres, de plus en plus bas avec la distance, jusqu'à rien à la
     /// portée (64 blocs ; 28 en FPS) ; la garde coupe les sons le temps qu'elle vit.
