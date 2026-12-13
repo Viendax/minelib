@@ -10,7 +10,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use minelib_net::client::{Client, Cmd, Event, Secret};
-use minelib_net::depot::Point;
+use minelib_net::depot::{self, Point};
 use minelib_relay::ws::faux;
 
 fn wait_for(c: &Client, what: &str, mut pred: impl FnMut(&Event) -> bool) -> Event {
@@ -79,9 +79,37 @@ fn a_skin_and_an_account_follow_their_owner_through_the_recovery_key() {
     // authentification : une clé de secours lui est donnée.
     let fox = Client::spawn(r1.addr.to_string(), Some(r1.public));
     fox.send(Cmd::Register { pseudo: "Fox".into(), password: mdp.into() });
-    let empreinte = match wait_for(&fox, "inscription", |e| matches!(e, Event::LoggedIn { .. })) {
+    let mut cle_compte = None;
+    let empreinte = match wait_for(&fox, "inscription", |e| {
+        if let Event::Identity(id) = e {
+            cle_compte = Some(id.clone());
+        }
+        matches!(e, Event::LoggedIn { .. })
+    }) {
         Event::LoggedIn { fingerprint, .. } => fingerprint,
         _ => unreachable!(),
+    };
+    // (v522) L'avis de sa double authentification et son secret, à leurs adresses : comptés à
+    // part (`hors_double`).
+    let cle_compte = cle_compte.expect("clé du compte");
+    let pk = cle_compte.verifying_key().to_bytes();
+    let adresse_avis = minelib_net::crypto::hex(&depot::adresse(depot::DOUBLE, &pk));
+    let adresse_secret = minelib_net::crypto::hex(&depot::adresse(
+        depot::DOUBLE_SECRET,
+        &depot::double_secret_sujet(&cle_compte.to_bytes()),
+    ));
+    let a_adresse = |g: &faux::Faux, a: &str| {
+        g.etat
+            .lock()
+            .unwrap()
+            .gardes
+            .values()
+            .filter(|ev| minelib_net::nostr::tag(ev, "d") == Some(a))
+            .count()
+    };
+    let hors_double = |g: &faux::Faux| {
+        let n = g.etat.lock().unwrap().gardes.len();
+        n - a_adresse(g, &adresse_avis) - a_adresse(g, &adresse_secret)
     };
     fox.send(Cmd::SkinPut(skin(7)));
     fox.send(Cmd::TotpBegin);
@@ -98,10 +126,14 @@ fn a_skin_and_an_account_follow_their_owner_through_the_recovery_key() {
     assert_eq!(cle1.len(), 29, "{cle1}");
     assert_eq!(format!("{:?}", Event::RecoveryKey(Secret(cle1.clone()))), "RecoveryKey(Secret(…))", "jamais dans un journal");
     // Deux objets scellés (le skin, la sauvegarde de secours), posés chez les gardiens.
-    // (v511) Chez trois gardiens, pas plus : « mets 3 au cas où ».
-    until("objets rangés au dépôt du premier relais", || r1.depot_place().0 == 2);
-    until("objets posés chez trois gardiens", || gardiens[..3].iter().all(|g| g.etat.lock().unwrap().gardes.len() == 2));
-    assert!(gardiens[3].etat.lock().unwrap().gardes.is_empty(), "le quatrième n'a rien reçu");
+    // (v511) Chez trois gardiens, pas plus : « mets 3 au cas où ». (v522) Et l'avis de la double
+    // authentification du compte, chez ses gardiens à lui (les mêmes pour tous : `DOUBLE_COPIES`,
+    // ici les quatre), et son secret pour ses autres appareils (chez trois).
+    until("objets rangés au dépôt du premier relais", || r1.depot_place().0 == 4);
+    until("objets posés chez trois gardiens", || gardiens[..3].iter().all(|g| hors_double(g) == 2));
+    assert_eq!(hors_double(&gardiens[3]), 0, "le quatrième n'a rien reçu de plus que l'avis");
+    until("avis de double authentification chez les quatre", || gardiens.iter().all(|g| a_adresse(g, &adresse_avis) == 1));
+    until("son secret chez trois gardiens", || gardiens.iter().filter(|g| a_adresse(g, &adresse_secret) == 1).count() == 3);
     // Ce que voient les gardiens ne dit rien : ni pseudo, ni skin, ni clé.
     for g in &gardiens {
         for ev in g.etat.lock().unwrap().gardes.values() {
@@ -120,11 +152,9 @@ fn a_skin_and_an_account_follow_their_owner_through_the_recovery_key() {
     };
     assert_ne!(cle1, cle2);
     until("ancienne sauvegarde effacée chez les gardiens qui suivent", || {
-        gardiens[0].etat.lock().unwrap().gardes.len() == 2
-            && gardiens[2].etat.lock().unwrap().gardes.len() == 2
-            && gardiens[1].etat.lock().unwrap().gardes.len() == 4
+        hors_double(&gardiens[0]) == 2 && hors_double(&gardiens[2]) == 2 && hors_double(&gardiens[1]) == 4
     });
-    assert!(gardiens[3].etat.lock().unwrap().gardes.is_empty(), "le quatrième n'a toujours rien");
+    assert_eq!(hors_double(&gardiens[3]), 0, "le quatrième n'a toujours rien de plus");
 
     // Sur le premier relais, qui connaît Fox : l'ancienne clé ne trouve plus rien ; la nouvelle
     // lui donne un nouveau mot de passe, et retire sa double authentification (téléphone perdu).
@@ -145,6 +175,26 @@ fn a_skin_and_an_account_follow_their_owner_through_the_recovery_key() {
         }
         _ => unreachable!(),
     }
+    // (v522) Sa double authentification est retirée : son avis le dit chez ses gardiens (les
+    // autres relais ne la demandent plus), et son secret en est effacé chez ceux qui suivent les
+    // effacements.
+    let avis_de = |g: &faux::Faux| -> Option<bool> {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let json: Vec<String> = g
+            .etat
+            .lock()
+            .unwrap()
+            .gardes
+            .values()
+            .filter(|ev| minelib_net::nostr::tag(ev, "d") == Some(adresse_avis.as_str()))
+            .map(|ev| serde_json::to_string(ev).unwrap())
+            .collect();
+        depot::double_lu(&pk, now, json.iter().map(String::as_str)).map(|(_, a)| a.on)
+    };
+    until("avis « retirée » chez ses gardiens", || gardiens.iter().all(|g| avis_de(g) == Some(false)));
+    until("son secret effacé chez ceux qui suivent", || {
+        a_adresse(&gardiens[0], &adresse_secret) == 0 && a_adresse(&gardiens[2], &adresse_secret) == 0
+    });
     // L'ancien mot de passe ne sert plus ; la clé non plus, sur ce relais (une seule fois).
     let vieux = Client::spawn(r1.addr.to_string(), Some(r1.public));
     vieux.send(Cmd::Login { pseudo: "Fox".into(), password: mdp.into(), totp: None, backup: None, device: None });

@@ -23,7 +23,7 @@
 //! un relais qui va chercher l'objet la trouve avec lui (`nostr::filter_d`) et ne le reprend
 //! pas. Un relais qui a vu passer l'effacement le retient (`effaces.bin`).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -186,6 +186,10 @@ pub struct Store {
     veilles: HashMap<([u8; 32], String), u64>,
     muets: HashMap<String, u32>,
     perdus: HashMap<([u8; 32], String), u64>,
+    /// (v522) Adresses d'avis de double authentification (`depot::DOUBLE`) : posés chez les
+    /// gardiens que tous choisissent de la même façon (`depot::double_gardiens_parmi`), où chaque
+    /// relais les relit (`fixes.bin`).
+    fixes: HashSet<[u8; 32]>,
 }
 
 fn fichier(dir: &Path, adresse: &[u8; 32], auteur: &str) -> PathBuf {
@@ -216,6 +220,7 @@ impl Store {
             veilles: HashMap::new(),
             muets: HashMap::new(),
             perdus: HashMap::new(),
+            fixes: HashSet::new(),
         };
         for f in std::fs::read_dir(&s.dir).into_iter().flatten().flatten() {
             if f.path().extension().is_some_and(|e| e == "obj") {
@@ -231,7 +236,18 @@ impl Store {
         if let Some(e) = std::fs::read(s.dir.join("effaces.bin")).ok().and_then(|b| postcard::from_bytes::<Vec<Efface>>(&b).ok()) {
             s.effaces = e;
         }
+        if let Some(f) = std::fs::read(s.dir.join("fixes.bin")).ok().and_then(|b| postcard::from_bytes::<Vec<[u8; 32]>>(&b).ok()) {
+            s.fixes = f.into_iter().filter(|a| s.objets.contains_key(a)).collect();
+        }
         s
+    }
+
+    /// (v522) Retient les adresses des avis de double authentification gardés ici.
+    fn sauve_fixes(&self) {
+        let v: Vec<[u8; 32]> = self.fixes.iter().copied().collect();
+        if let Ok(b) = postcard::to_allocvec(&v) {
+            let _ = crate::accounts::write_atomic(&self.dir.join("fixes.bin"), &b);
+        }
     }
 
     fn sauve_effaces(&self) {
@@ -293,6 +309,11 @@ impl Store {
     /// (Essais, réglages) Remplace la liste des gardiens.
     pub fn set_points(&mut self, points: Vec<Point>) {
         self.points = points;
+    }
+
+    /// (v522) Les gardiens du dehors connus de ce relais.
+    pub fn points(&self) -> &[Point] {
+        &self.points
     }
 
     /// (v432) Le relais va-t-il chez les gardiens du dehors ?
@@ -462,7 +483,7 @@ impl Store {
             return Err("Dépôt refusé : cet objet a été effacé par son déposant.");
         }
         // (v442) Et la liste des cartes qu'il certifie (`CERTIFS`).
-        for genre in [depot::SKIN, depot::FICHE, depot::DROITS, depot::CERTIFS] {
+        for genre in [depot::SKIN, depot::FICHE, depot::DROITS, depot::CERTIFS, depot::DOUBLE] {
             if c.adresse == depot::adresse(genre, cle_compte) {
                 let f = depot::ouvrir(&depot::cle(genre, cle_compte), &c.scelle)
                     .map_err(|_| "Dépôt refusé : cet objet ne s'ouvre pas avec la clé de ce compte.")?;
@@ -473,7 +494,9 @@ impl Store {
         }
         let ancien = self.objets.get(&c.adresse).and_then(|v| v.iter().find(|m| m.auteur == ev.pubkey));
         if let Some(a) = ancien {
-            if a.compte != compte {
+            // (v522) Une copie trouvée dehors (d'aucun compte d'ici) se remplace par son auteur :
+            // l'événement est signé par la même clé (`colis` l'a vérifié).
+            if !a.compte.is_empty() && a.compte != compte {
                 return Err("Dépôt refusé : cette place est à un autre.");
             }
             if c.serie <= a.serie {
@@ -482,14 +505,17 @@ impl Store {
             if a.marque == marque && a.pose != 0 && now.saturating_sub(a.pose) < depot::REFAIRE_S {
                 return Ok(Pose::Inchange);
             }
-        } else {
+        }
+        // (v522) Une copie trouvée dehors n'est pas dans la part du compte : elle y entre.
+        let a_lui = ancien.filter(|a| a.compte == compte);
+        if a_lui.is_none() {
             let (n, _) = self.du_compte(&compte);
             if n >= PAR_COMPTE {
                 return Err("Dépôt refusé : ce compte a déjà rangé tout ce qu'il peut ici.");
             }
         }
-        let avant = ancien.map_or(0, |a| a.taille);
-        if self.du_compte(&compte).1 - avant + evenement.len() > OCTETS_PAR_COMPTE {
+        let avant = a_lui.map_or(0, |a| a.taille);
+        if self.du_compte(&compte).1.saturating_sub(avant) + evenement.len() > OCTETS_PAR_COMPTE {
             return Err("Dépôt refusé : ce compte a déjà rangé tout ce qu'il peut ici.");
         }
         if self.octets + evenement.len() as u64 > PLACE {
@@ -503,6 +529,10 @@ impl Store {
         let m = self.objets[&adresse].iter().find(|m| m.auteur == ev.pubkey).expect("rangé");
         if !self.ecrit(&adresse, m, evenement) {
             return Err("Dépôt refusé : le relais n'a pas pu l'écrire.");
+        }
+        // (v522) L'avis de double authentification du compte : chez les gardiens de tous.
+        if adresse == depot::adresse(depot::DOUBLE, cle_compte) && self.fixes.insert(adresse) {
+            self.sauve_fixes();
         }
         if !self.a_poser.contains(&adresse) {
             self.a_poser.push_back(adresse);
@@ -582,6 +612,9 @@ impl Store {
 
     /// (v511) Combien de copies pour l'objet `id` rangé à cette adresse.
     fn copies_de(&self, adresse: &[u8; 32], id: &str, prouves: &[f32]) -> usize {
+        if self.fixes.contains(adresse) {
+            return depot::DOUBLE_COPIES;
+        }
         let pour_tous = self
             .objets
             .get(adresse)
@@ -753,6 +786,15 @@ impl Store {
             .collect();
         ont.sort_by_key(|a| std::cmp::Reverse(a.0));
         let mut tries: Vec<&Point> = Vec::new();
+        // (v522) Un avis de double authentification : d'abord ses gardiens, les mêmes pour tous
+        // (ceux qui le relisent regardent là).
+        if self.fixes.contains(adresse) {
+            for f in depot::double_gardiens_parmi(&self.points, adresse) {
+                if let Some(p) = self.points.iter().find(|p| p.url == f.url).filter(libre) {
+                    tries.push(p);
+                }
+            }
+        }
         for (_, u) in &ont {
             if let Some(p) = self.points.iter().find(|p| p.url == *u).filter(libre) {
                 if !tries.iter().any(|q| q.url == p.url) {
@@ -1486,6 +1528,56 @@ pub fn lire_chez_par(urls: &[String], adresses: &[[u8; 32]]) -> Vec<(String, Vec
         }
     }
     out
+}
+
+/// (v522) Lecture pressée, pour la connexion d'un compte : ce qui est gardé à cette adresse chez
+/// ces gardiens, tous en même temps, et combien ont fini de répondre. Rend dès qu'un gardien a
+/// rendu quelque chose (et `grace` de plus pour les autres : le plus récent gagne), ou dès que
+/// `assez` ont fini de répondre sans rien, et à `attente` au plus. Jamais verrou tenu.
+pub fn lire_vite(urls: &[String], adresse: &[u8; 32], attente: Duration, assez: usize, grace: Duration) -> (Vec<nostr::Event>, usize) {
+    let d = vec![crypto::hex(adresse)];
+    let fin = Instant::now() + attente;
+    let (tx, rx) = std::sync::mpsc::channel();
+    for url in urls {
+        let (url, tx, d) = (url.clone(), tx.clone(), d.clone());
+        std::thread::spawn(move || {
+            let Ok(mut ws) = ws::connect(&url, attente) else {
+                let _ = tx.send((Vec::new(), false));
+                return;
+            };
+            let mut trouves = Vec::new();
+            let mut fini = false;
+            if ws.send(&nostr::frame_req("v", &nostr::filter_d(&d))).is_ok() {
+                while let Ok(Some(m)) = ws.recv(fin) {
+                    match nostr::parse(&m) {
+                        nostr::Message::Event(_, ev) if trouves.len() < 16 => trouves.push(*ev),
+                        nostr::Message::Eose(_) => {
+                            fini = true;
+                            break;
+                        }
+                        nostr::Message::Closed(..) => break,
+                        _ => {}
+                    }
+                }
+            }
+            ws.close();
+            let _ = tx.send((trouves, fini));
+        });
+    }
+    drop(tx);
+    let mut evs: Vec<nostr::Event> = Vec::new();
+    let mut finis = 0;
+    let mut limite = fin;
+    while let Ok((t, fini)) = rx.recv_timeout(limite.saturating_duration_since(Instant::now())) {
+        finis += usize::from(fini);
+        if !t.is_empty() {
+            evs.extend(t);
+            limite = limite.min(Instant::now() + grace);
+        } else if evs.is_empty() && finis >= assez {
+            break;
+        }
+    }
+    (evs, finis)
 }
 
 /// (v432) Pose ces événements (adresse, identifiant, JSON) chez ces gardiens, tous ensemble, et

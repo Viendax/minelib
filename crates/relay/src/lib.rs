@@ -1180,6 +1180,13 @@ impl Handle {
         st.depot.set_dehors(on);
     }
 
+    /// (v522, essais) Ce que ce relais savait des avis de double authentification des comptes
+    /// est oublié : relu au dépôt à la connexion suivante.
+    #[doc(hidden)]
+    pub fn doubles_oublies(&self) {
+        self.state.lock().unwrap().doubles.clear();
+    }
+
     /// (v470, essais) Les mondes publics ouverts sur ce relais partent au dépôt pendant qu'on y
     /// joue (`stockes::INSTANTANE_S`), ou non. Oui dans le jeu ; non par défaut dans les essais
     /// de ce relais, qui comptent les versions.
@@ -1779,6 +1786,9 @@ struct Conn {
     /// (Secours) La double authentification vient d'être activée sur cette connexion : sa
     /// première clé de secours peut s'y donner sans code, pendant dix minutes.
     totp_fresh: Option<Instant>,
+    /// (v522) Le jeu a dit dans son bonjour savoir apporter la double authentification d'un
+    /// compte (`proto::HELLO_KNOWS_DOUBLE`) : il reçoit `ErrorCode::TotpElsewhere`.
+    knows_double: bool,
     /// (v347) Venue par le tunnel sans adresse IP connue (« iroh:… ») : son lien passe par
     /// un serveur relais d'iroh, ou des passeurs, ou TURN (le relais ne sait pas lequel).
     /// Les skins qui lui partent sont comptés (`skin_get`).
@@ -1884,6 +1894,7 @@ impl Conn {
             depot_rate: (Instant::now(), 0),
             fresh_device: None,
             totp_fresh: None,
+            knows_double: false,
             no_ip: false,
             tunnel_node: None,
             map_node: None,
@@ -2356,6 +2367,10 @@ struct State {
     /// et places de calcul de ce relais.
     prepared: Option<Prepared>,
     auth_gate: Arc<AuthGate>,
+    /// (v522) Les avis de double authentification des comptes lus au dépôt (`double_cherche`,
+    /// hors verrou), par clé de compte : jusqu'à quand ce qu'on en sait vaut, et ce qu'ils
+    /// disaient (rien : pas d'avis).
+    doubles: HashMap<[u8; 32], (Instant, Option<minelib_net::depot::Double>)>,
     /// Lobbies : n° → connexions (la première est l'hôte du lobby).
     parties: HashMap<u64, Vec<u64>>,
     /// (v242) Invitations dans un monde de construction, gardées (fichier) sans limite de
@@ -2587,6 +2602,7 @@ pub fn start(cfg: Config) -> Result<Handle> {
         health: Health::default(),
         prepared: None,
         auth_gate: Arc::default(),
+        doubles: HashMap::new(),
         parties: HashMap::new(),
         invites: invites::Store::open(cfg_dir.join("invitations.bin")),
         next_id: 1,
@@ -12626,6 +12642,8 @@ fn handle_room(req: Request, st: &mut State, id: u64, pseudo: &str) -> Option<Re
                     if certifs {
                         st.certifs.relire();
                     }
+                    // (v522) Son avis de double authentification : ce relais le prend tout de suite.
+                    double_pose(st, &cle);
                     Response::Done
                 }
                 Err(e) => err(ErrorCode::Refused, e),
@@ -14851,29 +14869,179 @@ fn login_keys(pseudo: &str, peer: &str) -> Vec<String> {
     keys
 }
 
+/// (v522) Combien de temps un avis de double authentification lu au dépôt vaut sans être relu :
+/// allumée, dix minutes (un retrait se voit vite) ; retirée ou sans avis, une demi-heure (c'est
+/// le cas de presque tous les comptes : pas une lecture à chaque connexion).
+fn double_frais(d: &Option<minelib_net::depot::Double>) -> Duration {
+    match d {
+        Some(d) if d.on => Duration::from_secs(600),
+        _ => Duration::from_secs(1800),
+    }
+}
+
+/// (v522) La lecture de l'avis d'un compte chez ses gardiens dure au plus ce temps.
+const DOUBLE_ATTENTE: Duration = Duration::from_millis(2500);
+
+/// (v522) Relit l'avis de double authentification du compte `pk` (`minelib_net::depot::DOUBLE`)
+/// si ce qu'en sait ce relais n'est plus frais (`double_frais`) : ce que garde son propre dépôt
+/// (posé par ce relais), et chez les gardiens de l'avis (`double_gardiens_parmi`), tous en même
+/// temps, `DOUBLE_ATTENTE` au plus ; le plus récent gagne (`st.doubles`). Personne ne répond :
+/// ce qu'on en savait est gardé, et relu dans une minute. Hors verrou : sur un fil qui peut
+/// attendre, avant la demande qui en a besoin (`prepare`).
+pub(crate) fn double_cherche(state: &Mutex<State>, pk: &[u8; 32]) {
+    use minelib_net::depot as d;
+    let now = unix_now();
+    let adresse = d::adresse(d::DOUBLE, pk);
+    let (ici, urls) = {
+        let st = state.lock().unwrap();
+        if st.doubles.get(pk).is_some_and(|(jusqua, _)| Instant::now() < *jusqua) {
+            return;
+        }
+        let ici = st
+            .depot
+            .lire_ici(d::DOUBLE, pk, now)
+            .and_then(|(serie, corps)| Some((serie, postcard::from_bytes::<d::Double>(&corps).ok()?)));
+        let urls: Vec<String> = if st.depot.va_dehors() {
+            d::double_gardiens_parmi(st.depot.points(), &adresse)
+                .iter()
+                .map(|p| p.url.to_string())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (ici, urls)
+    };
+    let (dehors, repondu, json) = if urls.is_empty() {
+        (None, true, Vec::new())
+    } else {
+        let (evs, finis) = depot::lire_vite(&urls, &adresse, DOUBLE_ATTENTE, 3.min(urls.len()), Duration::from_millis(300));
+        let json: Vec<String> = evs.iter().filter_map(|e| serde_json::to_string(e).ok()).collect();
+        let lu = d::double_lu(pk, now, json.iter().map(String::as_str));
+        (lu, finis > 0 || !evs.is_empty(), json)
+    };
+    let lu = [ici, dehors].into_iter().flatten().max_by_key(|(serie, _)| *serie).map(|(_, a)| a);
+    let mut st = state.lock().unwrap();
+    // L'avis trouvé dehors est gardé ici aussi : relu sans attendre, et donné au jeu du compte
+    // qui le demande (`DepotGet`).
+    if !json.is_empty() {
+        st.depot.rendu(now, depot::Rendu::Trouve { adresse, evenements: json });
+    }
+    if st.doubles.len() > 100_000 {
+        st.doubles.clear();
+    }
+    let jusqua = if lu.is_some() || repondu {
+        Instant::now() + double_frais(&lu)
+    } else {
+        Instant::now() + Duration::from_secs(60)
+    };
+    let garde = lu.or_else(|| (!repondu).then(|| st.doubles.get(pk).and_then(|(_, a)| *a)).flatten());
+    st.doubles.insert(*pk, (jusqua, garde));
+}
+
+/// (v522) L'avis de double authentification de ce compte qui compte ici : le plus récent de ce
+/// qu'en dit le dépôt (`st.doubles`) et de ce qu'en garde le compte (`Account::double`), jamais
+/// d'avant `Account::double_avant`. Un avis du dépôt plus récent que celui du compte y est
+/// gardé (rend `true` : le compte est à réenregistrer).
+fn double_retenu(st: &State, record: &mut accounts::Account) -> (Option<minelib_net::depot::Double>, bool) {
+    let lu = st
+        .doubles
+        .get(&record.pubkey)
+        .and_then(|(_, a)| *a)
+        .filter(|a| a.depuis >= record.double_avant);
+    let mut change = false;
+    if let Some(a) = lu {
+        if record.double.is_none_or(|g| a.depuis > g.depuis) {
+            record.double = Some(a);
+            change = true;
+        }
+    }
+    (record.double.filter(|a| a.depuis >= record.double_avant), change)
+}
+
+/// (v522) La double authentification que ce relais met à un compte (activée ici, apportée,
+/// déménagée) : son avis, tel que ce relais le retient, jusqu'à ce que le dépôt en ait un plus
+/// récent.
+fn double_mise(pk: &[u8; 32], secret: &[u8], depuis: u64) -> minelib_net::depot::Double {
+    minelib_net::depot::Double { on: true, depuis, empreinte: minelib_net::depot::double_empreinte(pk, secret) }
+}
+
+/// (v522) Après un dépôt d'un compte : son avis de double authentification gardé ici, plus récent
+/// que ce qu'en savait ce relais, compte tout de suite (`st.doubles`).
+fn double_pose(st: &mut State, cle: &[u8; 32]) {
+    use minelib_net::depot as d;
+    let lu = st
+        .depot
+        .lire_ici(d::DOUBLE, cle, unix_now())
+        .and_then(|(_, corps)| postcard::from_bytes::<d::Double>(&corps).ok());
+    let Some(a) = lu else {
+        return;
+    };
+    let ancien = st.doubles.get(cle).and_then(|(_, x)| *x);
+    if ancien.is_none_or(|x| a.depuis >= x.depuis) {
+        st.doubles.insert(*cle, (Instant::now() + double_frais(&Some(a)), Some(a)));
+    }
+}
+
+/// (v522) La réponse quand la copie d'ici d'un compte n'a pas sa double authentification (ou
+/// plus la bonne) : au jeu qui sait l'apporter (`Request::TotpBring`), l'empreinte attendue du
+/// secret ; aux jeux d'avant, une phrase.
+fn double_manque(st: &State, id: u64, a: &minelib_net::depot::Double) -> Response {
+    if st.conns.get(&id).is_some_and(|c| c.knows_double) {
+        err(ErrorCode::TotpElsewhere, crypto::hex(&a.empreinte))
+    } else {
+        err(
+            ErrorCode::Refused,
+            "Ce compte a la double authentification, et ce relais ne l'a pas encore : mets le \
+             jeu à jour pour la lui apporter.",
+        )
+    }
+}
+
 /// (v276) Ce qu'il y a de long à calculer pour `req`, calculé ici (à appeler sur un fil
 /// qui peut attendre, sans tenir l'état) ; `None` quand il n'y a rien, ou que la demande
 /// sera refusée de toute façon (trop d'essais, pseudo pris, preuve de travail fausse…).
-pub(crate) fn prepare(req: &Request, state: &Mutex<State>, peer: &str) -> Option<Prepared> {
+pub(crate) fn prepare(req: &Request, state: &Arc<Mutex<State>>, peer: &str) -> Option<Prepared> {
     match req {
-        Request::Login { pseudo, auth, .. } => {
-            let (hash, gate) = {
+        // (v522) Et l'avis de double authentification du compte, lu au dépôt pendant ce temps.
+        Request::Login { pseudo, auth, .. } | Request::TotpBring { pseudo, auth, .. } => {
+            let (hash, pk, deux, gate) = {
                 let st = state.lock().unwrap();
                 if login_keys(pseudo, peer).iter().any(|k| st.limits.wait(k).is_some()) {
                     return None;
                 }
-                let hash = st.accounts.load(pseudo).map(|r| r.auth_hash);
-                (hash, st.auth_gate.clone())
+                let record = st.accounts.load(pseudo);
+                let deux = record.as_ref().is_some_and(|r| r.totp.is_some());
+                (record.as_ref().map(|r| r.auth_hash.clone()), record.map(|r| r.pubkey), deux, st.auth_gate.clone())
             };
-            let Some(_slot) = AuthSlot::take(gate) else {
-                return Some(Prepared::Busy);
-            };
-            let ok = accounts::check_auth(hash.as_deref(), auth);
-            Some(Prepared::Login {
-                auth: *auth,
-                hash,
-                ok,
+            std::thread::scope(|s| {
+                match pk {
+                    // La copie d'ici a la double authentification : l'avis du compte (retirée, ou
+                    // refaite ailleurs) est relu sans faire attendre cette connexion-ci.
+                    Some(pk) if deux => {
+                        let st = Arc::clone(state);
+                        std::thread::spawn(move || double_cherche(&st, &pk));
+                    }
+                    Some(pk) => {
+                        s.spawn(move || double_cherche(state, &pk));
+                    }
+                    None => {}
+                }
+                let Some(_slot) = AuthSlot::take(gate) else {
+                    return Some(Prepared::Busy);
+                };
+                let ok = accounts::check_auth(hash.as_deref(), auth);
+                Some(Prepared::Login {
+                    auth: *auth,
+                    hash,
+                    ok,
+                })
             })
+        }
+        // (v522) Une clé d'accès : l'avis du compte au dépôt.
+        Request::PasskeyLogin { pseudo, .. } => {
+            let pk = state.lock().unwrap().accounts.load(pseudo).map(|r| r.pubkey)?;
+            double_cherche(state, &pk);
+            None
         }
         Request::Register {
             pseudo,
@@ -14946,7 +15114,8 @@ pub(crate) fn prepare(req: &Request, state: &Mutex<State>, peer: &str) -> Option
             let hash = accounts::hash_auth(auth).ok()?;
             Some(Prepared::Register { auth: *auth, hash })
         }
-        // (v345) Un compte qui déménage s'inscrit comme `Register`.
+        // (v345) Un compte qui déménage s'inscrit comme `Register`. (v522) L'avis du compte au
+        // dépôt est relu pendant ce temps.
         Request::AccountMove {
             pseudo,
             pubkey,
@@ -14954,17 +15123,20 @@ pub(crate) fn prepare(req: &Request, state: &Mutex<State>, peer: &str) -> Option
             vault,
             pow,
             ..
-        } => prepare(
-            &Request::Register {
-                pseudo: pseudo.clone(),
-                pubkey: *pubkey,
-                auth: *auth,
-                vault: vault.clone(),
-                pow: *pow,
-            },
-            state,
-            peer,
-        ),
+        } => std::thread::scope(|s| {
+            s.spawn(|| double_cherche(state, pubkey));
+            prepare(
+                &Request::Register {
+                    pseudo: pseudo.clone(),
+                    pubkey: *pubkey,
+                    auth: *auth,
+                    vault: vault.clone(),
+                    pow: *pow,
+                },
+                state,
+                peer,
+            )
+        }),
         _ => None,
     }
 }
@@ -15408,6 +15580,15 @@ fn handle_account(
             let Some(step) = totp::check(&secret, code, totp::now_step()) else {
                 return err(ErrorCode::WrongTotp, "");
             };
+            // (v522) L'avis du compte au dépôt en donne un autre secret : pas celui-là.
+            let lu = st.doubles.get(&pubkey).and_then(|(_, a)| *a).filter(|a| a.on);
+            if lu.is_some_and(|a| a.empreinte != minelib_net::depot::double_empreinte(&pubkey, &secret)) {
+                return err(
+                    ErrorCode::Refused,
+                    "Ce n'est pas la double authentification de ce compte (elle a peut-être été \
+                     refaite depuis) : connecte-toi depuis un appareil qui a la nouvelle.",
+                );
+            }
             let register = Request::Register {
                 pseudo: pseudo.clone(),
                 pubkey,
@@ -15427,6 +15608,7 @@ fn handle_account(
             };
             record.totp = Some(crypto::seal(&st.id.vault_key, &secret));
             record.last_totp_step = step;
+            record.double = Some(lu.unwrap_or_else(|| double_mise(&pubkey, &secret, unix_now())));
             record.devices = devices.into_iter().rev().take(7).rev().collect();
             let device = record.trust_new_device();
             if let Err(e) = st.accounts.save(&record) {
@@ -15463,9 +15645,20 @@ fn handle_account(
             let Some(step) = totp::check(&secret, code, totp::now_step()) else {
                 return err(ErrorCode::WrongTotp, "");
             };
+            // (v522) L'avis du compte au dépôt en donne un autre secret : pas celui-là.
+            let (avis, _) = double_retenu(st, &mut record);
+            let lu = avis.filter(|a| a.on);
+            if lu.is_some_and(|a| a.empreinte != minelib_net::depot::double_empreinte(&record.pubkey, &secret)) {
+                return err(
+                    ErrorCode::Refused,
+                    "Ce n'est pas la double authentification de ce compte (elle a peut-être été \
+                     refaite depuis).",
+                );
+            }
             record.totp = Some(crypto::seal(&st.id.vault_key, &secret));
             record.totp_pending = None;
             record.last_totp_step = step;
+            record.double = Some(lu.unwrap_or_else(|| double_mise(&record.pubkey, &secret, unix_now())));
             for d in devices {
                 if !record.devices.contains(&d) {
                     record.devices.push(d);
@@ -15532,6 +15725,36 @@ fn handle_account(
                     format!("Cette machine est bannie encore {days} jour(s)."),
                 );
             }
+            // (v522) La double authentification du compte, d'après son avis au dépôt (lu pendant
+            // `prepare`) : « je dois pas pouvoir finir sur une map sans jamais avoir rentré le 2fa
+            // du compte s'il en a un ». La copie d'ici ne l'a pas : elle est à apporter, rien
+            // n'est donné sans elle. Retirée par le compte depuis qu'elle a été mise ici : retirée
+            // ici aussi.
+            let (avis, change) = double_retenu(st, &mut record);
+            let mut a_sauver = change;
+            if record.totp.is_none() {
+                if let Some(a) = avis.filter(|a| a.on) {
+                    if a_sauver {
+                        let _ = st.accounts.save(&record);
+                    }
+                    log::info!(
+                        "« {} » : sa double authentification est à apporter à ce relais (sa copie d'ici ne l'a pas)",
+                        record.pseudo
+                    );
+                    return double_manque(st, id, &a);
+                }
+            } else if avis.is_some_and(|a| !a.on) {
+                record.totp = None;
+                record.totp_pending = None;
+                a_sauver = true;
+                log::info!(
+                    "« {} » : double authentification retirée par le compte, retirée ici aussi",
+                    record.pseudo
+                );
+            }
+            if a_sauver {
+                let _ = st.accounts.save(&record);
+            }
             if let Some(c) = st.conns.get_mut(&id) {
                 c.hw = hw.clone();
             }
@@ -15559,6 +15782,15 @@ fn handle_account(
                         let _ = st.accounts.save(&record);
                     }
                     _ => {
+                        // (v522) Un code qui ne va pas au secret d'ici, quand l'avis du compte en
+                        // donne un autre : celui d'ici est un ancien (le compte l'a refaite
+                        // ailleurs) ; le bon est à apporter.
+                        let ancien = avis.filter(|a| {
+                            a.on && a.empreinte != minelib_net::depot::double_empreinte(&record.pubkey, &secret)
+                        });
+                        if let Some(a) = ancien {
+                            return double_manque(st, id, &a);
+                        }
                         for k in &keys {
                             st.limits.failed(k);
                         }
@@ -15581,6 +15813,161 @@ fn handle_account(
                 vault: record.vault,
                 challenge,
                 device: new_device,
+            }
+        }
+        // (v522) La double authentification apportée à la copie d'ici d'un compte qui en a une
+        // (`ErrorCode::TotpElsewhere`) : la preuve de mot de passe, comme `Login` ; un secret dont
+        // l'empreinte est celle de l'avis du compte au dépôt (seul son propriétaire le connaît) ;
+        // un code tiré de lui. Elle est gardée, et la connexion continue comme `Login`.
+        Request::TotpBring {
+            pseudo,
+            auth,
+            hw,
+            totp: secret,
+            code,
+            devices,
+        } => {
+            st.health.logins += 1;
+            let keys = login_keys(&pseudo, peer);
+            if let Some(wait) = keys.iter().filter_map(|k| st.limits.wait(k)).max() {
+                return err(
+                    ErrorCode::TooManyAttempts,
+                    format!("Réessaie dans {wait} s."),
+                );
+            }
+            let record = st.accounts.load(&pseudo);
+            let hash = record.as_ref().map(|r| r.auth_hash.as_str());
+            let ok = match st.prepared.take() {
+                Some(Prepared::Busy) => {
+                    st.health.logins_busy += 1;
+                    return busy();
+                }
+                Some(Prepared::Login {
+                    auth: a,
+                    hash: h,
+                    ok,
+                }) if a == auth && h.as_deref() == hash => ok,
+                _ => accounts::check_auth(hash, &auth),
+            };
+            let Some(mut record) = record.filter(|_| ok) else {
+                for k in &keys {
+                    st.limits.failed(k);
+                }
+                st.health.logins_bad += 1;
+                return err(ErrorCode::WrongCredentials, "");
+            };
+            if st.registry.is_banned(&record.pubkey) {
+                return err(ErrorCode::Banned, "(à vie)");
+            }
+            if let Some(until) = st.hardware.banned_until(&hw) {
+                let days = until.saturating_sub(hardware::now()).div_ceil(86_400);
+                return err(
+                    ErrorCode::Banned,
+                    format!("Cette machine est bannie encore {days} jour(s)."),
+                );
+            }
+            let (avis, _) = double_retenu(st, &mut record);
+            let Some(a) = avis.filter(|a| a.on) else {
+                return err(
+                    ErrorCode::Refused,
+                    "Ce relais ne sait pas que ce compte a la double authentification : \
+                     connecte-toi sans l'apporter.",
+                );
+            };
+            let empreinte = minelib_net::depot::double_empreinte(&record.pubkey, &secret);
+            if secret.is_empty() || secret.len() > 64 || empreinte != a.empreinte {
+                for k in &keys {
+                    st.limits.failed(k);
+                }
+                return err(
+                    ErrorCode::Refused,
+                    "Ce n'est pas la double authentification de ce compte (elle a peut-être \
+                     été refaite depuis) : connecte-toi depuis un appareil qui a la nouvelle.",
+                );
+            }
+            let Some(step) = totp::check(&secret, code, totp::now_step())
+                .filter(|s| *s > record.last_totp_step)
+            else {
+                for k in &keys {
+                    st.limits.failed(k);
+                }
+                return err(ErrorCode::WrongTotp, "");
+            };
+            record.totp = Some(crypto::seal(&st.id.vault_key, &secret));
+            record.totp_pending = None;
+            record.last_totp_step = step;
+            record.double = Some(a);
+            for d in devices {
+                if !record.devices.contains(&d) {
+                    record.devices.push(d);
+                }
+            }
+            let extra = record.devices.len().saturating_sub(7);
+            record.devices.drain(..extra);
+            let device = record.trust_new_device();
+            if let Err(e) = st.accounts.save(&record) {
+                return err(ErrorCode::Internal, format!("{e:#}"));
+            }
+            if let Some(c) = st.conns.get_mut(&id) {
+                c.hw = hw.clone();
+            }
+            st.hardware.seen(&record.pseudo, hw);
+            for k in &keys {
+                st.limits.succeeded(k);
+            }
+            log::info!(
+                "« {} » : double authentification apportée à ce relais",
+                record.pseudo
+            );
+            let mut challenge = [0u8; 32];
+            rand::rngs::OsRng.fill_bytes(&mut challenge);
+            *session = Session::Proving {
+                pseudo: record.pseudo.clone(),
+                pubkey: record.pubkey,
+                challenge,
+            };
+            Response::Vault {
+                vault: record.vault,
+                challenge,
+                device: Some(device),
+            }
+        }
+        // (v522) L'avis de double authentification d'un compte, signé par lui, rangé ici sans
+        // être connecté (un compte retrouvé par sa clé de secours sur un relais qui ne le
+        // connaissait pas : il la retire avant d'entrer). Seulement l'avis de ce compte.
+        Request::DoubleAvis { pseudo, evenement } => {
+            use minelib_net::depot as d;
+            if let Some(c) = st.conns.get_mut(&id) {
+                if c.depot_rate.0.elapsed() >= Duration::from_secs(1) {
+                    c.depot_rate = (Instant::now(), 0);
+                }
+                c.depot_rate.1 += 1;
+                if c.depot_rate.1 > DEPOT_RATE {
+                    return err(ErrorCode::Refused, "Trop de demandes au dépôt : attends une seconde.");
+                }
+            }
+            let Some((_, cle)) = st.registry.lookup(&pseudo).cloned() else {
+                return err(ErrorCode::Refused, "Compte inconnu de ce relais.");
+            };
+            let a_lui = serde_json::from_str::<minelib_net::nostr::Event>(&evenement)
+                .ok()
+                .and_then(|ev| d::colis(&ev))
+                .is_some_and(|c| c.adresse == d::adresse(d::DOUBLE, &cle));
+            if !a_lui {
+                return err(
+                    ErrorCode::Refused,
+                    "Seulement l'avis de double authentification de ce compte.",
+                );
+            }
+            let marque: [u8; 8] = <sha2::Sha256 as sha2::Digest>::digest(evenement.as_bytes())[..8]
+                .try_into()
+                .expect("8 octets");
+            match st.depot.put(&pseudo, &cle, &evenement, marque, unix_now()) {
+                Ok(_) => {
+                    double_pose(st, &cle);
+                    Response::Done
+                }
+                Err(e) => err(ErrorCode::Refused, e),
             }
         }
         // Relais d'un monde repris : la connexion de garant d'un joueur entre avec le
@@ -16094,10 +16481,26 @@ fn handle_account(
             if let Some(c) = st.conns.get_mut(&id) {
                 c.hw = hw.clone();
             }
-            st.hardware.seen(&record.pseudo, hw);
             let mut record = record;
-            // Clé vérifiée (utilisateur compris) : appareil de confiance, sans 2FA.
-            let device = record.trust_new_device();
+            // (v522) Un compte qui a la double authentification, sur une machine où elle n'a
+            // jamais été donnée : la clé d'accès ne la remplace pas (« je dois pas pouvoir finir
+            // sur une map sans jamais avoir rentré le 2fa du compte s'il en a un »). Le jeton
+            // rendu n'est pas de confiance : la connexion qui suit demande le code.
+            let (avis, _) = double_retenu(st, &mut record);
+            let deux = record.totp.is_some() || avis.is_some_and(|a| a.on);
+            let device = if deux && !st.hardware.knows(&record.pseudo, &hw) {
+                log::info!(
+                    "« {} » : clé d'accès vérifiée sur une machine où sa double authentification n'a jamais été donnée : elle sera demandée",
+                    record.pseudo
+                );
+                let mut t = [0u8; 32];
+                rand::rngs::OsRng.fill_bytes(&mut t);
+                t
+            } else {
+                st.hardware.seen(&record.pseudo, hw);
+                // Clé vérifiée (utilisateur compris) : appareil de confiance, sans 2FA.
+                record.trust_new_device()
+            };
             if let Err(e) = st.accounts.save(&record) {
                 return err(ErrorCode::Internal, format!("{e:#}"));
             }
@@ -16203,6 +16606,8 @@ fn handle_account(
                             record.totp = Some(crypto::seal(&vk, &secret));
                             record.totp_pending = None;
                             record.last_totp_step = step;
+                            // (v522) Son avis, jusqu'à ce que le jeu range le sien au dépôt.
+                            record.double = Some(double_mise(&record.pubkey, &secret, unix_now()));
                             Response::TotpOn
                         }
                         None => return err(ErrorCode::WrongTotp, ""),
@@ -16213,6 +16618,11 @@ fn handle_account(
                     match secret.and_then(|s| totp::check(&s, code, totp::now_step())) {
                         Some(_) => {
                             record.totp = None;
+                            // (v522) Retirée par son propriétaire : les avis d'avant ne comptent
+                            // plus ici (le jeu range le sien au dépôt).
+                            let now = unix_now();
+                            record.double = Some(minelib_net::depot::Double { on: false, depuis: now, empreinte: [0; 32] });
+                            record.double_avant = now;
                             Response::TotpOff
                         }
                         None => return err(ErrorCode::WrongTotp, ""),
@@ -16222,6 +16632,10 @@ fn handle_account(
             };
             if let Err(e) = st.accounts.save(&record) {
                 return err(ErrorCode::Internal, format!("{e:#}"));
+            }
+            // (v522) Ce que le dépôt en disait ne vaut plus ici : relu à la prochaine connexion.
+            if matches!(resp, Response::TotpOn | Response::TotpOff) {
+                st.doubles.remove(&record.pubkey);
             }
             // (Secours) La première clé de secours vient juste après, sans redemander de code.
             if matches!(resp, Response::TotpOn) {
@@ -16339,6 +16753,12 @@ fn handle_account(
             record.totp_pending = None;
             record.devices.clear();
             record.recovery = None;
+            // (v522) La double authentification est retirée : les avis d'avant ne comptent plus
+            // ici (le jeu range le nouveau au dépôt une fois connecté).
+            let now = unix_now();
+            record.double = Some(minelib_net::depot::Double { on: false, depuis: now, empreinte: [0; 32] });
+            record.double_avant = now;
+            st.doubles.remove(&record.pubkey);
             if let Err(e) = st.accounts.save(&record) {
                 return err(ErrorCode::Internal, format!("{e:#}"));
             }
@@ -23993,6 +24413,7 @@ mod tests {
                 totp: export.totp.clone().unwrap(),
                 devices: export.devices.clone(),
                 official: vec![official],
+                relay: [7; 32],
             }))
         };
         // Le relais officiel, qui ne le connaît pas.
@@ -24051,15 +24472,21 @@ mod tests {
             Event::LoggedIn { totp, .. } => assert!(totp),
             _ => unreachable!(),
         }
-        // Un relais qui n'est pas officiel ne reçoit rien : recopié comme avant, sans la 2FA.
+        // (v522) Un relais qui n'est pas officiel : la double authentification part aussi avec le
+        // compte (« je dois pas pouvoir finir sur une map sans jamais avoir rentré le 2fa du compte
+        // s'il en a un ») ; le code est demandé d'abord, rien n'est créé sans lui. (Avant : recopié
+        // sans elle.)
         let (d3, h3) = mk("ailleurs");
         let c5 = Client::spawn(h3.addr.to_string(), Some(h3.public));
         c5.send(home([9; 32]));
         c5.send(login("Voyageur", None, Some(vault.clone()), None));
-        wait(&c5, |e| matches!(e, Event::AccountCopied { .. }));
-        match wait(&c5, |e| matches!(e, Event::LoggedIn { .. })) {
-            Event::LoggedIn { totp, .. } => assert!(!totp),
-            _ => unreachable!(),
+        wait(&c5, |e| matches!(e, Event::NeedTotp));
+        assert!(h3.state.lock().unwrap().accounts.load("Voyageur").is_none());
+        c5.send(home([9; 32]));
+        c5.send(login("Voyageur", Some(code()), Some(vault.clone()), None));
+        match wait(&c5, |e| matches!(e, Event::LoggedIn { .. } | Event::AccountCopied { .. })) {
+            Event::LoggedIn { totp, .. } => assert!(totp),
+            e => panic!("recopié sans la 2FA : {e:?}"),
         }
         assert!(h3
             .state
@@ -24069,12 +24496,11 @@ mod tests {
             .load("Voyageur")
             .unwrap()
             .totp
-            .is_none());
-        // Ce même relais, devenu officiel : le compte, qu'il a déjà, retrouve sa 2FA.
+            .is_some());
+        // Ce même relais, devenu officiel : le compte y est, avec sa 2FA ; le jeu le retient.
         let c6 = Client::spawn(h3.addr.to_string(), Some(h3.public));
         c6.send(home(h3.public));
-        c6.send(login("Voyageur", Some(code()), Some(vault.clone()), None));
-        wait(&c6, |e| matches!(e, Event::TotpOn));
+        c6.send(login("Voyageur", Some(totp::code(&secret, totp::now_step() + 1)), Some(vault.clone()), None));
         wait(&c6, |e| matches!(e, Event::AccountMoved { .. }));
         assert!(h3
             .state
@@ -31717,5 +32143,231 @@ mod tests {
         }
         drop(h);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// (v522) La double authentification d'un compte, partout où il a une copie.
+#[cfg(test)]
+mod double_tests {
+    use super::*;
+    use minelib_net::depot as d;
+    use minelib_net::transport::Channel;
+
+    fn ouvre(addr: &str, client: &str) -> Channel {
+        let (mut c, _) = Channel::connect(addr, Duration::from_secs(5)).unwrap();
+        c.send(&Request::Hello {
+            protocol: proto::PROTOCOL,
+            client: client.into(),
+        })
+        .unwrap();
+        assert!(matches!(c.recv::<Response>().unwrap(), Response::Hello { .. }));
+        c
+    }
+
+    /// L'avis `a` de ce compte, signé par lui, en JSON (son adresse, son identifiant).
+    fn avis(id: &SigningKey, a: &d::Double, serie: u64) -> ([u8; 32], String, String) {
+        let pk = id.verifying_key().to_bytes();
+        let adresse = d::adresse(d::DOUBLE, &pk);
+        let corps = postcard::to_allocvec(a).unwrap();
+        let scelle = d::sceller(&d::cle(d::DOUBLE, &pk), id, d::DOUBLE, serie, serie + d::VIE_MAX_S, corps).unwrap();
+        let ev = d::evenement(&d::cle_nostr(d::DOUBLE, &id.to_bytes()), &adresse, &scelle, serie, serie + d::VIE_MAX_S);
+        (adresse, ev.id.clone(), serde_json::to_string(&ev).unwrap())
+    }
+
+    fn connexion(c: &mut Channel, keys: &crypto::Keys, totp: Option<u32>, hw: u8) -> Response {
+        c.send(&Request::Login {
+            pseudo: "Fox".into(),
+            auth: keys.auth,
+            totp,
+            hw: vec![[hw; 32]],
+            device: None,
+        })
+        .unwrap();
+        c.recv::<Response>().unwrap()
+    }
+
+    /// Signe le défi : la connexion entre.
+    fn entre(c: &mut Channel, id: &SigningKey, challenge: [u8; 32]) -> bool {
+        use ed25519_dalek::Signer;
+        c.send(&Request::Prove {
+            signature: id.sign(&challenge).to_bytes().to_vec(),
+        })
+        .unwrap();
+        match c.recv::<Response>().unwrap() {
+            Response::Welcome { totp, .. } => totp,
+            r => panic!("{r:?}"),
+        }
+    }
+
+    /// (v522) « Je dois pas pouvoir finir sur une map sans jamais avoir rentré le 2fa du compte
+    /// s'il en a un » (Viendax, 13 décembre 2026). Une copie d'un compte faite sans sa double
+    /// authentification (comme le faisait le jeu) ne donne plus rien dès que l'avis du compte au
+    /// dépôt dit qu'il en a une : le jeu qui sait l'apporter reçoit l'empreinte attendue, un jeu
+    /// d'avant une phrase ; un autre secret, un faux code ne passent pas ; le bon secret avec un
+    /// bon code la met ici, et une autre machine doit alors donner un code. Retirée par le compte
+    /// (un avis plus récent) : retirée ici aussi. Un avis rangé sans être connecté
+    /// (`DoubleAvis`) compte tout de suite, seulement celui de ce compte. Retirée ici par son
+    /// propriétaire : les avis d'avant ne comptent plus ici.
+    #[test]
+    fn a_copy_of_an_account_without_its_two_factor_gives_nothing_until_it_is_brought() {
+        let gardiens: Vec<ws::faux::Faux> = (0..3).map(|_| ws::faux::lance()).collect();
+        let points: Vec<d::Point> = gardiens
+            .iter()
+            .enumerate()
+            .map(|(i, g)| d::Point {
+                url: Box::leak(g.url.clone().into_boxed_str()),
+                pays: "",
+                groupe: ["a", "b", "c"][i],
+            })
+            .collect();
+        let urls: Vec<String> = gardiens.iter().map(|g| g.url.clone()).collect();
+        let dir = std::env::temp_dir().join(format!("minelib-double-{}", rand::random::<u32>()));
+        let h = start(Config {
+            dir: dir.clone(),
+            bind: "127.0.0.1:0".into(),
+            pow_bits: 4,
+            name: "copie".into(),
+        })
+        .unwrap();
+        h.depot_points(points);
+        h.depot_outside_here(true);
+        let addr = h.addr.to_string();
+        // Le compte, copié ici sans sa double authentification, comme le faisait le jeu.
+        let keys = crypto::derive("Fox", "le mot de passe de Fox").unwrap();
+        let id = crypto::new_identity();
+        let pk = id.verifying_key().to_bytes();
+        let mut c = ouvre(&addr, "essai double");
+        c.send(&Request::Register {
+            pseudo: "Fox".into(),
+            pubkey: pk,
+            auth: keys.auth,
+            vault: crypto::seal_identity(&keys, &id),
+            pow: crypto::pow_solve("Fox", &pk, 4),
+        })
+        .unwrap();
+        assert!(matches!(c.recv::<Response>().unwrap(), Response::Registered { .. }));
+        // Sans avis du compte : il entre sans code, comme avant.
+        let Response::Vault { challenge, .. } = connexion(&mut c, &keys, None, 1) else {
+            panic!("pas de coffre");
+        };
+        assert!(!entre(&mut c, &id, challenge));
+        // Le compte a la double authentification (mise sur un autre relais) : son avis est chez
+        // ses gardiens.
+        let secret = vec![9u8; 20];
+        let now = unix_now();
+        let on = d::Double { on: true, depuis: now - 100, empreinte: d::double_empreinte(&pk, &secret) };
+        let (adresse, eid, json) = avis(&id, &on, now - 100);
+        assert_eq!(depot::poser_chez(&urls, &[(adresse, eid, json)]), 3);
+        h.doubles_oublies();
+        // Le jeu qui sait l'apporter : l'empreinte attendue, et pas de coffre.
+        let mut c = ouvre(&addr, "essai double");
+        match connexion(&mut c, &keys, None, 1) {
+            Response::Error { code: ErrorCode::TotpElsewhere, message } => assert_eq!(message, crypto::hex(&on.empreinte)),
+            r => panic!("{r:?}"),
+        }
+        // Un code n'y change rien : la copie d'ici n'a pas de quoi le vérifier.
+        assert!(matches!(
+            connexion(&mut c, &keys, Some(totp::code(&secret, totp::now_step())), 1),
+            Response::Error { code: ErrorCode::TotpElsewhere, .. }
+        ));
+        // Un jeu d'avant : une phrase.
+        let mut vieux = ouvre(&addr, "essai");
+        match connexion(&mut vieux, &keys, None, 1) {
+            Response::Error { code: ErrorCode::Refused, message } => assert!(message.contains("mets le jeu à jour"), "{message}"),
+            r => panic!("{r:?}"),
+        }
+        let apporte = |c: &mut Channel, secret: &[u8], code: u32| {
+            c.send(&Request::TotpBring {
+                pseudo: "Fox".into(),
+                auth: keys.auth,
+                hw: vec![[1; 32]],
+                totp: secret.to_vec(),
+                code,
+                devices: Vec::new(),
+            })
+            .unwrap();
+            c.recv::<Response>().unwrap()
+        };
+        // Un autre secret (avec un code qui va avec lui) : refusé.
+        let autre = vec![8u8; 20];
+        match apporte(&mut c, &autre, totp::code(&autre, totp::now_step())) {
+            Response::Error { code: ErrorCode::Refused, message } => assert!(message.contains("Ce n'est pas"), "{message}"),
+            r => panic!("{r:?}"),
+        }
+        // Le bon secret, un faux code : refusé.
+        let bon = totp::code(&secret, totp::now_step());
+        assert!(matches!(
+            apporte(&mut c, &secret, (bon + 1) % 1_000_000),
+            Response::Error { code: ErrorCode::WrongTotp, .. }
+        ));
+        // Le bon secret et un bon code : la double authentification est gardée ici.
+        let Response::Vault { challenge, device: Some(_), .. } = apporte(&mut c, &secret, bon) else {
+            panic!("pas de coffre");
+        };
+        assert!(entre(&mut c, &id, challenge), "la double authentification est ici");
+        // Depuis une autre machine, le code est demandé, comme partout où elle est.
+        let mut c2 = ouvre(&addr, "essai double");
+        assert!(matches!(connexion(&mut c2, &keys, None, 2), Response::NeedTotp));
+        // Retirée par le compte, ailleurs (un avis plus récent) : retirée ici aussi, dès que ce
+        // relais a relu l'avis. (La copie d'ici avait la double authentification : la connexion
+        // qui le fait relire ne l'attend pas, la suivante en profite.)
+        let off = d::Double { on: false, depuis: now - 50, empreinte: [0; 32] };
+        let (adresse, eid, json) = avis(&id, &off, now - 50);
+        assert_eq!(depot::poser_chez(&urls, &[(adresse, eid, json)]), 3);
+        h.doubles_oublies();
+        let t0 = Instant::now();
+        let challenge = loop {
+            match connexion(&mut c2, &keys, None, 2) {
+                Response::Vault { challenge, .. } => break challenge,
+                Response::NeedTotp if t0.elapsed() < Duration::from_secs(10) => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                r => panic!("{r:?}"),
+            }
+        };
+        assert!(!entre(&mut c2, &id, challenge));
+        // Remise ailleurs : son avis, rangé ici sans être connecté, compte tout de suite.
+        let on2 = d::Double { on: true, depuis: now - 20, empreinte: on.empreinte };
+        let (_, _, json) = avis(&id, &on2, now - 20);
+        let mut anonyme = ouvre(&addr, "essai double");
+        anonyme
+            .send(&Request::DoubleAvis {
+                pseudo: "Fox".into(),
+                evenement: json,
+            })
+            .unwrap();
+        assert!(matches!(anonyme.recv::<Response>().unwrap(), Response::Done));
+        assert!(matches!(
+            connexion(&mut anonyme, &keys, None, 2),
+            Response::Error { code: ErrorCode::TotpElsewhere, .. }
+        ));
+        // L'avis d'un autre compte n'est pas rangé sous le sien.
+        let intrus = crypto::new_identity();
+        let (_, _, json) = avis(&intrus, &off, now - 1);
+        anonyme
+            .send(&Request::DoubleAvis {
+                pseudo: "Fox".into(),
+                evenement: json,
+            })
+            .unwrap();
+        assert!(matches!(anonyme.recv::<Response>().unwrap(), Response::Error { code: ErrorCode::Refused, .. }));
+        // Apportée de nouveau, puis retirée ici par son propriétaire : l'avis d'avant (allumée)
+        // ne compte plus ici.
+        let mut c3 = ouvre(&addr, "essai double");
+        // (Un code ne sert qu'une fois : celui de la période suivante, que le relais accepte.)
+        let code = totp::code(&secret, totp::now_step() + 1);
+        let Response::Vault { challenge, .. } = apporte(&mut c3, &secret, code) else {
+            panic!("pas de coffre");
+        };
+        assert!(entre(&mut c3, &id, challenge));
+        c3.send(&Request::TotpDisable { code }).unwrap();
+        assert!(matches!(c3.recv::<Response>().unwrap(), Response::TotpOff));
+        let mut c4 = ouvre(&addr, "essai double");
+        let Response::Vault { challenge, .. } = connexion(&mut c4, &keys, None, 3) else {
+            panic!("pas de coffre après le retrait");
+        };
+        assert!(!entre(&mut c4, &id, challenge));
+        drop(h);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

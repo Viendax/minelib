@@ -29,6 +29,31 @@ pub struct Account {
     /// (Secours) Sa clé de secours, donnée avec la double authentification
     /// (`Request::RecoverySet`) ; aucune : pas de clé de secours.
     pub recovery: Option<Recovery>,
+    /// (v522) Le dernier avis de double authentification du compte que connaît ce relais : lu au
+    /// dépôt (`minelib_net::depot::DOUBLE`), ou celui de ce qu'il vient de faire lui-même (la
+    /// mettre, la retirer). Gardé ici pour quand le dépôt ne répond pas.
+    pub double: Option<minelib_net::depot::Double>,
+    /// (v522) Les avis d'avant cette heure ne comptent pas ici : la double authentification y a
+    /// été retirée par son propriétaire (`TotpDisable`), ou le compte retrouvé par sa clé de
+    /// secours (`AccountRecover`), avant que son nouvel avis soit au dépôt.
+    pub double_avant: u64,
+}
+
+/// (v522) Compte enregistré avant l'avis de double authentification (relu, puis réenregistré
+/// au nouveau format).
+#[derive(Deserialize)]
+struct AccountV4 {
+    pseudo: String,
+    pubkey: [u8; 32],
+    auth_hash: String,
+    vault: Vec<u8>,
+    totp: Option<Vec<u8>>,
+    totp_pending: Option<Vec<u8>>,
+    last_totp_step: u64,
+    created: u64,
+    devices: Vec<[u8; 32]>,
+    passkeys: Vec<Passkey>,
+    recovery: Option<Recovery>,
 }
 
 /// (Secours) La clé de secours d'un compte, telle que la connaît le relais : la clé publique
@@ -142,6 +167,8 @@ impl Account {
             devices: Vec::new(),
             passkeys: Vec::new(),
             recovery: None,
+            double: None,
+            double_avant: 0,
         }
     }
 }
@@ -202,6 +229,24 @@ impl Store {
         postcard::from_bytes(&bytes)
             .ok()
             .or_else(|| {
+                let o: AccountV4 = postcard::from_bytes(&bytes).ok()?;
+                Some(Account {
+                    pseudo: o.pseudo,
+                    pubkey: o.pubkey,
+                    auth_hash: o.auth_hash,
+                    vault: o.vault,
+                    totp: o.totp,
+                    totp_pending: o.totp_pending,
+                    last_totp_step: o.last_totp_step,
+                    created: o.created,
+                    devices: o.devices,
+                    passkeys: o.passkeys,
+                    recovery: o.recovery,
+                    double: None,
+                    double_avant: 0,
+                })
+            })
+            .or_else(|| {
                 let o: AccountV3 = postcard::from_bytes(&bytes).ok()?;
                 Some(Account {
                     pseudo: o.pseudo,
@@ -215,6 +260,8 @@ impl Store {
                     devices: o.devices,
                     passkeys: o.passkeys,
                     recovery: None,
+                    double: None,
+                    double_avant: 0,
                 })
             })
             .or_else(|| {
@@ -231,6 +278,8 @@ impl Store {
                     devices: o.devices,
                     passkeys: Vec::new(),
                     recovery: None,
+                    double: None,
+                    double_avant: 0,
                 })
             })
             .or_else(|| {
@@ -247,6 +296,8 @@ impl Store {
                     devices: Vec::new(),
                     passkeys: Vec::new(),
                     recovery: None,
+                    double: None,
+                    double_avant: 0,
                 })
             })
     }
@@ -314,6 +365,53 @@ mod tests {
         let again = store.load("Fox").unwrap();
         assert_eq!(again.recovery, a.recovery);
         assert_eq!(again.passkeys.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// (v522) Un compte enregistré avant l'avis de double authentification se relit entier (sa
+    /// clé de secours comprise), sans avis ; un avis gardé se relit.
+    #[test]
+    fn an_account_saved_before_two_factor_notices_is_read_whole() {
+        let dir = std::env::temp_dir().join(format!("minelib-comptes-v4-{}", rand::random::<u32>()));
+        let store = Store::new(dir.clone()).unwrap();
+        #[derive(Serialize)]
+        struct V4<'a> {
+            pseudo: &'a str,
+            pubkey: [u8; 32],
+            auth_hash: &'a str,
+            vault: Vec<u8>,
+            totp: Option<Vec<u8>>,
+            totp_pending: Option<Vec<u8>>,
+            last_totp_step: u64,
+            created: u64,
+            devices: Vec<[u8; 32]>,
+            passkeys: Vec<Passkey>,
+            recovery: Option<Recovery>,
+        }
+        let recovery = Some(Recovery { key: [3; 32], adresse: [4; 32], since: 5 });
+        let old = V4 {
+            pseudo: "Fox",
+            pubkey: [9; 32],
+            auth_hash: "$argon2id$x",
+            vault: vec![8; 40],
+            totp: Some(vec![1; 20]),
+            totp_pending: None,
+            last_totp_step: 12,
+            created: 34,
+            devices: vec![[2; 32]],
+            passkeys: Vec::new(),
+            recovery: recovery.clone(),
+        };
+        write_atomic(&store.path("Fox"), &postcard::to_allocvec(&old).unwrap()).unwrap();
+        let mut a = store.load("fox").unwrap();
+        assert_eq!((a.recovery.clone(), a.double, a.double_avant), (recovery, None, 0));
+        assert_eq!((a.last_totp_step, a.devices.len(), a.totp.clone()), (12, 1, Some(vec![1; 20])));
+        let d = minelib_net::depot::Double { on: true, depuis: 77, empreinte: [6; 32] };
+        a.double = Some(d);
+        a.double_avant = 70;
+        store.save(&a).unwrap();
+        let again = store.load("Fox").unwrap();
+        assert_eq!((again.double, again.double_avant, again.recovery), (Some(d), 70, a.recovery));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

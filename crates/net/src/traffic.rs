@@ -176,9 +176,29 @@ mod tests {
             name_of(q, &req(Request::SkinGet { pseudo: "x".into() })),
             "SkinGet"
         );
-        assert_eq!(q.last(), Some(&"Famille"), "(v505) la dernière demande");
-        assert_eq!(q[q.len() - 2], "DirectLink", "(v449)");
+        assert_eq!(q.last(), Some(&"DoubleAvis"), "(v522) la dernière demande");
+        assert_eq!(q[q.len() - 2], "TotpBring", "(v522)");
+        assert_eq!(q[q.len() - 3], "Famille", "(v505)");
+        assert_eq!(q[q.len() - 4], "DirectLink", "(v449)");
         assert_eq!(name_of(q, &req(Request::Famille { famille: 2 })), "Famille");
+        assert_eq!(
+            name_of(
+                q,
+                &req(Request::TotpBring {
+                    pseudo: "x".into(),
+                    auth: [0; 32],
+                    hw: Vec::new(),
+                    totp: Vec::new(),
+                    code: 0,
+                    devices: Vec::new(),
+                })
+            ),
+            "TotpBring"
+        );
+        assert_eq!(
+            name_of(q, &req(Request::DoubleAvis { pseudo: "x".into(), evenement: String::new() })),
+            "DoubleAvis"
+        );
         assert_eq!(name_of(q, &req(Request::VisitFailed { relay: [0; 32] })), "VisitFailed");
         assert_eq!(name_of(q, &req(Request::WaitingRoom { room: 1, map_sig: [0; 32] })), "WaitingRoom");
         assert_eq!(name_of(q, &req(Request::Avoids { list: Vec::new() })), "Avoids");

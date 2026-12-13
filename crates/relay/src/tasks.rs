@@ -409,6 +409,8 @@ async fn serve_loop(link: &mut Link, state: &Arc<Mutex<State>>, peer: &str, id: 
                     if let Some(c) = st.conns.get_mut(&id) {
                         c.garant_only = client.starts_with("minelib-garant");
                         c.version = proto::client_version(&client);
+                        c.knows_double =
+                            client.split_whitespace().any(|w| w == proto::HELLO_KNOWS_DOUBLE);
                         c.pow_extra = extra;
                         // (Dépôt) Le niveau du relais dès le bonjour, aux jeux qui le demandent
                         // (`proto::HELLO_WANTS_LEVEL` ; il est redit à l'entrée du compte,
@@ -470,6 +472,8 @@ async fn serve_loop(link: &mut Link, state: &Arc<Mutex<State>>, peer: &str, id: 
                             Request::Login { .. }
                                 | Request::Register { .. }
                                 | Request::AccountMove { .. }
+                                | Request::TotpBring { .. }
+                                | Request::PasskeyLogin { .. }
                         )
                     {
                         let (st, r, p) = (state.clone(), req.clone(), peer.to_string());

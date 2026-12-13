@@ -75,10 +75,20 @@ pub const ATTENTE: u8 = 13;
 /// (v446) Durée de vie d'un avis d'attente (secondes), et tous les combien il est refait.
 pub const ATTENTE_VIE_S: u64 = 300;
 pub const ATTENTE_REFAIRE_S: u64 = 120;
+/// (v522) La double authentification d'un compte (`Double`) : allumée ou non, depuis quand, et
+/// l'empreinte de son secret (`double_empreinte`, jamais le secret), signées par le compte.
+/// Lisible par qui connaît sa clé publique : tout relais qui garde une copie du compte sait
+/// qu'elle doit y être, et reconnaît le secret qu'on lui apporte. Posé chez des gardiens que
+/// tous choisissent de la même façon (`double_gardiens`), où chaque relais le relit.
+pub const DOUBLE: u8 = 14;
+/// (v522) Le secret de la double authentification d'un compte (`SecretDouble`), sous une
+/// adresse et une clé tirées de la clé privée du compte (`double_secret_sujet`) : seuls les
+/// appareils qui ouvrent son coffre le retrouvent, pour l'apporter à un relais qui ne l'a pas.
+pub const DOUBLE_SECRET: u8 = 15;
 
 /// Ce genre touche une personne : il doit pouvoir s'effacer.
 pub fn personnel(genre: u8) -> bool {
-    matches!(genre, SKIN | FICHE | TEMPS | SECOURS)
+    matches!(genre, SKIN | FICHE | TEMPS | SECOURS | DOUBLE | DOUBLE_SECRET)
 }
 
 /// Tailles rondes d'un objet scellé : celui qui garde ne peut pas deviner le genre à la
@@ -258,6 +268,126 @@ pub fn certifs_lues<'a>(
 ) -> Option<ListeSignee> {
     let evs: Vec<nostr::Event> = evenements.filter_map(|e| serde_json::from_str(e).ok()).collect();
     liste_signee(CERTIFS, qui, now, evs.iter())
+}
+
+// ───────────────── (v522) La double authentification d'un compte, partout ─────────────────
+
+/// (v522) Ce qu'un compte dit de sa double authentification (`DOUBLE`) : « je dois pas pouvoir
+/// finir sur une map sans jamais avoir rentré le 2fa du compte s'il en a un » (Viendax, 13
+/// décembre 2026). Chaque relais garde sa propre copie d'un compte ; cet avis dit à tous ceux
+/// qui en ont une sans la double authentification qu'elle y manque.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Double {
+    /// Allumée.
+    pub on: bool,
+    /// Depuis quand (secondes depuis 1970) : allumée, ou retirée.
+    pub depuis: u64,
+    /// L'empreinte de son secret (`double_empreinte`) ; des zéros quand elle est retirée.
+    pub empreinte: [u8; 32],
+}
+
+/// (v522) L'empreinte du secret de la double authentification de ce compte : ce qu'un relais
+/// compare au secret qu'on lui apporte. Le secret (20 octets tirés au hasard) ne s'en retrouve
+/// pas.
+pub fn double_empreinte(compte: &[u8; 32], secret: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"minelib/depot/double/v1");
+    h.update(compte);
+    h.update(secret);
+    h.finalize().into()
+}
+
+/// (v522) L'avis le plus récent (la série la plus haute) que `compte` a signé et rangé à son
+/// adresse `DOUBLE`, parmi ces événements (JSON) : sa série et ce qu'il dit. Pas périmé à `now`.
+pub fn double_lu<'a>(compte: &[u8; 32], now: u64, evenements: impl Iterator<Item = &'a str>) -> Option<(u64, Double)> {
+    let (adresse, cle) = (adresse(DOUBLE, compte), cle(DOUBLE, compte));
+    evenements
+        .filter_map(|e| {
+            let ev: nostr::Event = serde_json::from_str(e).ok()?;
+            let c = colis(&ev)?;
+            if c.adresse != adresse || c.expire <= now {
+                return None;
+            }
+            let f = ouvrir(&cle, &c.scelle).ok()?;
+            if f.auteur != *compte || f.genre != DOUBLE || f.serie != c.serie || f.expire != c.expire {
+                return None;
+            }
+            Some((f.serie, postcard::from_bytes::<Double>(&f.corps).ok()?))
+        })
+        .max_by_key(|(serie, _)| *serie)
+}
+
+/// (v522) Combien de gardiens gardent l'avis `DOUBLE` d'un compte (`double_gardiens`).
+pub const DOUBLE_COPIES: usize = 5;
+
+/// (v522) Les gardiens de l'avis `DOUBLE` rangé à cette adresse, les mêmes pour tous : le relais
+/// qui le pose et ceux qui le relisent à la connexion du compte. Les gardiens connus d'avance
+/// (`points_tous`), rangés par une empreinte de l'adresse et de leur URL, puis `choisir` : des
+/// indépendants (jamais deux dépôts). Ailleurs, chaque relais choisit selon ses propres
+/// mesures : deux relais ne regardent pas forcément au même endroit.
+pub fn double_gardiens(adresse: &[u8; 32]) -> Vec<Point> {
+    double_gardiens_parmi(&points_tous(), adresse)
+}
+
+/// (v522) `double_gardiens` parmi ces gardiens-là (ceux d'un relais : les connus d'avance, sauf
+/// réglage ou essai).
+pub fn double_gardiens_parmi(points: &[Point], adresse: &[u8; 32]) -> Vec<Point> {
+    let mut ranges: Vec<([u8; 32], &Point)> = points
+        .iter()
+        .map(|p| {
+            let mut h = Sha256::new();
+            h.update(b"minelib/depot/double-gardiens/v1");
+            h.update(adresse);
+            h.update(p.url.as_bytes());
+            (h.finalize().into(), p)
+        })
+        .collect();
+    ranges.sort_by_key(|a| a.0);
+    let ordre: Vec<&Point> = ranges.into_iter().map(|(_, p)| p).collect();
+    choisir(&ordre, DOUBLE_COPIES).into_iter().copied().collect()
+}
+
+/// (v522) Ce que garde l'objet `DOUBLE_SECRET` d'un compte.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct SecretDouble {
+    pub secret: Vec<u8>,
+    /// Depuis quand ce secret est celui du compte.
+    pub depuis: u64,
+}
+
+/// (v522) Le sujet de l'objet `DOUBLE_SECRET` d'un compte, tiré de sa clé privée : son adresse
+/// et sa clé s'en tirent (`adresse`, `cle`), et personne d'autre ne les connaît.
+pub fn double_secret_sujet(cle_privee: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"minelib/depot/double-secret/v1");
+    h.update(cle_privee);
+    h.finalize().into()
+}
+
+/// (v522) Le secret le plus récent que `compte` a rangé sous ce sujet (`double_secret_sujet`),
+/// parmi ces événements (JSON), signé par lui, pas périmé à `now`.
+pub fn double_secret_lu<'a>(
+    compte: &[u8; 32],
+    sujet: &[u8; 32],
+    now: u64,
+    evenements: impl Iterator<Item = &'a str>,
+) -> Option<SecretDouble> {
+    let (adresse, cle) = (adresse(DOUBLE_SECRET, sujet), cle(DOUBLE_SECRET, sujet));
+    evenements
+        .filter_map(|e| {
+            let ev: nostr::Event = serde_json::from_str(e).ok()?;
+            let c = colis(&ev)?;
+            if c.adresse != adresse || c.expire <= now {
+                return None;
+            }
+            let f = ouvrir(&cle, &c.scelle).ok()?;
+            if f.auteur != *compte || f.genre != DOUBLE_SECRET || f.serie != c.serie || f.expire != c.expire {
+                return None;
+            }
+            Some((f.serie, postcard::from_bytes::<SecretDouble>(&f.corps).ok()?))
+        })
+        .max_by_key(|(serie, _)| *serie)
+        .map(|(_, s)| s)
 }
 
 /// (v446) Avis d'attente d'une partie FPS (`ATTENTE`) : ce que le relais `home` (sa clé de
@@ -960,5 +1090,65 @@ mod tests {
         assert!(!de("Relais pkarr").admis_pour(DROITS, 1024));
         // Les écartés ne sont pas dans l'ordre.
         assert!(ordre.iter().all(|s| !s.nom.starts_with("Hébergeurs")));
+    }
+
+    /// (v522) L'avis de double authentification d'un compte se lit par qui connaît sa clé
+    /// publique, signé par lui seul : le plus récent gagne ; celui d'une autre clé, d'une autre
+    /// adresse ou périmé ne compte pas. Son secret, lui, ne se lit qu'avec la clé privée du
+    /// compte ; l'empreinte ne le dit pas, et dépend du compte.
+    #[test]
+    fn a_two_factor_notice_is_read_by_all_and_its_secret_by_the_account_alone() {
+        let moi = SigningKey::from_bytes(&[5; 32]);
+        let autre = SigningKey::from_bytes(&[6; 32]);
+        let pk = moi.verifying_key().to_bytes();
+        let now = 1_800_000_000;
+        let pose = |qui: &SigningKey, pour: &[u8; 32], serie: u64, d: &Double| -> String {
+            let scelle = sceller(&cle(DOUBLE, pour), qui, DOUBLE, serie, serie + 3600, postcard::to_allocvec(d).unwrap()).unwrap();
+            let ev = evenement(&cle_nostr(DOUBLE, &qui.to_bytes()), &adresse(DOUBLE, pour), &scelle, serie, serie + 3600);
+            serde_json::to_string(&ev).unwrap()
+        };
+        let secret = [7u8; 20];
+        let allumee = Double { on: true, depuis: now - 50, empreinte: double_empreinte(&pk, &secret) };
+        let retiree = Double { on: false, depuis: now - 10, empreinte: [0; 32] };
+        let a = pose(&moi, &pk, now - 50, &allumee);
+        let b = pose(&moi, &pk, now - 10, &retiree);
+        assert_eq!(double_lu(&pk, now, [a.as_str()].into_iter()), Some((now - 50, allumee)));
+        assert_eq!(double_lu(&pk, now, [a.as_str(), b.as_str()].into_iter()), Some((now - 10, retiree)));
+        // Signé par une autre clé à l'adresse du compte : rien.
+        let faux = pose(&autre, &pk, now, &retiree);
+        assert_eq!(double_lu(&pk, now, [a.as_str(), faux.as_str()].into_iter()), Some((now - 50, allumee)));
+        // Périmé : rien.
+        assert_eq!(double_lu(&pk, now + 4000, [a.as_str()].into_iter()), None);
+        // L'empreinte dépend du compte et du secret.
+        assert_ne!(double_empreinte(&pk, &secret), double_empreinte(&autre.verifying_key().to_bytes(), &secret));
+        assert_ne!(double_empreinte(&pk, &secret), double_empreinte(&pk, &[8u8; 20]));
+        // Le secret : sous une adresse et une clé tirées de la clé privée.
+        let sujet = double_secret_sujet(&moi.to_bytes());
+        assert_ne!(sujet, double_secret_sujet(&autre.to_bytes()));
+        let s = SecretDouble { secret: secret.to_vec(), depuis: now - 50 };
+        let scelle = sceller(&cle(DOUBLE_SECRET, &sujet), &moi, DOUBLE_SECRET, now - 50, now + 3600, postcard::to_allocvec(&s).unwrap()).unwrap();
+        let ev = evenement(&cle_nostr(DOUBLE_SECRET, &moi.to_bytes()), &adresse(DOUBLE_SECRET, &sujet), &scelle, now - 50, now + 3600);
+        let e = serde_json::to_string(&ev).unwrap();
+        assert_eq!(double_secret_lu(&pk, &sujet, now, [e.as_str()].into_iter()), Some(s));
+        assert!(ouvrir(&cle(DOUBLE_SECRET, &pk), &scelle).is_err(), "pas avec la clé publique");
+        assert_eq!(double_secret_lu(&pk, &double_secret_sujet(&autre.to_bytes()), now, [e.as_str()].into_iter()), None);
+        assert!(personnel(DOUBLE) && personnel(DOUBLE_SECRET));
+    }
+
+    /// (v522) Les gardiens d'un avis de double authentification sont les mêmes pour tous et pour
+    /// chaque adresse : `DOUBLE_COPIES`, indépendants, jamais deux dépôts ; d'une adresse à
+    /// l'autre, ils changent (la charge se répartit).
+    #[test]
+    fn the_keepers_of_a_two_factor_notice_are_the_same_for_everyone() {
+        let a = adresse(DOUBLE, &[1; 32]);
+        let g = double_gardiens(&a);
+        assert_eq!(g.len(), DOUBLE_COPIES);
+        assert_eq!(g, double_gardiens(&a));
+        assert!(g.iter().filter(|p| est_depot(p.groupe)).count() <= 1);
+        for (i, p) in g.iter().enumerate() {
+            assert!(g[i + 1..].iter().all(|q| q.groupe != p.groupe || est_depot(p.groupe)), "{}", p.url);
+        }
+        let autres: Vec<Vec<Point>> = (2..12u8).map(|i| double_gardiens(&adresse(DOUBLE, &[i; 32]))).collect();
+        assert!(autres.iter().any(|o| *o != g));
     }
 }

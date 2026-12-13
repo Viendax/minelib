@@ -551,9 +551,10 @@ fn keep_device_for(relay_dir: &std::path::Path, pseudo: &str, key: Option<&[u8; 
 }
 
 /// (v345) Ce que le relais de ce PC garde de ce compte, pour qu'il déménage entier (2FA
-/// comprise) vers un relais officiel. Seulement s'il y a des relais officiels où il n'a pas
-/// déjà déménagé, et que ce PC tient le compte avec sa double authentification. Le client ne
-/// l'envoie qu'à l'un d'eux (`minelib_net::client::MoveHome`).
+/// comprise) vers un relais officiel où il n'a pas déjà déménagé. (v522) Et vers tout relais où
+/// il est recopié, ou qui n'a pas sa double authentification : le client la lui apporte
+/// (`minelib_net::client::MoveHome`). Seulement si ce PC tient le compte avec sa double
+/// authentification.
 fn move_home_in(relay_dir: &std::path::Path, pseudo: &str) -> Option<minelib_net::client::MoveHome> {
     let done = std::fs::read_to_string(moved_file(relay_dir, pseudo)).unwrap_or_default();
     let official: Vec<[u8; 32]> = minelib_p2p::official()
@@ -561,14 +562,12 @@ fn move_home_in(relay_dir: &std::path::Path, pseudo: &str) -> Option<minelib_net
         .map(|a| a.noise)
         .filter(|k| !done.lines().any(|l| l.trim() == crypto::hex(k)))
         .collect();
-    if official.is_empty() {
-        return None;
-    }
     let export = minelib_relay::export_account(relay_dir, pseudo)?;
     Some(minelib_net::client::MoveHome {
         totp: export.totp?,
         devices: export.devices,
         official,
+        relay: minelib_relay::public_key(relay_dir)?,
     })
 }
 
@@ -2860,10 +2859,15 @@ impl Accounts {
                         self.note_totp(&pseudo, true);
                     }
                     if let Some(relay) = self.copied_without_totp.take().filter(|_| !totp) {
+                        // (v522) Pas « réactive-la » : un second secret remplacerait le premier
+                        // partout. Ce relais la demandera dès qu'il saura (par l'avis du compte
+                        // au dépôt) que le compte en a une.
                         self.info = Some(format!(
                             "Ton compte vient d'être copié sur le relais « {relay} », qui ne \
-                             l'avait pas, mais sans sa double authentification (elle ne se copie \
-                             pas d'un relais à l'autre) : réactive-la ici, dans Compte."
+                             l'avait pas, sans sa double authentification : ce relais ne sait pas \
+                             encore que ton compte en a une. Ouvre ton compte une fois sur le PC \
+                             où tu l'as activée : elle sera notée au dépôt, et ce relais la \
+                             demandera ensuite."
                         ));
                     }
                     self.account = Some(Account {
@@ -5667,7 +5671,11 @@ impl Accounts {
         self.wake_after_login = None;
         self.sent = Some((pseudo.clone(), password.clone()));
         self.busy = Some(format!("Passage sur le relais « {} »…", e.region));
+        // (v522) Comme toute connexion : la double authentification que garde le relais de ce PC
+        // part avec le compte, si ce relais-là ne l'a pas (même sans réponse du dépôt).
+        let home = self.move_home_for(&pseudo);
         if let Some(c) = &self.client {
+            c.send(Cmd::MoveHome(home));
             c.send(Cmd::Login {
                 pseudo,
                 password,

@@ -1004,7 +1004,23 @@ pub struct MoveHome {
     pub totp: Vec<u8>,
     pub devices: Vec<[u8; 32]>,
     pub official: Vec<[u8; 32]>,
+    /// (v522) La clé du relais de ce PC (celui qui garde ce secret) : connecté à lui, ce jeu sait
+    /// que c'est le secret de la double authentification du compte ici.
+    pub relay: [u8; 32],
 }
+
+/// (v522) Le relais n'a pas la double authentification de ce compte (`ErrorCode::TotpElsewhere`) :
+/// l'empreinte de son secret, d'après l'avis du compte au dépôt.
+#[derive(Debug)]
+struct DoubleAilleurs([u8; 32]);
+
+impl std::fmt::Display for DoubleAilleurs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&error_text(ErrorCode::TotpElsewhere, ""))
+    }
+}
+
+impl std::error::Error for DoubleAilleurs {}
 
 pub struct Client {
     tx: Sender<Cmd>,
@@ -1417,12 +1433,31 @@ pub fn error_text(code: ErrorCode, message: &str) -> String {
         ErrorCode::Banned => "Banni :",
         ErrorCode::Internal => "Erreur du relais.",
         ErrorCode::Refused => "",
+        // (v522) Le message est une empreinte, pas une phrase : il n'est pas montré.
+        ErrorCode::TotpElsewhere => {
+            return "Ce compte a la double authentification, et ce relais ne l'a pas encore : \
+                    connecte-toi une fois depuis un appareil où le compte est déjà ouvert (il la \
+                    lui donnera avec un code), ou sur un relais qui l'a déjà."
+                .into()
+        }
     };
     if message.is_empty() || base.is_empty() {
         format!("{base}{message}")
     } else {
         format!("{base} {message}")
     }
+}
+
+/// (v522) L'avis de double authentification `a` d'un compte (clé `id`), signé par lui, de version
+/// `serie` : un événement en JSON, à ranger sans être connecté (`Request::DoubleAvis`).
+fn double_evenement(id: &ed25519_dalek::SigningKey, a: &crate::depot::Double, serie: u64) -> Option<String> {
+    use crate::depot as d;
+    let pk = id.verifying_key().to_bytes();
+    let adresse = d::adresse(d::DOUBLE, &pk);
+    let expire = serie + d::VIE_MAX_S;
+    let scelle = d::sceller(&d::cle(d::DOUBLE, &pk), id, d::DOUBLE, serie, expire, postcard::to_allocvec(a).ok()?)?;
+    let ev = d::evenement(&d::cle_nostr(d::DOUBLE, &id.to_bytes()), &adresse, &scelle, serie, expire);
+    serde_json::to_string(&ev).ok()
 }
 
 /// Trouve l'adresse du relais (et sa clé à retenir).
@@ -1451,6 +1486,18 @@ struct Worker {
     no_move: Vec<[u8; 32]>,
     /// (v345) Le compte de la dernière connexion a-t-il la 2FA sur ce relais (`Welcome`) ?
     welcome_totp: Option<bool>,
+    /// (v522) Le secret de la double authentification du compte, quand ce jeu le connaît (le
+    /// relais de ce PC l'a, il vient d'être apporté ou activé) : rangé au dépôt avec son avis à
+    /// la connexion (`double_range`).
+    double_connu: Option<Vec<u8>>,
+    /// (v522) Le secret qu'un relais vient de donner pour l'activer (`TotpBegin`), en attendant
+    /// sa confirmation.
+    totp_nouveau: Option<Vec<u8>>,
+    /// (v522) L'avis déjà rangé au dépôt pendant ce lancement (allumée, empreinte) : une fois.
+    double_fait: Option<(bool, [u8; 32])>,
+    /// (v522) Après un compte retrouvé par sa clé de secours : l'avis « retirée » est à ranger à
+    /// la connexion.
+    double_off: bool,
     /// Pseudo de la session ouverte.
     pseudo: String,
     /// Clé du relais connecté (sel de l'empreinte matérielle).
@@ -1554,6 +1601,10 @@ impl Worker {
             move_home: None,
             no_move: Vec::new(),
             welcome_totp: None,
+            double_connu: None,
+            totp_nouveau: None,
+            double_fait: None,
+            double_off: false,
             pseudo: String::new(),
             relay_pub: [0; 32],
             garant: false,
@@ -2495,10 +2546,11 @@ impl Worker {
         chan.send(&Request::Hello {
             protocol: proto::PROTOCOL,
             client: format!(
-                "{name} {} v{} {}",
+                "{name} {} v{} {} {}",
                 env!("CARGO_PKG_VERSION"),
                 GAME_VERSION.load(std::sync::atomic::Ordering::Relaxed),
-                proto::HELLO_WANTS_LEVEL
+                proto::HELLO_WANTS_LEVEL,
+                proto::HELLO_KNOWS_DOUBLE
             ),
         })?;
         self.emit(Event::Relay {
@@ -2889,7 +2941,10 @@ impl Worker {
                 // toujours : le relais est déjà connu (même adresse, même clé vérifiée), il
                 // n'est plus cherché.
                 self.chan = None;
-                let home = self.move_home.take();
+                // (v522) Ce que le relais de ce PC garde de la double authentification du compte :
+                // son secret part avec lui sur tout relais qui ne l'a pas.
+                let local = self.move_home.take();
+                let backup_ici = backup.clone();
                 // Les clés du compte se calculent (une seconde environ) pendant qu'on
                 // cherche le relais et qu'on s'y connecte.
                 let (p, w) = (pseudo.clone(), password.clone());
@@ -2907,20 +2962,26 @@ impl Worker {
                 // (v345) Déménagement : seulement vers un relais officiel (clé vérifiée par la
                 // connexion), et il faut un code de la 2FA qui part avec le compte. Sans code,
                 // il est demandé d'abord ; la connexion suivante le donnera.
-                let home = home.filter(|h| {
+                let home = local.clone().filter(|h| {
                     h.official.contains(&self.relay_pub) && !self.no_move.contains(&self.relay_pub)
                 });
+                // (v522) Sur le relais de ce PC, son secret est celui de la double
+                // authentification du compte ici (rangé au dépôt à la connexion, s'il n'y est pas).
+                self.double_connu = local
+                    .as_ref()
+                    .filter(|h| h.relay == self.relay_pub)
+                    .map(|h| h.totp.clone());
                 // (Un mot de passe faux, que le coffre de ce PC refuse : il est dit d'abord.)
                 let vault_opens = backup
                     .as_ref()
                     .is_none_or(|v| crypto::open_identity(&keys, v).is_ok());
                 if home.is_some() && totp.is_none() && vault_opens {
-                    self.move_home = home;
+                    self.move_home = local;
                     self.emit(Event::NeedTotp);
                     return Ok(());
                 }
                 let wrong = error_text(ErrorCode::WrongCredentials, "");
-                let first = self.login(&pseudo, &keys, totp, device);
+                let first = self.login_double(&pseudo, &keys, totp, device, backup_ici.as_deref(), local.as_ref());
                 match first {
                     // (v344) Sans copie du compte sur ce PC : peut-être un compte qu'un autre
                     // relais garde (celui où il a été créé). Avant, seulement « Pseudo ou mot
@@ -2938,12 +2999,27 @@ impl Worker {
                         let vault = backup.unwrap_or_default();
                         let id = crypto::open_identity(&keys, &vault).map_err(|_| e)?;
                         let pubkey = id.verifying_key().to_bytes();
+                        // (v345) Vers un relais officiel : le compte entier, 2FA comprise. (v522)
+                        // Vers tout relais : sa double authentification part avec lui quand le
+                        // relais de ce PC l'a (« je dois pas pouvoir finir sur une map sans jamais
+                        // avoir rentré le 2fa du compte s'il en a un ») ; il faut un code, demandé
+                        // d'abord. Sinon, recopié sans elle : le relais la demande s'il sait,
+                        // par l'avis du compte au dépôt, que le compte en a une.
+                        let carry = home
+                            .clone()
+                            .or_else(|| local.clone().filter(|_| !self.no_move.contains(&self.relay_pub)));
+                        if carry.is_some() && totp.is_none() {
+                            self.move_home = local;
+                            self.emit(Event::NeedTotp);
+                            return Ok(());
+                        }
                         let pow = crypto::pow_solve(&pseudo, &pubkey, self.pow_bits);
-                        // (v345) Vers un relais officiel : le compte entier, 2FA comprise.
-                        if let (Some(h), Some(code)) = (&home, totp) {
-                            self.emit(Event::Progress(
-                                "Déménagement du compte sur le relais officiel…",
-                            ));
+                        if let (Some(h), Some(code)) = (&carry, totp) {
+                            self.emit(Event::Progress(if home.is_some() {
+                                "Déménagement du compte sur le relais officiel…"
+                            } else {
+                                "Compte transféré sur ce relais, avec sa double authentification…"
+                            }));
                             match self.request(&Request::AccountMove {
                                 pseudo: pseudo.clone(),
                                 pubkey,
@@ -2964,11 +3040,14 @@ impl Worker {
                                         pseudo: pseudo.clone(),
                                         token,
                                     });
-                                    self.emit(Event::AccountMoved {
-                                        pseudo: pseudo.clone(),
-                                        relay: self.relay_name.clone(),
-                                        key: self.relay_pub,
-                                    });
+                                    if home.is_some() {
+                                        self.emit(Event::AccountMoved {
+                                            pseudo: pseudo.clone(),
+                                            relay: self.relay_name.clone(),
+                                            key: self.relay_pub,
+                                        });
+                                    }
+                                    self.double_connu = Some(h.totp.clone());
                                     return self.login(&pseudo, &keys, None, Some(token));
                                 }
                                 Ok(r) => return self.unexpected(r),
@@ -3004,7 +3083,7 @@ impl Worker {
                             pseudo: pseudo.clone(),
                             relay: self.relay_name.clone(),
                         });
-                        self.login(&pseudo, &keys, totp, device)
+                        self.login_double(&pseudo, &keys, totp, device, backup_ici.as_deref(), local.as_ref())
                     }
                     // (v345) Le relais officiel avait déjà le compte : recopié sans sa 2FA
                     // (avec son coffre, par un autre PC), elle lui est rendue ; avec, rien à
@@ -3062,6 +3141,9 @@ impl Worker {
             }
             Cmd::TotpBegin => match self.request(&Request::TotpBegin)? {
                 Response::TotpSecret { secret } => {
+                    // (v522) Rangé au dépôt avec son avis une fois la double authentification
+                    // confirmée.
+                    self.totp_nouveau = Some(secret.clone());
                     self.emit(Event::TotpSecret {
                         uri: crate::totp::uri(&self.pseudo, &secret),
                         secret,
@@ -3073,6 +3155,12 @@ impl Worker {
             Cmd::TotpConfirm(code) => match self.request(&Request::TotpConfirm { code })? {
                 Response::TotpOn => {
                     self.emit(Event::TotpOn);
+                    // (v522) Son avis au dépôt (tous les relais où le compte a une copie la
+                    // demanderont), et son secret pour ses autres appareils.
+                    if let (Some(s), Some(id)) = (self.totp_nouveau.take(), self.identity.clone()) {
+                        self.double_connu = Some(s.clone());
+                        self.double_pose(&id, true, Some(&s));
+                    }
                     // (Secours) La clé de secours vient avec la double authentification.
                     if self.relay_level >= proto::DEPOT_LEVEL {
                         if let Err(e) = self.recovery_new(None) {
@@ -3086,6 +3174,11 @@ impl Worker {
             Cmd::TotpDisable(code) => match self.request(&Request::TotpDisable { code })? {
                 Response::TotpOff => {
                     self.emit(Event::TotpOff);
+                    // (v522) Retirée : son avis au dépôt le dit, et son secret en est effacé.
+                    self.double_connu = None;
+                    if let Some(id) = self.identity.clone() {
+                        self.double_pose(&id, false, None);
+                    }
                     // (Secours) Et elle part avec elle : sa sauvegarde est effacée.
                     if self.relay_level >= proto::DEPOT_LEVEL {
                         if let Ok(Response::Recovery { before: Some(b) }) = self.request(&Request::RecoveryClear) {
@@ -4529,6 +4622,210 @@ impl Worker {
         }
     }
 
+    /// (v522) `login`, et la double authentification apportée si la copie du compte sur ce relais
+    /// ne l'a pas (`double_apporte`).
+    fn login_double(
+        &mut self,
+        pseudo: &str,
+        keys: &crypto::Keys,
+        totp: Option<u32>,
+        device: Option<[u8; 32]>,
+        backup: Option<&[u8]>,
+        local: Option<&MoveHome>,
+    ) -> Result<()> {
+        match self.login(pseudo, keys, totp, device) {
+            Err(e) => match e.downcast_ref::<DoubleAilleurs>().map(|d| d.0) {
+                Some(empreinte) => self.double_apporte(pseudo, keys, totp, backup, local, empreinte),
+                None => Err(e),
+            },
+            ok => ok,
+        }
+    }
+
+    /// (v522) La copie du compte sur ce relais n'a pas sa double authentification : son secret
+    /// (celui que garde le relais de ce PC, ou celui que le compte a rangé au dépôt, qu'ouvre le
+    /// coffre gardé sur ce PC) lui est apporté avec un code (`Request::TotpBring`), demandé
+    /// d'abord. Aucun : rien n'entre, et le joueur sait pourquoi.
+    fn double_apporte(
+        &mut self,
+        pseudo: &str,
+        keys: &crypto::Keys,
+        code: Option<u32>,
+        backup: Option<&[u8]>,
+        local: Option<&MoveHome>,
+        empreinte: [u8; 32],
+    ) -> Result<()> {
+        let Some((secret, devices)) = self.double_secret_trouve(keys, backup, local, &empreinte) else {
+            log::info!(
+                "relais « {} » : la double authentification du compte est à lui apporter, et ce jeu ne la connaît pas",
+                self.relay_name
+            );
+            return Err(anyhow::Error::new(DoubleAilleurs(empreinte)));
+        };
+        let Some(code) = code else {
+            self.move_home = local.cloned();
+            self.emit(Event::NeedTotp);
+            return Ok(());
+        };
+        self.emit(Event::Progress("Double authentification apportée à ce relais…"));
+        let hw = crate::hw::fingerprints_for(&self.relay_pub);
+        let r = self.request(&Request::TotpBring {
+            pseudo: pseudo.to_string(),
+            auth: keys.auth,
+            hw,
+            totp: secret.clone(),
+            code,
+            devices,
+        })?;
+        if matches!(r, Response::Vault { .. }) {
+            log::info!(
+                "double authentification du compte apportée au relais « {} »",
+                self.relay_name
+            );
+            self.double_connu = Some(secret);
+        }
+        self.entre(pseudo, keys, r)
+    }
+
+    /// (v522) Le secret de la double authentification du compte dont l'empreinte est
+    /// `empreinte` (et ses appareils de confiance, s'il vient du relais de ce PC) : d'abord le
+    /// relais de ce PC, puis le dépôt (l'objet `DOUBLE_SECRET`, sous une adresse tirée de la clé
+    /// du compte : il faut le coffre gardé sur ce PC). Le relais en cherche dehors ce qu'il n'a
+    /// pas : redemandé quelques fois.
+    fn double_secret_trouve(
+        &mut self,
+        keys: &crypto::Keys,
+        backup: Option<&[u8]>,
+        local: Option<&MoveHome>,
+        empreinte: &[u8; 32],
+    ) -> Option<(Vec<u8>, Vec<[u8; 32]>)> {
+        use crate::depot as d;
+        let id = backup.and_then(|v| crypto::open_identity(keys, v).ok());
+        let pk = id.as_ref().map(|i| i.verifying_key().to_bytes());
+        if let Some(h) = local {
+            if pk.is_none_or(|pk| d::double_empreinte(&pk, &h.totp) == *empreinte) {
+                return Some((h.totp.clone(), h.devices.clone()));
+            }
+        }
+        let (id, pk) = (id?, pk?);
+        if self.relay_level < proto::DEPOT_LEVEL {
+            return None;
+        }
+        let sujet = d::double_secret_sujet(&id.to_bytes());
+        let adresse = d::adresse(d::DOUBLE_SECRET, &sujet);
+        self.emit(Event::Progress("Recherche de ta double authentification au dépôt…"));
+        // (Le fil du dépôt du relais va dehors toutes les cinq secondes : vingt au plus.)
+        for essai in 0..10 {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            if let Ok(Response::Depot { evenements }) = self.request(&Request::DepotGet { adresse }) {
+                let lu = d::double_secret_lu(&pk, &sujet, now, evenements.iter().map(String::as_str));
+                if let Some(s) = lu.filter(|s| d::double_empreinte(&pk, &s.secret) == *empreinte) {
+                    return Some((s.secret, Vec::new()));
+                }
+            }
+            if essai < 9 {
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        }
+        None
+    }
+
+    /// (v522) Range au dépôt l'avis de double authentification de ce compte (allumée : avec
+    /// l'empreinte de `secret` ; retirée), et son secret pour ses autres appareils (effacé quand
+    /// elle est retirée).
+    fn double_pose(&mut self, id: &ed25519_dalek::SigningKey, on: bool, secret: Option<&[u8]>) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        self.double_range(id, on, now, secret);
+    }
+
+    fn double_range(&mut self, id: &ed25519_dalek::SigningKey, on: bool, depuis: u64, secret: Option<&[u8]>) {
+        use crate::depot as d;
+        let pk = id.verifying_key().to_bytes();
+        let empreinte = match (on, secret) {
+            (true, Some(s)) => d::double_empreinte(&pk, s),
+            (true, None) => return,
+            (false, _) => [0; 32],
+        };
+        let Ok(corps) = postcard::to_allocvec(&d::Double { on, depuis, empreinte }) else {
+            return;
+        };
+        // (Son secret, lui, suit quoi qu'il arrive à l'avis : rangé, ou effacé.)
+        if let Err(e) = self.depot_range(d::DOUBLE, d::adresse(d::DOUBLE, &pk), d::cle(d::DOUBLE, &pk), &id.to_bytes(), corps) {
+            log::warn!("avis de double authentification pas rangé au dépôt : {e:#}");
+        }
+        let sujet = d::double_secret_sujet(&id.to_bytes());
+        match secret.filter(|_| on) {
+            Some(s) => {
+                let corps = postcard::to_allocvec(&d::SecretDouble { secret: s.to_vec(), depuis }).unwrap_or_default();
+                let (adresse, cle) = (d::adresse(d::DOUBLE_SECRET, &sujet), d::cle(d::DOUBLE_SECRET, &sujet));
+                if let Err(e) = self.depot_range(d::DOUBLE_SECRET, adresse, cle, &id.to_bytes(), corps) {
+                    log::warn!("secret de la double authentification pas rangé au dépôt : {e:#}");
+                }
+            }
+            None => self.depot_oublie(d::DOUBLE_SECRET, d::adresse(d::DOUBLE_SECRET, &sujet)),
+        }
+        self.double_fait = Some((on, empreinte));
+        log::info!(
+            "avis de double authentification rangé au dépôt : {}",
+            if on { "allumée" } else { "retirée" }
+        );
+    }
+
+    /// (v522) Après la connexion d'un compte qui a sa double authentification sur ce relais, et
+    /// dont ce jeu connaît le secret (`double_connu`) : son avis au dépôt, s'il n'y en a pas (un
+    /// compte qui l'avait avant la v522), ou à rafraîchir (le même, vieux d'un mois ; son secret
+    /// s'il manque). Jamais par-dessus un autre avis (refaite ailleurs avec un autre secret, ou
+    /// retirée) : celui-là compte. Une fois par lancement.
+    fn double_entretien(&mut self) {
+        use crate::depot as d;
+        let (Some(secret), Some(id)) = (self.double_connu.clone(), self.identity.clone().filter(|_| self.logged)) else {
+            return;
+        };
+        if self.relay_level < proto::DEPOT_LEVEL {
+            return;
+        }
+        let pk = id.verifying_key().to_bytes();
+        let empreinte = d::double_empreinte(&pk, &secret);
+        if self.double_fait == Some((true, empreinte)) {
+            return;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        // (Le relais vient de le chercher, à la connexion : il le garde.)
+        let lu = match self.request(&Request::DepotGet { adresse: d::adresse(d::DOUBLE, &pk) }) {
+            Ok(Response::Depot { evenements }) => d::double_lu(&pk, now, evenements.iter().map(String::as_str)),
+            _ => return,
+        };
+        match lu {
+            None => self.double_range(&id, true, now, Some(&secret)),
+            Some((serie, a)) if a.on && a.empreinte == empreinte => {
+                let sujet = d::double_secret_sujet(&id.to_bytes());
+                let manque = match self.request(&Request::DepotGet { adresse: d::adresse(d::DOUBLE_SECRET, &sujet) }) {
+                    Ok(Response::Depot { evenements }) => d::double_secret_lu(&pk, &sujet, now, evenements.iter().map(String::as_str))
+                        .is_none_or(|s| s.secret != secret),
+                    _ => false,
+                };
+                if manque || now.saturating_sub(serie) > 30 * 86_400 {
+                    self.double_range(&id, true, a.depuis, Some(&secret));
+                } else {
+                    self.double_fait = Some((true, empreinte));
+                }
+            }
+            Some((_, a)) => {
+                log::info!(
+                    "avis de double authentification au dépôt : {} ; pas remplacé par celui de ce PC",
+                    if a.on { "un autre secret" } else { "retirée" }
+                );
+                self.double_fait = Some((true, empreinte));
+            }
+        }
+    }
+
     /// (Secours) Nouvelle clé de secours : la sauvegarde de secours (pseudo et clé du compte)
     /// est rangée au dépôt sous l'adresse et la clé qu'on tire de la clé de secours, puis le
     /// relais apprend la clé publique qu'on en tire ; la sauvegarde d'avant est effacée.
@@ -4688,6 +4985,29 @@ impl Worker {
             pseudo: s.pseudo.clone(),
             reset,
         });
+        // (v522) Sa double authentification est retirée : l'avis « retirée » est rangé ici avant
+        // d'entrer (un relais qui ne connaissait pas le compte, et lit l'avis d'avant, ne le
+        // laisserait pas entrer sans elle), puis de nouveau une fois connecté.
+        self.double_connu = None;
+        self.double_off = true;
+        if self.relay_level >= proto::DOUBLE_LEVEL {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let retiree = crate::depot::Double { on: false, depuis: now, empreinte: [0; 32] };
+            // (L'avis rangé une fois connecté vient après celui-ci : une version plus haute.)
+            let g = crate::depot::DOUBLE as usize % self.depot_serie.len();
+            self.depot_serie[g] = self.depot_serie[g].max(now);
+            if let Some(evenement) = double_evenement(&id, &retiree, now) {
+                match self.request(&Request::DoubleAvis {
+                    pseudo: s.pseudo.clone(),
+                    evenement,
+                }) {
+                    Ok(Response::Done) => {}
+                    r => log::warn!("avis « double authentification retirée » pas rangé : {r:?}"),
+                }
+            }
+        }
         self.login(&s.pseudo, &keys, None, None)
     }
 
@@ -4714,6 +5034,12 @@ impl Worker {
             hw,
             device,
         })?;
+        self.entre(pseudo, keys, r)
+    }
+
+    /// La réponse du relais à une demande de connexion (`Login`, (v522) `TotpBring`) : le coffre
+    /// ouvert, le défi signé, le compte connecté.
+    fn entre(&mut self, pseudo: &str, keys: &crypto::Keys, r: Response) -> Result<()> {
         let (vault, challenge) = match r {
             Response::Vault {
                 vault,
@@ -4731,6 +5057,15 @@ impl Worker {
             Response::NeedTotp => {
                 self.emit(Event::NeedTotp);
                 return Ok(());
+            }
+            // (v522) La copie du compte sur ce relais n'a pas sa double authentification : elle
+            // est à apporter (`double_apporte`).
+            Response::Error {
+                code: ErrorCode::TotpElsewhere,
+                message,
+            } => {
+                let e = crypto::unhex(&message).and_then(|v| v.try_into().ok()).unwrap_or([0; 32]);
+                return Err(anyhow::Error::new(DoubleAilleurs(e)));
             }
             r => return self.unexpected(r),
         };
@@ -4762,6 +5097,15 @@ impl Worker {
                     fingerprint: crypto::fingerprint(&id.verifying_key().to_bytes()),
                     totp,
                 });
+                // (v522) L'avis de sa double authentification au dépôt : rangé s'il n'y est pas,
+                // « retirée » après un compte retrouvé par sa clé de secours.
+                if totp {
+                    self.double_entretien();
+                } else if std::mem::take(&mut self.double_off) {
+                    if let Some(id) = self.identity.clone() {
+                        self.double_pose(&id, false, None);
+                    }
+                }
                 Ok(())
             }
             r => self.unexpected(r),

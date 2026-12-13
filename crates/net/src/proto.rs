@@ -125,10 +125,15 @@ pub const PROTOCOL: u32 = 75;
 /// serveurs relais d'iroh (`POSES_PLANNED_LEVEL`) ; (v497) 497, il fait voir les joueurs de
 /// la partie FPS d'un monde, au rythme de la partie, à tous ceux qui la regardent
 /// (`MATCH_WATCH_LEVEL`) ; (v505) 505, il met ensemble ceux qui visent pareil en FPS
-/// (`FAMILLE_LEVEL`). Un relais qui
+/// (`FAMILLE_LEVEL`) ; (v522) 522, il demande la double authentification d'un compte même sur
+/// une copie qui ne l'a pas, et la prend quand on la lui apporte (`DOUBLE_LEVEL`). Un relais qui
 /// ne dit rien est d'avant. (Un seuil, pas un numéro de version : les versions 371 à 377 sont
 /// parues sans ce niveau, et leurs relais disent 352.)
-pub const RELAY_LEVEL: u32 = 505;
+pub const RELAY_LEVEL: u32 = 522;
+/// (v522) Relais qui lit l'avis de double authentification des comptes au dépôt
+/// (`depot::DOUBLE`) : il ne donne pas le coffre d'un compte qui en a une sans elle, et la prend
+/// quand on la lui apporte (`Request::TotpBring`).
+pub const DOUBLE_LEVEL: u32 = 522;
 /// Relais qui tient un dépôt (`minelib_net::depot`) : il garde les objets scellés des comptes
 /// (dernier skin, sauvegarde de secours, droit de certifier) et va les poser pour eux chez
 /// des gardiens du dehors. Il lit aussi les actes du propriétaire (`Request::Owner`) et les
@@ -286,6 +291,10 @@ pub const MAP_PACKED_LEVEL: u32 = 368;
 /// l'envoie si tôt qu'à ceux-là. (Les jeux d'avant annoncent leurs cartes dès qu'ils lisent le
 /// niveau : avant la connexion, le relais leur répondrait par un refus.)
 pub const HELLO_WANTS_LEVEL: &str = "niveau";
+/// (v522) Mot que le jeu ajoute à son bonjour quand il sait apporter la double
+/// authentification d'un compte à un relais qui ne l'a pas (`ErrorCode::TotpElsewhere`,
+/// `Request::TotpBring`). Aux jeux d'avant, le relais répond par un refus expliqué.
+pub const HELLO_KNOWS_DOUBLE: &str = "double";
 /// (v350) Jeux qui lisent `Response::RelayLevel` (le relais ne l'envoie qu'à eux).
 pub const RELAY_LEVEL_SINCE: u32 = 350;
 /// (v353) Jeux qui lisent `Response::Ops` (le relais ne l'envoie qu'à eux).
@@ -1542,6 +1551,30 @@ pub enum Request {
     Famille {
         famille: u8,
     },
+    /// (v522) Connexion à un relais dont la copie du compte n'a pas sa double authentification
+    /// (`ErrorCode::TotpElsewhere`) : comme `Login`, avec le secret de la double authentification
+    /// du compte (`totp`) et un code tiré de lui (`code`), et ses appareils de confiance. Le
+    /// relais vérifie la preuve de mot de passe, que l'empreinte du secret est celle de l'avis du
+    /// compte au dépôt (personne d'autre ne connaît ce secret), puis le code ; il garde la double
+    /// authentification et répond comme à `Login` (`Vault`, avec un jeton d'appareil de
+    /// confiance). À un relais qui a répondu `TotpElsewhere`.
+    TotpBring {
+        pseudo: String,
+        auth: [u8; 32],
+        hw: Vec<[u8; 32]>,
+        totp: Vec<u8>,
+        code: u32,
+        devices: Vec<[u8; 32]>,
+    },
+    /// (v522) L'avis de double authentification du compte `pseudo` (`depot::DOUBLE`, un événement
+    /// en JSON), signé par lui, rangé par ce relais sans être connecté : le jeu d'un compte
+    /// retrouvé par sa clé de secours sur un relais qui ne le connaissait pas y retire ainsi la
+    /// double authentification avant d'entrer. Seulement l'avis de ce compte. Réponse : `Done`.
+    /// À un relais de niveau `DOUBLE_LEVEL`.
+    DoubleAvis {
+        pseudo: String,
+        evenement: String,
+    },
 }
 
 /// (v446) Ce que signe la clé d'un compte pour entrer en visiteur dans une partie en attente
@@ -1743,6 +1776,12 @@ pub enum ErrorCode {
     Internal,
     /// Refus expliqué par le message.
     Refused,
+    /// (v522) Ce compte a la double authentification (son avis au dépôt, `depot::DOUBLE`), et
+    /// la copie qu'en garde ce relais ne l'a pas, ou plus la bonne : le jeu l'apporte, avec un
+    /// code (`Request::TotpBring`). Le message : l'empreinte attendue du secret
+    /// (`depot::double_empreinte`), en hexadécimal. Seulement aux jeux qui ont dit la connaître
+    /// (`HELLO_KNOWS_DOUBLE`) ; aux autres, `Refused`, avec une phrase.
+    TotpElsewhere,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
