@@ -74,6 +74,8 @@
 //!                               gardé, sa barre arrêtée là
 //!                               (v517) ou inventaire@<s> : l'inventaire ouvert dans le monde,
 //!                               achat@<s> : le menu d'achat du FPS
+//!                               (v518) ou editeur@<s> : l'éditeur de lumières (au doigt avec
+//!                               MINELIB_TACTILE)
 //!   MINELIB_TELEPHONE=1         (v510) les menus du téléphone sur un PC : la toile qui défile
 //!                               (avec MINELIB_DENSITE et MINELIB_BORDS) (essais)
 //!   MINELIB_DEFILE=<0 à 1>      (v510) un menu qui s'ouvre sur la toile y est déjà défilé
@@ -8226,39 +8228,69 @@ impl Game {
                 // (v513) La vitesse de la vue au doigt (le joystick de droite, et le doigt qui
                 // vise sur « tirer ») : « pouvoir changer la vitesse dans les commandes, et 2 fois
                 // plus rapide de base » (Viendax, 12 décembre, 23 h).
+                // (v518) Avec la taille des boutons et le mode gaucher : sur téléphone, une ligne
+                // chacun ; sur PC, deux par ligne (la vitesse et la taille, puis gaucher et l'aide
+                // à la visée en FPS).
                 let (lo, hi) = (0.5f32, 4.0f32);
                 let v = self.options.touch_look_speed.clamp(lo, hi);
                 let label = format!("Vitesse de la vue : x{v:.1}");
-                let sw = if tel { bw } else { 240.0 };
+                let sw = if tel { bw } else { 220.0 };
+                let (gauche, droite) = if tel {
+                    (cx, cx)
+                } else {
+                    (cx - 114.0 * s, cx + 114.0 * s)
+                };
+                let pas = if tel { 24.0 * s } else { 0.0 };
                 if let Some(f) = c.slider(
                     24,
                     &mut self.slider_drag,
                     &label,
                     (v - lo) / (hi - lo),
-                    cx,
+                    gauche,
                     y,
                     sw,
                 ) {
                     self.options.touch_look_speed = ((lo + f * (hi - lo)) * 10.0).round() / 10.0;
-                    if let Some(sess) = &mut self.session {
-                        sess.touch_look_speed = self.options.touch_look_speed;
-                    }
                 }
-                // (v517) En FPS : l'aide à la visée, sous la vitesse.
-                let mut haut = y + 28.0 * s;
-                if fps {
-                    if aide_visee_bouton(&mut c, &mut self.options, cx, haut - 4.0 * s, sw) {
-                        if let Some(sess) = &mut self.session {
-                            sess.aim_assist = self.options.aim_assist;
-                        }
+                let (lo, hi) = (0.75f32, 1.5f32);
+                let t = self.options.touch_button_size.clamp(lo, hi);
+                let label = format!("Taille des boutons : x{t:.2}");
+                if let Some(f) = c.slider(
+                    25,
+                    &mut self.slider_drag,
+                    &label,
+                    (t - lo) / (hi - lo),
+                    droite,
+                    y + pas,
+                    sw,
+                ) {
+                    // Par pas de 0,05.
+                    self.options.touch_button_size = ((lo + f * (hi - lo)) * 20.0).round() / 20.0;
+                }
+                let ligne = y + pas + if tel { 24.0 * s } else { 25.0 * s };
+                let gaucher = format!(
+                    "Gaucher : {}",
+                    if self.options.touch_left_handed {
+                        "oui"
+                    } else {
+                        "non"
                     }
-                    haut += 24.0 * s;
+                );
+                if c.button(&gaucher, if fps { gauche } else { cx }, ligne, sw, true) {
+                    self.options.touch_left_handed = !self.options.touch_left_handed;
+                }
+                // (v517) En FPS : l'aide à la visée.
+                let mut haut = ligne + 28.0 * s;
+                if fps {
+                    aide_visee_bouton(&mut c, &mut self.options, droite, ligne + pas, sw);
+                    haut += pas;
                 }
                 top = haut;
+                let gaucher = self.options.touch_left_handed;
                 liste.extend(
                     tactile::commandes(fps)
                         .iter()
-                        .map(|(q, a)| (q.to_string(), *a)),
+                        .map(|(q, a)| (tactile::du_bon_cote(q, gaucher).to_string(), *a)),
                 );
                 nom_w = if tel { 120.0 * s } else { 140.0 * s };
                 colonnes = 1;
@@ -9550,6 +9582,16 @@ impl GameLoop for Game {
                         s.fps.buy_open = true;
                     }
                 }
+                // (v518) `MINELIB_ECRAN=editeur@<s>` : l'éditeur de lumières ouvert (avec
+                // `MINELIB_TACTILE` : tel qu'au doigt, ses flèches et ses boutons) (essais).
+                if premier == Some("editeur") {
+                    if let Some(s) = &mut self.session {
+                        if !s.light_editor.open {
+                            s.open_light_editor();
+                        }
+                        s.light_editor.doigt = std::env::var_os("MINELIB_TACTILE").is_some();
+                    }
+                }
                 // (v513) `MINELIB_ECRAN=demarrage[,<barre>]` : l'écran du démarrage du téléphone,
                 // gardé, la barre arrêtée là (0 : l'image des écrans de lancement de l'appli).
                 if premier == Some("demarrage") {
@@ -9629,6 +9671,8 @@ impl GameLoop for Game {
             s.pad_sensitivity = self.options.pad_sensitivity;
             s.touch_look_speed = self.options.touch_look_speed;
             s.aim_assist = self.options.aim_assist;
+            s.touch_button_size = self.options.touch_button_size;
+            s.touch_left_handed = self.options.touch_left_handed;
             s.pad_invert_y = self.options.pad_invert_y;
         }
         let tactile = self

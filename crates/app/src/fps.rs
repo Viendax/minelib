@@ -295,6 +295,12 @@ fn slash_along(eye: Vec3, at: Vec3, n: Vec3, from: Vec3, to: Vec3) -> Option<Vec
     (t.length_squared() > 1e-10).then(|| t.normalize())
 }
 
+/// (v518) Au doigt, dans le menu d'achat : rester appuyé tant de secondes sur un achat de cette
+/// manche le revend (le clic droit de la souris).
+const BUY_HOLD_S: f32 = 0.5;
+/// (v518) Un doigt qui a glissé de plus que ça (unités de l'interface) ne revend pas.
+const BUY_SLIDE: f32 = 6.0;
+
 pub struct Fps {
     /// Tirs de cette image pour le multijoueur : arme, origine, direction de chaque plomb.
     pub shots: Vec<(u8, Vec3, Vec<Vec3>)>,
@@ -343,6 +349,11 @@ pub struct Fps {
     /// Dual Berettas : le pistolet de gauche vient de tirer (ils tirent l'un après l'autre).
     left_fired: bool,
     pub buy_open: bool,
+    /// (v518) Au doigt (pas de clic droit), dans le menu d'achat : le doigt posé depuis tant
+    /// de secondes, et s'il a glissé (rester appuyé sans glisser sur un achat de cette manche
+    /// le revend, `buy_input`) ; et si le dernier appui venait d'un doigt (ce que dit l'aide).
+    buy_press: Option<(f32, bool)>,
+    buy_finger: bool,
     rng: u32,
     /// En main : arme à feu, couteau ou grenade ; et ce qui était en main avant (touche Q).
     sel: Sel,
@@ -429,6 +440,8 @@ impl Fps {
             kick: 0.0,
             left_fired: true,
             buy_open: false,
+            buy_press: None,
+            buy_finger: false,
             rng: 0x9e37_79b9,
             sel: Sel::Secondary,
             prev: Sel::Knife,
@@ -2311,15 +2324,16 @@ impl Fps {
     /// Vie, munitions, solde ; menu d'achat s'il est ouvert.
     /// `debug` : écran F3 affiché (il passe par-dessus le solde, qui n'est pas dessiné).
     /// (v491) `doigt` : les commandes tactiles sont en service (l'équipement est la barre du
-    /// bas, dont on touche les cases) ; sa valeur : la hauteur prise en haut à gauche par la
-    /// minimap, que le jeu y range au doigt (l'argent passe dessous).
+    /// bas, dont on touche les cases) ; sa valeur : la hauteur prise en haut par la minimap,
+    /// que le jeu y range au doigt (l'argent passe dessous), et (v518) si l'argent se met à
+    /// droite (un gaucher : ses boutons sont en haut à gauche, la minimap reste à droite).
     pub fn hud(
         &self,
         ui: &mut Ui,
         size: (f32, f32),
         cursor: Option<(f32, f32)>,
         debug: bool,
-        doigt: Option<f32>,
+        doigt: Option<(f32, bool)>,
     ) {
         let s = crate::menu::echelle_jeu(size.1);
         let col = |c: [u8; 3], a: f32| {
@@ -2440,14 +2454,20 @@ impl Fps {
                 );
             }
         }
-        // Solde : en haut à gauche (sous l'écran F3 quand il est ouvert).
+        // Solde : en haut à gauche (sous l'écran F3 quand il est ouvert). (v518) Au doigt, chez
+        // un gaucher : à droite, sous la minimap.
         if !debug {
+            let solde = format!("{} $", self.online.map_or(self.money, |o| o.money));
+            let x = match doigt {
+                Some((_, true)) => size.0 - br - 8.0 * s - Ui::text_width(&solde, s * 1.5),
+                _ => bl + 8.0 * s,
+            };
             ui.text(
-                bl + 8.0 * s,
-                bt + 8.0 * s + doigt.unwrap_or(0.0),
+                x,
+                bt + 8.0 * s + doigt.map_or(0.0, |d| d.0),
                 s * 1.5,
                 col([120, 220, 120], 1.0),
-                format!("{} $", self.online.map_or(self.money, |o| o.money)),
+                solde,
             );
         }
         // Gilet (et casque), kit : à côté de la vie.
@@ -3242,6 +3262,17 @@ impl Fps {
                 col(tc, 1.0),
                 name,
             );
+            // (v518) Le doigt qui reste appuyé pour revendre : une barre qui se remplit en bas de
+            // la case.
+            let tenu = self.buy_hold(item, cursor, size);
+            if tenu > 0.0 {
+                let c = if tenu >= 1.0 {
+                    col([240, 190, 90], 1.0)
+                } else {
+                    col([200, 200, 210], 0.9)
+                };
+                ui.rect(x, y + rhi - 2.0 * s, cwi * tenu, 2.0 * s, c);
+            }
             // (v177) Achat de cette manche : revendable (clic droit).
             let p = if self.can_sell(item) {
                 format!("{price} $  ↺")
@@ -3282,12 +3313,18 @@ impl Fps {
             None => String::new(),
         };
         // (v177) Revente : clic droit sur un achat de cette manche (remboursé en entier).
+        // (v518) Au doigt : rester appuyé dessus.
+        let (geste, sur) = if self.buy_finger {
+            ("rester appuyé", "rester appuyé sur")
+        } else {
+            ("clic droit", "clic droit sur")
+        };
         let info = match hover {
             Some(item) if self.can_sell(item) => {
-                format!("{info}   —   clic droit : revendre (remboursé)")
+                format!("{info}   —   {geste} : revendre (remboursé)")
             }
             _ if !self.bought.is_empty() => {
-                format!("{info}   (clic droit sur un achat de cette manche : le revendre)")
+                format!("{info}   ({sur} un achat de cette manche : le revendre)")
             }
             _ => info,
         };
@@ -3301,13 +3338,36 @@ impl Fps {
     }
 
     /// Entrées propres au menu d'achat ouvert (clic), à appeler avec le curseur libre.
-    pub fn buy_input(&mut self, input: &Input, size: (f32, f32)) {
+    /// (v518) `dt` : pour le doigt qui reste appuyé (revendre).
+    pub fn buy_input(&mut self, input: &Input, size: (f32, f32), dt: f32) {
         if !self.buy_open {
+            self.buy_press = None;
             return;
         }
         // (v495) Règle des boutons du jeu : un achat (clic gauche) ou une revente (clic droit) au
         // relâcher, seulement si le clic a été appuyé et relâché sur le même objet du menu.
         use minelib_platform::Mouse;
+        // (v518) Au doigt : le doigt fait le clic gauche ; resté appuyé sans glisser sur un achat
+        // de cette manche, il le revend en se levant (au lieu d'acheter).
+        let doigt = !input.fingers.is_empty();
+        if input.mouse_pressed(Mouse::Left) {
+            self.buy_finger = doigt;
+            self.buy_press = doigt.then_some((0.0, false));
+        }
+        let long = match &mut self.buy_press {
+            Some((t, glisse)) => {
+                if let (Some(c), Some(p)) = (input.cursor, input.mouse_pressed_at(Mouse::Left)) {
+                    let bouge = (c.0 - p.0).hypot(c.1 - p.1);
+                    *glisse |= bouge > BUY_SLIDE * crate::menu::echelle_jeu(size.1);
+                }
+                *t += dt;
+                *t >= BUY_HOLD_S && !*glisse
+            }
+            None => false,
+        };
+        if input.mouse_released(Mouse::Left) || !input.mouse_held(Mouse::Left) {
+            self.buy_press = None;
+        }
         for (button, sell) in [(Mouse::Left, false), (Mouse::Right, true)] {
             if !input.mouse_released(button) {
                 continue;
@@ -3319,11 +3379,25 @@ impl Fps {
             if at(c).is_none() || at(c) != at(p) {
                 continue;
             }
-            if sell {
+            if sell || (long && button == Mouse::Left) {
+                // (Resté appuyé sur ce qu'on ne peut pas revendre : rien.)
                 self.sell_click(size, c);
             } else {
                 self.buy_click(size, c);
             }
+        }
+    }
+
+    /// (v518) Le doigt resté appuyé sur `item` sans glisser : où en est l'appui (0 à 1 : à 1,
+    /// il revend en se levant), pour le montrer sur la case.
+    fn buy_hold(&self, item: BuyItem, cursor: Option<(f32, f32)>, size: (f32, f32)) -> f32 {
+        match (self.buy_press, cursor) {
+            (Some((t, false)), Some(c))
+                if self.buy_at(size, c.0, c.1) == Some(item) && self.can_sell(item) =>
+            {
+                (t / BUY_HOLD_S).min(1.0)
+            }
+            _ => 0.0,
         }
     }
 
@@ -3514,6 +3588,86 @@ pub(crate) fn raycast_view(
 mod tests {
     use super::*;
     use minelib_world::{BlockId, ChunkPos};
+
+    /// (v518) Au doigt, dans le menu d'achat : toucher un objet l'achète ; rester appuyé sans
+    /// glisser sur un achat de cette manche le revend en se levant (la barre de sa case se
+    /// remplit) ; un doigt qui glisse ne revend pas. À la souris, rien ne change : un clic
+    /// gauche lent achète, le clic droit revend.
+    #[test]
+    fn au_doigt_rester_appuye_revend() {
+        use minelib_platform::{Finger, FingerPhase, Mouse};
+        let size = (1280.0, 720.0);
+        let mut f = Fps::new();
+        f.buy_open = true;
+        let p = (0..size.0 as i32)
+            .step_by(4)
+            .flat_map(|x| {
+                (0..size.1 as i32)
+                    .step_by(4)
+                    .map(move |y| (x as f32, y as f32))
+            })
+            .find(|p| f.buy_at(size, p.0, p.1) == Some(BuyItem::Nade(Nade::Flash)))
+            .expect("la flash est au menu");
+        let flash = |f: &Fps| f.nades[Nade::Flash.index()];
+        // Un geste : appui (au doigt ou à la souris), tenu `tenu` secondes, glissé de `glisse`,
+        // relâché.
+        let geste = |f: &mut Fps, doigt: bool, tenu: f32, glisse: f32| {
+            let mut i = Input::default();
+            i.cursor = Some(p);
+            if doigt {
+                i.fingers.push(Finger {
+                    id: 1,
+                    phase: FingerPhase::Down,
+                    pos: p,
+                });
+            }
+            i.press_mouse(Mouse::Left);
+            f.buy_input(&i, size, 0.0);
+            let mut t = 0.0;
+            while t < tenu {
+                i.next_frame();
+                i.cursor = Some((p.0 + glisse, p.1));
+                f.buy_input(&i, size, 0.1);
+                t += 0.1;
+            }
+            i.next_frame();
+            i.cursor = Some(p);
+            i.release_mouse(Mouse::Left);
+            f.buy_input(&i, size, 0.05);
+        };
+        geste(&mut f, true, 0.1, 0.0);
+        assert_eq!(flash(&f), 1, "une tape achète");
+        // Tenu : la barre de la case se remplit, puis il revend en se levant.
+        let mut i = Input::default();
+        i.cursor = Some(p);
+        i.fingers.push(Finger {
+            id: 1,
+            phase: FingerPhase::Down,
+            pos: p,
+        });
+        i.press_mouse(Mouse::Left);
+        f.buy_input(&i, size, 0.0);
+        i.next_frame();
+        f.buy_input(&i, size, 0.25);
+        let moitie = f.buy_hold(BuyItem::Nade(Nade::Flash), Some(p), size);
+        assert!(moitie > 0.4 && moitie < 0.6, "{moitie}");
+        i.next_frame();
+        f.buy_input(&i, size, 0.3);
+        i.next_frame();
+        i.release_mouse(Mouse::Left);
+        f.buy_input(&i, size, 0.0);
+        assert_eq!(flash(&f), 0, "resté appuyé : revendue");
+        assert!(!f.can_sell(BuyItem::Nade(Nade::Flash)));
+        // Rester appuyé sur ce qu'on n'a pas acheté : rien (ni achat, ni revente).
+        geste(&mut f, true, 0.8, 0.0);
+        assert_eq!(flash(&f), 0);
+        // La souris : un clic gauche lent achète.
+        geste(&mut f, false, 1.0, 0.0);
+        assert_eq!(flash(&f), 1);
+        // Un doigt qui glisse (sur la même case) : un achat, pas une revente.
+        geste(&mut f, true, 0.8, 20.0);
+        assert_eq!(flash(&f), 2);
+    }
 
     /// (v491) Au doigt, l'équipement est une barre dont on touche les cases : une par chose
     /// portée, dans l'ordre des modèles dessinés, côte à côte sans se recouvrir, dans l'écran ;

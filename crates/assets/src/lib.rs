@@ -237,6 +237,10 @@ pub struct Options {
     /// (v517) L'aide à la visée au doigt et à la manette, en FPS (oui par défaut ;
     /// `aide_visee`) : « oui fais un truc sympa pas trop cheaté » (Viendax).
     pub aim_assist: bool,
+    /// (v518) La taille des boutons tactiles (0,75 à 1,5 ; 1 de base ; `taille_boutons_doigt`).
+    pub touch_button_size: f32,
+    /// (v518) Gaucher : les commandes tactiles retournées de gauche à droite (`gaucher`).
+    pub touch_left_handed: bool,
     /// (v499) L'onglet FPS des réglages des touches a déjà été ouvert (sinon : une pastille
     /// rouge dessus, « pour qu'on voie bien qu'il y a deux menus »). `touches_fps_vues=true`.
     pub fps_keys_seen: bool,
@@ -379,6 +383,8 @@ impl Default for Options {
             pad_invert_y: false,
             touch_look_speed: 2.0,
             aim_assist: true,
+            touch_button_size: 1.0,
+            touch_left_handed: false,
             fps_keys_seen: false,
             igpu: false,
             invisible: false,
@@ -476,6 +482,15 @@ impl Options {
             }
             if let Some(v) = kv.get("aide_visee") {
                 o.aim_assist = v != "false";
+            }
+            if let Some(v) = kv
+                .get("taille_boutons_doigt")
+                .and_then(|v| v.parse::<f32>().ok())
+            {
+                o.touch_button_size = v.clamp(0.75, 1.5);
+            }
+            if let Some(v) = kv.get("gaucher") {
+                o.touch_left_handed = v == "true";
             }
             if let Some(v) = kv.get("touches_fps_vues") {
                 o.fps_keys_seen = v == "true";
@@ -632,7 +647,7 @@ impl Options {
         fs::write(
             path,
             format!(
-                "resource_pack={}\nrender_distance={}\nreflex={}\nsensitivity={}\nreflets_raytracing={}\nrender_scale={}\ncpu_sharing={}\nfullscreen={}\nvolume={}\naudio_out={}\naudio_in={}\nvolume_mic={}\nvolume_tele={}\nvolume_voice={}\nfps_max={}\nrelay={}\nrelay_key={}\npseudo={}\ngarant={}\nsensitivity_fps={}\nfps_color={}\nlanguage={}\nmute_screens_menu={}\ntorches_ponctuelles={}\ncarte_integree={}\ninvisible={}\nvolume_meteo={}\nhote_direct={}\ninvitation={}\njournal_reseau={}\nrecevoir_journaux={}\npasseur={}\nequipe_fps={}\nplace_mondes_mo={}\npartage_cartes_mo={}\npartage_cartes_ko={}\ncouper_arriere_plan={}\npalier={}\ndepot_dehors={}\nreseau_local={}\nrayons_lumiere={}\nsans_dechirure={}\ncasque_bt_prioritaire={}\nechelle_integree={}\nprofil_nvidia={}\nfacon_de_jouer={}\nmanette_sensibilite={}\nmanette_inverser={}\ntouches_fps_vues={}\nvitesse_vue_doigt={}\naide_visee={}\n",
+                "resource_pack={}\nrender_distance={}\nreflex={}\nsensitivity={}\nreflets_raytracing={}\nrender_scale={}\ncpu_sharing={}\nfullscreen={}\nvolume={}\naudio_out={}\naudio_in={}\nvolume_mic={}\nvolume_tele={}\nvolume_voice={}\nfps_max={}\nrelay={}\nrelay_key={}\npseudo={}\ngarant={}\nsensitivity_fps={}\nfps_color={}\nlanguage={}\nmute_screens_menu={}\ntorches_ponctuelles={}\ncarte_integree={}\ninvisible={}\nvolume_meteo={}\nhote_direct={}\ninvitation={}\njournal_reseau={}\nrecevoir_journaux={}\npasseur={}\nequipe_fps={}\nplace_mondes_mo={}\npartage_cartes_mo={}\npartage_cartes_ko={}\ncouper_arriere_plan={}\npalier={}\ndepot_dehors={}\nreseau_local={}\nrayons_lumiere={}\nsans_dechirure={}\ncasque_bt_prioritaire={}\nechelle_integree={}\nprofil_nvidia={}\nfacon_de_jouer={}\nmanette_sensibilite={}\nmanette_inverser={}\ntouches_fps_vues={}\nvitesse_vue_doigt={}\naide_visee={}\ntaille_boutons_doigt={}\ngaucher={}\n",
                 self.resource_pack, self.render_distance, self.low_latency, self.sensitivity, self.raytracing, self.render_scale, if self.cpu_uniform { "uniform" } else { "reserved" }, self.fullscreen,
                 self.volume,
                 self.audio_out.replace('\n', " "),
@@ -689,6 +704,8 @@ impl Options {
                 self.fps_keys_seen,
                 self.touch_look_speed,
                 self.aim_assist,
+                self.touch_button_size,
+                self.touch_left_handed,
             ),
         )?;
         Ok(())
@@ -1707,10 +1724,13 @@ mod tests {
         );
         // (v513) La vue au doigt : x2 de base.
         assert_eq!(back.touch_look_speed, 2.0);
-        // (v517) L'aide à la visée : oui de base.
+        // (v517) L'aide à la visée : oui de base. (v518) Boutons tactiles à leur taille, droitier.
         assert!(back.aim_assist);
+        assert_eq!((back.touch_button_size, back.touch_left_handed), (1.0, false));
         let mut o = back.clone();
         o.aim_assist = false;
+        o.touch_button_size = 1.25;
+        o.touch_left_handed = true;
         o.play_style = PlayStyle::Pad;
         o.pad_sensitivity = 1.6;
         o.pad_invert_y = true;
@@ -1725,6 +1745,7 @@ mod tests {
         );
         assert_eq!(back.touch_look_speed, 3.5);
         assert!(!back.aim_assist);
+        assert_eq!((back.touch_button_size, back.touch_left_handed), (1.25, true));
         for p in PlayStyle::ALL {
             assert_eq!(PlayStyle::from_key(p.key()), p);
         }

@@ -234,6 +234,33 @@ impl Ui {
         self.cmds.is_empty()
     }
 
+    /// (v518) Le nombre de commandes déjà posées (pour `mirror_since`).
+    pub fn len(&self) -> usize {
+        self.cmds.len()
+    }
+
+    /// (v518) Retourne de gauche à droite (autour d'un écran de `largeur` pixels) tout ce qui a
+    /// été posé depuis la commande `depuis` : les commandes tactiles d'un gaucher. Les places
+    /// seulement : un texte se lit toujours de gauche à droite, une image n'est pas retournée.
+    pub fn mirror_since(&mut self, depuis: usize, largeur: f32) {
+        for c in self.cmds.iter_mut().skip(depuis) {
+            match c {
+                UiCmd::Rect { x, w, .. }
+                | UiCmd::Image { x, w, .. }
+                | UiCmd::NineSlice { x, w, .. }
+                | UiCmd::Tiled { x, w, .. } => *x = largeur - *x - *w,
+                UiCmd::Line { x0, x1, .. } => {
+                    *x0 = largeur - *x0;
+                    *x1 = largeur - *x1;
+                }
+                UiCmd::Text { x, scale, text, .. } => {
+                    *x = largeur - *x - Ui::text_width(text, *scale);
+                }
+                UiCmd::Model(_) | UiCmd::Bolts(_) => {}
+            }
+        }
+    }
+
     pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) {
         let (x, y) = (x + self.safe[0], y + self.safe[1]);
         self.cmds.push(UiCmd::Rect { x, y, w, h, color });

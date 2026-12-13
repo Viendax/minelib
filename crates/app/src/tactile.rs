@@ -159,6 +159,34 @@ pub struct Cadre {
     /// (v513) La vitesse de la vue au doigt (Commandes → Tactile ; x2 de base) : le joystick
     /// de droite, et le doigt qui vise en glissant sur « tirer » ou la lunette.
     pub vue_vitesse: f32,
+    /// (v518) La taille des boutons (Commandes → Tactile ; 0,75 à 1,5 ; 1 de base).
+    pub taille: f32,
+    /// (v518) Gaucher (Commandes → Tactile) : tout est retourné de gauche à droite (le
+    /// joystick de marche à droite, la vue et les boutons à gauche).
+    pub gaucher: bool,
+    /// (v518) Ce cadre est celui d'un gaucher vu dans le miroir (`Cadre::miroir`) : ce qui
+    /// reste à sa place à l'écran (les boutons d'un vote, sous son panneau à gauche) s'y range
+    /// retourné.
+    pub miroir: bool,
+}
+
+impl Cadre {
+    /// (v518) Le même cadre vu dans un miroir (de gauche à droite) : les commandes d'un gaucher
+    /// se calculent comme celles d'un droitier dans ce cadre-là (`Tactile::image`, `dessine`).
+    pub fn miroir(&self) -> Cadre {
+        let w = self.size.0;
+        let mut m = self.clone();
+        m.gaucher = false;
+        m.miroir = true;
+        m.bords = [self.bords[2], self.bords[1], self.bords[0], self.bords[3]];
+        m.barre = self
+            .barre
+            .map(|(x, y, case, n)| (w - x - case * n as f32, y, case, n));
+        for z in &mut m.zones {
+            z.rect[0] = w - z.rect[0] - z.rect[2];
+        }
+        m
+    }
 }
 
 /// Ce que les doigts demandent pour cette image.
@@ -299,8 +327,35 @@ impl Tactile {
     }
 
     /// Les doigts de cette image (`doigts` : dans l'ordre où ils sont arrivés) deviennent ce
-    /// que le jeu doit faire.
+    /// que le jeu doit faire. (v518) Gaucher : calculé dans le miroir (`Cadre::miroir`), les
+    /// doigts retournés, et ce qui en sort remis à l'endroit (la marche et la vue de côté
+    /// changent de sens, les endroits touchés reviennent sur l'écran).
     pub fn image(&mut self, doigts: &[Finger], c: &Cadre, dt: f32) -> Sortie {
+        if !c.gaucher {
+            return self.image_droitier(doigts, c, dt);
+        }
+        let w = c.size.0;
+        let retourne = |p: (f32, f32)| (w - p.0, p.1);
+        let doigts: Vec<Finger> = doigts
+            .iter()
+            .map(|d| Finger {
+                pos: retourne(d.pos),
+                ..*d
+            })
+            .collect();
+        let mut s = self.image_droitier(&doigts, &c.miroir(), dt);
+        s.marche.0 = -s.marche.0;
+        s.vue.0 = -s.vue.0;
+        s.vue_deg.0 = -s.vue_deg.0;
+        s.tape = s.tape.map(retourne);
+        s.appui = s.appui.map(retourne);
+        for p in &mut s.departs {
+            *p = retourne(*p);
+        }
+        s
+    }
+
+    fn image_droitier(&mut self, doigts: &[Finger], c: &Cadre, dt: f32) -> Sortie {
         let mut s = Sortie::default();
         let boutons = boutons(c);
         let tape_px = TAPE_DP * c.dp;
@@ -566,6 +621,17 @@ impl Tactile {
     /// repos), les boutons, et le menu « … » s'il est ouvert. Transparents : le jeu se voit à
     /// travers.
     pub fn dessine(&self, ui: &mut Ui, c: &Cadre) {
+        // (v518) Gaucher : dessiné comme pour un droitier dans le miroir, puis retourné.
+        if c.gaucher {
+            let debut = ui.len();
+            self.dessine_droitier(ui, &c.miroir());
+            ui.mirror_since(debut, c.size.0);
+        } else {
+            self.dessine_droitier(ui, c);
+        }
+    }
+
+    fn dessine_droitier(&self, ui: &mut Ui, c: &Cadre) {
         if !self.vu {
             return;
         }
@@ -789,12 +855,35 @@ pub fn manche(dx: f32, dy: f32, r: f32) -> (f32, f32) {
 /// seulement ceux qui servent (caméra et sac en construction ; tir, lunette, recharge, arme,
 /// utiliser, scores et ping en FPS ; achat quand on peut acheter ; oui et non pendant un vote).
 pub fn boutons(c: &Cadre) -> Vec<(Bouton, (f32, f32), f32)> {
+    disposition(c, taille_qui_tient(c))
+}
+
+/// (v518) Les boutons à la taille `t` (voir `boutons`).
+fn disposition(c: &Cadre, t: f32) -> Vec<(Bouton, (f32, f32), f32)> {
     let dp = c.dp;
-    let (gros, moyen, petit, ecart) = (GROS_DP * dp, MOYEN_DP * dp, PETIT_DP * dp, ECART_DP * dp);
+    // (v518) La taille des boutons réglée : ceux du jeu (sous le pouce droit). Les écarts, et
+    // les petits boutons des menus en haut (pause, tchat…), restent à leur taille.
+    let db = dp * t;
+    let (gros, moyen, petit, ecart) = (GROS_DP * db, MOYEN_DP * db, PETIT_DP * db, ECART_DP * dp);
     let x0 = c.bords[0] + ecart;
     let x1 = c.size.0 - c.bords[2] - ecart;
     let y0 = c.bords[1] + ecart;
     let y1 = c.size.1 - c.bords[3] - ecart;
+    // Le coin des boutons du haut, et la place libre de sa première rangée (à gauche de
+    // « infos ») : le bouton d'achat ou celui de la télé y passe quand, grossis, ils ne tiennent
+    // plus au-dessus de « sauter » (un écran bas).
+    let haut = PETIT_DP * dp;
+    let pas = 2.0 * haut + ecart;
+    let bas_du_coin = y0 + 2.0 * pas - ecart;
+    let case_libre = (x1 - haut - 3.0 * pas, y0 + haut);
+    let au_dessus = |saut: (f32, f32), r: f32| {
+        let p = (saut.0, saut.1 - gros - ecart - r);
+        if p.1 - r >= bas_du_coin + ecart || t <= 1.0 {
+            (p, r)
+        } else {
+            (case_libre, haut)
+        }
+    };
     let mut v = Vec::with_capacity(16);
     if c.fps {
         // En bas à droite, sous le pouce droit, au-dessus des munitions (écrites dans ce coin) :
@@ -803,7 +892,7 @@ pub fn boutons(c: &Cadre) -> Vec<(Bouton, (f32, f32), f32)> {
         let yb = y1 - 34.0 * dp;
         let bas = (x1 - gros, yb - gros);
         let saut = (bas.0, bas.1 - 2.0 * gros - ecart);
-        let tir = TIR_DP * dp;
+        let tir = TIR_DP * db;
         let feu = (bas.0 - gros - 14.0 * dp - tir, yb - 44.0 * dp);
         v.push((Bouton::Accroupi, bas, gros));
         v.push((Bouton::Saut, saut, gros));
@@ -827,16 +916,21 @@ pub fn boutons(c: &Cadre) -> Vec<(Bouton, (f32, f32), f32)> {
             petit,
         ));
         if c.achat {
-            v.push((
-                Bouton::Achat,
-                (saut.0, saut.1 - gros - ecart - moyen),
-                moyen,
-            ));
+            let (p, r) = au_dessus(saut, moyen);
+            v.push((Bouton::Achat, p, r));
         }
         if let Some(y) = c.vote {
-            let oui = (x0 + moyen, y + ecart + moyen);
-            v.push((Bouton::Oui, oui, moyen));
-            v.push((Bouton::Non, (oui.0 + 2.0 * moyen + ecart, oui.1), moyen));
+            // (v518) Dans le miroir d'un gaucher : à droite, oui à droite de non (retournés,
+            // ils reviennent sous le panneau du vote, oui à gauche).
+            if c.miroir {
+                let oui = (x1 - moyen, y + ecart + moyen);
+                v.push((Bouton::Oui, oui, moyen));
+                v.push((Bouton::Non, (oui.0 - 2.0 * moyen - ecart, oui.1), moyen));
+            } else {
+                let oui = (x0 + moyen, y + ecart + moyen);
+                v.push((Bouton::Oui, oui, moyen));
+                v.push((Bouton::Non, (oui.0 + 2.0 * moyen + ecart, oui.1), moyen));
+            }
         }
     } else {
         // En bas à droite, sous le pouce droit : sauter au coin, s'accroupir à sa gauche, un
@@ -850,7 +944,8 @@ pub fn boutons(c: &Cadre) -> Vec<(Bouton, (f32, f32), f32)> {
         ));
         // (v492) La télé devant soi en plein écran : au-dessus de sauter.
         if c.tele {
-            v.push((Bouton::Tele, (saut.0, saut.1 - gros - ecart - moyen), moyen));
+            let (p, r) = au_dessus(saut, moyen);
+            v.push((Bouton::Tele, p, r));
         }
     }
     // En haut à droite, deux rangées, de droite à gauche (le milieu du haut de l'écran reste
@@ -861,7 +956,6 @@ pub fn boutons(c: &Cadre) -> Vec<(Bouton, (f32, f32), f32)> {
     } else {
         (Bouton::Sac, Bouton::Camera)
     };
-    let pas = 2.0 * petit + ecart;
     for (rang, rangee) in [
         &[Bouton::Pause, Bouton::Tchat, Bouton::Infos][..],
         &[Bouton::Micro, Bouton::Plus, a, b][..],
@@ -872,8 +966,8 @@ pub fn boutons(c: &Cadre) -> Vec<(Bouton, (f32, f32), f32)> {
         for (i, q) in rangee.iter().enumerate() {
             v.push((
                 *q,
-                (x1 - petit - i as f32 * pas, y0 + petit + rang as f32 * pas),
-                petit,
+                (x1 - haut - i as f32 * pas, y0 + haut + rang as f32 * pas),
+                haut,
             ));
         }
     }
@@ -887,7 +981,74 @@ pub fn coin_des_boutons(c: &Cadre) -> [f32; 4] {
     let (petit, ecart) = (PETIT_DP * c.dp, ECART_DP * c.dp);
     let pas = 2.0 * petit + ecart;
     let (l, h) = (4.0 * pas - ecart, 2.0 * pas - ecart);
-    [c.size.0 - c.bords[2] - ecart - l, c.bords[1] + ecart, l, h]
+    let x = c.size.0 - c.bords[2] - ecart - l;
+    // (v518) Gaucher : en haut à gauche.
+    let x = if c.gaucher { c.size.0 - x - l } else { x };
+    [x, c.bords[1] + ecart, l, h]
+}
+
+/// (v518) La taille des boutons du cadre (Commandes → Tactile), bornée.
+fn taille(c: &Cadre) -> f32 {
+    if c.taille.is_finite() {
+        c.taille.clamp(0.75, 1.5)
+    } else {
+        1.0
+    }
+}
+
+/// (v518) La taille réglée, réduite par pas de 0,05 tant que des boutons qui ne se touchaient
+/// pas se touchent, sortent de l'écran (un écran très bas : « sauter » monterait jusqu'aux
+/// boutons du haut) ou passent dans la moitié de l'écran du pouce de marche (un écran étroit).
+/// Jamais sous 1 (la taille de base ne bouge pas), ni sous la taille réglée.
+/// Calculée avec tous les boutons qui peuvent venir (le bouton d'achat, celui de la télé) : la
+/// taille ne change pas quand l'un d'eux apparaît.
+fn taille_qui_tient(c: &Cadre) -> f32 {
+    let voulue = taille(c);
+    let plancher = voulue.min(1.0);
+    if voulue <= plancher {
+        return voulue;
+    }
+    let mut essai = if c.gaucher { c.miroir() } else { c.clone() };
+    essai.achat = true;
+    essai.tele = true;
+    essai.vote = None;
+    let (l, h) = essai.size;
+    let (b0, b1, b2, b3) = (
+        essai.bords[0],
+        essai.bords[1],
+        essai.bords[2],
+        essai.bords[3],
+    );
+    let touche = |v: &[(Bouton, (f32, f32), f32)], i: usize, j: usize| {
+        let ((xa, ya), ra) = (v[i].1, v[i].2);
+        let ((xb, yb), rb) = (v[j].1, v[j].2);
+        (xa - xb).hypot(ya - yb) < ra + rb
+    };
+    let base = disposition(&essai, plancher);
+    // La moitié gauche de l'écran reste au pouce de marche (et au tchat) : les boutons du jeu
+    // ne la prennent pas (s'ils ne la prenaient pas déjà).
+    let a_droite = |v: &[(Bouton, (f32, f32), f32)]| {
+        v.iter()
+            .filter(|(q, ..)| !matches!(q, Bouton::Oui | Bouton::Non))
+            .all(|(_, (x, _), r)| x - r >= l / 2.0)
+    };
+    let moitie = a_droite(&base);
+    let mut t = voulue;
+    while t > plancher + 1e-4 {
+        let v = disposition(&essai, t);
+        let dedans = v
+            .iter()
+            .all(|(_, (x, y), r)| x - r >= b0 && x + r <= l - b2 && y - r >= b1 && y + r <= h - b3)
+            && (!moitie || a_droite(&v));
+        let separes = v.len() == base.len()
+            && (0..v.len())
+                .all(|i| (i + 1..v.len()).all(|j| touche(&base, i, j) || !touche(&v, i, j)));
+        if dedans && separes {
+            return t;
+        }
+        t -= 0.05;
+    }
+    plancher
 }
 
 /// (v491) Le dessin d'un bouton, en petit, pour une aide écrite (« [la main] Ramasser… ») :
@@ -982,6 +1143,20 @@ pub fn commandes(fps: bool) -> &'static [(&'static str, &'static str)] {
             ),
             ("Devant une télé", "Bouton plein écran"),
         ]
+    }
+}
+
+/// (v518) Le nom d'une ligne de `commandes` pour un gaucher : la gauche et la droite échangées
+/// (les commandes sont retournées, voir `Cadre::gaucher`).
+pub fn du_bon_cote(qui: &'static str, gaucher: bool) -> &'static str {
+    if !gaucher {
+        return qui;
+    }
+    match qui {
+        "Pouce gauche" => "Pouce droit",
+        "Pouce droit" => "Pouce gauche",
+        "En haut à droite" => "En haut à gauche",
+        autre => autre,
     }
 }
 
@@ -1386,6 +1561,9 @@ mod tests {
             discret: false,
             tele: false,
             vue_vitesse: 2.0,
+            taille: 1.0,
+            gaucher: false,
+            miroir: false,
         }
     }
 
@@ -1399,6 +1577,137 @@ mod tests {
 
     fn ou(c: &Cadre, q: Bouton) -> (f32, f32) {
         boutons(c).iter().find(|x| x.0 == q).unwrap().1
+    }
+
+    /// (v518) Gaucher : tout est retourné de gauche à droite. Le pouce droit marche (le joystick
+    /// de marche à droite, son sens remis à l'endroit), le gauche regarde ; les boutons sont à
+    /// gauche, à la même hauteur, et une tape revient où le doigt a touché.
+    #[test]
+    fn un_gaucher_a_tout_de_l_autre_cote() {
+        let droitier = cadre_essai(true);
+        let gaucher = Cadre {
+            gaucher: true,
+            ..droitier.clone()
+        };
+        let w = droitier.size.0;
+        // Le bouton de tir : de l'autre côté, à la même hauteur.
+        let feu = ou(&droitier, Bouton::Tir);
+        let miroir = ou(&gaucher.miroir(), Bouton::Tir);
+        assert_eq!(miroir, feu, "le miroir d'un gaucher est un droitier");
+        // Pouce droit sur la droite de l'écran, poussé vers la droite : on marche à droite.
+        let mut t = Tactile::default();
+        let (x0, y0) = (w * 0.8, 800.0);
+        t.image(&[doigt(1, FingerPhase::Down, x0, y0)], &gaucher, 0.016);
+        let s = t.image(
+            &[doigt(1, FingerPhase::Move, x0 + 60.0, y0)],
+            &gaucher,
+            0.016,
+        );
+        assert!(
+            s.marche.0 > 0.3 && s.marche.1.abs() < 0.01,
+            "le joystick de marche est à droite : {:?}",
+            s.marche
+        );
+        assert_eq!(s.vue, (0.0, 0.0));
+        t.image(&[doigt(1, FingerPhase::Up, x0 + 60.0, y0)], &gaucher, 0.016);
+        // Pouce gauche poussé vers la droite : la vue tourne à droite (comme pour un droitier).
+        let mut d = Tactile::default();
+        // (Loin des boutons, qui sont à gauche.)
+        let (x1, y1) = (w * 0.4, 450.0);
+        d.image(&[doigt(2, FingerPhase::Down, x1, y1)], &gaucher, 0.016);
+        let s = d.image(&[doigt(2, FingerPhase::Move, x1 + 80.0, y1)], &gaucher, 0.5);
+        assert_eq!(s.marche, (0.0, 0.0));
+        assert!(
+            s.vue_deg.0 > 0.0,
+            "la vue tourne à droite : {:?}",
+            s.vue_deg
+        );
+        // Le tir, touché là où il est pour un gaucher : il tire.
+        let mut f = Tactile::default();
+        let p = (w - feu.0, feu.1);
+        let s = f.image(&[doigt(3, FingerPhase::Down, p.0, p.1)], &gaucher, 0.016);
+        assert!(s.tenues.contains(&Action::FpsFire), "{:?}", s.tenues);
+        // Les noms de la liste des commandes suivent.
+        assert_eq!(du_bon_cote("Pouce gauche", true), "Pouce droit");
+        assert_eq!(du_bon_cote("Pouce gauche", false), "Pouce gauche");
+        // Le coin des boutons du haut passe à gauche.
+        let coin = coin_des_boutons(&gaucher);
+        assert!(coin[0] < w / 2.0 && coin[0] >= gaucher.bords[0], "{coin:?}");
+    }
+
+    /// (v518) La taille des boutons : plus gros ou plus petits, bornés de 0,75 à 1,5.
+    #[test]
+    fn la_taille_des_boutons_se_regle() {
+        let c = cadre_essai(true);
+        let r = |taille: f32| {
+            let c = Cadre {
+                taille,
+                ..c.clone()
+            };
+            boutons(&c).iter().find(|x| x.0 == Bouton::Tir).unwrap().2
+        };
+        assert!((r(1.5) / r(1.0) - 1.5).abs() < 1e-4);
+        assert!((r(0.75) / r(1.0) - 0.75).abs() < 1e-4);
+        assert_eq!(r(9.0), r(1.5));
+        assert_eq!(r(f32::NAN), r(1.0));
+        // Un iPhone en paysage (390 points de haut) : les boutons du bas grossissent tant
+        // qu'ils ne touchent pas ceux du haut, puis s'arrêtent (jamais sous la taille de base).
+        let iphone = Cadre {
+            size: (2532.0, 1170.0),
+            bords: [141.0, 0.0, 141.0, 63.0],
+            dp: 3.0,
+            achat: true,
+            ..c.clone()
+        };
+        for fps in [true, false] {
+            for t in [1.0f32, 1.2, 1.5] {
+                let c = Cadre {
+                    fps,
+                    taille: t,
+                    tele: !fps,
+                    ..iphone.clone()
+                };
+                let v = boutons(&c);
+                let base = disposition(&c, 1.0);
+                for i in 0..v.len() {
+                    for j in i + 1..v.len() {
+                        let d = |v: &[(Bouton, (f32, f32), f32)]| {
+                            (v[i].1 .0 - v[j].1 .0).hypot(v[i].1 .1 - v[j].1 .1) - v[i].2 - v[j].2
+                        };
+                        assert!(
+                            d(&base) < 0.0 || d(&v) >= 0.0,
+                            "{:?} et {:?} se touchent (taille {t})",
+                            v[i].0,
+                            v[j].0
+                        );
+                    }
+                }
+                let r = v.iter().find(|x| x.0 == Bouton::Saut).unwrap().2;
+                assert!(r >= GROS_DP * 3.0 - 1e-3, "jamais sous la taille de base");
+                // Sur un iPhone, la taille réglée est à peu près celle qu'on a (les boutons d'achat
+                // et de la télé, s'ils ne tiennent plus au-dessus de « sauter », vont en haut ; la
+                // moitié gauche reste au pouce de marche).
+                assert!(r >= GROS_DP * 3.0 * t.min(1.4) - 1e-3, "taille {t} : {r}");
+                // Et rien dans la moitié du pouce de marche.
+                for (q, (x, _), rq) in &v {
+                    assert!(
+                        x - rq >= c.size.0 / 2.0,
+                        "{q:?} dans la moitié gauche (taille {t})"
+                    );
+                }
+            }
+        }
+        // Les plus gros restent dans l'écran.
+        let gros = Cadre {
+            taille: 1.5,
+            ..c.clone()
+        };
+        for (q, (x, y), r) in boutons(&gros) {
+            assert!(
+                x - r >= 0.0 && x + r <= gros.size.0 && y - r >= 0.0 && y + r <= gros.size.1,
+                "{q:?} sort de l'écran"
+            );
+        }
     }
 
     /// « Si on touche nettement un endroit où on peut poser un bloc, pose le bloc » : une tape

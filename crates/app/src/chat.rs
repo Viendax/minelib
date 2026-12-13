@@ -142,6 +142,11 @@ pub struct Chat {
     layout: RefCell<Layout>,
     /// (v236) Moment de la dernière copie (« Copié » s'affiche un instant).
     copied_at: Option<f32>,
+    /// (v518) Les messages à droite de l'écran : un gaucher au doigt (ses boutons sont à
+    /// gauche, son pouce de marche à droite, comme le tchat d'un droitier est sur le sien).
+    pub a_droite: bool,
+    /// (v518) Les messages dans leur moitié de l'écran (au doigt : l'autre est aux boutons).
+    pub moitie: bool,
 }
 
 pub const WHITE: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
@@ -175,6 +180,8 @@ impl Default for Chat {
             drag: Drag::None,
             layout: RefCell::new(Layout::default()),
             copied_at: None,
+            a_droite: false,
+            moitie: false,
         }
     }
 }
@@ -847,13 +854,25 @@ impl Chat {
         (b[0], b[2], b[3].max(clavier))
     }
 
+    /// La largeur des messages : 320 unités, dans l'écran ; (v518) au doigt, dans sa moitié.
+    fn largeur(&self, size: (f32, f32), s: f32) -> f32 {
+        let w = (320.0 * s).min(size.0 - 8.0 * s);
+        if self.moitie {
+            let (gauche, droite, _) = self.bords(size);
+            w.min(size.0 / 2.0 - 10.0 * s - gauche.max(droite))
+                .max(120.0 * s)
+        } else {
+            w
+        }
+    }
+
     fn build_layout(&self, size: (f32, f32)) -> Layout {
         let s = crate::menu::echelle_jeu(size.1);
         let line_h = 10.0 * s;
-        let width = (320.0 * s).min(size.0 - 8.0 * s);
+        let width = self.largeur(size, s);
         // (v262) « L'aide des commandes à gauche et le tchat à droite quand elle apparaît. »
         let (gauche, droite, bas) = self.bords(size);
-        let x = if self.hint.is_empty() {
+        let x = if self.hint.is_empty() && !self.a_droite {
             4.0 * s + gauche
         } else {
             (size.0 - width - 6.0 * s - droite).max(4.0 * s + gauche)
@@ -905,9 +924,14 @@ impl Chat {
     pub fn draw(&self, ui: &mut Ui, size: (f32, f32)) {
         let s = crate::menu::echelle_jeu(size.1);
         let line_h = 10.0 * s;
-        let (gauche, _, bas) = self.bords(size);
-        let x = 4.0 * s + gauche;
-        let width = (320.0 * s).min(size.0 - 8.0 * s);
+        let (gauche, droite, bas) = self.bords(size);
+        let width = self.largeur(size, s);
+        // (v518) Les messages à droite (un gaucher au doigt) ; la saisie reste en bas à gauche.
+        let x = if self.a_droite {
+            (size.0 - width - 6.0 * s - droite).max(4.0 * s + gauche)
+        } else {
+            4.0 * s + gauche
+        };
         // Au-dessus de la barre d'objets (et des cœurs).
         let bottom = size.1 - 38.0 * s - bas;
         let mut hits = self.hits.borrow_mut();

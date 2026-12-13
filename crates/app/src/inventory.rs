@@ -1417,6 +1417,31 @@ impl Inventory {
         self.clock += dt;
     }
 
+    /// (v518) Au doigt (pas de clic droit) : le doigt resté posé sur la pile qu'il vient de
+    /// prendre en entier en laisse la moitié dans sa case (comme le clic droit : on garde la
+    /// moitié arrondie au-dessus). Vrai si c'est fait ; rien si la pile a changé depuis, ou
+    /// si elle n'a qu'un objet.
+    pub fn half_back(&mut self) -> bool {
+        let (Some((i, _)), Some(h)) = (self.last_pick, self.held) else {
+            return false;
+        };
+        if h.count < 2 || self.slots.get(i).is_none_or(|s| s.is_some()) {
+            return false;
+        }
+        let garde = h.count.div_ceil(2);
+        self.held = Some(Stack {
+            item: h.item,
+            count: garde,
+        });
+        self.slots[i] = Some(Stack {
+            item: h.item,
+            count: h.count - garde,
+        });
+        // (Plus de double-clic qui la complète.)
+        self.last_pick = None;
+        true
+    }
+
     /// (v247) Appui sur la case `i` de son inventaire (barre ou sac, pas Maj) : un double-clic
     /// sur la pile qu'on vient d'y prendre la complète avec le même objet pris ailleurs
     /// (`collect_order`) ; sinon c'est un clic (`click_slot`), et une pile tenue posée ici peut
@@ -2382,6 +2407,45 @@ mod tests {
             );
         }
         assert!(items.len() <= SLOTS);
+    }
+
+    /// (v518) Au doigt : la pile prise en entier, le doigt resté posé en laisse la moitié dans
+    /// sa case (comme le clic droit) ; pas si on a déjà fait autre chose, ni pour un seul objet.
+    #[test]
+    fn au_doigt_rester_pose_laisse_la_moitie() {
+        let mut inv = Inventory::empty();
+        let stone = Item::Block(BlockId::STONE);
+        inv.slots[2] = Some(Stack {
+            item: stone,
+            count: 9,
+        });
+        inv.press_slot(2, false, None);
+        assert_eq!(inv.held.map(|h| h.count), Some(9));
+        assert!(inv.half_back());
+        assert_eq!(inv.held.map(|h| h.count), Some(5));
+        assert_eq!(inv.slots[2].map(|s| s.count), Some(4));
+        assert!(!inv.half_back(), "une fois");
+        // Un seul objet : rien.
+        let mut inv = Inventory::empty();
+        inv.slots[0] = Some(Stack {
+            item: stone,
+            count: 1,
+        });
+        inv.press_slot(0, false, None);
+        assert!(!inv.half_back());
+        assert_eq!(inv.held.map(|h| h.count), Some(1));
+        // La case remplie depuis (un autre clic) : rien.
+        let mut inv = Inventory::empty();
+        inv.slots[0] = Some(Stack {
+            item: stone,
+            count: 6,
+        });
+        inv.press_slot(0, false, None);
+        inv.slots[0] = Some(Stack {
+            item: stone,
+            count: 1,
+        });
+        assert!(!inv.half_back());
     }
 
     #[test]

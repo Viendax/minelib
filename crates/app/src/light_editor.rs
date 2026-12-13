@@ -187,6 +187,16 @@ pub struct Editor {
     pub free_cam: Option<FreeCam>,
     /// La souris tourne la vue (le jeu capture alors le curseur).
     pub looking: bool,
+    /// (v518) Au doigt (le doigt fait la souris, sans clic droit ni clavier) : les flèches
+    /// pour se déplacer, les boutons défaire, refaire et caméra libre ; le doigt qui glisse
+    /// dans le vide tourne la vue (`tour_doigt`, pris par la partie) au lieu de la capturer.
+    pub doigt: bool,
+    /// (v518) Ce que le doigt a glissé dans le vide depuis l'image d'avant (pixels).
+    pub tour_doigt: (f32, f32),
+    /// (v518) Le doigt qui tourne la vue : où il était à l'image d'avant.
+    glisse_vue: Option<(f32, f32)>,
+    /// (v518) Le bouton « caméra libre » du doigt : la partie l'allume ou l'éteint (comme F).
+    pub camera_demandee: bool,
     drag: Option<Drag>,
     drag_mouse: (f32, f32),
     drag_value: [f64; 3],
@@ -319,6 +329,10 @@ impl Default for Editor {
             cat: Cat::Presets,
             free_cam: None,
             looking: false,
+            doigt: false,
+            tour_doigt: (0.0, 0.0),
+            glisse_vue: None,
+            camera_demandee: false,
             drag: None,
             drag_mouse: (0.0, 0.0),
             drag_value: [0.0; 3],
@@ -381,6 +395,12 @@ impl Editor {
         } else {
             return;
         };
+        self.history_step(lights, back);
+    }
+
+    /// (v363) Défait (`back`) ou refait le dernier changement. (v518) Aussi les boutons
+    /// « Défaire » et « Refaire » du doigt.
+    fn history_step(&mut self, lights: &mut Lights, back: bool) {
         let Some(step) = (if back { self.undo.pop() } else { self.redo.pop() }) else {
             return;
         };
@@ -399,6 +419,66 @@ impl Editor {
         self.drag = None;
         lights.touch_scene();
     }
+}
+
+/// (v518) Au doigt : les flèches pour se déplacer, en bas à gauche de l'écran (dans ses bords
+/// sûrs) : avancer, reculer, à gauche, à droite en croix, monter et descendre à côté ; leur
+/// action (comme les touches de déplacement) et leur rectangle (pixels).
+pub fn fleches(size: (f32, f32)) -> Vec<(Action, [f32; 4])> {
+    let dp = minelib_platform::density().max(1.0);
+    let [bl, _, _, bb] = minelib_platform::safe_insets();
+    // Assez gros pour un pouce, sans dépasser le tiers de la hauteur.
+    let c = (40.0 * dp).min(size.1 / 3.0 / 3.0).max(16.0);
+    let e = (4.0 * dp).min(c * 0.1);
+    let x0 = bl + 12.0 * dp;
+    let y_bas = size.1 - bb - 12.0 * dp;
+    let case = |col: f32, rang: f32| [x0 + col * (c + e), y_bas - (3.0 - rang) * (c + e) + e, c, c];
+    vec![
+        (Action::Forward, case(1.0, 0.0)),
+        (Action::Left, case(0.0, 1.0)),
+        (Action::Right, case(2.0, 1.0)),
+        (Action::Back, case(1.0, 2.0)),
+        (Action::Jump, case(3.4, 0.5)),
+        (Action::Sneak, case(3.4, 1.5)),
+    ]
+}
+
+/// (v518) La flèche sous le point `p` (pixels), s'il y en a une (voir `fleches`).
+pub fn fleche_sous(size: (f32, f32), p: (f32, f32)) -> Option<Action> {
+    fleches(size)
+        .into_iter()
+        .find(|(_, [x, y, w, h])| p.0 >= *x && p.0 < x + w && p.1 >= *y && p.1 < y + h)
+        .map(|(a, _)| a)
+}
+
+/// (v518) Le dessin d'une flèche dans sa case : un chevron vers où elle va (en avant : vers le
+/// haut de l'écran) ; monter et descendre, un chevron et un trait (comme ⤒ et ⤓).
+fn fleche_dessin(ui: &mut Ui, a: Action, [x, y, w, h]: [f32; 4]) {
+    let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+    let r = w.min(h) * 0.22;
+    let e = (w.min(h) / 14.0).max(1.5);
+    // (dx, dy) : vers où pointe le chevron.
+    let (dx, dy) = match a {
+        Action::Forward | Action::Jump => (0.0, -1.0),
+        Action::Back | Action::Sneak => (0.0, 1.0),
+        Action::Left => (-1.0, 0.0),
+        _ => (1.0, 0.0),
+    };
+    let (pointe, base) = ((cx + dx * r, cy + dy * r), (cx - dx * r, cy - dy * r));
+    // Les deux branches : de la pointe vers la base, écartées de chaque côté.
+    for cote in [-1.0f32, 1.0] {
+        let (bx, by) = (base.0 + dy * r * cote * 1.2, base.1 + dx * r * cote * 1.2);
+        ui.line(pointe.0, pointe.1, bx, by, e, WHITE);
+    }
+    if matches!(a, Action::Jump | Action::Sneak) {
+        let ty = pointe.1 + dy * e * 1.8;
+        ui.line(cx - r * 1.3, ty, cx + r * 1.3, ty, e, WHITE);
+    }
+}
+
+/// (v518) Un téléphone : la toile du téléphone, sur un écran bas (comme `menu::hauteur_jeu`).
+fn telephone(h: f32) -> bool {
+    crate::toile::active() && h / crate::toile::densite().max(1.0) < 520.0
 }
 
 /// Couleur donnée par les curseurs Teinte, Saturation et Valeur. Une couleur blanche ou
@@ -645,15 +725,23 @@ fn blocks(v: f32, dec: usize) -> String {
 impl Editor {
     /// Hauteur d'une ligne et échelle du texte pour une fenêtre de hauteur `h`.
     fn metrics(h: f32) -> (f32, f32, f32) {
-        let ts = (h / 500.0).floor().max(1.0);
+        // (v518) Sur un téléphone : deux fois plus grand (pour le doigt ; ses lignes faisaient
+        // 8 points de haut).
+        let ts = if telephone(h) {
+            (h / 250.0).floor().max(1.0)
+        } else {
+            (h / 500.0).floor().max(1.0)
+        };
         (ts, 12.0 * ts, 3.0 * ts)
     }
 
     /// Rectangle du panneau (x, y, largeur, hauteur).
     pub fn panel_rect(size: (f32, f32)) -> (f32, f32, f32, f32) {
         let (ts, _, pad) = Self::metrics(size.1);
-        // Environ 34 caractères de large (les libellés tiennent sans être coupés).
-        let w = (280.0 * ts).min(size.0 * 0.34);
+        // Environ 34 caractères de large (les libellés tiennent sans être coupés). (v518) Sur
+        // un téléphone, jusqu'à 45 % de l'écran (les mêmes caractères, plus grands).
+        let part = if telephone(size.1) { 0.45 } else { 0.34 };
+        let w = (280.0 * ts).min(size.0 * part);
         (size.0 - w - pad * 2.0, pad * 2.0, w, size.1 - pad * 4.0)
     }
 
@@ -833,7 +921,15 @@ impl Editor {
         let over = input
             .cursor
             .is_some_and(|(x, y)| x >= px && x < px + pw && y >= py && y < py + ph);
-        self.over_panel = over || self.warn_auto;
+        // (v518) Au doigt : les flèches pour se déplacer sont à elles (le doigt qui les touche
+        // ne choisit rien, ne tourne pas la vue).
+        let sur_fleche = self.doigt
+            && input
+                .mouse_pressed_at(Mouse::Left)
+                .filter(|_| input.mouse_held(Mouse::Left))
+                .or(input.cursor)
+                .is_some_and(|p| fleche_sous(size, p).is_some());
+        self.over_panel = over || self.warn_auto || sur_fleche;
         let held_l = input.mouse_held(Mouse::Left);
         let held_r = input.mouse_held(Mouse::Right);
         if !held_l && !held_r {
@@ -848,7 +944,22 @@ impl Editor {
         let consumed = self.world_overlay(ui, input, lights, cam, world_click);
         // Tourner la vue : clic droit tenu hors du panneau, ou clic gauche tenu dans le
         // vide (rien attrapé).
-        if self.looking {
+        // (v518) Au doigt : le doigt qui glisse dans le vide tourne la vue lui-même (la capturer
+        // lui ferait perdre la souris, et le doigt avec).
+        if self.doigt {
+            self.looking = false;
+            if world_click && !consumed && !self.over_panel && self.drag.is_none() {
+                self.glisse_vue = input.cursor;
+            }
+            match (self.glisse_vue, input.cursor) {
+                (Some(avant), Some(c)) if held_l && self.drag.is_none() => {
+                    self.tour_doigt.0 += c.0 - avant.0;
+                    self.tour_doigt.1 += c.1 - avant.1;
+                    self.glisse_vue = Some(c);
+                }
+                _ => self.glisse_vue = None,
+            }
+        } else if self.looking {
             self.looking = (held_r || held_l) && self.drag.is_none();
         } else if !self.over_panel
             && self.drag.is_none()
@@ -865,8 +976,29 @@ impl Editor {
         }
         // 2. Le panneau.
         self.panel(ui, input, lights, cam, stats, (px, py, pw, ph));
-        // 3. Bandeau d'aide en bas à gauche.
+        // 3. Bandeau d'aide en bas à gauche. (v518) Au doigt : les flèches à la place (les
+        // touches du clavier n'y servent à rien).
         let (ts, row, pad) = Self::metrics(size.1);
+        if self.doigt {
+            let tenue = input
+                .cursor
+                .filter(|_| held_l)
+                .and_then(|c| fleche_sous(size, c))
+                .filter(|_| sur_fleche);
+            for (action, [x, y, w, h]) in fleches(size) {
+                let fond = if tenue == Some(action) {
+                    [1.0, 1.0, 1.0, 0.45]
+                } else {
+                    [0.0, 0.0, 0.0, 0.45]
+                };
+                ui.rect(x, y, w, h, fond);
+                fleche_dessin(ui, action, [x, y, w, h]);
+            }
+            if self.warn_auto {
+                self.auto_warning(ui, input, lights, size);
+            }
+            return;
+        }
         let mut hints = Vec::new();
         if let Some(c) = self.free_cam {
             hints.push(format!(
@@ -1441,6 +1573,30 @@ impl Editor {
             if p.button_at(close_x, bw, "x", false, true) {
                 self.close();
                 return;
+            }
+            p.y += row + pad;
+        }
+        // (v518) Au doigt : défaire, refaire (Ctrl+Z, Ctrl+Y) et la caméra libre (F).
+        if self.doigt {
+            let gap = pad * 0.5;
+            let reste = p.w - 2.0 * gap;
+            let (b1, b3) = (reste * 0.28, reste * 0.44);
+            let x0 = p.x;
+            let (peut_defaire, peut_refaire) = (!self.undo.is_empty(), !self.redo.is_empty());
+            if p.button_at(x0, b1, "Défaire", false, peut_defaire) {
+                self.history_step(lights, true);
+            }
+            if p.button_at(x0 + b1 + gap, b1, "Refaire", false, peut_refaire) {
+                self.history_step(lights, false);
+            }
+            let libre = self.free_cam.is_some();
+            let nom = if libre {
+                "Caméra du joueur"
+            } else {
+                "Caméra libre"
+            };
+            if p.button_at(x0 + 2.0 * (b1 + gap), b3, nom, libre, true) {
+                self.camera_demandee = true;
             }
             p.y += row + pad;
         }

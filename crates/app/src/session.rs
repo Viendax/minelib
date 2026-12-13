@@ -34,6 +34,10 @@ const MACHINE_PAGE_REACH: f32 = 9.0;
 const LYRE_SEND_EVERY: f32 = 0.3;
 /// (v226) Portée d'un coup à un PNJ de la foule d'essai (blocs, depuis les yeux).
 const NPC_REACH: f32 = 4.5;
+/// (v518) Au doigt, dans l'inventaire : resté posé tant de secondes sans glisser sur la pile
+/// qu'il vient de prendre, il en laisse la moitié dans sa case (le clic droit de la souris).
+const INV_HALF_S: f32 = 0.5;
+
 /// (v498) Clé du bloc recycleur : des débris en main, un clic droit dessus en refait des blocs.
 const RECYCLER: &str = "recycler";
 /// (v495) Entre deux coups de poing à un joueur (s) : le relais n'en publie pas plus de
@@ -897,6 +901,14 @@ pub struct Session {
     pub voice_dirty: bool,
     /// Tab + clic droit : souris libre pour régler les volumes.
     pub cursor_free: bool,
+    /// (v518) Au doigt, dans l'inventaire : depuis combien de temps le doigt est posé sans
+    /// glisser (la moitié de la pile prise revient dans sa case, `INV_HALF_S`).
+    inv_doigt: Option<f32>,
+    /// (v518) Les doigts posés sur la barre de volume d'un joueur (la liste des joueurs
+    /// montrée au doigt) : ils la règlent, et rien d'autre.
+    volume_doigts: Vec<(u64, String)>,
+    /// (v518) La liste des joueurs est montrée au doigt (à l'image d'avant).
+    liste_doigt: bool,
     /// (v356) Un clic tenu depuis que Tab a libéré la souris : rien n'est posé ni cassé avec.
     clic_apres_tab: bool,
     /// Taille de la fenêtre (pour les curseurs de volume).
@@ -927,6 +939,9 @@ pub struct Session {
     pub touch_look_speed: f32,
     /// (v517) L'aide à la visée au doigt et à la manette (`Options::aim_assist`, `aide_visee`).
     pub aim_assist: bool,
+    /// (v518) La taille des boutons tactiles et le mode gaucher (`Options`).
+    pub touch_button_size: f32,
+    pub touch_left_handed: bool,
     /// (v517) L'ennemi que l'aide à la visée suivait à l'image d'avant : son pseudo et la
     /// direction où il était vu (lacet, tangage, radians).
     aide_cible: Option<(String, f32, f32)>,
@@ -1731,6 +1746,8 @@ impl Session {
             pad_sensitivity: 1.0,
             touch_look_speed: 2.0,
             aim_assist: true,
+            touch_button_size: 1.0,
+            touch_left_handed: false,
             aide_cible: None,
             pad_invert_y: false,
             touch_sortie: f32::MAX,
@@ -1776,6 +1793,9 @@ impl Session {
             voice_volumes: HashMap::new(),
             voice_dirty: false,
             cursor_free: false,
+            inv_doigt: None,
+            volume_doigts: Vec::new(),
+            liste_doigt: false,
             clic_apres_tab: false,
             screen_size: (1280.0, 720.0),
             room_started: None,
@@ -2862,10 +2882,12 @@ impl Session {
                     self.open_light_editor();
                 }
             }
+            // (v518) Ou son bouton, au doigt.
+            let camera_demandee = std::mem::take(&mut self.light_editor.camera_demandee);
             if self.light_editor.open
                 && !typing
                 && !naming
-                && self.keys.pressed(input, Action::FreeCamera)
+                && (self.keys.pressed(input, Action::FreeCamera) || camera_demandee)
             {
                 self.light_editor.toggle_free_cam(
                     self.player.eye(),
@@ -3285,6 +3307,21 @@ impl Session {
                     } else {
                         self.aide_cible = None;
                     }
+                    self.player.rotate(ax, ay);
+                }
+            }
+            // (v518) L'éditeur de lumières au doigt : le doigt qui glisse dans le vide tourne la
+            // vue (comme le joystick de droite, à la vitesse de la vue au doigt).
+            let tour = std::mem::take(&mut self.light_editor.tour_doigt);
+            if editing && !input.grabbed && tour != (0.0, 0.0) {
+                let k = (0.3 * self.touch_look_speed.clamp(0.5, 4.0)).to_radians()
+                    / minelib_platform::density().max(1.0);
+                // Comme dans les jeux de tir sur téléphone : glisser vers la droite regarde à
+                // droite.
+                let (ax, ay) = (tour.0 * k, tour.1 * k);
+                if self.light_editor.free_cam.is_some() {
+                    free_turn = (free_turn.0 + ax, free_turn.1 + ay);
+                } else {
                     self.player.rotate(ax, ay);
                 }
             }
@@ -4187,6 +4224,24 @@ impl Session {
                             let shift =
                                 input.held(KeyCode::ShiftLeft) || input.held(KeyCode::ShiftRight);
                             self.inventory.click((w as f32, h as f32), c, right, shift);
+                        }
+                    }
+                    // (v518) Au doigt (pas de clic droit) : resté posé sans glisser sur la pile
+                    // qu'il vient de prendre, il en laisse la moitié dans sa case.
+                    if input.mouse_pressed(Mouse::Left) {
+                        self.inv_doigt = (!input.fingers.is_empty()).then_some(0.0);
+                    }
+                    let glisse = input.mouse_pressed_at(Mouse::Left).is_none_or(|p| {
+                        (c.0 - p.0).hypot(c.1 - p.1) > 12.0 * minelib_platform::density()
+                    });
+                    if !input.mouse_held(Mouse::Left) || glisse {
+                        self.inv_doigt = None;
+                    }
+                    if let Some(t) = &mut self.inv_doigt {
+                        *t += dt;
+                        if *t >= INV_HALF_S {
+                            self.inventory.half_back();
+                            self.inv_doigt = None;
                         }
                     }
                     // (v295) En créatif, clic molette sur un objet : une pile de cet objet.
@@ -9665,7 +9720,7 @@ impl Session {
             )
     }
 
-    fn open_light_editor(&mut self) {
+    pub(crate) fn open_light_editor(&mut self) {
         if !self.lights_allowed() {
             self.chat
                 .say("Pas de lumières en partie FPS en ligne.", chat::RED);
@@ -10043,6 +10098,10 @@ impl Session {
         interface: bool,
     ) -> Option<Input> {
         self.touch_aim = None;
+        // (v518) Au doigt (à l'image d'avant) : les messages du tchat gardent leur moitié de
+        // l'écran (l'autre est aux boutons) ; chez un gaucher, à droite.
+        self.chat.a_droite = self.touch_live && self.touch_left_handed;
+        self.chat.moitie = self.touch_live;
         self.touch_live = false;
         self.touch_close = false;
         self.touch_tap = false;
@@ -10050,6 +10109,13 @@ impl Session {
         self.touch_hold = false;
         // (v491) Les actions sans touche des doigts de l'image d'avant ne valent plus.
         self.keys.set_direct(&[], &[]);
+        // (v518) L'éditeur de lumières au doigt (ses flèches, ses boutons, la vue qui tourne en
+        // glissant), jusqu'à ce qu'on reprenne le clavier ou la souris.
+        if !input.fingers.is_empty() {
+            self.light_editor.doigt = true;
+        } else if input.keyboard_or_mouse_used() {
+            self.light_editor.doigt = false;
+        }
         // (Essais : dessinées sans écran tactile, voir `MINELIB_TACTILE` ; « plus » : avec le
         // menu « … » ouvert.)
         let essai = std::env::var_os("MINELIB_TACTILE");
@@ -10119,6 +10185,29 @@ impl Session {
         }
         if interface {
             self.tactile.lache();
+            // (v518) L'éditeur de lumières au doigt : la flèche que tient le doigt (celui qui
+            // fait la souris) déplace le joueur, ou la caméra libre.
+            if self.light_editor.open && self.light_editor.doigt && input.mouse_held(Mouse::Left) {
+                let sous = |p: Option<(f32, f32)>| {
+                    p.and_then(|p| crate::light_editor::fleche_sous(size, p))
+                };
+                if let Some(a) = sous(input.cursor)
+                    .filter(|a| sous(input.mouse_pressed_at(Mouse::Left)) == Some(*a))
+                {
+                    let fps =
+                        self.game.mode == GameMode::Fps && self.light_editor.free_cam.is_none();
+                    let a = match (fps, a) {
+                        (true, Action::Forward) => Action::FpsForward,
+                        (true, Action::Back) => Action::FpsBack,
+                        (true, Action::Left) => Action::FpsLeft,
+                        (true, Action::Right) => Action::FpsRight,
+                        (true, Action::Jump) => Action::FpsJump,
+                        (true, Action::Sneak) => Action::FpsDuck,
+                        (_, a) => a,
+                    };
+                    self.keys.set_direct(&[a], &[]);
+                }
+            }
             // Au doigt, rien ne fermait l'inventaire, un coffre, le tchat ni le menu d'achat
             // (au clavier : E ou Échap) : un bouton ✕, qui vaut Échap. Le clic qui le touche
             // ne va à rien d'autre (il ne lâche pas l'objet tenu hors de l'inventaire).
@@ -10171,7 +10260,11 @@ impl Session {
             };
         let fps = self.game.mode == GameMode::Fps;
         let cadre = self.touch_frame(size);
-        let sortie = self.tactile.image(&input.fingers, &cadre, dt);
+        // (v518) La liste des joueurs montrée au doigt : un doigt posé sur la barre de volume
+        // d'un joueur la règle (et ne fait rien d'autre).
+        let doigts = self.volumes_au_doigt(&input.fingers, size);
+        let sortie = self.tactile.image(&doigts, &cadre, dt);
+        self.liste_doigt = sortie.tab;
         if self.touch_starts.len() < 64 {
             self.touch_starts.extend_from_slice(&sortie.departs);
         }
@@ -10258,6 +10351,9 @@ impl Session {
             discret: self.hud_off(),
             tele: !fps && self.tele_devant.is_some(),
             vue_vitesse: self.touch_look_speed.clamp(0.5, 4.0),
+            taille: self.touch_button_size.clamp(0.75, 1.5),
+            gaucher: self.touch_left_handed,
+            miroir: false,
         }
     }
 
@@ -12984,7 +13080,7 @@ impl Session {
         if !typing && self.keys.pressed(input, Action::FpsBuy) {
             self.fps.buy_open = !self.fps.buy_open;
         } else {
-            self.fps.buy_input(input, size);
+            self.fps.buy_input(input, size, dt);
         }
         // Vote de son équipe : F1 oui, F2 non (comme dans CS).
         if !typing {
@@ -15844,7 +15940,9 @@ impl Session {
         // (v491) Au doigt : en haut à gauche (le haut à droite est aux boutons, comme dans les
         // jeux de tir sur téléphone) ; l'argent passe dessous (voir `Fps::hud`).
         let radar_size = radar_size(size, s);
-        let radar_x = if doigt {
+        // (v518) Un gaucher a les boutons en haut à gauche : la minimap reste à droite.
+        let boutons_a_droite = doigt && !self.touch_left_handed;
+        let radar_x = if boutons_a_droite {
             bl + 6.0 * s
         } else {
             size.0 - br - radar_size - 6.0 * s
@@ -15905,9 +16003,12 @@ impl Session {
         // Fil des éliminations, en haut à droite (sous la minimap), comme dans CS : tueur,
         // arme, marques (aveuglé, tir en tête, à travers un mur, à travers une fumée), mort.
         // (v491) Au doigt : sous le score, à gauche des boutons du haut.
-        let (feed_right, mut fy) = if doigt {
+        let (feed_right, mut fy) = if boutons_a_droite {
             let coin = crate::tactile::coin_des_boutons(&self.touch_frame(size));
             (coin[0] - 6.0 * s, top + 38.0 * s)
+        } else if doigt {
+            // (v518) Gaucher : sous la minimap, et sous l'argent qui y est (`Fps::hud`).
+            (size.0 - br - 6.0 * s, bt + 6.0 * s + radar_size + 22.0 * s)
         } else {
             (size.0 - br - 6.0 * s, bt + 6.0 * s + radar_size + 6.0 * s)
         };
@@ -16480,6 +16581,57 @@ impl Session {
 
     /// Curseurs de volume : (pseudo, x, y, largeur, hauteur), à droite du tableau des
     /// scores (FPS) ou dans la liste des joueurs proches (construction).
+    /// (v518) Les doigts de cette image, moins ceux qui règlent la barre de volume d'un
+    /// joueur (posés dessus, la liste des joueurs montrée au doigt) : leur volume suit le
+    /// doigt (0 à 200 %, comme à la souris).
+    fn volumes_au_doigt(
+        &mut self,
+        doigts: &[minelib_platform::Finger],
+        size: (f32, f32),
+    ) -> Vec<minelib_platform::Finger> {
+        use minelib_platform::FingerPhase;
+        if self.volume_doigts.is_empty() && !self.liste_doigt {
+            return doigts.to_vec();
+        }
+        let barres = self.volume_sliders(size);
+        let marge = 10.0 * minelib_platform::density();
+        let mut reste = Vec::with_capacity(doigts.len());
+        for d in doigts {
+            let pris = self.volume_doigts.iter().position(|(id, _)| *id == d.id);
+            let barre = match (d.phase, pris) {
+                (FingerPhase::Down, None) if self.liste_doigt => barres.iter().find(|b| {
+                    d.pos.0 >= b.1 - marge
+                        && d.pos.0 <= b.1 + b.3 + marge
+                        && d.pos.1 >= b.2 - marge
+                        && d.pos.1 <= b.2 + b.4 + marge
+                }),
+                (FingerPhase::Move | FingerPhase::Down, Some(k)) => {
+                    let nom = &self.volume_doigts[k].1;
+                    barres.iter().find(|b| &b.0 == nom)
+                }
+                (FingerPhase::Up | FingerPhase::Cancel, Some(k)) => {
+                    self.volume_doigts.remove(k);
+                    continue;
+                }
+                _ => None,
+            };
+            match barre {
+                Some((nom, x, _, w, _)) => {
+                    if pris.is_none() {
+                        self.volume_doigts.push((d.id, nom.clone()));
+                    }
+                    let v = ((d.pos.0 - x) / w.max(1.0)).clamp(0.0, 1.0) * 2.0;
+                    self.voice_volumes.insert(nom.to_lowercase(), v);
+                    self.voice_dirty = true;
+                }
+                // Un doigt qui réglait une barre disparue (le joueur parti) : il ne fait plus rien.
+                None if pris.is_some() => {}
+                None => reste.push(*d),
+            }
+        }
+        reste
+    }
+
     fn volume_sliders(&self, size: (f32, f32)) -> Vec<(String, f32, f32, f32, f32)> {
         let s = crate::menu::echelle_jeu(size.1);
         let mut out = Vec::new();
@@ -16576,7 +16728,11 @@ impl Session {
         // bords sûrs ; au doigt, en FPS en ligne : sous la minimap et l'argent, rangés là.
         let [bl, bt, ..] = minelib_platform::safe_insets();
         let mut y = bt + 40.0 * s;
-        if self.touch_live && self.game.mode == GameMode::Fps && self.net.is_some() {
+        if self.touch_live && self.touch_left_handed {
+            // (v518) Gaucher : ses boutons sont en haut à gauche, la liste passe dessous.
+            let coin = crate::tactile::coin_des_boutons(&self.touch_frame(size));
+            y = y.max(coin[1] + coin[3] + 6.0 * s);
+        } else if self.touch_live && self.game.mode == GameMode::Fps && self.net.is_some() {
             y = bt + 6.0 * s + radar_size(size, s) + 24.0 * s;
         }
         for id in v.speaking.keys() {
@@ -16666,7 +16822,12 @@ impl Session {
             );
         }
         if !self.cursor_free {
-            let t = "Clic droit : régler le volume de chaque joueur";
+            // (v518) Au doigt : les barres se touchent directement.
+            let t = if self.touch_live {
+                "Touche la barre d'un joueur pour régler son volume"
+            } else {
+                "Clic droit : régler le volume de chaque joueur"
+            };
             ui.text(
                 (size.0 - Ui::text_width(t, s)) / 2.0,
                 size.1 - 60.0 * s,
@@ -17137,12 +17298,15 @@ impl Session {
                     // (v209) Spectateur : l'écran du joueur regardé, comme si c'était soi.
                     // (v491) Au doigt : l'équipement est la barre du bas, et la minimap (en
                     // ligne) passe en haut à gauche, l'argent dessous.
+                    // (v518) Gaucher : ses boutons en haut à gauche, la minimap reste à droite ;
+                    // l'argent passe dessous, à droite.
                     let doigt = self.touch_live.then(|| {
-                        if self.net.is_some() {
+                        let haut = if self.net.is_some() {
                             6.0 * s + radar_size(size, s)
                         } else {
                             0.0
-                        }
+                        };
+                        (haut, self.touch_left_handed)
                     });
                     if self.spectating.is_some() {
                         self.spec_fps.hud(ui, size, None, debug, doigt);
@@ -17224,7 +17388,9 @@ impl Session {
         self.draw_tele_mot(ui, size, s, false);
         // (v517) Le menu d'achat ouvert : les messages du tchat ne passent plus dessus (le tchat
         // ouvert pour écrire, si).
-        if !self.fps.buy_open || self.chat.open {
+        // (v518) Pareil pour l'éditeur de lumières au doigt (ses flèches sont en bas à gauche).
+        let sous_un_menu = self.fps.buy_open || (self.light_editor.open && self.light_editor.doigt);
+        if !sous_un_menu || self.chat.open {
             self.chat.draw(ui, size);
         }
         // (v499) Le menu des actions rares de la manette, s'il est ouvert.
